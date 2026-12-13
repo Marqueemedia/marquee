@@ -2150,3 +2150,244 @@ async fn system_and_settings_stage1c_hardening() {
         "Good Instance"
     );
 }
+
+#[tokio::test]
+async fn read_models_audit_vl_validation_calendar_wanted_and_local_alias_lookup() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Virtual library validation: reject control chars & inverted year_min/year_max; allow CJK.
+    let bad_ctrl = runtime
+        .read_models
+        .create_virtual_library(SaveVirtualLibraryInput {
+            name: "Bad\nVL".to_string(),
+            media_type: VirtualMediaType::Any,
+            rules: VirtualLibraryRules::default(),
+            enabled: true,
+        })
+        .await;
+    assert!(matches!(
+        bad_ctrl,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let bad_years = runtime
+        .read_models
+        .create_virtual_library(SaveVirtualLibraryInput {
+            name: "Inverted Years".to_string(),
+            media_type: VirtualMediaType::Movie,
+            rules: VirtualLibraryRules {
+                year_min: Some(2025),
+                year_max: Some(2020),
+                ..Default::default()
+            },
+            enabled: true,
+        })
+        .await;
+    assert!(matches!(
+        bad_years,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let cjk_vl = runtime
+        .read_models
+        .create_virtual_library(SaveVirtualLibraryInput {
+            name: "進".repeat(100),
+            media_type: VirtualMediaType::Anime,
+            rules: VirtualLibraryRules::default(),
+            enabled: true,
+        })
+        .await
+        .expect("100-char CJK virtual library name must succeed");
+    assert_eq!(cjk_vl.name.chars().count(), 100);
+
+    // 2. Local SQL lookup matches via media_aliases and handles LIKE wildcards + NUL bytes safely.
+    let movie = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Spirited Away".to_string(),
+            year: Some(2001),
+            overview: Some("Chihiro enters a spirit world.".to_string()),
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(125),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "129".to_string())],
+            aliases: vec![marquee_core::UpsertAliasInput {
+                alias: "Sen to Chihiro no Kamikakushi".to_string(),
+                language: Some("ja".to_string()),
+                source: "manual".to_string(),
+            }],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let by_alias = runtime
+        .read_models
+        .lookup_movies(Some("Kamikakushi"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(by_alias.len(), 1);
+    assert_eq!(by_alias[0].local_media_item_id, Some(movie.id));
+
+    // Wildcard "%" must not match Spirited Away; NUL byte must not crash SQL.
+    let wildcard = runtime
+        .read_models
+        .lookup_movies(Some("%\0"), None, None)
+        .await
+        .unwrap();
+    assert!(wildcard.is_empty());
+
+    // 3. Calendar returns empty when start > end, and browse/wanted handle extreme page numbers.
+    let today = Utc::now().date_naive();
+    let inverted_cal = runtime
+        .read_models
+        .calendar(today + Duration::days(5), today, true)
+        .await
+        .unwrap();
+    assert!(inverted_cal.is_empty());
+
+    let extreme_browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            page: Some(u64::MAX),
+            search: Some("test\0nul".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(extreme_browse.page, 10_000);
+    assert!(extreme_browse.items.is_empty());
+
+    let extreme_wanted = runtime
+        .read_models
+        .wanted_missing(WantedFilter {
+            page: Some(u64::MAX),
+            page_size: Some(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(extreme_wanted.page, 10_000);
+    assert!(extreme_wanted.items.is_empty());
+}
+
+#[tokio::test]
+async fn read_models_audit_discover_and_lookup_respect_custom_tmdb_base_url_and_movie_imdb() {
+    use marquee_core::MetadataSettings;
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings {
+                tmdb_base_url: mock.uri(),
+                ..MetadataSettings::default()
+            },
+            tmdb_api_key: Some("test-tmdb-key".to_string()),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed a local movie so discover cross-reference marks it `in_library: true`.
+    let local_matrix = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "The Matrix".to_string(),
+            year: Some(1999),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(136),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "603".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    // 1. discover_shelf respects custom tmdb_base_url and cross-references local library.
+    Mock::given(method("GET"))
+        .and(path("/trending/all/week"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                {
+                    "id": 603,
+                    "media_type": "movie",
+                    "title": "The Matrix",
+                    "release_date": "1999-03-30",
+                    "overview": "Red pill or blue pill."
+                },
+                {
+                    "id": 604,
+                    "media_type": "movie",
+                    "title": "The Matrix Reloaded",
+                    "release_date": "2003-05-15",
+                    "overview": "Sequel."
+                }
+            ]
+        })))
+        .mount(&mock)
+        .await;
+
+    let shelf = runtime
+        .read_models
+        .discover_shelf("trending", 1)
+        .await
+        .expect("discover_shelf must use custom tmdb_base_url");
+    assert_eq!(shelf.len(), 2);
+    assert!(shelf[0].in_library);
+    assert_eq!(shelf[0].media_item_id, Some(local_matrix.id));
+    assert!(!shelf[1].in_library);
+
+    // Invalid shelf name rejected before hitting TMDB.
+    let bad_shelf = runtime.read_models.discover_shelf("bad\nshelf", 1).await;
+    assert!(matches!(
+        bad_shelf,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 2. lookup_movies resolves IMDb ID via TMDB /find/{imdb_id} when not in local catalog.
+    Mock::given(method("GET"))
+        .and(path("/find/tt0137523"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "movie_results": [{
+                "id": 550,
+                "title": "Fight Club",
+                "release_date": "1999-10-15",
+                "overview": "First rule."
+            }],
+            "tv_results": []
+        })))
+        .mount(&mock)
+        .await;
+
+    let found_by_imdb = runtime
+        .read_models
+        .lookup_movies(None, None, Some("tt0137523"))
+        .await
+        .unwrap();
+    assert_eq!(found_by_imdb.len(), 1);
+    assert_eq!(found_by_imdb[0].title, "Fight Club");
+    assert_eq!(found_by_imdb[0].tmdb_id, Some(550));
+    assert_eq!(found_by_imdb[0].imdb_id.as_deref(), Some("tt0137523"));
+    assert_eq!(found_by_imdb[0].local_media_item_id, None);
+}

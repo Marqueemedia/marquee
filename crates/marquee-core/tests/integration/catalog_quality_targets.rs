@@ -3004,4 +3004,787 @@ async fn mdr_alias_replacement_collection_name_and_extended_media_edit() {
     assert!(invalid.is_err());
 }
 
+#[tokio::test]
+async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
+    use marquee_db::entities::version_target_episodes;
+    use marquee_domain::QualityProfileId;
+    use marquee_integrations::metadata::FribbEntry;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (_dir, rt) = test_runtime().await;
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Audit".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/mov-audit".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Audit".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::Existing,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/tv-audit".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. CJK title within 255 characters (>255 UTF-8 bytes) succeeds; negative runtime rejected.
+    let cjk_title = "進".repeat(100);
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: cjk_title.clone(),
+            year: Some(2024),
+            overview: Some("  Trimmed overview  ".to_string()),
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(110),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec!["Sci-Fi".to_string()],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(movie.title, cjk_title);
+    assert_eq!(movie.overview.as_deref(), Some("Trimmed overview"));
+
+    let neg_runtime = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Bad Runtime".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(-5),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await;
+    assert!(matches!(neg_runtime, Err(CoreError::Validation { .. })));
+
+    // 2. Case-insensitive genre dedup across upsert and update_media_item.
+    let updated_movie = rt
+        .catalog
+        .update_media_item(
+            movie.id,
+            marquee_core::UpdateMediaItemInput {
+                genres: Some(vec![
+                    "sci-fi".to_string(),
+                    "SCI-FI".to_string(),
+                    "Drama".to_string(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let genre_names: Vec<&str> = updated_movie.genres.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(genre_names, vec!["Drama", "Sci-Fi"]);
+    let all_genres = rt.catalog.list_genres().await.unwrap();
+    assert_eq!(
+        all_genres.len(),
+        2,
+        "case-variant genre must reuse existing row instead of duplicating"
+    );
+
+    // 3. assign_file_episodes must reject files belonging to a movie.
+    let movie_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Audit Movie (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let movie_file = rt
+        .targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: movie_vt.summary.id,
+            relative_path: "Audit Movie (2024).mkv".to_string(),
+            size_bytes: 1_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: Some("Bluray-1080p".to_string()),
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let assign_movie_err = rt.catalog.assign_file_episodes(movie_file.id, vec![]).await;
+    assert!(
+        matches!(assign_movie_err, Err(CoreError::Validation { .. })),
+        "assign_file_episodes must reject movie files"
+    );
+
+    // 4. Series: broadcast_type capped at 32 chars, media_type flip blocked while target in series lib.
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Audit Show".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(30),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "818181".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let updated_show = rt
+        .catalog
+        .update_media_item(
+            show.id,
+            marquee_core::UpdateMediaItemInput {
+                broadcast_type: Some(Some("B".repeat(50))),
+                original_language: Some(Some("L".repeat(40))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_show
+            .series_details
+            .as_ref()
+            .and_then(|s| s.broadcast_type.as_deref())
+            .map(str::len),
+        Some(32),
+        "broadcast_type must be capped at 32 chars to match schema"
+    );
+    assert_eq!(
+        updated_show.original_language.as_deref().map(str::len),
+        Some(32),
+        "original_language must be capped at 32 chars to match schema"
+    );
+
+    let show_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Audit Show (2025)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::Existing,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let flip_conflict = rt
+        .catalog
+        .update_media_item(
+            show.id,
+            marquee_core::UpdateMediaItemInput {
+                media_type: Some(MediaType::Anime),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(flip_conflict, Err(CoreError::Conflict(_))),
+        "update_media_item must reject media_type flip while target belongs to a series library"
+    );
+
+    // 5. sync_seasons_and_episodes coalesces duplicate season inputs and respects has_file on backfill.
+    let sync1 = rt
+        .catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(30),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1 Updated".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: Some("2025-01-08".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(30),
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync1.seasons_upserted, 1);
+    assert_eq!(sync1.episodes_upserted, 2);
+
+    let show_detail = rt.catalog.get_item(show.id).await.unwrap();
+    let ep1_id = show_detail.seasons[0].episodes[0].id;
+    assert_eq!(show_detail.seasons[0].name.as_deref(), Some("Season 1 Updated"));
+
+    // Link a file to ep1, plus add an unlinked series file for unmatched parity check.
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: show_vt.summary.id,
+            relative_path: "Season 01/Audit Show - S01E01.mkv".to_string(),
+            size_bytes: 250_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![ep1_id],
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: show_vt.summary.id,
+            relative_path: "Season 01/Audit Show - Unlinked.mkv".to_string(),
+            size_bytes: 120_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Delete vte row for ep1, then re-sync: MonitorPreset::Existing must see has_file=true!
+    rt.db
+        .write_tx(|tx| {
+            let tid = show_vt.summary.id.as_i64();
+            let eid = ep1_id.as_i64();
+            Box::pin(async move {
+                version_target_episodes::Entity::delete_many()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(tid))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(eid))
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(show.id, vec![], None)
+        .await
+        .unwrap();
+    let after_backfill = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    let ep1_vte = after_backfill
+        .episodes
+        .iter()
+        .find(|e| e.episode_id == ep1_id)
+        .unwrap();
+    assert!(
+        ep1_vte.monitored && ep1_vte.has_file,
+        "backfilled vte under MonitorPreset::Existing must respect linked media_file_episodes"
+    );
+
+    // 6. list_unmatched and count_unmatched parity (movie is unmatched item; 1 unlinked series file).
+    let unmatched_all = rt.catalog.list_unmatched(None).await.unwrap();
+    let count_all = rt.catalog.count_unmatched(None).await.unwrap();
+    assert_eq!(unmatched_all.unmatched_items.len(), 1);
+    assert_eq!(unmatched_all.unmatched_items[0].id, movie.id);
+    assert_eq!(unmatched_all.unmatched_files.len(), 1);
+    assert_eq!(
+        unmatched_all.unmatched_files[0].relative_path,
+        "Season 01/Audit Show - Unlinked.mkv"
+    );
+    assert_eq!(count_all.unmatched_items_count, 1);
+    assert_eq!(count_all.unmatched_files_count, 1);
+    assert_eq!(count_all.total_count, unmatched_all.total_count);
+
+    let tv_unmatched = rt.catalog.list_unmatched(Some(tv_lib.id)).await.unwrap();
+    let tv_count = rt.catalog.count_unmatched(Some(tv_lib.id)).await.unwrap();
+    assert_eq!(tv_unmatched.unmatched_items.len(), 0);
+    assert_eq!(tv_unmatched.unmatched_files.len(), 1);
+    assert_eq!(tv_count.total_count, 1);
+
+    // 7. update_collection validates quality_profile_id upfront with field-specific error.
+    let col = rt
+        .catalog
+        .upsert_collection(UpsertCollectionInput {
+            tmdb_id: 909091,
+            title: "Audit Col".to_string(),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            parts: vec![],
+        })
+        .await
+        .unwrap();
+    let bad_qp = rt
+        .catalog
+        .update_collection(
+            col.summary.id,
+            marquee_core::UpdateCollectionInput {
+                quality_profile_id: Some(Some(QualityProfileId::new(999_999))),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        bad_qp,
+        Err(CoreError::Validation {
+            field: Some(ref f),
+            ..
+        }) if f == "quality_profile_id"
+    ));
+
+    // 8. Atomic replace_fribb_mappings replaces old rows cleanly.
+    let c1 = rt
+        .catalog
+        .replace_fribb_mappings(&[FribbEntry {
+            id: "fribb:al:111".to_string(),
+            anilist_id: Some(111),
+            anidb_id: Some(222),
+            mal_id: Some(333),
+            tmdb_id: Some(444),
+            tvdb_id: None,
+            imdb_id: Some(" tt0000111 ".to_string()),
+            media_type: "  TV  ".to_string(),
+            season_tmdb: Some(1),
+            season_tvdb: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(c1, 1);
+    let c2 = rt
+        .catalog
+        .replace_fribb_mappings(&[FribbEntry {
+            id: "fribb:al:555".to_string(),
+            anilist_id: Some(555),
+            anidb_id: None,
+            mal_id: None,
+            tmdb_id: Some(666),
+            tvdb_id: None,
+            imdb_id: None,
+            media_type: "  MOVIE ".to_string(),
+            season_tmdb: None,
+            season_tvdb: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(c2, 1);
+    let old_lookup = rt
+        .catalog
+        .lookup_anime_mappings(AnimeMappingQuery {
+            anilist_id: Some(111),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(old_lookup.is_empty(), "old Fribb mapping must be replaced");
+    let new_lookup = rt
+        .catalog
+        .lookup_anime_mappings(AnimeMappingQuery {
+            anilist_id: Some(555),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(new_lookup.len(), 1);
+    assert_eq!(new_lookup[0].media_type, "MOVIE");
+}
+
+#[tokio::test]
+async fn catalog_audit_rematch_collection_unlink_and_job_handlers() {
+    use marquee_core::{
+        EnqueueJobRequest, MetadataSettings, UpdateMetadataSettingsInput,
+    };
+    use marquee_domain::{JobState, QueueClass};
+    use marquee_integrations::http::HttpClientFactory;
+    use marquee_integrations::metadata::{TmdbClient, TmdbPreferences};
+    use secrecy::SecretString;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime().await;
+    let server = MockServer::start().await;
+
+    // 1. Movie rematch unlinks stale collection_parts.media_item_id on the old collection.
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Franchise Part 1".to_string(),
+            year: Some(2015),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(120),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "51001".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let old_col = rt
+        .catalog
+        .upsert_collection(UpsertCollectionInput {
+            tmdb_id: 77001,
+            title: "Old Trilogy".to_string(),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            parts: vec![UpsertCollectionPartInput {
+                tmdb_movie_id: 51001,
+                title: "Franchise Part 1".to_string(),
+                year: Some(2015),
+                poster_url: None,
+                release_date: Some("2015-05-01".to_string()),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_col.summary.available_count, 1);
+    assert_eq!(old_col.parts[0].media_item_id, Some(movie.id));
+
+    Mock::given(method("GET"))
+        .and(path("/movie/51002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 51002,
+            "title": "Standalone Film",
+            "release_date": "2024-03-01",
+            "status": "Released",
+            "imdb_id": "",
+            "external_ids": { "imdb_id": "" },
+            "release_dates": {"results": []},
+            "genres": [{"id": 1, "name": "Action"}, {"id": 2, "name": "action"}]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        server.uri(),
+        SecretString::from("test-key".to_string()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+
+    let rematched = rt
+        .catalog
+        .refresh_metadata_with_tmdb(movie.id, &tmdb, Some(51002))
+        .await
+        .unwrap();
+    assert_eq!(rematched.collection_id, None);
+    assert_eq!(rematched.external_ids.len(), 1, "empty imdb_id must be ignored");
+    assert_eq!(rematched.genres.len(), 1, "duplicate TMDB genres must be deduped");
+
+    let old_col_after = rt.catalog.get_collection(old_col.summary.id).await.unwrap();
+    assert_eq!(
+        old_col_after.summary.available_count, 0,
+        "rematching a movie must unlink stale collection_parts.media_item_id"
+    );
+    assert_eq!(old_col_after.parts[0].media_item_id, None);
+
+    // 2. MetadataRefreshJobHandler prioritizes never-synced items (last_metadata_sync_at IS NULL)
+    //    ahead of already-synced items.
+    let unsynced_movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Never Synced Film".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(90),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "51003".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert!(unsynced_movie.last_metadata_sync_at.is_none());
+
+    Mock::given(method("GET"))
+        .and(path("/movie/51003"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 51003,
+            "title": "Never Synced Film Refreshed",
+            "release_date": "2025-01-10",
+            "status": "Released",
+            "external_ids": {},
+            "release_dates": {"results": []},
+            "genres": []
+        })))
+        .mount(&server)
+        .await;
+
+    rt.settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings {
+                tmdb_base_url: server.uri(),
+                ..MetadataSettings::default()
+            },
+            tmdb_api_key: Some("test-key".to_string()),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+        })
+        .await
+        .unwrap();
+
+    let refresh_enq = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: marquee_core::JOB_METADATA_REFRESH.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: None,
+            priority: 5,
+            payload: serde_json::json!({ "limit": 1 }),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+    let mut refresh_job = rt.jobs.get(refresh_enq.job_id).await.unwrap();
+    for _ in 0..100 {
+        if matches!(refresh_job.state, JobState::Succeeded | JobState::Failed) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        refresh_job = rt.jobs.get(refresh_enq.job_id).await.unwrap();
+    }
+    assert_eq!(refresh_job.state, JobState::Succeeded);
+    let refresh_res = refresh_job.result.unwrap();
+    assert_eq!(refresh_res["refreshed"], 1);
+    let synced_now = rt.catalog.get_item(unsynced_movie.id).await.unwrap();
+    assert_eq!(synced_now.title, "Never Synced Film Refreshed");
+    assert!(
+        synced_now.last_metadata_sync_at.is_some(),
+        "unsynced item must be selected before already-synced items when limit=1"
+    );
+
+    // 3. CollectionSyncJobHandler syncs >200 collections (no 200-item PageRequest clamp).
+    // Seed 204 additional collections (total 205 including old_col).
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                use chrono::Utc;
+                use marquee_db::entities::collections;
+                use sea_orm::{EntityTrait, Set};
+                let now = Utc::now().fixed_offset();
+                let models: Vec<collections::ActiveModel> = (1..=204)
+                    .map(|i| collections::ActiveModel {
+                        tmdb_id: Set(80_000 + i),
+                        title: Set(format!("Seeded Collection {i:03}")),
+                        overview: Set(None),
+                        poster_url: Set(None),
+                        backdrop_url: Set(None),
+                        monitored: Set(false),
+                        library_id: Set(None),
+                        root_folder_id: Set(None),
+                        quality_profile_id: Set(None),
+                        minimum_availability: Set("released".to_string()),
+                        search_on_add: Set(false),
+                        last_synced_at: Set(None),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    })
+                    .collect();
+                collections::Entity::insert_many(models).exec(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/collection/\d+$"))
+        .respond_with(|req: &Request| {
+            let cid: i32 = req
+                .url
+                .path()
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": cid,
+                "name": format!("Synced Collection {cid}"),
+                "parts": []
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let col_enq = rt
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: marquee_core::JOB_COLLECTION_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: None,
+            priority: 5,
+            payload: serde_json::json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+    let mut col_job = rt.jobs.get(col_enq.job_id).await.unwrap();
+    for _ in 0..400 {
+        if matches!(col_job.state, JobState::Succeeded | JobState::Failed) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        col_job = rt.jobs.get(col_enq.job_id).await.unwrap();
+    }
+    assert_eq!(col_job.state, JobState::Succeeded);
+    let col_sync_res = col_job.result.unwrap();
+    assert_eq!(
+        col_sync_res["synced"], 205,
+        "CollectionSyncJobHandler must sync all 205 collections without truncating at 200"
+    );
+    assert_eq!(col_sync_res["failed"], 0);
+}
+
+
 

@@ -1060,3 +1060,132 @@ async fn target_service_security_and_safety_guards() {
     assert!(matches!(bulk_err, CoreError::Validation { .. }));
 }
 
+#[tokio::test]
+async fn routing_audit_auto_priority_after_delete_and_condition_normalization() {
+    let (_tmp, rt) = test_runtime().await;
+    let lib_dir = _tmp.path().join("movies-routing-audit");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies Routing Audit".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![lib_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    // 1. Auto-priority must use MAX(priority)+10 so deleting an earlier rule never causes a collision.
+    let r1 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Rule A".to_string(),
+            priority: None,
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib.id,
+            target_root_folder_id: rf_id,
+            default_label: None,
+            conditions: RoutingConditions {
+                resolutions: vec!["2160p".to_string(), "2160P".to_string()],
+                original_languages: vec!["JA".to_string(), "ja".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.priority, 10);
+    assert_eq!(r1.conditions.resolutions, vec!["2160p"]);
+    assert_eq!(r1.conditions.original_languages, vec!["ja"]);
+
+    let r2 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Rule B".to_string(),
+            priority: None,
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib.id,
+            target_root_folder_id: rf_id,
+            default_label: None,
+            conditions: RoutingConditions {
+                resolutions: vec!["1080p".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.priority, 20);
+
+    rt.routing.delete_rule(r1.id).await.unwrap();
+
+    let r3 = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Rule C".to_string(),
+            priority: None,
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib.id,
+            target_root_folder_id: rf_id,
+            default_label: Some("進".repeat(40)),
+            conditions: RoutingConditions {
+                resolutions: vec!["720p".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.priority, 30,
+        "new rule after deletion must get MAX(priority)+10 rather than colliding at 20"
+    );
+    assert_eq!(r3.default_label.as_deref().map(|s| s.chars().count()), Some(40));
+
+    // 2. Control chars in rule name or label are rejected.
+    let bad_name = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Bad\nRule".to_string(),
+            priority: None,
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib.id,
+            target_root_folder_id: rf_id,
+            default_label: None,
+            conditions: RoutingConditions {
+                resolutions: vec!["1080p".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await;
+    assert!(matches!(bad_name, Err(CoreError::Validation { .. })));
+}
+
+

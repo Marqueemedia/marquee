@@ -1,0 +1,134 @@
+use std::path::Path;
+
+use marquee_domain::hygiene::HygienePolicy;
+use marquee_domain::naming::MediaManagementConfig;
+use sha2::{Digest, Sha256};
+
+use crate::config_store::ConfigStore;
+use crate::error::CoreError;
+
+mod metadata;
+mod paths;
+mod transfer;
+
+pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
+pub const CONFIG_KEY_HYGIENE_POLICY: &str = "hygiene_policy";
+pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
+pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
+pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
+
+pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
+pub use paths::{
+    check_minimum_free_space, ensure_within_root, is_ignored_dir_name, is_within_recycle_bin,
+    normalize_rel_path, resolve_target_base_dir, resolve_target_dir,
+};
+pub(crate) use transfer::create_dir_all_with_perms;
+pub use transfer::{
+    RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
+    cleanup_expired_recycle_bin, move_to_recycle_bin, move_to_recycle_bin_as,
+    prune_empty_dirs_up_to,
+};
+
+use paths::validate_recycle_bin_path;
+use transfer::parse_safe_unix_mode;
+
+/// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
+pub fn hash_dedup_key(prefix: &str, value: &str) -> String {
+    let digest = hex::encode(Sha256::digest(value.as_bytes()));
+    format!("{prefix}:{digest}")
+}
+
+/// Returns `true` when `MARQUEE_READ_ONLY` is set in the process environment,
+/// hard-locking Read-Only Safe Mode on across all services.
+pub fn is_read_only_env_locked() -> bool {
+    std::env::var("MARQUEE_READ_ONLY")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub async fn load_media_management_config(
+    config_store: &ConfigStore,
+) -> Result<MediaManagementConfig, CoreError> {
+    let mut cfg = match config_store
+        .get_json::<MediaManagementConfig>(CONFIG_KEY_MEDIA_MANAGEMENT)
+        .await?
+    {
+        Some((_, v)) => v,
+        None => MediaManagementConfig::default(),
+    };
+    cfg.normalize();
+    if is_read_only_env_locked() {
+        cfg.read_only_mode = true;
+    }
+    Ok(cfg)
+}
+
+pub async fn save_media_management_config(
+    config_store: &ConfigStore,
+    mut cfg: MediaManagementConfig,
+) -> Result<MediaManagementConfig, CoreError> {
+    if cfg.set_permissions {
+        if parse_safe_unix_mode(&cfg.chmod_folder).is_none() {
+            return Err(CoreError::validation(
+                "Folder permissions (chmod) must be a valid 3- or 4-digit octal mode (e.g. 755 or 0755)",
+                Some("chmod_folder"),
+            ));
+        }
+        if parse_safe_unix_mode(&cfg.chmod_file).is_none() {
+            return Err(CoreError::validation(
+                "File permissions (chmod) must be a valid 3- or 4-digit octal mode (e.g. 644 or 0644)",
+                Some("chmod_file"),
+            ));
+        }
+    }
+    cfg.normalize();
+    if is_read_only_env_locked() {
+        cfg.read_only_mode = true;
+    }
+    if let Some(ref bin) = cfg.recycle_bin_path {
+        validate_recycle_bin_path(Path::new(bin))?;
+    }
+    config_store
+        .set_json(CONFIG_KEY_MEDIA_MANAGEMENT, &cfg, 1)
+        .await?;
+    Ok(cfg)
+}
+
+pub async fn load_hygiene_policy(config_store: &ConfigStore) -> Result<HygienePolicy, CoreError> {
+    let policy = match config_store
+        .get_json::<HygienePolicy>(CONFIG_KEY_HYGIENE_POLICY)
+        .await?
+    {
+        Some((_, v)) => v,
+        None => HygienePolicy::default(),
+    };
+    Ok(policy)
+}
+
+pub async fn save_hygiene_policy(
+    config_store: &ConfigStore,
+    policy: HygienePolicy,
+) -> Result<HygienePolicy, CoreError> {
+    config_store
+        .set_json(CONFIG_KEY_HYGIENE_POLICY, &policy, 1)
+        .await?;
+    Ok(policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_dedup_key_produces_fixed_length_prefixed_sha256() {
+        let k = hash_dedup_key("refresh", "/media/movies/Some Very Long Path");
+        assert!(k.starts_with("refresh:"));
+        assert_eq!(k.len(), "refresh:".len() + 64);
+    }
+}

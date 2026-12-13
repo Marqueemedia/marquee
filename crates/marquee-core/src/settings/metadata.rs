@@ -324,6 +324,21 @@ impl JobHandler for AnimeMappingSyncJobHandler {
                 indexed,
                 index,
             } => {
+                if index.entries().is_empty() {
+                    tracing::warn!(
+                        total_parsed,
+                        skipped_malformed,
+                        "skipping Fribb anime mapping replacement because upstream feed returned zero entries"
+                    );
+                    return Ok(Some(json!({
+                        "status": "skipped_empty",
+                        "total_parsed": total_parsed,
+                        "skipped_malformed": skipped_malformed,
+                        "indexed": indexed,
+                        "upserted": 0,
+                        "etag": etag,
+                    })));
+                }
                 let count = ctx
                     .runtime
                     .catalog
