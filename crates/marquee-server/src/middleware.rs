@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::{
     extract::{FromRequestParts, Request, State},
-    http::{HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -55,7 +55,9 @@ impl AuthRateLimiter {
     }
 
     pub async fn check(&self, client_ip: Option<IpAddr>) -> bool {
-        let key = client_ip.map(IpBucketKey::Ip).unwrap_or(IpBucketKey::Unknown);
+        let key = client_ip
+            .map(|ip| IpBucketKey::Ip(ip.to_canonical()))
+            .unwrap_or(IpBucketKey::Unknown);
         let quota = self.quota;
         let limiter = self
             .buckets
@@ -107,13 +109,12 @@ pub struct AuditActorSlot(Arc<Mutex<Option<AuditActor>>>);
 
 impl AuditActorSlot {
     pub fn set(&self, actor: AuditActor) {
-        if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(actor);
-        }
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(actor);
     }
 
     pub fn get(&self) -> Option<AuditActor> {
-        self.0.lock().ok().and_then(|g| g.clone())
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -218,10 +219,13 @@ pub async fn auth_rate_limit_middleware(
                 )
                 .await;
         }
-        return ApiError::TooManyRequests(
+        let mut res = ApiError::TooManyRequests(
             "Too many authentication attempts; please try again later".to_string(),
         )
         .into_response();
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return res;
     }
 
     next.run(req).await
@@ -279,7 +283,8 @@ pub async fn security_headers_middleware(
         .extensions()
         .get::<RequestContext>()
         .is_some_and(|ctx| ctx.is_https);
-    let is_api_v1 = req.uri().path().contains("/api/v1/");
+    let req_path = req.uri().path();
+    let is_api = req_path.contains("/api/v1/") || req_path.contains("/api/v3/");
 
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -314,7 +319,7 @@ pub async fn security_headers_middleware(
         headers.insert(header::X_FRAME_OPTIONS, xfo.clone());
     }
 
-    if is_api_v1 && !headers.contains_key(header::CACHE_CONTROL) {
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
 
@@ -355,6 +360,80 @@ async fn reject_csrf(
     ApiError::Forbidden(message).into_response()
 }
 
+fn extract_api_key_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(API_KEY_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let trimmed = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+    {
+        let tok = trimmed[7..].trim();
+        (!tok.is_empty()).then_some(tok)
+    } else {
+        None
+    }
+}
+
+fn has_bearer_authorization_header(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|trimmed| {
+            trimmed.eq_ignore_ascii_case("bearer")
+                || trimmed
+                    .as_bytes()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        })
+}
+
+fn normalize_origin_header(raw: &str) -> Result<String, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(("empty_origin_header", "Empty Origin header".to_string()));
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Err((
+            "opaque_origin_header",
+            "Opaque Origin 'null' rejected".to_string(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| ("malformed_origin_header", "Malformed Origin header".to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err((
+            "malformed_origin_header",
+            "Malformed Origin header".to_string(),
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Err((
+            "opaque_origin_header",
+            "Opaque Origin rejected".to_string(),
+        ));
+    }
+    Ok(origin)
+}
+
 pub async fn csrf_guard_middleware(
     State(state): State<Arc<ServerState>>,
     req: Request,
@@ -392,30 +471,11 @@ pub async fn csrf_guard_middleware(
             | "/api/v1/auth/forward"
     );
 
-    if !is_cookie_only_auth_endpoint {
-        let has_non_empty_api_key = req
-            .headers()
-            .get(API_KEY_HEADER_NAME)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-
-        let has_non_empty_bearer = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let trimmed = raw.trim();
-                trimmed
-                    .get(..7)
-                    .filter(|p| p.eq_ignore_ascii_case("bearer "))
-                    .map(|_| trimmed[7..].trim())
-            })
-            .is_some_and(|s| !s.is_empty());
-
-        if has_non_empty_api_key || has_non_empty_bearer {
-            return next.run(req).await;
-        }
+    if !is_cookie_only_auth_endpoint
+        && (extract_api_key_header(req.headers()).is_some()
+            || extract_bearer_token(req.headers()).is_some())
+    {
+        return next.run(req).await;
     }
 
     let xrw = req
@@ -436,7 +496,20 @@ pub async fn csrf_guard_middleware(
         .await;
     }
 
-    let origin_header = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+    let origin_headers: Vec<&HeaderValue> = req.headers().get_all(header::ORIGIN).iter().collect();
+    if origin_headers.len() > 1 {
+        return reject_csrf(
+            &state,
+            &method,
+            &path,
+            req_ctx,
+            "multiple_origin_headers",
+            "Multiple Origin headers rejected".to_string(),
+        )
+        .await;
+    }
+
+    let origin_header = if let Some(origin_val) = origin_headers.first() {
         let Ok(raw) = origin_val.to_str() else {
             return reject_csrf(
                 &state,
@@ -448,19 +521,12 @@ pub async fn csrf_guard_middleware(
             )
             .await;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return reject_csrf(
-                &state,
-                &method,
-                &path,
-                req_ctx,
-                "empty_origin_header",
-                "Empty Origin header".to_string(),
-            )
-            .await;
+        match normalize_origin_header(raw) {
+            Ok(origin) => Some(origin),
+            Err((reason, msg)) => {
+                return reject_csrf(&state, &method, &path, req_ctx, reason, msg).await;
+            }
         }
-        Some(trimmed.to_string())
     } else if let Some(referer_val) = req.headers().get(header::REFERER) {
         let Ok(raw) = referer_val.to_str() else {
             return reject_csrf(
@@ -534,7 +600,8 @@ pub async fn csrf_guard_middleware(
 /// and finally the `marquee_v2_session` cookie.
 pub struct AuthUser(pub AuthPrincipal);
 
-fn record_actor_slot(parts: &Parts, principal: &AuthPrincipal) {
+fn finalize_auth(parts: &Parts, principal: AuthPrincipal) -> AuthUser {
+    tracing::Span::current().record("user_id", tracing::field::display(&principal.user_id));
     if let Some(slot) = parts.extensions.get::<AuditActorSlot>() {
         slot.set(AuditActor {
             user_id: principal.user_id,
@@ -542,6 +609,7 @@ fn record_actor_slot(parts: &Parts, principal: &AuthPrincipal) {
             auth_method: principal.auth_method,
         });
     }
+    AuthUser(principal)
 }
 
 impl FromRequestParts<Arc<ServerState>> for AuthUser {
@@ -551,16 +619,14 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<ServerState>,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(val) = parts.headers.get(API_KEY_HEADER_NAME) {
-            let raw = val
-                .to_str()
-                .ok()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    tracing::warn!(auth_source = "x-api-key", "rejected empty or invalid API key header");
-                    ApiError::Unauthorized("Invalid API key".to_string())
-                })?;
+        if parts.headers.contains_key(API_KEY_HEADER_NAME) {
+            let raw = extract_api_key_header(&parts.headers).ok_or_else(|| {
+                tracing::warn!(
+                    auth_source = "x-api-key",
+                    "rejected empty or invalid API key header"
+                );
+                ApiError::Unauthorized("Invalid API key".to_string())
+            })?;
             let principal = state
                 .runtime
                 .auth
@@ -569,24 +635,14 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 .inspect_err(|_| {
                     tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
                 })?;
-            tracing::Span::current()
-                .record("user_id", tracing::field::display(&principal.user_id));
-            record_actor_slot(parts, &principal);
-            return Ok(Self(principal));
+            return Ok(finalize_auth(parts, principal));
         }
 
-        if let Some(val) = parts.headers.get(header::AUTHORIZATION)
-            && let Ok(trimmed) = val.to_str().map(str::trim)
-            && trimmed
-                .as_bytes()
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
-        {
-            let token = trimmed[7..].trim();
-            if token.is_empty() {
+        if has_bearer_authorization_header(&parts.headers) {
+            let token = extract_bearer_token(&parts.headers).ok_or_else(|| {
                 tracing::warn!(auth_source = "bearer", "rejected empty Bearer token");
-                return Err(ApiError::Unauthorized("Invalid Bearer token".to_string()));
-            }
+                ApiError::Unauthorized("Invalid Bearer token".to_string())
+            })?;
             let principal = state
                 .runtime
                 .auth
@@ -595,10 +651,7 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
                 .inspect_err(|_| {
                     tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
                 })?;
-            tracing::Span::current()
-                .record("user_id", tracing::field::display(&principal.user_id));
-            record_actor_slot(parts, &principal);
-            return Ok(Self(principal));
+            return Ok(finalize_auth(parts, principal));
         }
 
         let jar = CookieJar::from_headers(&parts.headers);
@@ -611,11 +664,63 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
             .authenticate_session(cookie.value())
             .await
             .inspect_err(|_| {
-                tracing::debug!(auth_source = "cookie", "session cookie authentication failed");
+                tracing::debug!(
+                    auth_source = "cookie",
+                    "session cookie authentication failed"
+                );
             })?;
-        tracing::Span::current()
-            .record("user_id", tracing::field::display(&principal.user_id));
-        record_actor_slot(parts, &principal);
-        Ok(Self(principal))
+        Ok(finalize_auth(parts, principal))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn normalize_origin_header_canonicalizes_and_rejects_invalid_values() {
+        assert_eq!(
+            normalize_origin_header("https://marquee.example.com:443").unwrap(),
+            "https://marquee.example.com"
+        );
+        assert_eq!(
+            normalize_origin_header("http://localhost:9898").unwrap(),
+            "http://localhost:9898"
+        );
+        assert!(normalize_origin_header("").is_err());
+        assert!(normalize_origin_header("null").is_err());
+        assert!(normalize_origin_header("https://marquee.example.com/path").is_err());
+        assert!(normalize_origin_header("https://marquee.example.com?a=1").is_err());
+        assert!(normalize_origin_header("javascript://evil").is_err());
+    }
+
+    #[test]
+    fn bearer_and_api_key_extractors_stay_in_sync() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "bEaReR  mqk_abc123 ".parse().unwrap());
+        assert!(has_bearer_authorization_header(&headers));
+        assert_eq!(extract_bearer_token(&headers), Some("mqk_abc123"));
+
+        headers.insert(header::AUTHORIZATION, "Bearer   ".parse().unwrap());
+        assert!(has_bearer_authorization_header(&headers));
+        assert_eq!(extract_bearer_token(&headers), None);
+
+        headers.insert(header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(!has_bearer_authorization_header(&headers));
+        assert_eq!(extract_bearer_token(&headers), None);
+
+        headers.insert(API_KEY_HEADER_NAME, "  mqk_xyz  ".parse().unwrap());
+        assert_eq!(extract_api_key_header(&headers), Some("mqk_xyz"));
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_canonicalizes_ipv4_mapped_ipv6() {
+        let limiter = AuthRateLimiter::new(1, 1);
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+        let v6_mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xcb00, 0x7105));
+        assert!(limiter.check(Some(v4)).await);
+        // Same IP as IPv4-mapped IPv6 must hit the exhausted bucket, not get a fresh bucket.
+        assert!(!limiter.check(Some(v6_mapped)).await);
     }
 }

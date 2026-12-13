@@ -1,0 +1,530 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeneralSettings {
+    #[serde(default = "default_instance_name")]
+    pub instance_name: String,
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_frame_ancestors")]
+    pub frame_ancestors: String,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default)]
+    pub analytics_enabled: bool,
+}
+
+fn default_instance_name() -> String {
+    "Marquee".to_string()
+}
+fn default_frame_ancestors() -> String {
+    "'self'".to_string()
+}
+fn default_timezone() -> String {
+    "UTC".to_string()
+}
+fn default_language() -> String {
+    "en".to_string()
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            instance_name: default_instance_name(),
+            public_url: String::new(),
+            trusted_proxies: Vec::new(),
+            frame_ancestors: default_frame_ancestors(),
+            timezone: default_timezone(),
+            language: default_language(),
+            log_level: default_log_level(),
+            analytics_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcPublicConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_group_claim")]
+    pub group_claim: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_provision: bool,
+    #[serde(default = "default_auto_role")]
+    pub default_role: String,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+fn default_oidc_scopes() -> String {
+    "openid profile email".to_string()
+}
+fn default_group_claim() -> String {
+    "groups".to_string()
+}
+fn default_auto_role() -> String {
+    "User".to_string()
+}
+
+impl Default for OidcPublicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            display_name: "SSO".to_string(),
+            issuer_url: String::new(),
+            client_id: String::new(),
+            scopes: default_oidc_scopes(),
+            group_claim: default_group_claim(),
+            group_role_map: BTreeMap::new(),
+            auto_provision: false,
+            default_role: default_auto_role(),
+            allow_insecure_tls: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlexAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_provision: bool,
+    #[serde(default = "default_auto_role")]
+    pub default_role: String,
+    #[serde(default)]
+    pub require_server_access: bool,
+    #[serde(default)]
+    pub allowed_machine_ids: Vec<String>,
+}
+
+impl Default for PlexAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_provision: false,
+            default_role: default_auto_role(),
+            require_server_access: true,
+            allowed_machine_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JellyfinAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_jellyfin_server_type")]
+    pub server_type: String,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub auto_provision: bool,
+    #[serde(default = "default_auto_role")]
+    pub default_role: String,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+fn default_jellyfin_server_type() -> String {
+    "jellyfin".to_string()
+}
+
+impl Default for JellyfinAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_type: default_jellyfin_server_type(),
+            server_url: String::new(),
+            auto_provision: false,
+            default_role: default_auto_role(),
+            allow_insecure_tls: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_forward_auth_preset")]
+    pub preset: String,
+    #[serde(default = "default_user_header")]
+    pub user_header: String,
+    #[serde(default = "default_email_header")]
+    pub email_header: String,
+    #[serde(default = "default_groups_header")]
+    pub groups_header: String,
+    #[serde(default = "default_group_delimiter")]
+    pub group_delimiter: String,
+    #[serde(default)]
+    pub group_role_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_provision: bool,
+    #[serde(default = "default_auto_role")]
+    pub default_role: String,
+}
+
+fn default_forward_auth_preset() -> String {
+    "custom".to_string()
+}
+fn default_user_header() -> String {
+    "Remote-User".to_string()
+}
+fn default_email_header() -> String {
+    "Remote-Email".to_string()
+}
+fn default_groups_header() -> String {
+    "Remote-Groups".to_string()
+}
+fn default_group_delimiter() -> String {
+    ",".to_string()
+}
+
+impl ForwardAuthConfig {
+    /// Returns `(user_header, email_header, groups_header, group_delimiter)` honoring
+    /// well-known proxy presets when `preset != "custom"`.
+    pub fn effective_headers(&self) -> (&str, &str, &str, &str) {
+        match self.preset.trim().to_ascii_lowercase().as_str() {
+            "authelia" | "pangolin" => ("Remote-User", "Remote-Email", "Remote-Groups", ","),
+            "authentik" => (
+                "X-authentik-username",
+                "X-authentik-email",
+                "X-authentik-groups",
+                "|",
+            ),
+            "tailscale" => ("Tailscale-User-Login", "Tailscale-User-Login", "", ","),
+            "cloudflare" => (
+                "Cf-Access-Authenticated-User-Email",
+                "Cf-Access-Authenticated-User-Email",
+                "",
+                ",",
+            ),
+            _ => (
+                self.user_header.as_str(),
+                self.email_header.as_str(),
+                self.groups_header.as_str(),
+                if self.group_delimiter.is_empty() {
+                    ","
+                } else {
+                    self.group_delimiter.as_str()
+                },
+            ),
+        }
+    }
+}
+
+impl Default for ForwardAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: default_forward_auth_preset(),
+            user_header: default_user_header(),
+            email_header: default_email_header(),
+            groups_header: default_groups_header(),
+            group_delimiter: default_group_delimiter(),
+            group_role_map: BTreeMap::new(),
+            auto_provision: false,
+            default_role: default_auto_role(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthSettings {
+    #[serde(default = "default_true")]
+    pub local_auth_enabled: bool,
+    #[serde(default = "default_session_days")]
+    pub session_lifetime_days: i64,
+    #[serde(default)]
+    pub oidc: OidcPublicConfig,
+    #[serde(default)]
+    pub plex: PlexAuthConfig,
+    #[serde(default)]
+    pub jellyfin: JellyfinAuthConfig,
+    #[serde(default)]
+    pub forward_auth: ForwardAuthConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_session_days() -> i64 {
+    30
+}
+
+impl Default for AuthSettings {
+    fn default() -> Self {
+        Self {
+            local_auth_enabled: true,
+            session_lifetime_days: default_session_days(),
+            oidc: OidcPublicConfig::default(),
+            plex: PlexAuthConfig::default(),
+            jellyfin: JellyfinAuthConfig::default(),
+            forward_auth: ForwardAuthConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
+pub struct AuthSecrets {
+    #[serde(default)]
+    pub oidc_client_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSettingsView {
+    #[serde(flatten)]
+    pub settings: AuthSettings,
+    pub has_oidc_client_secret: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateAuthSettingsInput {
+    #[serde(flatten)]
+    pub settings: AuthSettings,
+    /// `None` preserves existing secret; `Some("")` clears it.
+    pub oidc_client_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutomationSettings {
+    #[serde(default = "default_rss_mins")]
+    pub rss_sync_interval_minutes: i32,
+    #[serde(default = "default_sweep_mins")]
+    pub missing_upgrade_sweep_interval_minutes: i32,
+    #[serde(default = "default_cdh_secs")]
+    pub cdh_interval_seconds: i32,
+    #[serde(default = "default_max_downloads")]
+    pub max_concurrent_downloads: i32,
+    #[serde(default = "default_true")]
+    pub auto_search_on_add: bool,
+    #[serde(default = "default_true")]
+    pub auto_blocklist_on_failure: bool,
+    #[serde(default = "default_true")]
+    pub seadex_enabled: bool,
+    #[serde(default = "default_seadex_preferred")]
+    pub seadex_preferred_bonus: i32,
+    #[serde(default = "default_seadex_best")]
+    pub seadex_best_bonus: i32,
+    #[serde(default = "default_true")]
+    pub bad_groups_enabled: bool,
+    #[serde(default)]
+    pub stalled_cleanup_enabled: bool,
+    #[serde(default = "default_max_stalled_mins")]
+    pub max_stalled_mins: i32,
+    #[serde(default = "default_max_metadata_mins")]
+    pub max_metadata_mins: i32,
+    #[serde(default = "default_sweep_batch_size")]
+    pub sweep_batch_size: i32,
+    #[serde(default = "default_sweep_cooldown_hours")]
+    pub sweep_cooldown_hours: i32,
+    #[serde(default = "default_max_auto_grabs_per_hour")]
+    pub max_auto_grabs_per_hour: i32,
+    #[serde(default)]
+    pub default_seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_protocol_preference")]
+    pub protocol_preference: String,
+    #[serde(default = "default_true")]
+    pub broadcast_pre_air_guard_enabled: bool,
+    #[serde(default = "default_true")]
+    pub warn_on_copy_fallback: bool,
+    #[serde(default)]
+    pub cross_seed_webhook_url: Option<String>,
+}
+
+fn default_rss_mins() -> i32 {
+    15
+}
+fn default_sweep_mins() -> i32 {
+    60
+}
+fn default_cdh_secs() -> i32 {
+    60
+}
+fn default_max_downloads() -> i32 {
+    5
+}
+fn default_seadex_preferred() -> i32 {
+    1000
+}
+fn default_seadex_best() -> i32 {
+    2000
+}
+fn default_max_stalled_mins() -> i32 {
+    180
+}
+fn default_max_metadata_mins() -> i32 {
+    60
+}
+fn default_sweep_batch_size() -> i32 {
+    25
+}
+fn default_sweep_cooldown_hours() -> i32 {
+    24
+}
+fn default_max_auto_grabs_per_hour() -> i32 {
+    10
+}
+fn default_protocol_preference() -> String {
+    "none".to_string()
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            rss_sync_interval_minutes: default_rss_mins(),
+            missing_upgrade_sweep_interval_minutes: default_sweep_mins(),
+            cdh_interval_seconds: default_cdh_secs(),
+            max_concurrent_downloads: default_max_downloads(),
+            auto_search_on_add: true,
+            auto_blocklist_on_failure: true,
+            seadex_enabled: true,
+            seadex_preferred_bonus: default_seadex_preferred(),
+            seadex_best_bonus: default_seadex_best(),
+            bad_groups_enabled: true,
+            stalled_cleanup_enabled: false,
+            max_stalled_mins: default_max_stalled_mins(),
+            max_metadata_mins: default_max_metadata_mins(),
+            sweep_batch_size: default_sweep_batch_size(),
+            sweep_cooldown_hours: default_sweep_cooldown_hours(),
+            max_auto_grabs_per_hour: default_max_auto_grabs_per_hour(),
+            default_seed_ratio_limit: None,
+            default_seed_time_limit_mins: None,
+            protocol_preference: default_protocol_preference(),
+            broadcast_pre_air_guard_enabled: true,
+            warn_on_copy_fallback: true,
+            cross_seed_webhook_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
+pub struct AutomationSecrets {
+    #[serde(default)]
+    pub cross_seed_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationSettingsView {
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
+    pub has_cross_seed_api_key: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateAutomationSettingsInput {
+    #[serde(flatten)]
+    pub settings: AutomationSettings,
+    /// `None` preserves existing secret; `Some("")` clears it.
+    pub cross_seed_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataSettings {
+    #[serde(default = "default_meta_lang")]
+    pub language: String,
+    #[serde(default = "default_meta_region")]
+    pub region: String,
+    #[serde(default)]
+    pub include_adult: bool,
+    #[serde(default = "default_true")]
+    pub prefer_english_titles: bool,
+    #[serde(default = "default_episode_ordering")]
+    pub default_episode_ordering: String,
+    #[serde(default = "default_true")]
+    pub anime_mapping_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub tvmaze_enabled: bool,
+    #[serde(default)]
+    pub tmdb_base_url: String,
+    #[serde(default)]
+    pub tvdb_base_url: String,
+}
+
+fn default_meta_lang() -> String {
+    "en-US".to_string()
+}
+fn default_meta_region() -> String {
+    "US".to_string()
+}
+fn default_episode_ordering() -> String {
+    "tmdb_aired".to_string()
+}
+
+impl Default for MetadataSettings {
+    fn default() -> Self {
+        Self {
+            language: default_meta_lang(),
+            region: default_meta_region(),
+            include_adult: false,
+            prefer_english_titles: true,
+            default_episode_ordering: default_episode_ordering(),
+            anime_mapping_sync_enabled: true,
+            tvmaze_enabled: true,
+            tmdb_base_url: String::new(),
+            tvdb_base_url: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
+pub struct MetadataSecrets {
+    #[serde(default)]
+    pub tmdb_api_key: Option<String>,
+    #[serde(default)]
+    pub tvdb_api_key: Option<String>,
+    #[serde(default)]
+    pub tvdb_pin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataSettingsView {
+    #[serde(flatten)]
+    pub settings: MetadataSettings,
+    pub has_tmdb_api_key: bool,
+    pub has_tvdb_api_key: bool,
+    pub has_tvdb_pin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateMetadataSettingsInput {
+    #[serde(flatten)]
+    pub settings: MetadataSettings,
+    /// `None` preserves existing key; `Some("")` clears it.
+    pub tmdb_api_key: Option<String>,
+    pub tvdb_api_key: Option<String>,
+    pub tvdb_pin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvMazeTestOutcome {
+    pub ok: bool,
+    pub latency_ms: u64,
+}

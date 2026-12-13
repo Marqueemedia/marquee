@@ -28,7 +28,6 @@ use self::plex::PendingPlexLoginPin;
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
 const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
-pub(super) const MAX_EMAIL_LEN: usize = 254;
 pub(super) const MAX_SUBJECT_LEN: usize = 255;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

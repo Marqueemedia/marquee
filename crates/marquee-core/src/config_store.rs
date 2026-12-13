@@ -97,6 +97,14 @@ impl ConfigStore {
         self.decrypt_entry(key, ciphertext).map(|_| ())
     }
 
+    pub(crate) fn decrypt_setting_value(
+        &self,
+        key: &str,
+        ciphertext: &str,
+    ) -> Result<SecretString, CoreError> {
+        self.decrypt_entry(key, ciphertext)
+    }
+
     pub async fn get_raw(&self, key: &str) -> Result<Option<String>, CoreError> {
         let Some(entry) = self.load_entry(key).await? else {
             return Ok(None);

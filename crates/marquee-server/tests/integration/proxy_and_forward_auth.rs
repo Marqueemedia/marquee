@@ -454,3 +454,123 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(cf_json["roles"], json!(["Viewer"]));
 }
 
+#[tokio::test]
+async fn stage1b_csrf_origin_arr_cache_control_and_rate_limit_headers() {
+    let (_dir, runtime, app, _admin, api_key) = boot_env().await;
+
+    let (_p, session_token) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login_local");
+    let cookie_header = format!("marquee_v2_session={session_token}");
+
+    // 1. Origin with default HTTPS port (:443) normalizes to match `public_origin`.
+    let default_port_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/auth/me/preferences")
+                .header(header::COOKIE, &cookie_header)
+                .header("X-Requested-With", "Marquee")
+                .header(header::ORIGIN, "https://marquee.example.com:443")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"theme":"dark"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_port_res.status(), StatusCode::OK);
+
+    // 2. Duplicate Origin headers are rejected by CSRF guard with 403.
+    let dup_origin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/auth/me/preferences")
+                .header(header::COOKIE, &cookie_header)
+                .header("X-Requested-With", "Marquee")
+                .header(header::ORIGIN, "https://marquee.example.com")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"theme":"light"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_origin_res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Opaque `Origin: null` is rejected with 403.
+    let null_origin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/auth/me/preferences")
+                .header(header::COOKIE, &cookie_header)
+                .header("X-Requested-With", "Marquee")
+                .header(header::ORIGIN, "null")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"theme":"light"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_origin_res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Arr v3 API responses include `Cache-Control: no-store`.
+    let arr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v3/system/status")
+                .header("X-Api-Key", &api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arr_res.status(), StatusCode::OK);
+    assert_eq!(
+        arr_res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 5. Rate-limited auth requests return 429 with `Retry-After: 60`.
+    let mut got_429 = None;
+    for _ in 0..15 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/login")
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"username":"nobody","password":"badpassword"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = Some(res);
+            break;
+        }
+    }
+    let rate_res = got_429.expect("expected 429 Too Many Requests after burst");
+    assert_eq!(
+        rate_res
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+}
+
+

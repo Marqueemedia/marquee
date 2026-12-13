@@ -10,10 +10,13 @@ use uuid::Uuid;
 use marquee_db::entities::{roles, user_identities, user_roles, users};
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 
-use crate::auth::{AuditContext, ensure_not_last_admin, record_audit_tx};
+use crate::auth::{
+    AuditContext, ensure_not_last_admin, normalize_and_validate_email as auth_validate_email,
+    record_audit_tx,
+};
 use crate::error::{CoreError, is_unique_violation};
 
-use super::{ExternalAuthService, MAX_EMAIL_LEN, MAX_SUBJECT_LEN, non_empty_trimmed};
+use super::{ExternalAuthService, MAX_SUBJECT_LEN, non_empty_trimmed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedRoles {
@@ -147,16 +150,7 @@ pub(super) fn normalize_and_validate_email(
     raw: Option<&str>,
     field: &'static str,
 ) -> Result<Option<String>, CoreError> {
-    let Some(trimmed) = non_empty_trimmed(raw) else {
-        return Ok(None);
-    };
-    if trimmed.len() > MAX_EMAIL_LEN {
-        return Err(CoreError::validation(
-            format!("Email must not exceed {MAX_EMAIL_LEN} characters"),
-            Some(field),
-        ));
-    }
-    Ok(Some(trimmed.to_string()))
+    auth_validate_email(raw, field)
 }
 
 pub(super) fn sanitize_username_base(hint: &str, provider: &str) -> String {

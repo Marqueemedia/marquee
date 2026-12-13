@@ -1,0 +1,304 @@
+use std::collections::BTreeSet;
+
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
+};
+
+use marquee_db::entities::{api_keys, users};
+use marquee_domain::{ApiKeyId, UserId, permissions::ALL_PERMISSIONS};
+
+use crate::crypto::{generate_opaque_token, sha256_hex};
+use crate::error::CoreError;
+
+use super::{
+    ApiKeySummary, AuditContext, AuthMethod, AuthPrincipal, AuthService, load_principal_conn,
+    record_audit_tx,
+};
+
+const API_KEY_PREFIX: &str = "mqk_";
+const MAX_API_KEYS_PER_USER: u64 = 50;
+
+impl AuthService {
+    pub async fn create_api_key(
+        &self,
+        user_id: UserId,
+        name: &str,
+        scopes: Option<Vec<String>>,
+    ) -> Result<(ApiKeySummary, String), CoreError> {
+        self.create_api_key_with_audit(user_id, name, scopes, AuditContext::default())
+            .await
+    }
+
+    pub async fn create_api_key_with_audit(
+        &self,
+        user_id: UserId,
+        name: &str,
+        scopes: Option<Vec<String>>,
+        audit: AuditContext,
+    ) -> Result<(ApiKeySummary, String), CoreError> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.len() > 128 {
+            return Err(CoreError::validation(
+                "API key name must be between 1 and 128 characters",
+                Some("name"),
+            ));
+        }
+        if clean_name.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "API key name must not contain control characters",
+                Some("name"),
+            ));
+        }
+
+        let clean_scopes = match scopes {
+            Some(list) => {
+                let mut deduped = BTreeSet::new();
+                for item in list {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        if !ALL_PERMISSIONS.contains(&trimmed) {
+                            return Err(CoreError::validation(
+                                format!("Unknown permission scope '{trimmed}'"),
+                                Some("scopes"),
+                            ));
+                        }
+                        deduped.insert(trimmed.to_string());
+                    }
+                }
+                if deduped.is_empty() {
+                    return Err(CoreError::validation(
+                        "Scoped API keys must include at least one valid permission; omit scopes for an unrestricted key",
+                        Some("scopes"),
+                    ));
+                }
+                Some(deduped.into_iter().collect::<Vec<_>>())
+            }
+            None => None,
+        };
+
+        let raw_key = format!("{API_KEY_PREFIX}{}", generate_opaque_token());
+        let key_prefix: String = raw_key.chars().take(12).collect();
+        let key_hash = sha256_hex(&raw_key);
+        let scopes_json = clean_scopes
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| CoreError::Internal(e.into()))?;
+        let now = Utc::now().fixed_offset();
+
+        let inserted = self
+            .db
+            .write_tx(|tx| {
+                let uid = user_id.to_string();
+                let name = clean_name.to_string();
+                let prefix = key_prefix.clone();
+                let hash = key_hash.clone();
+                let scopes_json = scopes_json.clone();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let mut user_query = users::Entity::find_by_id(&uid);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        user_query = user_query.lock_exclusive();
+                    }
+                    let Some(user) = user_query.one(tx).await? else {
+                        return Err(CoreError::NotFound("User not found".to_string()));
+                    };
+                    if user.disabled {
+                        return Err(CoreError::Forbidden("Account is disabled".to_string()));
+                    }
+
+                    let existing_count = api_keys::Entity::find()
+                        .filter(api_keys::Column::UserId.eq(&uid))
+                        .count(tx)
+                        .await?;
+                    if existing_count >= MAX_API_KEYS_PER_USER {
+                        return Err(CoreError::validation(
+                            format!("Cannot exceed {MAX_API_KEYS_PER_USER} API keys per user"),
+                            Some("name"),
+                        ));
+                    }
+
+                    let row = api_keys::ActiveModel {
+                        user_id: Set(uid.clone()),
+                        name: Set(name),
+                        key_prefix: Set(prefix),
+                        key_hash: Set(hash),
+                        scopes_json: Set(scopes_json),
+                        last_used_at: Set(None),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    record_audit_tx(
+                        tx,
+                        Some(&uid),
+                        "api_key.created",
+                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(serde_json::json!({ "api_key_id": row.id, "name": row.name })),
+                    )
+                    .await?;
+                    Ok::<_, CoreError>(row)
+                })
+            })
+            .await?;
+
+        Ok((
+            ApiKeySummary {
+                id: ApiKeyId::new(inserted.id),
+                name: inserted.name,
+                key_prefix: inserted.key_prefix,
+                scopes: clean_scopes,
+                last_used_at: None,
+                created_at: inserted.created_at.with_timezone(&Utc),
+            },
+            raw_key,
+        ))
+    }
+
+    pub async fn list_api_keys(&self, user_id: UserId) -> Result<Vec<ApiKeySummary>, CoreError> {
+        let rows = api_keys::Entity::find()
+            .filter(api_keys::Column::UserId.eq(user_id.to_string()))
+            .order_by_desc(api_keys::Column::CreatedAt)
+            .all(self.db.read().conn())
+            .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ApiKeySummary {
+                id: ApiKeyId::new(r.id),
+                name: r.name,
+                key_prefix: r.key_prefix,
+                scopes: r
+                    .scopes_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
+                last_used_at: r.last_used_at.map(|dt| dt.with_timezone(&Utc)),
+                created_at: r.created_at.with_timezone(&Utc),
+            })
+            .collect())
+    }
+
+    pub async fn delete_api_key(&self, user_id: UserId, id: ApiKeyId) -> Result<(), CoreError> {
+        self.delete_api_key_with_audit(user_id, id, AuditContext::default())
+            .await
+    }
+
+    pub async fn delete_api_key_with_audit(
+        &self,
+        user_id: UserId,
+        id: ApiKeyId,
+        audit: AuditContext,
+    ) -> Result<(), CoreError> {
+        self.db
+            .write_tx(|tx| {
+                let uid = user_id.to_string();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let res = api_keys::Entity::delete_many()
+                        .filter(api_keys::Column::Id.eq(id.as_i64()))
+                        .filter(api_keys::Column::UserId.eq(&uid))
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Err(CoreError::NotFound("API key not found".to_string()));
+                    }
+                    record_audit_tx(
+                        tx,
+                        Some(&uid),
+                        "api_key.deleted",
+                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(serde_json::json!({ "api_key_id": id.as_i64() })),
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        self.api_key_touch_cache.invalidate(&id.as_i64()).await;
+        Ok(())
+    }
+
+    pub async fn authenticate_api_key(&self, raw_key: &str) -> Result<AuthPrincipal, CoreError> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Unauthorized("Invalid API key".to_string()));
+        }
+        let hash = sha256_hex(trimmed);
+        let Some(key_row) = api_keys::Entity::find()
+            .filter(api_keys::Column::KeyHash.eq(&hash))
+            .one(self.db.read().conn())
+            .await?
+        else {
+            return Err(CoreError::Unauthorized("Invalid API key".to_string()));
+        };
+
+        let Some(user) = users::Entity::find_by_id(&key_row.user_id)
+            .one(self.db.read().conn())
+            .await?
+        else {
+            return Err(CoreError::Unauthorized(
+                "API key owner not found".to_string(),
+            ));
+        };
+        if user.disabled {
+            return Err(CoreError::Forbidden("Account is disabled".to_string()));
+        }
+
+        let mut principal = load_principal_conn(self.db.read().conn(), &user).await?;
+        if let Some(scopes_raw) = key_row.scopes_json.as_deref() {
+            let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw) else {
+                return Err(CoreError::Unauthorized(
+                    "API key has invalid scopes".to_string(),
+                ));
+            };
+            if scopes.is_empty() {
+                return Err(CoreError::Unauthorized(
+                    "API key has empty scopes".to_string(),
+                ));
+            }
+            let allowed: BTreeSet<String> = scopes.into_iter().collect();
+            principal.permissions.retain(|p| allowed.contains(p));
+            principal.auth_method = AuthMethod::ApiKey { scoped: true };
+        } else {
+            principal.auth_method = AuthMethod::ApiKey { scoped: false };
+        }
+
+        let touch_entry = self.api_key_touch_cache.entry(key_row.id).or_insert(()).await;
+        if touch_entry.is_fresh() {
+            let key_id = key_row.id;
+            let db = self.db.clone();
+            let fut = async move {
+                let now = Utc::now().fixed_offset();
+                let _ = db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            api_keys::Entity::update_many()
+                                .col_expr(
+                                    api_keys::Column::LastUsedAt,
+                                    sea_orm::sea_query::Expr::value(Some(now)),
+                                )
+                                .filter(api_keys::Column::Id.eq(key_id))
+                                .exec(tx)
+                                .await?;
+                            Ok::<(), sea_orm::DbErr>(())
+                        })
+                    })
+                    .await;
+            };
+            if let Some(tracker) = &self.task_tracker {
+                tracker.spawn(fut);
+            } else {
+                tokio::spawn(fut);
+            }
+        }
+
+        Ok(principal)
+    }
+}

@@ -1741,3 +1741,412 @@ async fn external_auth_audit_hardening_and_role_sync() {
         "failed Jellyfin login must record auth.login_failed audit event"
     );
 }
+
+#[tokio::test]
+async fn auth_and_iam_stage1a_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Setup admin & verify fast-fail on empty tokens/keys and prune_audit_logs bounds.
+    let (admin, admin_token) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            Some("127.0.0.1".to_string()),
+            Some("TestAgent/1.0".to_string()),
+        )
+        .await
+        .expect("initial setup");
+
+    assert!(runtime.auth.authenticate_session("   ").await.is_err());
+    assert!(runtime.auth.authenticate_api_key("   ").await.is_err());
+    assert!(matches!(
+        runtime.auth.prune_audit_logs(0).await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 2. Wrong current password logs `auth.password_change_failed`.
+    let bad_pw_err = runtime
+        .auth
+        .change_password(
+            admin.user_id,
+            Some("WrongPassword!"),
+            "BrandNewPassword123!",
+            Some(&admin_token),
+            marquee_core::AuditContext::new(Some("10.1.2.3".to_string()), None),
+        )
+        .await
+        .expect_err("wrong current password must fail");
+    assert!(matches!(bad_pw_err, marquee_core::CoreError::Unauthorized(_)));
+    let pw_fail_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.password_change_failed".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list password_change_failed logs");
+    assert_eq!(pw_fail_logs.items.len(), 1);
+    assert_eq!(pw_fail_logs.items[0].ip_address.as_deref(), Some("10.1.2.3"));
+
+    // 3. Logout records `auth.logout` audit event and revokes session.
+    runtime
+        .auth
+        .logout_with_audit(
+            &admin_token,
+            marquee_core::AuditContext::new(Some("10.1.2.4".to_string()), None),
+        )
+        .await
+        .expect("logout_with_audit");
+    assert!(runtime.auth.authenticate_session(&admin_token).await.is_err());
+    let logout_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.logout".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list logout logs");
+    assert_eq!(logout_logs.items.len(), 1);
+    assert_eq!(logout_logs.items[0].ip_address.as_deref(), Some("10.1.2.4"));
+
+    // 4. Disabled user cannot create API keys or change password; API key name rejects control chars.
+    let disabled_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "disabled_acct".to_string(),
+                email: None,
+                password: Some("ValidPass123!".to_string()),
+                role_ids: vec![],
+                disabled: true,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create disabled user");
+    assert!(matches!(
+        runtime
+            .auth
+            .create_api_key(disabled_user.id, "key1", None)
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .auth
+            .create_api_key(admin.user_id, "bad\nkey", None)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .auth
+            .change_password(
+                disabled_user.id,
+                Some("ValidPass123!"),
+                "NewValidPass456!",
+                None,
+                marquee_core::AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // 5. Prefix filter escaping: create an API key (event_type = "api_key.created") and verify
+    //    `api_key.` matches it while `api%key.` / `api_X.` do not match via unescaped wildcards.
+    let (_k, _) = runtime
+        .auth
+        .create_api_key(admin.user_id, "Ops Key", None)
+        .await
+        .expect("create api key");
+    let api_key_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("api_key.".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("filter api_key. prefix");
+    assert_eq!(api_key_logs.items.len(), 1);
+    assert_eq!(api_key_logs.items[0].event_type, "api_key.created");
+
+    let wildcard_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("%.".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("wildcard prefix must be escaped");
+    assert_eq!(wildcard_logs.items.len(), 0);
+
+    // 6. Case-insensitive built-in role collision rejected in IAM roles CRUD.
+    let builtin_collide = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "admin".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("lowercase 'admin' must conflict with built-in Admin");
+    assert!(matches!(builtin_collide, marquee_core::CoreError::Conflict(_)));
+
+    // 7. Oversized preferences JSON rejected at core IamService boundary.
+    let huge_prefs = json!({ "blob": "x".repeat(marquee_core::MAX_PREFERENCES_JSON_BYTES + 64) });
+    let pref_err = runtime
+        .iam
+        .update_user_preferences(admin.user_id, huge_prefs)
+        .await
+        .expect_err("oversized preferences must fail validation");
+    assert!(matches!(pref_err, marquee_core::CoreError::Validation { .. }));
+
+    // 8. Control chars in username rejected & `iam.user_updated` records forensic change flags.
+    let ctrl_err = runtime
+        .iam
+        .update_user(
+            disabled_user.id,
+            UpdateUserInput {
+                username: Some("bad\nuser".to_string()),
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("control chars in username must fail");
+    assert!(matches!(ctrl_err, marquee_core::CoreError::Validation { .. }));
+
+    runtime
+        .iam
+        .update_user(
+            disabled_user.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: Some("RotatedPass789!".to_string()),
+                role_ids: None,
+                disabled: Some(false),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-enable and rotate password");
+    let update_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("iam.user_updated".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list user_updated logs");
+    let details = update_logs.items[0].details.as_ref().expect("details");
+    assert_eq!(details.get("password_changed"), Some(&json!(true)));
+    assert_eq!(details.get("disabled"), Some(&json!(false)));
+    assert!(!details.to_string().contains("RotatedPass789!"));
+}
+
+#[tokio::test]
+async fn system_and_settings_stage1c_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. GeneralSettings rejects embedded credentials in public_url and control chars in instance_name.
+    let bad_pub = runtime
+        .settings
+        .update_general(GeneralSettings {
+            public_url: "https://user:pass@marquee.example.com".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("embedded credentials in public_url must fail");
+    assert!(matches!(bad_pub, marquee_core::CoreError::Validation { .. }));
+
+    let bad_name = runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Marquee\nEvil".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("control chars in instance_name must fail");
+    assert!(matches!(bad_name, marquee_core::CoreError::Validation { .. }));
+
+    // Save valid general + encrypted auth secret so backup includes both plaintext and encrypted rows.
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Good Instance".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("save general");
+    let mut auth = runtime.settings.get_auth().await.unwrap().settings;
+    auth.plex.allowed_machine_ids = vec!["  ".to_string(), " mach-1 ".to_string()];
+    let saved_auth = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth.clone(),
+            oidc_client_secret: Some("top-secret-oidc".to_string()),
+        })
+        .await
+        .expect("save auth");
+    assert_eq!(saved_auth.settings.plex.allowed_machine_ids, vec!["mach-1"]);
+
+    // Custom forward_auth with empty user_header rejected when enabled.
+    let mut bad_fa = auth.clone();
+    bad_fa.forward_auth.enabled = true;
+    bad_fa.forward_auth.preset = "custom".to_string();
+    bad_fa.forward_auth.user_header = "   ".to_string();
+    assert!(matches!(
+        runtime
+            .settings
+            .update_auth(UpdateAuthSettingsInput {
+                settings: bad_fa,
+                oidc_client_secret: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 2. Automation & Metadata validation hardening.
+    assert!(matches!(
+        runtime
+            .settings
+            .update_automation(AutomationSettings {
+                max_stalled_mins: -5,
+                ..Default::default()
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .settings
+            .update_automation(AutomationSettings {
+                protocol_preference: "invalid_proto".to_string(),
+                ..Default::default()
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .settings
+            .update_metadata(UpdateMetadataSettingsInput {
+                settings: marquee_core::MetadataSettings {
+                    default_episode_ordering: "bogus_order".to_string(),
+                    ..Default::default()
+                },
+                tmdb_api_key: None,
+                tvdb_api_key: None,
+                tvdb_pin: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 3. Concurrent `create_backup` calls within the same second produce distinct files.
+    let (b1, b2) = tokio::join!(
+        runtime.system.create_backup(Some("same")),
+        runtime.system.create_backup(Some("same")),
+    );
+    let b1 = b1.expect("backup 1");
+    let b2 = b2.expect("backup 2");
+    assert_ne!(b1.filename, b2.filename);
+    assert_eq!(runtime.system.list_backups().await.unwrap().len(), 2);
+
+    // 4. Hardened `restore_backup_bytes` rejects unsupported schema_version, plaintext secret overwrite,
+    //    and corrupt JSON for known settings keys without modifying the DB.
+    let bad_schema = serde_json::to_vec(&json!({
+        "schema_version": 999,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": []
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("bad-schema.json", &bad_schema)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let plaintext_secret = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": [{
+            "key": "settings.auth.secrets",
+            "schema_version": 1,
+            "value_text": "{\"oidc_client_secret\":\"leaked\"}",
+            "encrypted": false
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("plaintext-secret.json", &plaintext_secret)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let corrupt_general = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": [{
+            "key": "settings.general",
+            "schema_version": 1,
+            "value_text": "{not valid json",
+            "encrypted": false
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("corrupt-general.json", &corrupt_general)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    // Live settings must remain untouched after rejected restores.
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Good Instance"
+    );
+
+    // 5. Valid restore round-trip works for both plaintext and encrypted settings.
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Modified".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("modify general");
+    let restored = runtime
+        .system
+        .restore_backup(&b1.filename)
+        .await
+        .expect("restore valid backup");
+    assert!(restored.settings_restored >= 2);
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Good Instance"
+    );
+}

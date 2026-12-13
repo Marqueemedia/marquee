@@ -120,7 +120,6 @@ async fn create_api_key(
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), ApiError> {
     require_session_auth(principal.auth_method)?;
-    let client_ip = ctx.client_ip_string();
     let (summary, raw_key) = state
         .runtime
         .auth
@@ -128,8 +127,7 @@ async fn create_api_key(
             principal.user_id,
             &body.name,
             body.scopes,
-            client_ip.as_deref(),
-            ctx.user_agent.as_deref(),
+            ctx.audit_context(),
         )
         .await?;
     Ok((
@@ -161,16 +159,10 @@ async fn delete_api_key(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     require_session_auth(principal.auth_method)?;
-    let client_ip = ctx.client_ip_string();
     state
         .runtime
         .auth
-        .delete_api_key_with_audit(
-            principal.user_id,
-            ApiKeyId::new(id),
-            client_ip.as_deref(),
-            ctx.user_agent.as_deref(),
-        )
+        .delete_api_key_with_audit(principal.user_id, ApiKeyId::new(id), ctx.audit_context())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -319,12 +311,7 @@ async fn revoke_other_sessions(
     let revoked = state
         .runtime
         .iam
-        .revoke_other_sessions(
-            principal.user_id,
-            current_sid,
-            ctx.client_ip_string(),
-            ctx.user_agent,
-        )
+        .revoke_other_sessions(principal.user_id, current_sid, ctx.audit_context())
         .await?;
     Ok(Json(RevokeSessionsResponse { revoked }))
 }
@@ -360,8 +347,7 @@ async fn revoke_session(
             SessionId::new(id),
             owner_scope,
             Some(principal.user_id),
-            ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.audit_context(),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

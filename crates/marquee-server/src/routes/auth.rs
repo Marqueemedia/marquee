@@ -15,8 +15,8 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthMethod, AuthPrincipal, AuthProvidersSummary, OidcStartResponse, PlexLoginPinResponse,
-    PlexLoginPollResponse, SetupRequest,
+    AuthMethod, AuthPrincipal, AuthProvidersSummary, MAX_PREFERENCES_JSON_BYTES, OidcStartResponse,
+    PlexLoginPinResponse, PlexLoginPollResponse, SetupRequest,
 };
 use marquee_domain::UserId;
 use url::Url;
@@ -30,7 +30,6 @@ use crate::proxy::RequestContext;
 const OIDC_STATE_COOKIE_NAME: &str = "marquee_oidc_state";
 const PLEX_PIN_COOKIE_NAME: &str = "marquee_plex_pin";
 const MAX_EMAIL_LEN: usize = 254;
-const MAX_PREFERENCES_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AuthStatusResponse {
@@ -297,7 +296,11 @@ async fn logout(
     jar: CookieJar,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
-        state.runtime.auth.logout(cookie.value()).await?;
+        state
+            .runtime
+            .auth
+            .logout_with_audit(cookie.value(), ctx.audit_context())
+            .await?;
     }
     let proxy = state.proxy.snapshot();
     Ok((
@@ -841,7 +844,6 @@ async fn change_password(
         ));
     }
     let keep_token = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
-    let client_ip = ctx.client_ip_string();
     state
         .runtime
         .auth
@@ -850,8 +852,7 @@ async fn change_password(
             body.current_password.as_ref().map(|s| s.expose_secret()),
             body.new_password.expose_secret(),
             keep_token.as_deref(),
-            client_ip.as_deref(),
-            ctx.user_agent.as_deref(),
+            ctx.audit_context(),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

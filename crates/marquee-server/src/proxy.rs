@@ -101,16 +101,16 @@ fn build_csp_headers(frame_ancestors: &str) -> (HeaderValue, Option<HeaderValue>
 }
 
 fn sanitize_frame_ancestors(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.contains(';')
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        tracing::warn!("Invalid FRAME_ANCESTORS value ignored; defaulting to 'self'");
-        return "'self'".to_string();
+    match validate_frame_ancestors(raw) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            tracing::warn!(
+                reason = %reason,
+                "Invalid FRAME_ANCESTORS value ignored; defaulting to 'self'"
+            );
+            "'self'".to_string()
+        }
     }
-    trimmed.to_string()
 }
 
 fn normalize_base_path(raw: &str) -> String {
@@ -133,6 +133,12 @@ pub fn parse_public_url_strict(raw: &str) -> Result<(Option<String>, String, boo
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid public_url '{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("public_url must use http:// or https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("public_url must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("public_url must not contain a query string or fragment".to_string());
     }
     let origin = parsed.origin().ascii_serialization();
     if origin == "null" {
@@ -229,20 +235,10 @@ where
 }
 
 fn parse_public_url(raw: &str) -> (Option<String>, String, bool) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (None, String::new(), false);
-    }
-    match Url::parse(trimmed) {
-        Ok(u) if matches!(u.scheme(), "http" | "https") => {
-            let origin = u.origin().ascii_serialization();
-            let public_origin = if origin != "null" { Some(origin) } else { None };
-            let public_is_https = public_origin.is_some() && u.scheme() == "https";
-            let base_path = normalize_base_path(u.path());
-            (public_origin, base_path, public_is_https)
-        }
-        _ => {
-            tracing::warn!(public_url = trimmed, "Ignoring invalid PUBLIC_URL value");
+    match parse_public_url_strict(raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(error = %err, "Ignoring invalid PUBLIC_URL value");
             (None, String::new(), false)
         }
     }
@@ -282,33 +278,37 @@ impl ProxyConfig {
 
         let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
             if let Some(g) = general {
-                match (
-                    parse_trusted_proxies_strict(&g.trusted_proxies),
-                    parse_public_url_strict(&g.public_url),
-                    validate_frame_ancestors(&g.frame_ancestors),
-                ) {
-                    (Ok(trusted), Ok((origin, bp, is_https)), Ok(fa)) => {
-                        (trusted, origin, bp, is_https, fa)
-                    }
-                    (t_res, u_res, f_res) => {
-                        let err = t_res
-                            .err()
-                            .or_else(|| u_res.err())
-                            .or_else(|| f_res.err())
-                            .unwrap_or_else(|| "invalid persisted proxy settings".to_string());
+                let trusted = match parse_trusted_proxies_strict(&g.trusted_proxies) {
+                    Ok(v) => v,
+                    Err(err) => {
                         tracing::warn!(
                             error = %err,
-                            "Ignoring invalid persisted reverse-proxy settings on startup; keeping env defaults"
+                            "Ignoring invalid persisted trusted_proxies on startup; keeping env defaults"
                         );
-                        (
-                            env_trusted_proxies,
-                            env_public_origin,
-                            env_base_path,
-                            env_public_is_https,
-                            env_frame_ancestors,
-                        )
+                        env_trusted_proxies
                     }
-                }
+                };
+                let (origin, bp, is_https) = match parse_public_url_strict(&g.public_url) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Ignoring invalid persisted public_url on startup; keeping env defaults"
+                        );
+                        (env_public_origin, env_base_path, env_public_is_https)
+                    }
+                };
+                let fa = match validate_frame_ancestors(&g.frame_ancestors) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Ignoring invalid persisted frame_ancestors on startup; keeping env defaults"
+                        );
+                        env_frame_ancestors
+                    }
+                };
+                (trusted, origin, bp, is_https, fa)
             } else {
                 (
                     env_trusted_proxies,
@@ -433,12 +433,18 @@ impl RequestContext {
         let peer_ip = peer_ip.map(|ip| ip.to_canonical());
         let is_trusted_proxy = peer_ip.is_some_and(|ip| config.is_trusted_proxy(ip));
 
-        let raw_host = last_header_comma_item(headers, "host");
-        let user_agent = last_header_str(headers, "user-agent").map(|ua| {
-            if ua.chars().count() > MAX_USER_AGENT_LEN {
-                ua.chars().take(MAX_USER_AGENT_LEN).collect()
+        let raw_host = last_header_str(headers, "host");
+        let user_agent = last_header_str(headers, "user-agent").and_then(|ua| {
+            let sanitized: String = ua
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_USER_AGENT_LEN)
+                .collect();
+            let trimmed = sanitized.trim();
+            if trimmed.is_empty() {
+                None
             } else {
-                ua
+                Some(trimmed.to_string())
             }
         });
 
@@ -524,26 +530,37 @@ fn resolve_trusted_client_ip(
         return ip.to_canonical();
     }
 
-    let mut parsed_xff = Vec::new();
+    const MAX_XFF_HOPS: usize = 64;
+
+    let mut raw_entries = Vec::new();
     for val in headers.get_all("x-forwarded-for") {
         let Ok(raw) = val.to_str() else {
-            continue;
+            return peer_ip;
         };
         for item in raw.split(',') {
-            if let Ok(ip) = item.trim().parse::<IpAddr>() {
-                parsed_xff.push(ip.to_canonical());
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                raw_entries.push(trimmed);
             }
         }
     }
 
-    if !parsed_xff.is_empty() {
-        for ip in parsed_xff.iter().rev() {
-            if !config.is_trusted_proxy(*ip) {
-                return *ip;
+    if !raw_entries.is_empty() {
+        let mut last_trusted: Option<IpAddr> = None;
+        for entry in raw_entries.iter().rev().take(MAX_XFF_HOPS) {
+            // Stop immediately on malformed entries rather than walking past attacker-injected
+            // garbage into earlier spoofed entries.
+            let Ok(parsed) = entry.parse::<IpAddr>() else {
+                return last_trusted.unwrap_or(peer_ip);
+            };
+            let canonical = parsed.to_canonical();
+            if !config.is_trusted_proxy(canonical) {
+                return canonical;
             }
+            last_trusted = Some(canonical);
         }
-        if let Some(first) = parsed_xff.first() {
-            return *first;
+        if let Some(ip) = last_trusted {
+            return ip;
         }
     }
 
@@ -800,5 +817,74 @@ mod tests {
             ctx_ts.effective_origin().as_deref(),
             Some("https://box.tail1234.ts.net")
         );
+    }
+
+    #[test]
+    fn sanitize_frame_ancestors_enforces_strict_validation_in_apply_general() {
+        let cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            frame_ancestors: "*".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(cfg.frame_ancestors, "'self'");
+        assert_eq!(
+            cfg.frame_options_header
+                .as_ref()
+                .and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+
+        let cfg_js = ProxyConfig::default().apply_general(&GeneralSettings {
+            frame_ancestors: "'self' javascript:alert(1)".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(cfg_js.frame_ancestors, "'self'");
+    }
+
+    #[test]
+    fn parse_public_url_strict_rejects_credentials_query_and_fragment() {
+        assert!(parse_public_url_strict("https://user:pass@marquee.example.com").is_err());
+        assert!(parse_public_url_strict("https://marquee.example.com/app?foo=bar").is_err());
+        assert!(parse_public_url_strict("https://marquee.example.com/app#frag").is_err());
+        assert_eq!(
+            parse_public_url_strict("https://marquee.example.com:443/app/").unwrap(),
+            (
+                Some("https://marquee.example.com".to_string()),
+                "/app".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn from_env_and_general_falls_back_per_field_on_partial_corruption() {
+        let cfg = ProxyConfig::from_env_and_general(Some(&GeneralSettings {
+            public_url: "https://valid.example.com/media".to_string(),
+            trusted_proxies: vec!["172.16.0.0/12".to_string()],
+            frame_ancestors: "*".to_string(), // invalid!
+            ..Default::default()
+        }));
+        assert_eq!(cfg.public_origin.as_deref(), Some("https://valid.example.com"));
+        assert_eq!(cfg.base_path, "/media");
+        assert_eq!(cfg.trusted_proxies.len(), 1);
+        assert_eq!(cfg.frame_ancestors, "'self'");
+    }
+
+    #[test]
+    fn xff_stops_at_malformed_entry_and_host_rejects_comma_injection() {
+        let cfg = ProxyConfig::default().apply_general(&GeneralSettings {
+            trusted_proxies: vec!["172.16.0.0/12".to_string()],
+            ..Default::default()
+        });
+        let peer = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2));
+
+        // Attacker injects spoofed IP + malformed garbage; parser must NOT skip garbage into 9.9.9.9.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "9.9.9.9, not-an-ip".parse().unwrap());
+        headers.insert("host", "evil.com, good.com".parse().unwrap());
+        headers.insert("user-agent", "Mozilla/5.0\tTest".parse().unwrap());
+        let ctx = RequestContext::from_headers(&cfg, peer, &headers);
+        assert_eq!(ctx.client_ip, Some(peer));
+        assert_eq!(ctx.effective_host, None);
+        assert_eq!(ctx.user_agent.as_deref(), Some("Mozilla/5.0Test"));
     }
 }
