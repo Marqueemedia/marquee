@@ -129,8 +129,10 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
             "auto_user",
             Some("auto@example.com"),
             &[],
-            Some("198.51.100.42".to_string()),
-            Some("ProxyBrowser/3.0".to_string()),
+            marquee_core::AuditContext::new(
+                Some("198.51.100.42".to_string()),
+                Some("ProxyBrowser/3.0".to_string()),
+            ),
         )
         .await
         .expect("forward auth auto-provision");

@@ -564,7 +564,7 @@ async fn oidc_callback(
     let (principal, raw_token) = state
         .runtime
         .external_auth
-        .oidc_callback(&q.state, &q.code, ctx.client_ip_string(), ctx.user_agent)
+        .oidc_callback(&q.state, &q.code, ctx.audit_context())
         .await?;
     let lifetime_days = state
         .runtime
@@ -637,7 +637,7 @@ async fn plex_poll(
     let (res, token_opt) = state
         .runtime
         .external_auth
-        .plex_poll(body.pin_id, ctx.client_ip_string(), ctx.user_agent)
+        .plex_poll(body.pin_id, ctx.audit_context())
         .await?;
     let jar = if let Some(raw_token) = token_opt {
         let lifetime_days = state
@@ -686,8 +686,7 @@ async fn jellyfin_login(
         .jellyfin_login(
             &body.username,
             body.password.expose_secret(),
-            ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.audit_context(),
         )
         .await?;
     let lifetime_days = state
@@ -782,8 +781,7 @@ async fn forward_auth_login(
             remote_user,
             remote_email,
             &remote_groups,
-            ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.audit_context(),
         )
         .await?;
     let proxy = state.proxy.snapshot();

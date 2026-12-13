@@ -27,6 +27,30 @@ use crate::outbox::OutboxHandler;
 const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:api_token";
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
 
+pub(crate) fn media_server_row_aad(id: i64) -> Vec<u8> {
+    format!("media_servers:{id}:api_token").into_bytes()
+}
+
+/// Decrypt a persisted `media_servers.api_token_enc` ciphertext using per-row AAD, falling back
+/// to the legacy static AAD for rows encrypted prior to per-row AAD hardening.
+pub(crate) fn decrypt_media_server_token(
+    secret_key: &crate::crypto::SecretKey,
+    id: i64,
+    enc: Option<&str>,
+) -> Result<SecretString, CoreError> {
+    let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
+        return Err(CoreError::validation(
+            "Media server has no API token configured",
+            Some("api_token"),
+        ));
+    };
+    let aad = media_server_row_aad(id);
+    if let Ok(dec) = secret_key.decrypt_with_aad(cipher, &aad) {
+        return Ok(dec);
+    }
+    Ok(secret_key.decrypt_with_aad(cipher, MEDIA_SERVER_TOKEN_AAD)?)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaServerView {
     pub id: MediaServerId,
@@ -199,7 +223,7 @@ impl MediaServerService {
     }
 
     fn row_aad(id: i64) -> Vec<u8> {
-        format!("media_servers:{id}:api_token").into_bytes()
+        media_server_row_aad(id)
     }
 
     fn encrypt_token_for_id(&self, id: i64, token: &str) -> Result<Option<String>, CoreError> {
@@ -217,21 +241,7 @@ impl MediaServerService {
         id: i64,
         enc: Option<&str>,
     ) -> Result<SecretString, CoreError> {
-        let Some(cipher) = enc.filter(|s| !s.is_empty()) else {
-            return Err(CoreError::validation(
-                "Media server has no API token configured",
-                Some("api_token"),
-            ));
-        };
-        let aad = Self::row_aad(id);
-        if let Ok(dec) = self.secret_key.decrypt_with_aad(cipher, &aad) {
-            return Ok(dec);
-        }
-        // Fallback for legacy static-AAD ciphertexts.
-        let dec = self
-            .secret_key
-            .decrypt_with_aad(cipher, MEDIA_SERVER_TOKEN_AAD)?;
-        Ok(dec)
+        decrypt_media_server_token(&self.secret_key, id, enc)
     }
 
     fn build_client(&self, row: &media_servers::Model) -> Result<HttpMediaServerClient, CoreError> {

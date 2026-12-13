@@ -46,7 +46,12 @@ async fn external_auth_and_session_security() {
 
     let takeover_attempt = runtime
         .external_auth
-        .authenticate_forward_auth("attacker_sub", Some("admin@example.com"), &[], None, None)
+        .authenticate_forward_auth(
+            "attacker_sub",
+            Some("admin@example.com"),
+            &[],
+            marquee_core::AuditContext::default(),
+        )
         .await;
     assert!(
         takeover_attempt.is_err(),
@@ -87,7 +92,9 @@ async fn external_auth_and_session_security() {
     .with_plex_api_base(plex_mock.uri());
 
     let pin = ext_auth.plex_start().await.expect("plex_start");
-    let poll_err = ext_auth.plex_poll(pin.pin_id, None, None).await;
+    let poll_err = ext_auth
+        .plex_poll(pin.pin_id, marquee_core::AuditContext::default())
+        .await;
     assert!(
         matches!(poll_err, Err(marquee_core::CoreError::Forbidden(_))),
         "Plex poll must reject user without access to allowed_machine_ids, got: {poll_err:?}"

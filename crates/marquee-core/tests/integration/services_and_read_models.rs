@@ -995,7 +995,12 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
     // 3a. Forward-Auth auto-provision + session validation
     let (fa_principal, fa_token) = runtime
         .external_auth
-        .authenticate_forward_auth("alice", Some("alice@example.com"), &[], None, None)
+        .authenticate_forward_auth(
+            "alice",
+            Some("alice@example.com"),
+            &[],
+            marquee_core::AuditContext::default(),
+        )
         .await
         .expect("forward auth login");
     assert_eq!(fa_principal.username, "alice");
@@ -1018,7 +1023,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
 
     let (jf_principal, _jf_token) = runtime
         .external_auth
-        .jellyfin_login("bob_jf", "pass", None, None)
+        .jellyfin_login("bob_jf", "pass", marquee_core::AuditContext::default())
         .await
         .expect("jellyfin login");
     assert_eq!(jf_principal.username, "bob_jf");
@@ -1080,7 +1085,11 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
         .expect("oidc start (reject)");
     let missing_id_tok_err = runtime
         .external_auth
-        .oidc_callback(&oidc_start_reject.state, "auth-code-xyz", None, None)
+        .oidc_callback(
+            &oidc_start_reject.state,
+            "auth-code-xyz",
+            marquee_core::AuditContext::default(),
+        )
         .await
         .expect_err("userinfo-only OIDC login without id_token must be rejected");
     assert!(matches!(
@@ -1130,7 +1139,11 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
 
     let (oidc_principal, _oidc_token) = runtime
         .external_auth
-        .oidc_callback(&oidc_start.state, "auth-code-xyz", None, None)
+        .oidc_callback(
+            &oidc_start.state,
+            "auth-code-xyz",
+            marquee_core::AuditContext::default(),
+        )
         .await
         .expect("oidc callback");
     assert_eq!(oidc_principal.username, "carol");
@@ -1162,8 +1175,10 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 role: Some("Viewer".to_string()),
             },
             Some(admin.user_id),
-            Some("10.0.0.5".to_string()),
-            Some("TestUA/1.0".to_string()),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("TestUA/1.0".to_string()),
+            ),
         )
         .await
         .expect("grant plex access");
@@ -1189,8 +1204,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
                 role: Some("Viewer".to_string()),
             },
             Some(admin.user_id),
-            None,
-            None,
+            marquee_core::AuditContext::default(),
         )
         .await
         .expect_err("duplicate email must fail with Conflict");
@@ -1203,8 +1217,10 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
             "plex",
             "plex-sub-77",
             Some(admin.user_id),
-            Some("10.0.0.5".to_string()),
-            Some("TestUA/1.0".to_string()),
+            marquee_core::AuditContext::new(
+                Some("10.0.0.5".to_string()),
+                Some("TestUA/1.0".to_string()),
+            ),
         )
         .await
         .expect("revoke plex access");
@@ -1273,7 +1289,7 @@ async fn iam_last_admin_guard_roles_and_external_auth_flows() {
     assert!(audit.total >= 4);
 
     runtime
-        .external_auth
+        .auth
         .recover_admin_password("admin", "RecoveredPass999!")
         .await
         .expect("recover admin");
@@ -1371,4 +1387,357 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
         .expect("list_jellyfin_auth_users must decrypt per-row AAD token");
     assert_eq!(jf_users.server_users.len(), 1);
     assert_eq!(jf_users.server_users[0].username, "Alice");
+}
+
+#[tokio::test]
+async fn external_auth_audit_hardening_and_role_sync() {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // Seed an initial Admin so we can test last-admin protection, grants, and recovery guard.
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("initial setup");
+
+    // 1. OIDC discovery test parity: rejects missing jwks_uri and issuer mismatch, accepts blank issuer.
+    {
+        let _no_jwks = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": mock.uri(),
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let err = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect_err("discovery without jwks_uri must fail test");
+        assert!(matches!(err, marquee_core::CoreError::External(_)));
+    }
+    {
+        let _mismatch = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": "https://wrong-issuer.example.com",
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri()),
+                "jwks_uri": format!("{}/jwks", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let err = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect_err("discovery with mismatched issuer must fail test");
+        assert!(matches!(err, marquee_core::CoreError::External(_)));
+    }
+    {
+        let _blank_issuer = Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": "   ",
+                "authorization_endpoint": format!("{}/authorize", mock.uri()),
+                "token_endpoint": format!("{}/token", mock.uri()),
+                "jwks_uri": format!("{}/jwks", mock.uri())
+            })))
+            .mount_as_scoped(&mock)
+            .await;
+        let res = runtime
+            .external_auth
+            .test_oidc_discovery(&mock.uri(), false)
+            .await
+            .expect("blank doc.issuer must fall back to configured issuer");
+        assert_eq!(res.issuer, mock.uri());
+    }
+
+    // 2. Forward-Auth multi-group role mapping (order-independent) + role sync on subsequent login +
+    //    empty-email normalization so two users with "" email both provision cleanly.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.forward_auth.enabled = true;
+    auth_cfg.forward_auth.auto_provision = true;
+    auth_cfg.forward_auth.default_role = "User".to_string();
+    auth_cfg.forward_auth.group_role_map = BTreeMap::from([
+        ("everyone".to_string(), "Viewer".to_string()),
+        ("admins".to_string(), "Admin".to_string()),
+    ]);
+    auth_cfg.plex.enabled = true;
+    auth_cfg.plex.auto_provision = true;
+    auth_cfg.plex.require_server_access = false;
+    auth_cfg.plex.allowed_machine_ids = vec!["   ".to_string()];
+    auth_cfg.jellyfin.enabled = true;
+    auth_cfg.jellyfin.server_url = mock.uri();
+    auth_cfg.jellyfin.auto_provision = false;
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("save auth settings");
+
+    // Two users with blank emails must both provision without hitting UNIQUE(email) conflict.
+    let (p1, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "multi_role_user",
+            Some("   "),
+            &["everyone".to_string(), "admins".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("provision multi-role user");
+    assert!(p1.roles.contains(&"Admin".to_string()));
+    assert!(p1.roles.contains(&"Viewer".to_string()));
+
+    let (p2, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "second_blank_email_user",
+            Some(""),
+            &["everyone".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("second blank email user must not conflict");
+    assert_eq!(p2.roles, vec!["Viewer".to_string()]);
+
+    // Subsequent login with updated groups removes `Admin` from provider-sourced roles and keeps `Viewer`.
+    let (p1_synced, _) = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "multi_role_user",
+            Some(""),
+            &["everyone".to_string()],
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-login syncs provider roles");
+    assert_eq!(p1_synced.user_id, p1.user_id);
+    assert_eq!(p1_synced.roles, vec!["Viewer".to_string()]);
+
+    // 3. `AuthService::recover_admin_password` rejects non-Admin users.
+    let non_admin_err = runtime
+        .auth
+        .recover_admin_password("second_blank_email_user", "NewValidPass123!")
+        .await
+        .expect_err("recover_admin_password must reject non-Admin users");
+    assert!(matches!(non_admin_err, marquee_core::CoreError::Forbidden(_)));
+
+    // 4. Pre-seeded empty `auth.plex_client_id` row updates cleanly (no PK violation) +
+    //    concurrent `plex_poll` consumes the PIN atomically (only 1 succeeds) +
+    //    whitespace-only `allowed_machine_ids` does not lock out users + empty username falls back to title.
+    let now = Utc::now().fixed_offset();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::settings::ActiveModel {
+                    key: Set("auth.plex_client_id".to_string()),
+                    schema_version: Set(1),
+                    value_text: Set("   ".to_string()),
+                    encrypted: Set(false),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("seed blank plex_client_id");
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 4242,
+            "code": "ZXCV"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/4242"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authToken": "plex-tok-ok"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 77701,
+            "username": "",
+            "title": "HomeKid",
+            "email": ""
+        })))
+        .mount(&mock)
+        .await;
+
+    let ext_auth = marquee_core::ExternalAuthService::new(
+        runtime.db.clone(),
+        runtime.auth.clone(),
+        runtime.settings.clone(),
+        runtime.http_factory.clone(),
+    )
+    .with_plex_api_base(mock.uri());
+
+    let pin = ext_auth.plex_start().await.expect("plex_start heals empty client_id row");
+    let (r_a, r_b) = tokio::join!(
+        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
+        ext_auth.plex_poll(pin.pin_id, marquee_core::AuditContext::default()),
+    );
+    let successes: Vec<_> = [r_a, r_b].into_iter().filter_map(Result::ok).collect();
+    assert_eq!(
+        successes.len(),
+        1,
+        "concurrent plex_poll on the same authorized PIN must succeed exactly once"
+    );
+    assert_eq!(
+        successes[0].0.principal.as_ref().unwrap().username,
+        "HomeKid"
+    );
+
+    // 5. Explicit grants hardening: create rejects already-linked identity, link rejects disabled user,
+    //    link update preserves original created_at, and >254 char email fails validation.
+    let created_grant = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user".to_string(),
+                external_email: Some("guard@example.com".to_string()),
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("initial create grant");
+
+    let dup_create_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user_2".to_string(),
+                external_email: None,
+                mode: "create".to_string(),
+                marquee_user_id: None,
+                role: Some("Viewer".to_string()),
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("create mode must reject already-linked identity");
+    assert!(matches!(dup_create_err, marquee_core::CoreError::Conflict(_)));
+
+    let updated_grant = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-guard-1".to_string(),
+                external_username: "guard_user_renamed".to_string(),
+                external_email: Some("guard@example.com".to_string()),
+                mode: "link".to_string(),
+                marquee_user_id: Some(created_grant.user_id.clone()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("re-link grant preserves created_at");
+    assert_eq!(updated_grant.created_at, created_grant.created_at);
+
+    let disabled_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "disabled_target".to_string(),
+                email: None,
+                password: None,
+                role_ids: vec![],
+                disabled: true,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create disabled user");
+    let disabled_link_err = runtime
+        .external_auth
+        .grant_external_user_access(
+            "plex",
+            marquee_core::GrantExternalUserInput {
+                external_id: "plex-sub-disabled".to_string(),
+                external_username: "disabled_ext".to_string(),
+                external_email: None,
+                mode: "link".to_string(),
+                marquee_user_id: Some(disabled_user.id.to_string()),
+                role: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect_err("linking external identity to disabled user must fail validation");
+    assert!(matches!(
+        disabled_link_err,
+        marquee_core::CoreError::Validation { .. }
+    ));
+
+    // 6. Failed Jellyfin login writes `auth.login_failed` audit entry.
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let jf_err = runtime
+        .external_auth
+        .jellyfin_login(
+            "baduser",
+            "badpass",
+            marquee_core::AuditContext::new(Some("203.0.113.9".to_string()), None),
+        )
+        .await
+        .expect_err("401 from jellyfin must fail");
+    assert!(matches!(jf_err, marquee_core::CoreError::Unauthorized(_)));
+    let failed_logs = runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            event_type: Some("auth.login_failed".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list login_failed audits");
+    assert!(
+        failed_logs
+            .items
+            .iter()
+            .any(|l| l.provider.as_deref() == Some("jellyfin")
+                && l.ip_address.as_deref() == Some("203.0.113.9")),
+        "failed Jellyfin login must record auth.login_failed audit event"
+    );
 }

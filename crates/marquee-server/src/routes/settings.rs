@@ -1361,8 +1361,7 @@ async fn grant_external_auth_user(
                 role: body.role,
             },
             Some(principal.user_id),
-            ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.audit_context(),
         )
         .await?;
     Ok(Json(linked.into()))
@@ -1399,8 +1398,7 @@ async fn revoke_external_auth_user(
             &provider,
             &external_id,
             Some(principal.user_id),
-            ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.audit_context(),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

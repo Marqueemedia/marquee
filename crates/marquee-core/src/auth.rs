@@ -1150,6 +1150,87 @@ impl AuthService {
 
         Ok((principal, raw_token))
     }
+
+    /// CLI / out-of-band password recovery for an Admin account.
+    /// Verifies the target user holds the `Admin` role, resets their password, re-enables the
+    /// account, revokes all active DB and cached sessions, and writes a security audit event.
+    pub async fn recover_admin_password(
+        &self,
+        username: &str,
+        new_password: &str,
+    ) -> Result<UserId, CoreError> {
+        let pw_hash = self.hash_password_for_user(new_password).await?;
+        let uname = username.trim().to_string();
+        if uname.is_empty() {
+            return Err(CoreError::validation(
+                "Username is required",
+                Some("username"),
+            ));
+        }
+        let now = Utc::now().fixed_offset();
+
+        let uid = self
+            .db
+            .write_tx(|tx| {
+                let uname = uname.clone();
+                let pw_hash = pw_hash.clone();
+                Box::pin(async move {
+                    let user = users::Entity::find()
+                        .filter(users::Column::Username.eq(&uname))
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("User '{uname}' not found")))?;
+                    let uid: UserId = user.id.parse().map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!("Invalid user UUID: {e}"))
+                    })?;
+
+                    let admin_role = roles::Entity::find()
+                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+                        .one(tx)
+                        .await?;
+                    let is_admin = match admin_role {
+                        Some(role) => user_roles::Entity::find()
+                            .filter(user_roles::Column::UserId.eq(&user.id))
+                            .filter(user_roles::Column::RoleId.eq(role.id))
+                            .one(tx)
+                            .await?
+                            .is_some(),
+                        None => false,
+                    };
+                    if !is_admin {
+                        return Err(CoreError::Forbidden(format!(
+                            "User '{uname}' does not hold the {ROLE_ADMIN} role"
+                        )));
+                    }
+
+                    let mut am: users::ActiveModel = user.into();
+                    am.password_hash = Set(Some(pw_hash));
+                    am.disabled = Set(false);
+                    am.updated_at = Set(now);
+                    am.update(tx).await?;
+                    // Revoke all persisted sessions for this user in the database.
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::UserId.eq(uid.to_string()))
+                        .exec(tx)
+                        .await?;
+                    record_audit_tx(
+                        tx,
+                        Some(&uid.to_string()),
+                        "auth.admin_recovery",
+                        Some("cli"),
+                        None,
+                        None,
+                        Some(serde_json::json!({ "username": uname })),
+                    )
+                    .await?;
+                    Ok::<UserId, CoreError>(uid)
+                })
+            })
+            .await?;
+
+        self.sessions.invalidate_user(uid).await;
+        Ok(uid)
+    }
 }
 
 pub async fn ensure_not_last_admin(
