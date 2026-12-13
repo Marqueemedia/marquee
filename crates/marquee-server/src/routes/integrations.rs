@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use axum::{
@@ -6,6 +7,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -87,8 +89,10 @@ pub struct SaveMediaServerBody {
     pub name: String,
     pub server_type: MediaServerType,
     pub base_url: String,
-    pub api_token: Option<String>,
-    pub plex_discovery_token: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub api_token: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub plex_discovery_token: Option<SecretString>,
     pub plex_machine_id: Option<String>,
     #[serde(default)]
     pub allow_insecure_tls: bool,
@@ -106,14 +110,32 @@ pub struct SaveMediaServerBody {
     pub path_mappings: Vec<PathMapping>,
 }
 
+impl fmt::Debug for SaveMediaServerBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveMediaServerBody")
+            .field("name", &self.name)
+            .field("server_type", &self.server_type)
+            .field("base_url", &self.base_url)
+            .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "plex_discovery_token",
+                &self.plex_discovery_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("plex_machine_id", &self.plex_machine_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<SaveMediaServerBody> for SaveMediaServerInput {
     fn from(b: SaveMediaServerBody) -> Self {
         Self {
             name: b.name,
             server_type: b.server_type,
             base_url: b.base_url,
-            api_token: b.api_token,
-            plex_discovery_token: b.plex_discovery_token,
+            api_token: b.api_token.map(|s| s.expose_secret().to_string()),
+            plex_discovery_token: b
+                .plex_discovery_token
+                .map(|s| s.expose_secret().to_string()),
             plex_machine_id: b.plex_machine_id,
             allow_insecure_tls: b.allow_insecure_tls,
             enabled: b.enabled,
@@ -208,19 +230,40 @@ impl From<NotificationChannelView> for NotificationChannelResponse {
 
 #[derive(Default, Deserialize, ToSchema)]
 pub struct ChannelSecretBody {
-    pub webhook_url: Option<String>,
-    pub token: Option<String>,
-    pub user_key: Option<String>,
-    pub signing_secret: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub webhook_url: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub token: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub user_key: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub signing_secret: Option<SecretString>,
+}
+
+impl fmt::Debug for ChannelSecretBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelSecretBody")
+            .field(
+                "webhook_url",
+                &self.webhook_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("user_key", &self.user_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "signing_secret",
+                &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl From<ChannelSecretBody> for ChannelSecretConfig {
     fn from(s: ChannelSecretBody) -> Self {
         Self {
-            webhook_url: s.webhook_url,
-            token: s.token,
-            user_key: s.user_key,
-            signing_secret: s.signing_secret,
+            webhook_url: s.webhook_url.map(|v| v.expose_secret().to_string()),
+            token: s.token.map(|v| v.expose_secret().to_string()),
+            user_key: s.user_key.map(|v| v.expose_secret().to_string()),
+            signing_secret: s.signing_secret.map(|v| v.expose_secret().to_string()),
         }
     }
 }

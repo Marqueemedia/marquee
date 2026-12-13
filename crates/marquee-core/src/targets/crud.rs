@@ -1239,7 +1239,7 @@ async fn collect_disk_deletions_for_targets(
             continue;
         };
         let root_path = PathBuf::from(root_str);
-        if !root_path.exists() {
+        if !tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
             continue;
         }
         let (target_dir, _) = resolve_target_base_dir(&root_path, &t.folder_path)?;

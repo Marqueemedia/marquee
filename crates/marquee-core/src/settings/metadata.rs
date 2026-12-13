@@ -107,7 +107,60 @@ impl SettingsService {
                 validate_clean_url(&input.settings.tvdb_base_url, "tvdb_base_url")?;
         }
 
+        let prev = self.get_metadata().await?;
         let mut secrets = self.get_metadata_secrets().await?;
+
+        let prev_tmdb_effective = if prev.settings.tmdb_base_url.trim().is_empty() {
+            DEFAULT_TMDB_BASE_URL
+        } else {
+            prev.settings.tmdb_base_url.trim()
+        };
+        let next_tmdb_effective = if input.settings.tmdb_base_url.is_empty() {
+            DEFAULT_TMDB_BASE_URL
+        } else {
+            input.settings.tmdb_base_url.as_str()
+        };
+        if input.tmdb_api_key.is_none()
+            && secrets
+                .tmdb_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !same_url_origin(prev_tmdb_effective, next_tmdb_effective)
+        {
+            return Err(CoreError::validation(
+                "Changing tmdb_base_url origin requires providing a new tmdb_api_key or clearing it explicitly",
+                Some("tmdb_api_key"),
+            ));
+        }
+
+        let prev_tvdb_effective = if prev.settings.tvdb_base_url.trim().is_empty() {
+            DEFAULT_TVDB_BASE_URL
+        } else {
+            prev.settings.tvdb_base_url.trim()
+        };
+        let next_tvdb_effective = if input.settings.tvdb_base_url.is_empty() {
+            DEFAULT_TVDB_BASE_URL
+        } else {
+            input.settings.tvdb_base_url.as_str()
+        };
+        let has_stored_tvdb_key = secrets
+            .tvdb_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_stored_tvdb_pin = secrets
+            .tvdb_pin
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !same_url_origin(prev_tvdb_effective, next_tvdb_effective)
+            && ((input.tvdb_api_key.is_none() && has_stored_tvdb_key)
+                || (input.tvdb_pin.is_none() && has_stored_tvdb_pin))
+        {
+            return Err(CoreError::validation(
+                "Changing tvdb_base_url origin requires providing new TVDB credentials or clearing them explicitly",
+                Some("tvdb_api_key"),
+            ));
+        }
+
         let mut secrets_changed = false;
         if let Some(raw) = input.tmdb_api_key {
             let trimmed = raw.trim().to_string();

@@ -1,0 +1,414 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use marquee_core::{
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_MISSING_UPGRADE_SWEEP,
+    MediaItemDetail, TargetListFilter, UpdateVersionTargetInput, UpsertMovieInput,
+};
+use marquee_domain::{
+    ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability, MonitorPreset,
+    QualityProfileId, QueueClass, SourceKind, TagId, VersionTargetId,
+};
+
+use super::{
+    DeleteMediaQuery, list_scoped_targets, list_targets_with_filter, load_scoped_target_and_item,
+    movie_to_arr_json, resolve_routed_target_placement, root_folder_path_map,
+};
+use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovieListQuery {
+    pub tmdb_id: Option<i32>,
+}
+
+pub async fn list_movies(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Query(q): Query<MovieListQuery>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    if !scope.allows_media_type(MediaType::Movie) {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let movie_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| l.media_type == MediaType::Movie && scope.allows_library(l.id, l.media_type))
+        .map(|l| l.id.as_i64())
+        .collect();
+    if movie_lib_ids.is_empty() {
+        return Ok(Json(Value::Array(Vec::new())));
+    }
+
+    // Fast path when ?tmdbId= is supplied (common Seerr/Bazarr/Maintainerr lookup):
+    // resolve the single MediaItemId via indexed external ID instead of scanning all targets.
+    if let Some(tid) = q.tmdb_id {
+        if tid <= 0 {
+            return Ok(Json(Value::Array(Vec::new())));
+        }
+        let Some(item) = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::TmdbMovie, &tid.to_string())
+            .await?
+        else {
+            return Ok(Json(Value::Array(Vec::new())));
+        };
+        if item.media_type != MediaType::Movie {
+            return Ok(Json(Value::Array(Vec::new())));
+        }
+        let summaries = list_targets_with_filter(
+            &runtime,
+            TargetListFilter {
+                library_id: scope.library_id(),
+                media_item_id: Some(item.id),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let mut out = Vec::new();
+        for s in summaries {
+            if !movie_lib_ids.contains(&s.library_id.as_i64()) {
+                continue;
+            }
+            let detail = runtime.targets.get_target(s.id).await?;
+            out.push(movie_to_arr_json(&detail, &item, &rf_map));
+        }
+        return Ok(Json(Value::Array(out)));
+    }
+
+    let summaries = list_scoped_targets(&runtime, scope).await?;
+    let mut item_cache: HashMap<MediaItemId, MediaItemDetail> = HashMap::new();
+    let mut out = Vec::new();
+    for s in summaries {
+        if !movie_lib_ids.contains(&s.library_id.as_i64()) {
+            continue;
+        }
+        let item = if let Some(cached) = item_cache.get(&s.media_item_id) {
+            cached
+        } else {
+            let loaded = runtime.catalog.get_item(s.media_item_id).await?;
+            item_cache.entry(s.media_item_id).or_insert(loaded)
+        };
+        if item.media_type != MediaType::Movie {
+            continue;
+        }
+        let detail = runtime.targets.get_target(s.id).await?;
+        out.push(movie_to_arr_json(&detail, item, &rf_map));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn get_movie(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let (detail, item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            .await?;
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    Ok(Json(movie_to_arr_json(&detail, &item, &rf_map)))
+}
+
+pub async fn add_movie(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    principal.require_permission("library.manage")?;
+    if !scope.allows_media_type(MediaType::Movie) {
+        return Err(ArrError::bad_request(
+            "This Arr endpoint is not a Radarr/movie scope",
+        ));
+    }
+
+    let tmdb_id = body
+        .get("tmdbId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+    let imdb_id = body
+        .get("imdbId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ArrError::bad_request("Movie 'title' is required"))?
+        .to_string();
+    let year = body
+        .get("year")
+        .and_then(Value::as_i64)
+        .filter(|y| *y > 0)
+        .and_then(|y| i32::try_from(y).ok());
+
+    let mut external_ids = Vec::new();
+    if let Some(tid) = tmdb_id.filter(|t| *t > 0) {
+        external_ids.push((ExternalIdProvider::TmdbMovie, tid.to_string()));
+    }
+    if let Some(imdb) = imdb_id {
+        external_ids.push((ExternalIdProvider::Imdb, imdb));
+    }
+
+    let item = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: title.clone(),
+            year,
+            overview: body
+                .get("overview")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            status: body
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: body
+                .get("runtime")
+                .and_then(Value::as_i64)
+                .filter(|r| *r > 0)
+                .and_then(|r| i32::try_from(r).ok()),
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids,
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await?;
+
+    let req_root = body.get("rootFolderPath").and_then(Value::as_str);
+
+    let folder_name = body
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match year {
+            Some(y) => format!("{title} ({y})"),
+            None => title.clone(),
+        });
+
+    let quality_profile_id = body
+        .get("qualityProfileId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .map(QualityProfileId::new);
+    let monitored = body
+        .get("monitored")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let minimum_availability = match body
+        .get("minimumAvailability")
+        .and_then(Value::as_str)
+        .unwrap_or("released")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "announced" => MinimumAvailability::Announced,
+        "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
+        _ => MinimumAvailability::Released,
+    };
+    let tag_ids: Vec<TagId> = body
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .map(TagId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (lib_id, rf_id, root_path, target_label, routing_mode, routed_by_rule_id) =
+        resolve_routed_target_placement(
+            &runtime,
+            scope,
+            MediaType::Movie,
+            &item,
+            req_root,
+            &folder_name,
+            quality_profile_id,
+            &tag_ids,
+        )
+        .await?;
+
+    let detail = runtime
+        .targets
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib_id,
+                root_folder_id: rf_id,
+                label: target_label,
+                folder_path: folder_name,
+                quality_profile_id,
+                monitored,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability,
+                use_season_folders: false,
+                source_kind: SourceKind::ArrApi,
+                tag_ids,
+                inherit_library_defaults: quality_profile_id.is_none(),
+            },
+            routing_mode,
+            routed_by_rule_id,
+        )
+        .await?;
+
+    if body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMovie"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(format!("arr_search:target:{}", detail.summary.id.as_i64())),
+                priority: 5,
+                payload: json!({
+                    "arr_command": "MoviesSearch",
+                    "arr_scope": scope.scope_tag(),
+                    "library_id": lib_id.as_i64(),
+                    "target_id": detail.summary.id.as_i64(),
+                }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
+
+    let mut rf_map = HashMap::new();
+    rf_map.insert(rf_id.as_i64(), root_path);
+    Ok((
+        StatusCode::CREATED,
+        Json(movie_to_arr_json(&detail, &item, &rf_map)),
+    ))
+}
+
+pub async fn update_movie_by_path(
+    state: State<Arc<AppRuntime>>,
+    scope: ArrScopeExt,
+    principal: ArrPrincipal,
+    ArrId(id): ArrId,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    update_movie_inner(state.0, scope.0, principal.0, id, body).await
+}
+
+pub async fn update_movie_from_body(
+    state: State<Arc<AppRuntime>>,
+    scope: ArrScopeExt,
+    principal: ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    let id = body
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ArrError::bad_request("Missing movie 'id'"))?;
+    update_movie_inner(state.0, scope.0, principal.0, id, body).await
+}
+
+async fn update_movie_inner(
+    runtime: Arc<AppRuntime>,
+    scope: ArrScope,
+    principal: marquee_core::AuthPrincipal,
+    id: i64,
+    body: Value,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.manage")?;
+    let (_existing, _existing_item) =
+        load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+            .await?;
+
+    let qp = body
+        .get("qualityProfileId")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| Some(QualityProfileId::new(v)));
+    let monitored = body.get("monitored").and_then(Value::as_bool);
+    let min_avail = body
+        .get("minimumAvailability")
+        .and_then(Value::as_str)
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "announced" => MinimumAvailability::Announced,
+            "incinemas" | "in_cinemas" => MinimumAvailability::InCinemas,
+            _ => MinimumAvailability::Released,
+        });
+    let tag_ids = body.get("tags").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_i64)
+            .map(TagId::new)
+            .collect()
+    });
+
+    let updated = runtime
+        .targets
+        .update_target(
+            VersionTargetId::new(id),
+            UpdateVersionTargetInput {
+                quality_profile_id: qp,
+                monitored,
+                minimum_availability: min_avail,
+                tag_ids,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let item = runtime
+        .catalog
+        .get_item(updated.summary.media_item_id)
+        .await?;
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    Ok(Json(movie_to_arr_json(&updated, &item, &rf_map)))
+}
+
+pub async fn delete_movie(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+    Query(q): Query<DeleteMediaQuery>,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("library.delete")?;
+    let _ = load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), true, "Movie")
+        .await?;
+    let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
+    // Delegate disk deletion to `TargetService::delete_target` so Read-Only Safe Mode,
+    // Recycle Bin, empty-folder pruning, and spawn_blocking I/O are always enforced.
+    runtime
+        .targets
+        .delete_target(VersionTargetId::new(id), q.delete_files, add_excl)
+        .await?;
+    Ok(StatusCode::OK)
+}

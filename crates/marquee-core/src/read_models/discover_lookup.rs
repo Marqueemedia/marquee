@@ -1,14 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::{Duration, Utc};
-use marquee_db::entities::{http_metadata_cache, media_aliases, media_external_ids, media_items};
+use marquee_db::entities::{media_aliases, media_external_ids, media_items};
 use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType};
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::metadata::TmdbDiscoverEntry;
-use sea_orm::sea_query::{Expr, Func, LikeExpr, OnConflict, Query};
+use sea_orm::sea_query::{Expr, Func, LikeExpr, Query};
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 
 use super::ReadModelService;
@@ -16,8 +15,16 @@ use super::browse::escape_like_contains;
 use super::types::{DiscoverEntryView, LookupResultView};
 use crate::error::CoreError;
 
-const DISCOVER_CACHE_TTL_SECS: i64 = 1800;
 const LOCAL_LOOKUP_LIMIT: u64 = 25;
+const MAX_DISCOVER_PAGE: u32 = 500;
+const ALLOWED_DISCOVER_SHELVES: &[&str] = &[
+    "trending",
+    "digital",
+    "theaters",
+    "physical",
+    "upcoming",
+    "tv",
+];
 
 impl ReadModelService {
     pub async fn discover_shelf(
@@ -25,18 +32,15 @@ impl ReadModelService {
         shelf: &str,
         page: u32,
     ) -> Result<Vec<DiscoverEntryView>, CoreError> {
-        let shelf = shelf.trim();
-        if shelf.is_empty()
-            || shelf.chars().count() > 64
-            || shelf.chars().any(char::is_control)
-        {
+        let shelf = shelf.trim().to_ascii_lowercase();
+        if !ALLOWED_DISCOVER_SHELVES.contains(&shelf.as_str()) {
             return Err(CoreError::validation(
-                "Invalid discover shelf name",
+                "Invalid discover shelf name (expected one of: trending, digital, theaters, physical, upcoming, tv)",
                 Some("shelf"),
             ));
         }
 
-        let page = page.max(1);
+        let page = page.clamp(1, MAX_DISCOVER_PAGE);
         let meta = self.settings.get_metadata().await?;
         let base_suffix = if meta.settings.tmdb_base_url.trim().is_empty() {
             String::new()
@@ -49,59 +53,23 @@ impl ReadModelService {
             "tmdb:discover:{shelf}:p{page}:{}:{}:{}{base_suffix}",
             meta.settings.language, meta.settings.region, meta.settings.include_adult
         );
-        let now = Utc::now().fixed_offset();
 
-        let entries: Vec<TmdbDiscoverEntry> = if let Some(cached) =
-            http_metadata_cache::Entity::find_by_id(&cache_key)
-                .one(self.db.read().conn())
-                .await?
-            && cached.expires_at > now
-            && let Ok(parsed) = serde_json::from_str::<Vec<TmdbDiscoverEntry>>(&cached.payload_json)
-        {
-            parsed
-        } else {
-            let client = self.settings.tmdb_client().await?;
-            let fetched = client
-                .fetch_discover_shelf(shelf, page)
-                .await
-                .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-            if let Ok(payload_json) = serde_json::to_string(&fetched) {
-                let expires_at =
-                    (Utc::now() + Duration::seconds(DISCOVER_CACHE_TTL_SECS)).fixed_offset();
-                let key_clone = cache_key.clone();
-                let _ = self
-                    .db
-                    .write_tx(|tx| {
-                        let key = key_clone.clone();
-                        let json_str = payload_json.clone();
-                        Box::pin(async move {
-                            let model = http_metadata_cache::ActiveModel {
-                                cache_key: Set(key),
-                                etag: Set(None),
-                                payload_json: Set(json_str),
-                                expires_at: Set(expires_at),
-                                updated_at: Set(now),
-                            };
-                            http_metadata_cache::Entity::insert(model)
-                                .on_conflict(
-                                    OnConflict::column(http_metadata_cache::Column::CacheKey)
-                                        .update_columns([
-                                            http_metadata_cache::Column::PayloadJson,
-                                            http_metadata_cache::Column::ExpiresAt,
-                                            http_metadata_cache::Column::UpdatedAt,
-                                        ])
-                                        .to_owned(),
-                                )
-                                .exec_without_returning(tx)
-                                .await?;
-                            Ok::<(), CoreError>(())
-                        })
-                    })
+        // Keep GET /discover/shelves strictly read-only on the DB (no write_tx during GET);
+        // cache TMDB discover shelves in the bounded instance-owned in-memory moka cache.
+        let entries: Vec<TmdbDiscoverEntry> =
+            if let Some(cached) = self.discover_cache.get(&cache_key).await {
+                cached
+            } else {
+                let client = self.settings.tmdb_client().await?;
+                let fetched = client
+                    .fetch_discover_shelf(&shelf, page)
+                    .await
+                    .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+                self.discover_cache
+                    .insert(cache_key, fetched.clone())
                     .await;
-            }
-            fetched
-        };
+                fetched
+            };
 
         // Cross-reference against local catalog external IDs
         let tmdb_ids: Vec<String> = entries.iter().map(|e| e.tmdb_id.to_string()).collect();

@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use marquee_db::entities::roles;
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, validate_base_url};
+use marquee_integrations::http::{
+    HttpClientFactory, redact_urls_in_text, same_url_origin, validate_base_url,
+};
 
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
@@ -281,6 +283,12 @@ impl SettingsService {
         input.settings.oidc.default_role = input.settings.oidc.default_role.trim().to_string();
         input.settings.oidc.group_role_map =
             normalize_group_role_map(input.settings.oidc.group_role_map);
+        if input.settings.oidc.group_role_map.len() > 128 {
+            return Err(CoreError::validation(
+                "oidc.group_role_map cannot exceed 128 entries",
+                Some("oidc.group_role_map"),
+            ));
+        }
         if !input.settings.oidc.issuer_url.trim().is_empty() {
             input.settings.oidc.issuer_url =
                 validate_clean_url(input.settings.oidc.issuer_url.trim(), "oidc.issuer_url")?;
@@ -297,6 +305,12 @@ impl SettingsService {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        if input.settings.plex.allowed_machine_ids.len() > 128 {
+            return Err(CoreError::validation(
+                "plex.allowed_machine_ids cannot exceed 128 entries",
+                Some("plex.allowed_machine_ids"),
+            ));
+        }
 
         input.settings.jellyfin.default_role =
             input.settings.jellyfin.default_role.trim().to_string();
@@ -349,10 +363,34 @@ impl SettingsService {
             input.settings.forward_auth.email_header.trim().to_string();
         input.settings.forward_auth.groups_header =
             input.settings.forward_auth.groups_header.trim().to_string();
+        if !input.settings.forward_auth.user_header.is_empty() {
+            validate_forward_auth_header_name(
+                &input.settings.forward_auth.user_header,
+                "forward_auth.user_header",
+            )?;
+        }
+        if !input.settings.forward_auth.email_header.is_empty() {
+            validate_forward_auth_header_name(
+                &input.settings.forward_auth.email_header,
+                "forward_auth.email_header",
+            )?;
+        }
+        if !input.settings.forward_auth.groups_header.is_empty() {
+            validate_forward_auth_header_name(
+                &input.settings.forward_auth.groups_header,
+                "forward_auth.groups_header",
+            )?;
+        }
         input.settings.forward_auth.default_role =
             input.settings.forward_auth.default_role.trim().to_string();
         input.settings.forward_auth.group_role_map =
             normalize_group_role_map(input.settings.forward_auth.group_role_map);
+        if input.settings.forward_auth.group_role_map.len() > 128 {
+            return Err(CoreError::validation(
+                "forward_auth.group_role_map cannot exceed 128 entries",
+                Some("forward_auth.group_role_map"),
+            ));
+        }
         if input.settings.forward_auth.enabled
             && input.settings.forward_auth.preset == "custom"
             && input.settings.forward_auth.user_header.is_empty()
@@ -427,7 +465,25 @@ impl SettingsService {
             }
         }
 
+        let prev_auth = self.get_auth().await?;
         let mut secrets = self.get_auth_secrets().await?;
+        if input.oidc_client_secret.is_none()
+            && secrets
+                .oidc_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !input.settings.oidc.issuer_url.is_empty()
+            && !prev_auth.settings.oidc.issuer_url.trim().is_empty()
+            && !same_url_origin(
+                prev_auth.settings.oidc.issuer_url.trim(),
+                &input.settings.oidc.issuer_url,
+            )
+        {
+            return Err(CoreError::validation(
+                "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
+                Some("oidc_client_secret"),
+            ));
+        }
         if let Some(raw) = input.oidc_client_secret {
             let trimmed = raw.trim().to_string();
             secrets.oidc_client_secret = (!trimmed.is_empty()).then_some(trimmed);
@@ -501,7 +557,32 @@ impl SettingsService {
         mut input: UpdateAutomationSettingsInput,
     ) -> Result<AutomationSettingsView, CoreError> {
         validate_and_normalize_automation(&mut input.settings)?;
+        let prev = self.get_automation().await?;
         let mut secrets = self.get_automation_secrets().await?;
+        if input.cross_seed_api_key.is_none()
+            && secrets
+                .cross_seed_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && let (Some(prev_url), Some(next_url)) = (
+                prev.cross_seed_webhook_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                input
+                    .settings
+                    .cross_seed_webhook_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            && !same_url_origin(prev_url, next_url)
+        {
+            return Err(CoreError::validation(
+                "Changing cross_seed_webhook_url origin requires providing a new cross_seed_api_key or clearing it explicitly",
+                Some("cross_seed_api_key"),
+            ));
+        }
         if let Some(raw) = input.cross_seed_api_key {
             let trimmed = raw.trim().to_string();
             secrets.cross_seed_api_key = (!trimmed.is_empty()).then_some(trimmed);
@@ -527,6 +608,47 @@ impl SettingsService {
                 .is_some_and(|s| !s.trim().is_empty()),
         })
     }
+}
+
+fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Result<(), CoreError> {
+    if name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(CoreError::validation(
+            format!("{field} must be a valid HTTP header name (ASCII letters, digits, '-', '_')"),
+            Some(field),
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "host"
+            | "cookie"
+            | "authorization"
+            | "user-agent"
+            | "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "content-type"
+            | "content-length"
+            | "origin"
+            | "referer"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-real-ip"
+            | "cf-connecting-ip"
+            | "x-api-key"
+            | "x-requested-with"
+    ) {
+        return Err(CoreError::validation(
+            format!("{field} cannot use standard or proxy-transport header '{name}'"),
+            Some(field),
+        ));
+    }
+    Ok(())
 }
 
 /// Outbox consumer for `OUTBOX_TOPIC_CROSS_SEED_WEBHOOK`.

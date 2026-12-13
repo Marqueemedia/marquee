@@ -29,7 +29,6 @@ pub use transfer::{
     prune_empty_dirs_up_to,
 };
 
-use paths::validate_recycle_bin_path;
 use transfer::parse_safe_unix_mode;
 
 /// Build a fixed-length outbox `dedup_key` (always well below `VARCHAR(255)`).
@@ -92,7 +91,7 @@ pub async fn save_media_management_config(
         cfg.read_only_mode = true;
     }
     if let Some(ref bin) = cfg.recycle_bin_path {
-        validate_recycle_bin_path(Path::new(bin))?;
+        paths::validate_recycle_bin_path_async(Path::new(bin)).await?;
     }
     config_store
         .set_json(CONFIG_KEY_MEDIA_MANAGEMENT, &cfg, 1)

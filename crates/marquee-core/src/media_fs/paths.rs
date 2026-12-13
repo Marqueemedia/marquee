@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::CoreError;
 
-pub(super) fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
+fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
     let raw = bin_path.to_string_lossy();
     if raw.chars().any(char::is_control) {
         return Err(CoreError::validation(
@@ -26,7 +26,31 @@ pub(super) fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError
             Some("recycle_bin_path"),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
+    validate_recycle_bin_path_syntax(bin_path)?;
     if let Ok(meta) = std::fs::symlink_metadata(bin_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::validation(
+                "recycle_bin_path must not be a symlink",
+                Some("recycle_bin_path"),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(CoreError::validation(
+                "recycle_bin_path must point to a directory",
+                Some("recycle_bin_path"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn validate_recycle_bin_path_async(bin_path: &Path) -> Result<(), CoreError> {
+    validate_recycle_bin_path_syntax(bin_path)?;
+    if let Ok(meta) = tokio::fs::symlink_metadata(bin_path).await {
         if meta.file_type().is_symlink() {
             return Err(CoreError::validation(
                 "recycle_bin_path must not be a symlink",

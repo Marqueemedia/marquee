@@ -9,10 +9,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, HealthSeverity};
+use marquee_core::{AppRuntime, CoreError, HealthSeverity};
+use marquee_domain::naming::{ColonReplacement, MultiEpisodeStyle};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::resolve_quality_name;
 use marquee_domain::{MediaType, RootFolderId, TagId};
+
+const MAX_PARSE_TITLE_LEN: usize = 2048;
 
 use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
 
@@ -251,14 +254,32 @@ pub async fn create_tag(
             })),
         ));
     }
-    let created = runtime.tags.create(&label).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": created.id.as_i64(),
-            "label": created.name,
-        })),
-    ))
+    match runtime.tags.create(&label).await {
+        Ok(created) => Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "id": created.id.as_i64(),
+                "label": created.name,
+            })),
+        )),
+        Err(CoreError::Conflict(_)) => {
+            let refreshed = runtime.tags.list().await?;
+            if let Some(found) = refreshed
+                .into_iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&label))
+            {
+                return Ok((
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": found.id.as_i64(),
+                        "label": found.name,
+                    })),
+                ));
+            }
+            Err(ArrError::internal("Tag conflict could not be resolved"))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub async fn update_tag(
@@ -316,10 +337,13 @@ pub async fn list_root_folders(
         }
         for rf in lib.root_folders {
             let free_space = disk_map.get(&rf.path).copied().unwrap_or(0);
+            let accessible = tokio::fs::metadata(&rf.path)
+                .await
+                .is_ok_and(|m| m.is_dir());
             out.push(json!({
                 "id": rf.id.as_i64(),
                 "path": rf.path,
-                "accessible": std::path::Path::new(&rf.path).is_dir(),
+                "accessible": accessible,
                 "freeSpace": free_space,
                 "unmappedFolders": [],
                 "libraryId": lib.id.as_i64(),
@@ -367,14 +391,18 @@ pub async fn create_root_folder(
         .libraries
         .add_root_folder(target_lib.id, &body.path, false)
         .await?;
+    let accessible = tokio::fs::metadata(&rf.path)
+        .await
+        .is_ok_and(|m| m.is_dir());
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "id": rf.id.as_i64(),
             "path": rf.path,
-            "accessible": std::path::Path::new(&rf.path).is_dir(),
+            "accessible": accessible,
             "freeSpace": 0,
             "unmappedFolders": [],
+            "libraryId": target_lib.id.as_i64(),
         })),
     ))
 }
@@ -492,6 +520,16 @@ pub async fn update_naming_config(
     if let Some(v) = body.get("replaceIllegalCharacters").and_then(Value::as_bool) {
         cfg.replace_illegal_characters = v;
     }
+    if let Some(v) = body.get("colonReplacementFormat")
+        && let Some(parsed) = parse_colon_replacement(v)
+    {
+        cfg.colon_replacement = parsed;
+    }
+    if let Some(v) = body.get("multiEpisodeStyle")
+        && let Some(parsed) = parse_multi_episode_style(v)
+    {
+        cfg.multi_episode_style = parsed;
+    }
     if let Some(v) = body.get("standardMovieFormat").and_then(Value::as_str) {
         cfg.movie_file_format = v.to_string();
     }
@@ -518,6 +556,62 @@ pub async fn update_naming_config(
     }
     runtime.importer.update_media_management_config(cfg).await?;
     get_naming_config(State(runtime), ArrPrincipal(principal)).await
+}
+
+fn parse_colon_replacement(v: &Value) -> Option<ColonReplacement> {
+    if let Some(n) = v.as_i64() {
+        return match n {
+            0 => Some(ColonReplacement::Delete),
+            1 => Some(ColonReplacement::Dash),
+            2 => Some(ColonReplacement::SpaceDash),
+            3 => Some(ColonReplacement::SpaceDashSpace),
+            4 | 5 => Some(ColonReplacement::Smart),
+            _ => None,
+        };
+    }
+    let s = v.as_str()?;
+    let norm: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "delete" => Some(ColonReplacement::Delete),
+        "dash" => Some(ColonReplacement::Dash),
+        "spacedash" => Some(ColonReplacement::SpaceDash),
+        "spacedashspace" => Some(ColonReplacement::SpaceDashSpace),
+        "smart" | "custom" => Some(ColonReplacement::Smart),
+        _ => None,
+    }
+}
+
+fn parse_multi_episode_style(v: &Value) -> Option<MultiEpisodeStyle> {
+    if let Some(n) = v.as_i64() {
+        return match n {
+            0 => Some(MultiEpisodeStyle::Extend),
+            1 => Some(MultiEpisodeStyle::Duplicate),
+            2 => Some(MultiEpisodeStyle::Repeat),
+            3 => Some(MultiEpisodeStyle::Scene),
+            4 => Some(MultiEpisodeStyle::Range),
+            5 => Some(MultiEpisodeStyle::PrefixedRange),
+            _ => None,
+        };
+    }
+    let s = v.as_str()?;
+    let norm: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "extend" => Some(MultiEpisodeStyle::Extend),
+        "duplicate" => Some(MultiEpisodeStyle::Duplicate),
+        "repeat" => Some(MultiEpisodeStyle::Repeat),
+        "scene" => Some(MultiEpisodeStyle::Scene),
+        "range" => Some(MultiEpisodeStyle::Range),
+        "prefixedrange" => Some(MultiEpisodeStyle::PrefixedRange),
+        _ => None,
+    }
 }
 
 pub async fn get_media_management_config(
@@ -592,6 +686,11 @@ pub async fn parse_release(
     Query(q): Query<ParseQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
+    if q.title.len() > MAX_PARSE_TITLE_LEN {
+        return Err(ArrError::bad_request(format!(
+            "title cannot exceed {MAX_PARSE_TITLE_LEN} bytes"
+        )));
+    }
     let parsed = parse_release_name(&q.title);
     let quality_name = resolve_quality_name(&parsed);
     let ep_nums = if !parsed.episodes.is_empty() {

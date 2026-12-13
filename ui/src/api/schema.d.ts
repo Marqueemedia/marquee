@@ -2507,9 +2507,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_plex_auth_users"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["list_plex_auth_users"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3089,7 +3089,7 @@ export interface components {
             preset: components["schemas"]["MonitorPreset"];
         };
         ApplySizePresetBody: {
-            /** @description Preset name: `trash`, `compact`, `balanced`, `remux`, or `unlimited`. */
+            /** @description Preset name: `balanced`, `compact`, `relaxed`, or `trash`. */
             preset: string;
         };
         AssignFileEpisodesBody: {
@@ -4931,6 +4931,10 @@ export interface components {
             default_role?: string;
             enabled?: boolean;
             require_server_access?: boolean;
+        };
+        PlexAuthUsersBody: {
+            discovery_token?: string | null;
+            machine_id?: string | null;
         };
         PlexDiscoveryPollResponse: {
             /** @enum {string} */
@@ -7733,7 +7737,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Media file unlinked and rollups updated */
+            /** @description Media file deleted from disk or moved to recycle bin and rollups updated */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8178,7 +8182,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Prowlarr sync job queued */
+            /** @description Prowlarr sync job queued (uses saved Prowlarr credentials) */
             202: {
                 headers: {
                     [name: string]: unknown;
@@ -11931,6 +11935,15 @@ export interface operations {
                     "application/json": components["schemas"]["AuthSettingsResponse"];
                 };
             };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     test_jellyfin_auth: {
@@ -11965,7 +11978,7 @@ export interface operations {
                 };
             };
             /** @description Jellyfin/Emby connection failed */
-            502: {
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12029,7 +12042,7 @@ export interface operations {
                 };
             };
             /** @description OIDC discovery failed */
-            502: {
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12041,15 +12054,16 @@ export interface operations {
     };
     list_plex_auth_users: {
         parameters: {
-            query?: {
-                discovery_token?: string | null;
-                machine_id?: string | null;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["PlexAuthUsersBody"] | null;
+            };
+        };
         responses: {
             /** @description Discovered Plex server users and granted Marquee accounts */
             200: {
@@ -12611,6 +12625,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthCheckResponse"][];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

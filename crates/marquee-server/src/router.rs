@@ -288,6 +288,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router 
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
+        general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
     // Generate the OpenAPI document nested under `/api/v1` so spec paths include `/api/v1/...`.

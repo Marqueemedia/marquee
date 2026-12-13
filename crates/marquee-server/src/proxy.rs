@@ -13,6 +13,7 @@ use marquee_core::GeneralSettings;
 use url::Url;
 
 const MAX_USER_AGENT_LEN: usize = 512;
+const MAX_TRUSTED_PROXIES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -151,20 +152,33 @@ pub fn parse_public_url_strict(raw: &str) -> Result<(Option<String>, String, boo
 
 /// Validates and parses a list of IP addresses or CIDR ranges for `trusted_proxies`.
 pub fn parse_trusted_proxies_strict(entries: &[String]) -> Result<Vec<IpNet>, String> {
-    let mut nets = Vec::with_capacity(entries.len());
+    let mut nets = Vec::with_capacity(entries.len().min(MAX_TRUSTED_PROXIES));
     for raw in entries {
         let t = raw.trim();
         if t.is_empty() {
             continue;
         }
-        if let Ok(net) = t.parse::<IpNet>() {
-            nets.push(canonicalize_ip_net(net));
+        if nets.len() >= MAX_TRUSTED_PROXIES {
+            return Err(format!(
+                "trusted_proxies cannot exceed {MAX_TRUSTED_PROXIES} entries"
+            ));
+        }
+        let net = if let Ok(parsed_net) = t.parse::<IpNet>() {
+            canonicalize_ip_net(parsed_net)
         } else if let Ok(ip) = t.parse::<IpAddr>() {
-            nets.push(IpNet::from(ip.to_canonical()));
+            IpNet::from(ip.to_canonical())
         } else {
             return Err(format!(
                 "Invalid trusted proxy entry '{t}': expected an IP address or CIDR range"
             ));
+        };
+        if net.prefix_len() == 0 {
+            return Err(format!(
+                "Wildcard CIDR '{t}' (/0) is not permitted in trusted_proxies"
+            ));
+        }
+        if !nets.contains(&net) {
+            nets.push(net);
         }
     }
     Ok(nets)
@@ -203,7 +217,12 @@ pub fn validate_frame_ancestors(raw: &str) -> Result<String, String> {
                     .to_string(),
             );
         }
-        if lower.starts_with("javascript:") || lower.starts_with("data:") {
+        if lower.starts_with("javascript:")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:")
+            || lower.starts_with("vbscript:")
+            || lower.starts_with("filesystem:")
+        {
             return Err(format!("Unsafe scheme in frame_ancestors: {token}"));
         }
     }
@@ -215,23 +234,38 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    entries
-        .into_iter()
-        .filter_map(|part| {
-            let t = part.as_ref().trim();
-            if t.is_empty() {
-                return None;
-            }
-            if let Ok(net) = t.parse::<IpNet>() {
-                return Some(canonicalize_ip_net(net));
-            }
-            if let Ok(ip) = t.parse::<IpAddr>() {
-                return Some(IpNet::from(ip.to_canonical()));
-            }
+    let mut nets = Vec::new();
+    for part in entries {
+        let t = part.as_ref().trim();
+        if t.is_empty() {
+            continue;
+        }
+        if nets.len() >= MAX_TRUSTED_PROXIES {
+            tracing::warn!(
+                limit = MAX_TRUSTED_PROXIES,
+                "Truncating trusted_proxies entries exceeding maximum limit"
+            );
+            break;
+        }
+        let parsed = if let Ok(net) = t.parse::<IpNet>() {
+            Some(canonicalize_ip_net(net))
+        } else if let Ok(ip) = t.parse::<IpAddr>() {
+            Some(IpNet::from(ip.to_canonical()))
+        } else {
             tracing::warn!(entry = t, "Ignoring invalid trusted proxy entry");
             None
-        })
-        .collect()
+        };
+        if let Some(net) = parsed {
+            if net.prefix_len() == 0 {
+                tracing::warn!(entry = t, "Ignoring wildcard /0 trusted proxy entry");
+                continue;
+            }
+            if !nets.contains(&net) {
+                nets.push(net);
+            }
+        }
+    }
+    nets
 }
 
 fn parse_public_url(raw: &str) -> (Option<String>, String, bool) {

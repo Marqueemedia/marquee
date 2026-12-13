@@ -36,6 +36,8 @@ struct DiscoveredPlexSession {
     api_base_url: String,
     /// Map of `machine_id` -> server-specific `access_token` (or account token fallback).
     server_tokens: HashMap<String, String>,
+    /// Map of `machine_id` -> discovered connection URIs (used to bind token resolution to discovered origins).
+    server_uris: HashMap<String, Vec<String>>,
 }
 
 /// Short-lived in-memory store for admin Plex PIN OAuth + server discovery.
@@ -73,6 +75,27 @@ impl PlexDiscoveryStore {
             return session.server_tokens.get(mid).cloned();
         }
         Some(session.account_auth_token)
+    }
+
+    /// Resolves a server token along with the discovered connection URIs for `machine_id`
+    /// so callers can enforce that `base_url` matches a discovered Plex origin.
+    pub async fn resolve_token_with_uris(
+        &self,
+        user_id: &str,
+        discovery_token: &str,
+        machine_id: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let mid = machine_id.trim();
+        if mid.is_empty() {
+            return None;
+        }
+        let session = self.sessions.get(discovery_token).await?;
+        if session.user_id != user_id {
+            return None;
+        }
+        let token = session.server_tokens.get(mid)?.clone();
+        let uris = session.server_uris.get(mid).cloned().unwrap_or_default();
+        Some((token, uris))
     }
 
     pub async fn resolve_account_session(
@@ -305,6 +328,7 @@ pub async fn poll_discovery_pin(
     store.pins.invalidate(&pin_id).await;
 
     let mut server_tokens = HashMap::new();
+    let mut server_uris = HashMap::new();
     let mut servers = Vec::new();
 
     for resource in resources {
@@ -373,6 +397,10 @@ pub async fn poll_discovery_pin(
             (tier, proto_rank)
         });
 
+        server_uris.insert(
+            resource.client_identifier.clone(),
+            connections.iter().map(|c| c.uri.clone()).collect(),
+        );
         servers.push(DiscoveredPlexServer {
             name: resource.name,
             machine_id: resource.client_identifier,
@@ -399,6 +427,7 @@ pub async fn poll_discovery_pin(
                 client_identifier: pending.client_identifier,
                 api_base_url: pending.api_base_url,
                 server_tokens,
+                server_uris,
             },
         )
         .await;
@@ -617,6 +646,11 @@ mod tests {
         let store = PlexDiscoveryStore::new();
         let mut server_tokens = HashMap::new();
         server_tokens.insert("machine-1".to_string(), "server-scoped-token".to_string());
+        let mut server_uris = HashMap::new();
+        server_uris.insert(
+            "machine-1".to_string(),
+            vec!["http://192.168.1.50:32400".to_string()],
+        );
         store
             .sessions
             .insert(
@@ -627,6 +661,7 @@ mod tests {
                     client_identifier: "marquee-test".to_string(),
                     api_base_url: "https://plex.tv".to_string(),
                     server_tokens,
+                    server_uris,
                 },
             )
             .await;
@@ -634,6 +669,13 @@ mod tests {
         assert_eq!(
             store.resolve_token("user-a", "disc-1", Some("machine-1")).await.as_deref(),
             Some("server-scoped-token")
+        );
+        assert_eq!(
+            store.resolve_token_with_uris("user-a", "disc-1", "machine-1").await,
+            Some((
+                "server-scoped-token".to_string(),
+                vec!["http://192.168.1.50:32400".to_string()]
+            ))
         );
         assert_eq!(
             store.resolve_token("user-a", "disc-1", Some("unknown-machine")).await,

@@ -267,6 +267,13 @@ impl TargetService {
     }
 
     pub async fn remove_media_file(&self, file_id: MediaFileId) -> Result<MediaFileView, CoreError> {
+        let mm_cfg = load_media_management_config(&self.config_store).await?;
+        if mm_cfg.read_only_mode {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; deleting media files is blocked".to_string(),
+            ));
+        }
+
         let ruleset = self.quality.compiled_ruleset().await?;
 
         // Resolve disk path outside the write transaction (never hold write_tx across disk I/O).
@@ -289,7 +296,7 @@ impl TargetService {
                     .await?
             {
                 let root_path = PathBuf::from(&rf.path);
-                if root_path.exists() {
+                if tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
                     let (target_dir, _) = resolve_target_base_dir(&root_path, &target.folder_path)?;
                     let file_path = target_dir.join(&row.relative_path);
                     Some(DiskFileDeletion {
@@ -306,7 +313,6 @@ impl TargetService {
         };
 
         if let Some(del) = disk_deletion {
-            let mm_cfg = load_media_management_config(&self.config_store).await?;
             delete_disk_files(&mm_cfg, vec![del]).await?;
         }
 

@@ -74,6 +74,15 @@ impl ArrScope {
             Self::Unified => true,
         }
     }
+
+    pub fn scope_tag(self) -> String {
+        match self {
+            Self::Unified => "unified".to_string(),
+            Self::Radarr => "radarr".to_string(),
+            Self::Sonarr => "sonarr".to_string(),
+            Self::Library(id) => format!("library:{}", id.as_i64()),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -211,7 +220,7 @@ impl From<CoreError> for ArrError {
             },
             CoreError::External(msg) => Self {
                 status: StatusCode::BAD_GATEWAY,
-                message: msg,
+                message: marquee_core::redact_secrets_in_text(&msg),
             },
             CoreError::Internal(err) => {
                 let safe = marquee_core::redact_secrets_in_text(&format!("{err:?}"));
@@ -302,11 +311,12 @@ async fn arr_v3_auth_middleware(
             ArrError::forbidden(msg).into_response()
         }
         Err(err) => {
+            let safe_reason = marquee_core::redact_secrets_in_text(&err.to_string());
             tracing::warn!(
                 method = %method,
                 path = %path,
                 auth_source,
-                reason = %err,
+                reason = %safe_reason,
                 "arr_v3 request rejected: API key authentication failed"
             );
             ArrError::unauthorized("Unauthorized").into_response()
@@ -334,6 +344,9 @@ async fn path_library_scope_middleware(
     let Ok(library_id) = raw.trim().parse::<i64>() else {
         return ArrError::bad_request(format!("Invalid library_id '{raw}'")).into_response();
     };
+    if library_id <= 0 {
+        return ArrError::bad_request(format!("Invalid library_id '{raw}'")).into_response();
+    }
     req.extensions_mut()
         .insert(ArrScope::Library(LibraryId::new(library_id)));
     next.run(req).await

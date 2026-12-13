@@ -67,17 +67,33 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
         Some(admin.user_id.to_string().as_str())
     );
 
-    // 2. Auth settings update records settings.auth_updated without leaking client secret.
+    // 2. Auth settings update requires interactive session + system.users and records
+    //    settings.auth_updated without leaking client secret.
     let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
     auth_cfg.forward_auth.enabled = true;
     auth_cfg.forward_auth.auto_provision = true;
+    let (_sess_principal, admin_session_token) = runtime
+        .auth
+        .issue_session_for_user(
+            admin.user_id,
+            "local",
+            None,
+            Some("AuditTestAgent/2.0".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
     let auth_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
                 .uri("/api/v1/settings/auth")
-                .header("x-api-key", &api_key)
+                .header(
+                    header::COOKIE,
+                    format!("marquee_v2_session={admin_session_token}"),
+                )
+                .header("X-Requested-With", "Marquee")
                 .header(header::USER_AGENT, "AuditTestAgent/2.0")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(

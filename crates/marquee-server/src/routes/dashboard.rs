@@ -6,7 +6,7 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -517,6 +517,50 @@ impl From<DiscoverEntryView> for DiscoverEntryResponse {
     }
 }
 
+const MAX_VL_LIST: usize = 200;
+const MAX_FILTER_TEXT_LEN: usize = 256;
+
+fn validate_opt_filter_text(field: &str, raw: Option<&str>) -> Result<(), ApiError> {
+    if let Some(s) = raw
+        && (s.chars().any(char::is_control) || s.chars().count() > MAX_FILTER_TEXT_LEN)
+    {
+        return Err(ApiError::validation(
+            field,
+            format!(
+                "{field} must be at most {MAX_FILTER_TEXT_LEN} characters and contain no control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), ApiError> {
+    if body.name.chars().any(char::is_control) || body.name.chars().count() > 128 {
+        return Err(ApiError::validation(
+            "name",
+            "name must be at most 128 characters and contain no control characters",
+        ));
+    }
+    for (field, len) in [
+        ("rules.library_ids", body.rules.library_ids.len()),
+        ("rules.tag_ids", body.rules.tag_ids.len()),
+        ("rules.genre_ids", body.rules.genre_ids.len()),
+        ("rules.quality_profile_ids", body.rules.quality_profile_ids.len()),
+        ("rules.resolutions", body.rules.resolutions.len()),
+        ("rules.hdr_formats", body.rules.hdr_formats.len()),
+    ] {
+        if len > MAX_VL_LIST {
+            return Err(ApiError::validation(
+                field,
+                format!("{field} must contain at most {MAX_VL_LIST} entries"),
+            ));
+        }
+    }
+    validate_opt_filter_text("rules.status", body.rules.status.as_deref())?;
+    validate_opt_filter_text("rules.search", body.rules.search.as_deref())?;
+    Ok(())
+}
+
 fn parse_calendar_range(params: &CalendarQueryParams) -> Result<(NaiveDate, NaiveDate), ApiError> {
     let today = Utc::now().date_naive();
     let start = match params.start.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -527,7 +571,9 @@ fn parse_calendar_range(params: &CalendarQueryParams) -> Result<(NaiveDate, Naiv
     let end = match params.end.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
             .map_err(|_| ApiError::BadRequest("Invalid end date (expected YYYY-MM-DD)".into()))?,
-        None => start + Duration::days(30),
+        None => start
+            .checked_add_days(chrono::Days::new(30))
+            .ok_or_else(|| ApiError::BadRequest("start date is out of supported range".into()))?,
     };
     if end < start {
         return Err(ApiError::BadRequest("end date must be on or after start date".into()));
@@ -553,7 +599,13 @@ async fn get_dashboard(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<DashboardResponse>, ApiError> {
     principal.require_permission("library.view")?;
-    let dash = state.runtime.read_models.dashboard().await?;
+    let mut dash = state.runtime.read_models.dashboard().await?;
+    if !principal.has_permission("calendar.view") {
+        dash.upcoming.clear();
+    }
+    if !principal.has_permission("queue.view") {
+        dash.active_downloads = 0;
+    }
     Ok(Json(dash.into()))
 }
 
@@ -574,6 +626,11 @@ async fn browse_libraries(
     Query(params): Query<BrowseQueryParams>,
 ) -> Result<Json<LibraryBrowsePageResponse>, ApiError> {
     principal.require_permission("library.view")?;
+    validate_opt_filter_text("search", params.search.as_deref())?;
+    validate_opt_filter_text("status", params.status.as_deref())?;
+    validate_opt_filter_text("resolution", params.resolution.as_deref())?;
+    validate_opt_filter_text("hdr", params.hdr.as_deref())?;
+    validate_opt_filter_text("starts_with", params.starts_with.as_deref())?;
     let sort_by = match params.sort_by.as_deref() {
         Some("year") => BrowseSortField::Year,
         Some("added") | Some("created_at") => BrowseSortField::Added,
@@ -652,6 +709,7 @@ async fn create_virtual_library(
     Json(body): Json<SaveVirtualLibraryBody>,
 ) -> Result<(StatusCode, Json<VirtualLibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    validate_virtual_library_body(&body)?;
     let saved = state
         .runtime
         .read_models
@@ -709,6 +767,7 @@ async fn update_virtual_library(
     Json(body): Json<SaveVirtualLibraryBody>,
 ) -> Result<Json<VirtualLibraryResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    validate_virtual_library_body(&body)?;
     let updated = state
         .runtime
         .read_models

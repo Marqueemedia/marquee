@@ -2,7 +2,7 @@ use marquee_domain::QualityProfileId;
 use marquee_domain::quality::{
     BadGroupsFeed, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile, ReleaseEvaluation,
     ScoreContext, SimulationResponse as DomainSimulationResponse, apply_simple_stage_groups,
-    score_release_with_context, simulate_profile_with_bad_groups,
+    score_release_with_context, simulate_profile_with_ruleset,
 };
 
 use super::{BAD_GROUPS_SCHEMA_VERSION, CONFIG_KEY_BAD_GROUPS_FEED, QualityService};
@@ -82,13 +82,19 @@ impl QualityService {
                 external_id: cf.external_id,
             })
             .collect();
+        let ruleset = self.compiled_ruleset().await?;
         let global_limits = self.global_size_limits().await?;
         let bad_groups = self.active_bad_groups().await;
         let is_tv = matches!(
             draft.media_type.to_ascii_lowercase().as_str(),
             "series" | "tv" | "anime"
         );
-        let runtime = runtime_mins.unwrap_or(if is_tv { 50 } else { 120 });
+        let runtime = runtime_mins
+            .unwrap_or(if is_tv { 50 } else { 120 })
+            .clamp(1, 10_000);
+        let safe_size_gb = custom_size_gb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.min(100_000.0));
 
         let mut normalized_draft = draft.clone();
         if normalized_draft
@@ -102,12 +108,13 @@ impl QualityService {
             );
         }
 
-        Ok(simulate_profile_with_bad_groups(
+        Ok(simulate_profile_with_ruleset(
             &normalized_draft,
             &formats,
+            &ruleset,
             &global_limits,
             custom_release_title,
-            custom_size_gb,
+            safe_size_gb,
             runtime,
             &bad_groups,
         ))

@@ -2380,7 +2380,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Media file unlinked and rollups updated",
+            "description": "Media file deleted from disk or moved to recycle bin and rollups updated",
             "content": {
               "application/json": {
                 "schema": {
@@ -3097,7 +3097,7 @@
         },
         "responses": {
           "202": {
-            "description": "Prowlarr sync job queued",
+            "description": "Prowlarr sync job queued (uses saved Prowlarr credentials)",
             "content": {
               "application/json": {
                 "schema": {
@@ -9793,17 +9793,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -9845,7 +9849,7 @@
               }
             }
           },
-          "502": {
+          "503": {
             "description": "Jellyfin/Emby connection failed",
             "content": {
               "application/json": {
@@ -9954,7 +9958,7 @@
               }
             }
           },
-          "502": {
+          "503": {
             "description": "OIDC discovery failed",
             "content": {
               "application/json": {
@@ -9979,35 +9983,27 @@
       }
     },
     "/api/v1/settings/auth/plex/users": {
-      "get": {
+      "post": {
         "tags": [
           "Settings"
         ],
         "operationId": "list_plex_auth_users",
-        "parameters": [
-          {
-            "name": "discovery_token",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "machine_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PlexAuthUsersBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
             }
           }
-        ],
+        },
         "responses": {
           "200": {
             "description": "Discovered Plex server users and granted Marquee accounts",
@@ -10075,9 +10071,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
           }
         ]
       }
@@ -10116,9 +10109,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
           }
         ]
       }
@@ -10942,6 +10932,16 @@
                   "items": {
                     "$ref": "#/components/schemas/HealthCheckResponse"
                   }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -12308,7 +12308,7 @@
         "properties": {
           "preset": {
             "type": "string",
-            "description": "Preset name: `trash`, `compact`, `balanced`, `remux`, or `unlimited`."
+            "description": "Preset name: `balanced`, `compact`, `relaxed`, or `trash`."
           }
         }
       },
@@ -19510,6 +19510,23 @@
           },
           "require_server_access": {
             "type": "boolean"
+          }
+        }
+      },
+      "PlexAuthUsersBody": {
+        "type": "object",
+        "properties": {
+          "discovery_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

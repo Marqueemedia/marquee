@@ -254,6 +254,16 @@ impl AcquisitionService {
                     }
                     ensure_tags_exist(tx, &dedup_tags).await?;
 
+                    let effective_additional_params = match (&additional_params, &row.additional_params) {
+                        (Some(submitted), Some(existing_raw))
+                            if marquee_integrations::http::redact_additional_params(existing_raw)
+                                == *submitted =>
+                        {
+                            Some(existing_raw.clone())
+                        }
+                        _ => additional_params.clone(),
+                    };
+
                     let mut active: indexers::ActiveModel = row.into();
                     active.name = Set(name);
                     active.protocol = Set(input.protocol.as_str().to_string());
@@ -273,7 +283,7 @@ impl AcquisitionService {
                     active.download_client_id =
                         Set(input.download_client_id.map(DownloadClientId::as_i64));
                     active.api_path = Set(api_path);
-                    active.additional_params = Set(additional_params);
+                    active.additional_params = Set(effective_additional_params);
                     active.retention_days = Set(input.retention_days.filter(|&d| d >= 0));
                     active.allow_insecure_tls = Set(input.allow_insecure_tls);
                     active.seed_ratio_limit = Set(seed_ratio_limit);

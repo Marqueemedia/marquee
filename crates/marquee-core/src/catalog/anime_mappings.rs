@@ -2,7 +2,7 @@ use chrono::Utc;
 use marquee_db::entities::anime_id_mappings;
 use marquee_domain::AnimeMappingId;
 use marquee_integrations::metadata::FribbEntry;
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 
 use super::{CatalogService, FRIBB_INSERT_CHUNK_SIZE};
 use super::types::{AnimeMappingQuery, AnimeMappingView};
@@ -106,6 +106,7 @@ impl CatalogService {
         let rows = anime_id_mappings::Entity::find()
             .filter(cond)
             .order_by_asc(anime_id_mappings::Column::Id)
+            .limit(200)
             .all(self.db.read().conn())
             .await?;
 

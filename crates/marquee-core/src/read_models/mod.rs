@@ -1,8 +1,11 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use marquee_db::DbPools;
 use marquee_db::entities::{episodes, media_items, movie_details, version_target_episodes};
 use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::metadata::TmdbDiscoverEntry;
+use moka::future::Cache;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::error::CoreError;
@@ -30,11 +33,20 @@ pub use types::{
 pub struct ReadModelService {
     pub(super) db: DbPools,
     pub(super) settings: SettingsService,
+    pub(super) discover_cache: Cache<String, Vec<TmdbDiscoverEntry>>,
 }
 
 impl ReadModelService {
     pub fn new(db: DbPools, settings: SettingsService, _http: HttpClientFactory) -> Self {
-        Self { db, settings }
+        let discover_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(1800))
+            .build();
+        Self {
+            db,
+            settings,
+            discover_cache,
+        }
     }
 }
 

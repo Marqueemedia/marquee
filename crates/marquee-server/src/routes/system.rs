@@ -296,13 +296,16 @@ async fn system_status(
     path = "/system/health",
     tag = "System",
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "System health check items", body = [HealthCheckResponse]))
+    responses(
+        (status = 200, description = "System health check items", body = [HealthCheckResponse]),
+        (status = 403, description = "Missing system.settings permission", body = ErrorEnvelope)
+    )
 )]
 async fn system_health(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<HealthCheckResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let checks = state.runtime.system.health().await?;
     Ok(Json(checks.into_iter().map(Into::into).collect()))
 }
@@ -392,7 +395,27 @@ async fn trigger_backup(
     body: Option<Json<Option<CreateBackupBody>>>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
-    let label = body.and_then(|Json(opt)| opt).and_then(|b| b.label);
+    let label = body
+        .and_then(|Json(opt)| opt)
+        .and_then(|b| b.label)
+        .map(|raw| {
+            if raw.chars().any(|c| c.is_control()) {
+                return Err(ApiError::validation(
+                    "label",
+                    "Backup label must not contain control characters",
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 128 {
+                return Err(ApiError::validation(
+                    "label",
+                    "Backup label must be 128 characters or fewer",
+                ));
+            }
+            Ok::<Option<String>, ApiError>((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        })
+        .transpose()?
+        .flatten();
     let enqueued = state
         .runtime
         .jobs
@@ -418,6 +441,29 @@ async fn trigger_backup(
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
+fn safe_attachment_disposition(filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let safe_name = if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    };
+    format!("attachment; filename=\"{safe_name}\"")
+}
+
+async fn reload_runtime_after_restore(state: &ServerState) {
+    let _reload_guard = state.general_settings_lock.lock().await;
+    if let Ok(Some(general)) = state.runtime.settings.get_general_saved().await {
+        state.proxy.reload_from_general(&general);
+        if !crate::logging::is_rust_log_overridden() {
+            crate::logging::apply_log_level(&general.log_level);
+        }
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/system/backups/{filename}/restore",
@@ -437,6 +483,7 @@ async fn restore_backup(
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let res = state.runtime.system.restore_backup(&filename).await?;
+    reload_runtime_after_restore(&state).await;
     state
         .record_audit(
             Some(principal.user_id),
@@ -473,7 +520,13 @@ async fn download_backup(
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
     let bytes = state.runtime.system.read_backup_bytes(&filename).await?;
-    let safe_disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    let safe_disp = safe_attachment_disposition(&filename);
+    tracing::info!(
+        user_id = %principal.user_id,
+        filename = %filename,
+        size_bytes = bytes.len(),
+        "system backup downloaded"
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
@@ -507,6 +560,7 @@ async fn restore_backup_upload(
         .system
         .restore_backup_bytes(&body.filename, body.content.as_bytes())
         .await?;
+    reload_runtime_after_restore(&state).await;
     state
         .record_audit(
             Some(principal.user_id),
@@ -607,7 +661,13 @@ async fn download_log_file(
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
     let bytes = state.runtime.system.read_log_file_redacted(&filename).await?;
-    let safe_disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    let safe_disp = safe_attachment_disposition(&filename);
+    tracing::info!(
+        user_id = %principal.user_id,
+        filename = %filename,
+        size_bytes = bytes.len(),
+        "application log file downloaded"
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),

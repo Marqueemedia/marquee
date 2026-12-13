@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -16,8 +16,7 @@ use marquee_core::{
     AddImportExclusionInput, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
     BulkOrganizePreviewResponse, BulkOrganizeTargetPreview, EnqueueJobRequest,
     ImportExclusionView, ImportFileRequest, ImportFileResult, ImportMode, JOB_ORGANIZE_APPLY,
-    JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyReport, OrganizePreviewItem,
-    TransferOutcome,
+    JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, OrganizePreviewItem, TransferOutcome,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::hygiene::HygienePolicy;
@@ -31,8 +30,46 @@ use marquee_domain::{
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 use crate::routes::media::MediaFileResponse;
+
+const MAX_EXTENSIONS: usize = 100;
+const MAX_EXTENSION_LEN: usize = 32;
+const MAX_TEMPLATE_LEN: usize = 512;
+const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
+
+fn validate_template(field: &str, value: &str) -> Result<(), ApiError> {
+    if value.chars().any(char::is_control) || value.chars().count() > MAX_TEMPLATE_LEN {
+        return Err(ApiError::validation(
+            field,
+            format!(
+                "{field} must be at most {MAX_TEMPLATE_LEN} characters and contain no control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_extension_list(field: &str, exts: &[String]) -> Result<(), ApiError> {
+    if exts.len() > MAX_EXTENSIONS {
+        return Err(ApiError::validation(
+            field,
+            format!("{field} must contain at most {MAX_EXTENSIONS} entries"),
+        ));
+    }
+    for ext in exts {
+        if ext.chars().any(char::is_control) || ext.chars().count() > MAX_EXTENSION_LEN {
+            return Err(ApiError::validation(
+                field,
+                format!(
+                    "each entry in {field} must be at most {MAX_EXTENSION_LEN} characters with no control characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OrganizePreviewItemResponse {
@@ -49,25 +86,6 @@ impl From<OrganizePreviewItem> for OrganizePreviewItemResponse {
             current_relative_path: v.current_relative_path,
             proposed_relative_path: v.proposed_relative_path,
             changed: v.changed,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct OrganizeApplyReportResponse {
-    pub target_id: VersionTargetId,
-    pub renamed_count: usize,
-    pub skipped_count: usize,
-    pub items: Vec<OrganizePreviewItemResponse>,
-}
-
-impl From<OrganizeApplyReport> for OrganizeApplyReportResponse {
-    fn from(v: OrganizeApplyReport) -> Self {
-        Self {
-            target_id: v.target_id,
-            renamed_count: v.renamed_count,
-            skipped_count: v.skipped_count,
-            items: v.items.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -338,15 +356,45 @@ async fn get_config(
 )]
 async fn update_config(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
     principal.require_permission("system.settings")?;
+    validate_extension_list("extra_file_extensions", &cfg.extra_file_extensions)?;
+    if cfg.recycle_bin_cleanup_days > MAX_RECYCLE_BIN_CLEANUP_DAYS {
+        return Err(ApiError::validation(
+            "recycle_bin_cleanup_days",
+            format!("recycle_bin_cleanup_days cannot exceed {MAX_RECYCLE_BIN_CLEANUP_DAYS}"),
+        ));
+    }
+    validate_template("movie_folder_format", &cfg.movie_folder_format)?;
+    validate_template("movie_file_format", &cfg.movie_file_format)?;
+    validate_template("series_folder_format", &cfg.series_folder_format)?;
+    validate_template("season_folder_format", &cfg.season_folder_format)?;
+    validate_template("specials_folder_format", &cfg.specials_folder_format)?;
+    validate_template("standard_episode_format", &cfg.standard_episode_format)?;
+    validate_template("daily_episode_format", &cfg.daily_episode_format)?;
+    validate_template("anime_episode_format", &cfg.anime_episode_format)?;
     let saved = state
         .runtime
         .importer
         .update_media_management_config(cfg)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.config_updated",
+            None,
+            &ctx,
+            json!({
+                "read_only_mode": saved.read_only_mode,
+                "rename_movies": saved.rename_movies,
+                "rename_episodes": saved.rename_episodes,
+                "recycle_bin_path": saved.recycle_bin_path,
+            }),
+        )
+        .await;
     Ok(Json(saved))
 }
 
@@ -376,15 +424,29 @@ async fn get_hygiene(
 )]
 async fn update_hygiene(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(pol): Json<HygienePolicy>,
 ) -> Result<Json<HygienePolicy>, ApiError> {
     principal.require_permission("system.settings")?;
+    validate_extension_list("blocked_extensions", &pol.blocked_extensions)?;
     state
         .runtime
         .importer
         .update_hygiene_policy(pol.clone())
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.hygiene_updated",
+            None,
+            &ctx,
+            json!({
+                "blocked_extensions_count": pol.blocked_extensions.len(),
+                "block_no_video_torrents": pol.block_no_video_torrents,
+            }),
+        )
+        .await;
     Ok(Json(pol))
 }
 
@@ -411,10 +473,11 @@ pub struct NamingReferenceResponse {
     responses((status = 200, description = "Available naming template tokens, recommended presets, and media handling runtime flags", body = NamingReferenceResponse))
 )]
 async fn naming_reference(
+    State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<NamingReferenceResponse>, ApiError> {
     principal.require_permission("system.settings")?;
-    let ffprobe_available = marquee_integrations::mediainfo::ffprobe_available().await;
+    let ffprobe_available = state.runtime.system.is_ffprobe_available().await;
     Ok(Json(NamingReferenceResponse {
         tokens: token_reference(),
         presets: NamingPresetsResponse {
@@ -475,10 +538,17 @@ async fn organize_preview(
 )]
 async fn organize_apply(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(target_id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if target_id <= 0 {
+        return Err(ApiError::validation(
+            "target_id",
+            "target_id must be a positive integer",
+        ));
+    }
     let cfg = state
         .runtime
         .importer
@@ -503,6 +573,15 @@ async fn organize_apply(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.organize_queued",
+            None,
+            &ctx,
+            json!({ "target_id": target_id, "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -552,6 +631,7 @@ async fn organize_preview_bulk(
 )]
 async fn organize_apply_bulk(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<BulkOrganizeApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
@@ -585,6 +665,8 @@ async fn organize_apply_bulk(
         ));
     }
 
+    let target_count = body.target_ids.as_ref().map(Vec::len);
+    let library_id_for_audit = body.library_id.map(|l| l.as_i64());
     let dedup_key = if body.target_ids.is_some() {
         None
     } else if let Some(lid) = body.library_id {
@@ -618,6 +700,19 @@ async fn organize_apply_bulk(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.organize_bulk_queued",
+            None,
+            &ctx,
+            json!({
+                "library_id": library_id_for_audit,
+                "target_count": target_count,
+                "job_id": enqueued.job_id.as_i64(),
+            }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
@@ -631,21 +726,65 @@ async fn organize_apply_bulk(
 )]
 async fn import_file(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<ImportFileBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    if body.replace_existing
+        || matches!(body.mode, ImportModeDto::Move | ImportModeDto::Auto)
+    {
+        principal.require_permission("library.delete")?;
+    }
     if body.episode_ids.len() > 500 {
         return Err(ApiError::BadRequest(
             "episode_ids cannot exceed 500 entries".to_string(),
         ));
     }
+    if body.source_path.trim().is_empty()
+        || body.source_path.len() > 4096
+        || body.source_path.chars().any(char::is_control)
+    {
+        return Err(ApiError::BadRequest("Invalid source_path".to_string()));
+    }
+    let source_path = PathBuf::from(body.source_path.trim());
+    if source_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::BadRequest(
+            "source_path must not contain '..' segments".to_string(),
+        ));
+    }
+    if !principal.has_permission("system.settings") {
+        let mut allowed_roots: Vec<PathBuf> = state
+            .runtime
+            .libraries
+            .list()
+            .await?
+            .into_iter()
+            .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
+            .collect();
+        if let Ok(mappings) = state.runtime.acquisition.list_remote_path_mappings().await {
+            allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+        }
+        let within_allowed = allowed_roots
+            .iter()
+            .any(|root| !root.as_os_str().is_empty() && source_path.starts_with(root));
+        if !within_allowed {
+            return Err(ApiError::Forbidden(
+                "Importing files outside configured library root folders or download path mappings requires system.settings permission"
+                    .to_string(),
+            ));
+        }
+    }
+    let target_id = body.version_target_id;
     let res = state
         .runtime
         .importer
         .import_file(ImportFileRequest {
-            source_path: PathBuf::from(body.source_path),
-            version_target_id: body.version_target_id,
+            source_path,
+            version_target_id: target_id,
             episode_ids: body.episode_ids,
             mode: body.mode.into(),
             replace_existing: body.replace_existing,
@@ -656,6 +795,19 @@ async fn import_file(
             download_client_name: body.download_client_name,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.file_imported",
+            None,
+            &ctx,
+            json!({
+                "version_target_id": target_id.as_i64(),
+                "relative_path": res.relative_path,
+                "replace_existing": body.replace_existing,
+            }),
+        )
+        .await;
     Ok(Json(res.into()))
 }
 
@@ -668,9 +820,20 @@ async fn import_file(
 )]
 async fn trigger_recycle_bin_cleanup(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    let mm_cfg = state
+        .runtime
+        .importer
+        .get_media_management_config()
+        .await?;
+    if mm_cfg.read_only_mode {
+        return Err(ApiError::Forbidden(
+            "Read-Only Safe Mode is enabled; recycle bin cleanup is blocked".to_string(),
+        ));
+    }
     let enqueued = state
         .runtime
         .jobs
@@ -684,6 +847,15 @@ async fn trigger_recycle_bin_cleanup(
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media_management.recycle_bin_cleanup_queued",
+            None,
+            &ctx,
+            json!({ "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 

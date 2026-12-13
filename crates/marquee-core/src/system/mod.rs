@@ -3,10 +3,13 @@ mod logs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
 use marquee_db::{
     DbPools,
@@ -30,6 +33,7 @@ pub use self::backups::{
 pub use self::logs::{LogFileView, LogTailView};
 
 const MAX_FS_BROWSE_ENTRIES: usize = 2_000;
+const FFPROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatusView {
@@ -112,6 +116,7 @@ pub struct SystemService {
     data_dir: PathBuf,
     backup_dir: PathBuf,
     log_dir: PathBuf,
+    ffprobe_cache: Arc<RwLock<Option<(bool, Instant)>>>,
 }
 
 impl SystemService {
@@ -134,7 +139,23 @@ impl SystemService {
             data_dir,
             backup_dir,
             log_dir,
+            ffprobe_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub async fn is_ffprobe_available(&self) -> bool {
+        {
+            let guard = self.ffprobe_cache.read().await;
+            if let Some((available, checked_at)) = *guard
+                && checked_at.elapsed() < FFPROBE_CACHE_TTL
+            {
+                return available;
+            }
+        }
+        let available = ffprobe_available().await;
+        let mut guard = self.ffprobe_cache.write().await;
+        *guard = Some((available, Instant::now()));
+        available
     }
 
     pub fn with_dirs(mut self, backup_dir: PathBuf, log_dir: PathBuf) -> Self {
@@ -163,7 +184,7 @@ impl SystemService {
     pub async fn status(&self) -> SystemStatusView {
         let now = Utc::now();
         let uptime_seconds = (now - self.started_at).num_seconds().max(0);
-        let probe_ok = ffprobe_available().await;
+        let probe_ok = self.is_ffprobe_available().await;
         let key_source = match self.secret_key_source {
             SecretKeySource::EnvVar => "env",
             SecretKeySource::File => "file",
@@ -312,7 +333,7 @@ impl SystemService {
         }
 
         // 6. ffprobe availability
-        let probe_ok = ffprobe_available().await;
+        let probe_ok = self.is_ffprobe_available().await;
         if !probe_ok {
             checks.push(HealthCheckItem {
                 source: "MediaInfoCheck".to_string(),
@@ -480,14 +501,20 @@ impl SystemService {
 }
 
 pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError> {
+    if filename.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "Invalid filename",
+            Some("filename"),
+        ));
+    }
     let trimmed = filename.trim();
     if trimmed.is_empty()
+        || trimmed != filename
         || trimmed.len() > 200
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed.starts_with('.')
-        || trimmed.chars().any(char::is_control)
     {
         return Err(CoreError::validation(
             "Invalid filename",

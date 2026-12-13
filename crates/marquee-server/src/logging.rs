@@ -163,7 +163,8 @@ fn install_panic_hook() {
         } else {
             "non-string panic payload".to_string()
         };
-        tracing::error!(location = %location, panic = %payload, "unhandled panic");
+        let safe_payload = marquee_core::redact_secrets_in_text(&payload);
+        tracing::error!(location = %location, panic = %safe_payload, "unhandled panic");
         prev(info);
     }));
 }

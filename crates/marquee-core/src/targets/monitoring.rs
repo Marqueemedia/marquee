@@ -222,8 +222,20 @@ impl TargetService {
             .into_iter()
             .map(|e| EpisodeId::new(e.id))
             .collect();
-        self.set_episode_monitoring(target_id, &ep_ids, monitored)
-            .await
+        if ep_ids.is_empty() {
+            return self.get_target(target_id).await;
+        }
+        let mut latest = None;
+        for chunk in ep_ids.chunks(500) {
+            latest = Some(
+                self.set_episode_monitoring(target_id, chunk, monitored)
+                    .await?,
+            );
+        }
+        match latest {
+            Some(detail) => Ok(detail),
+            None => self.get_target(target_id).await,
+        }
     }
 }
 

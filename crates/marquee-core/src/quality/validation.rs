@@ -237,9 +237,13 @@ pub(super) fn validate_release_profile_input(
     }
     input.required = rp_domain::normalize_terms(&input.required);
     input.ignored = rp_domain::normalize_terms(&input.ignored);
-    for term in input.required.iter().chain(input.ignored.iter()) {
+    for term in &input.required {
         rp_domain::validate_term(term)
             .map_err(|msg| CoreError::validation(msg, Some("required")))?;
+    }
+    for term in &input.ignored {
+        rp_domain::validate_term(term)
+            .map_err(|msg| CoreError::validation(msg, Some("ignored")))?;
     }
     input.tag_ids = dedup_tag_ids(input.tag_ids);
     Ok(input)
@@ -295,6 +299,14 @@ pub(super) fn validate_sync_source_input(
     }
     input.repo_url = validate_base_url(trimmed_url, trimmed_url)
         .map_err(|e| CoreError::validation(e.to_string(), Some("repo_url")))?;
+    if let Ok(parsed) = url::Url::parse(&input.repo_url)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        return Err(CoreError::validation(
+            "repo_url must not contain embedded credentials",
+            Some("repo_url"),
+        ));
+    }
     if input.repo_url.len() > 512 {
         return Err(CoreError::validation(
             "Normalized repo_url exceeds 512 characters",

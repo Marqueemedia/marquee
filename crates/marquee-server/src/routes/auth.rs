@@ -504,23 +504,38 @@ async fn oidc_start(
     jar: CookieJar,
     Json(body): Json<OidcStartBody>,
 ) -> Result<(CookieJar, Json<OidcStartDto>), ApiError> {
-    let parsed_redirect = Url::parse(body.redirect_uri.trim())
+    let trimmed_redirect = body.redirect_uri.trim();
+    let parsed_redirect = Url::parse(trimmed_redirect)
         .map_err(|_| ApiError::BadRequest("Invalid OIDC redirect_uri".to_string()))?;
-    if !matches!(parsed_redirect.scheme(), "http" | "https") {
+    if !matches!(parsed_redirect.scheme(), "http" | "https")
+        || !parsed_redirect.username().is_empty()
+        || parsed_redirect.password().is_some()
+        || parsed_redirect.fragment().is_some()
+    {
         return Err(ApiError::BadRequest(
-            "OIDC redirect_uri must use http or https".to_string(),
+            "OIDC redirect_uri must be a clean http or https URL without credentials or fragments"
+                .to_string(),
         ));
     }
     let proxy = state.proxy.snapshot();
     let redirect_origin = parsed_redirect.origin().ascii_serialization();
-    let expected_origin = proxy
+    if redirect_origin == "null" {
+        return Err(ApiError::BadRequest(
+            "OIDC redirect_uri must have a valid origin".to_string(),
+        ));
+    }
+    let expected = proxy
         .public_origin
         .as_deref()
         .map(str::to_string)
-        .or_else(|| ctx.effective_origin());
-    if let Some(expected) = expected_origin
-        && !redirect_origin.eq_ignore_ascii_case(&expected)
-    {
+        .or_else(|| ctx.effective_origin())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "Cannot validate OIDC redirect_uri origin without Host header or PUBLIC_URL"
+                    .to_string(),
+            )
+        })?;
+    if !redirect_origin.eq_ignore_ascii_case(&expected) {
         return Err(ApiError::BadRequest(
             "OIDC redirect_uri origin does not match server origin".to_string(),
         ));
@@ -529,7 +544,7 @@ async fn oidc_start(
     let res = state
         .runtime
         .external_auth
-        .oidc_start(&body.redirect_uri)
+        .oidc_start(trimmed_redirect)
         .await?;
     let jar = jar.add(build_oidc_state_cookie(
         res.state.clone(),
@@ -556,6 +571,11 @@ async fn oidc_callback(
     jar: CookieJar,
     Query(q): Query<OidcCallbackQuery>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    if q.state.trim().is_empty() || q.code.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "OIDC callback requires non-empty state and code".to_string(),
+        ));
+    }
     let cookie_state = jar
         .get(OIDC_STATE_COOKIE_NAME)
         .map(|c| c.value().to_string());
@@ -628,6 +648,9 @@ async fn plex_poll(
     jar: CookieJar,
     Json(body): Json<PlexPollBody>,
 ) -> Result<(CookieJar, Json<PlexLoginPollDto>), ApiError> {
+    if body.pin_id <= 0 {
+        return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
+    }
     let expected_pin = body.pin_id.to_string();
     let cookie_pin = jar
         .get(PLEX_PIN_COOKIE_NAME)

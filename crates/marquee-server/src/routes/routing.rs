@@ -1,7 +1,8 @@
+use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -26,7 +27,40 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+const MAX_ROUTING_VEC: usize = 200;
+const MAX_REORDER_RULES: usize = 500;
+const MAX_TAG_IDS: usize = 128;
+
+fn validate_routing_conditions(c: &RoutingConditions) -> Result<(), ApiError> {
+    for (field, len) in [
+        ("conditions.tag_ids", c.tag_ids.len()),
+        ("conditions.genre_ids", c.genre_ids.len()),
+        ("conditions.quality_profile_ids", c.quality_profile_ids.len()),
+        ("conditions.resolutions", c.resolutions.len()),
+        ("conditions.hdr_formats", c.hdr_formats.len()),
+        ("conditions.content_ratings", c.content_ratings.len()),
+        ("conditions.original_languages", c.original_languages.len()),
+    ] {
+        if len > MAX_ROUTING_VEC {
+            return Err(ApiError::validation(
+                field,
+                format!("{field} must contain at most {MAX_ROUTING_VEC} entries"),
+            ));
+        }
+    }
+    if let Some(ref rx) = c.edition_regex
+        && (rx.chars().any(char::is_control) || rx.chars().count() > 256)
+    {
+        return Err(ApiError::validation(
+            "conditions.edition_regex",
+            "edition_regex must be at most 256 characters and contain no control characters",
+        ));
+    }
+    Ok(())
+}
 
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -378,6 +412,7 @@ async fn get_routing_settings(
 )]
 async fn update_routing_settings(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<UpdateVersionsSettingsBody>,
 ) -> Result<Json<VersionsSettingsResponse>, ApiError> {
@@ -390,6 +425,18 @@ async fn update_routing_settings(
             default_label_from_library: body.default_label_from_library,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.settings_updated",
+            None,
+            &ctx,
+            json!({
+                "folder_layout": updated.folder_layout,
+                "default_label_from_library": updated.default_label_from_library,
+            }),
+        )
+        .await;
     Ok(Json(updated.into()))
 }
 
@@ -426,10 +473,12 @@ async fn list_routing_rules(
 )]
 async fn create_routing_rule(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<CreateRoutingRuleBody>,
 ) -> Result<(StatusCode, Json<RoutingRuleResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    validate_routing_conditions(&body.conditions)?;
     let rule = state
         .runtime
         .routing
@@ -448,6 +497,15 @@ async fn create_routing_rule(
             apply_to_unified_arr: body.apply_to_unified_arr,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.rule_created",
+            None,
+            &ctx,
+            json!({ "rule_id": rule.id.as_i64(), "name": rule.name }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(rule.into())))
 }
 
@@ -466,11 +524,15 @@ async fn create_routing_rule(
 )]
 async fn update_routing_rule(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRoutingRuleBody>,
 ) -> Result<Json<RoutingRuleResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    if let Some(ref cond) = body.conditions {
+        validate_routing_conditions(cond)?;
+    }
     let rule = state
         .runtime
         .routing
@@ -492,6 +554,15 @@ async fn update_routing_rule(
             },
         )
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.rule_updated",
+            None,
+            &ctx,
+            json!({ "rule_id": rule.id.as_i64(), "name": rule.name, "enabled": rule.enabled }),
+        )
+        .await;
     Ok(Json(rule.into()))
 }
 
@@ -508,6 +579,7 @@ async fn update_routing_rule(
 )]
 async fn delete_routing_rule(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -517,6 +589,15 @@ async fn delete_routing_rule(
         .routing
         .delete_rule(RoutingRuleId::new(id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.rule_deleted",
+            None,
+            &ctx,
+            json!({ "rule_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -533,11 +614,28 @@ async fn delete_routing_rule(
 )]
 async fn reorder_routing_rules(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<ReorderRoutingRulesBody>,
 ) -> Result<Json<Vec<RoutingRuleResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
+    if body.rule_ids.len() > MAX_REORDER_RULES {
+        return Err(ApiError::validation(
+            "rule_ids",
+            format!("rule_ids must contain at most {MAX_REORDER_RULES} entries"),
+        ));
+    }
+    let count = body.rule_ids.len();
     let rules = state.runtime.routing.reorder_rules(body.rule_ids).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.rules_reordered",
+            None,
+            &ctx,
+            json!({ "count": count }),
+        )
+        .await;
     Ok(Json(rules.into_iter().map(Into::into).collect()))
 }
 
@@ -558,6 +656,18 @@ async fn evaluate_routing(
     Json(body): Json<EvaluateRoutingBody>,
 ) -> Result<Json<EvaluateRoutingResponse>, ApiError> {
     principal.require_permission("library.view")?;
+    if body.tag_ids.len() > MAX_ROUTING_VEC {
+        return Err(ApiError::validation(
+            "tag_ids",
+            format!("tag_ids must contain at most {MAX_ROUTING_VEC} entries"),
+        ));
+    }
+    if body.genre_ids.len() > MAX_ROUTING_VEC {
+        return Err(ApiError::validation(
+            "genre_ids",
+            format!("genre_ids must contain at most {MAX_ROUTING_VEC} entries"),
+        ));
+    }
     let out = state
         .runtime
         .routing
@@ -624,6 +734,7 @@ async fn preview_reconcile(
 )]
 async fn apply_reconcile(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<ReconcileApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
@@ -632,6 +743,32 @@ async fn apply_reconcile(
         return Err(ApiError::BadRequest(
             "items must contain at least one target to reconcile".to_string(),
         ));
+    }
+    if body.items.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "items cannot exceed 500 entries".to_string(),
+        ));
+    }
+    for item in &body.items {
+        if let Some(ref tags) = item.new_tag_ids
+            && tags.len() > MAX_TAG_IDS
+        {
+            return Err(ApiError::validation(
+                "items.new_tag_ids",
+                format!("new_tag_ids must contain at most {MAX_TAG_IDS} entries"),
+            ));
+        }
+        if let Some(ref dest_path) = item.dest_folder_path
+            && (dest_path.chars().any(char::is_control)
+                || FsPath::new(dest_path)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
+        {
+            return Err(ApiError::validation(
+                "items.dest_folder_path",
+                "dest_folder_path must not contain control characters or '..' traversal segments",
+            ));
+        }
     }
 
     let requires_delete = body.items.iter().any(|item| {
@@ -642,6 +779,20 @@ async fn apply_reconcile(
     });
     if requires_delete {
         principal.require_permission("library.delete")?;
+    }
+    let touches_disk = requires_delete || body.items.iter().any(|item| item.move_files);
+    if touches_disk {
+        let mm_cfg = state
+            .runtime
+            .importer
+            .get_media_management_config()
+            .await?;
+        if mm_cfg.read_only_mode {
+            return Err(ApiError::Forbidden(
+                "Read-Only Safe Mode is enabled; moving or replacing files on disk is blocked"
+                    .to_string(),
+            ));
+        }
     }
 
     let core_items: Vec<ReconcileApplyItem> = body
@@ -661,19 +812,30 @@ async fn apply_reconcile(
         })
         .collect();
 
+    let item_count = core_items.len();
     let enqueued = state
         .runtime
         .jobs
         .enqueue(EnqueueJobRequest {
             kind: JOB_ROUTING_RECONCILE_APPLY.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some("routing_reconcile_apply".to_string()),
+            dedup_key: None,
             priority: 10,
             payload: json!({ "items": core_items }),
             max_attempts: 1,
             created_by_user_id: Some(principal.user_id),
         })
         .await?;
+
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "routing.reconcile_queued",
+            None,
+            &ctx,
+            json!({ "item_count": item_count, "job_id": enqueued.job_id.as_i64() }),
+        )
+        .await;
 
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }

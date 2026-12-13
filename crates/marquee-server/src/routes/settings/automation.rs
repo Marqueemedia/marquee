@@ -1,0 +1,223 @@
+use std::fmt;
+use std::sync::Arc;
+
+use axum::{Extension, Json, extract::State};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{AutomationSettings, AutomationSettingsView, UpdateAutomationSettingsInput};
+
+use super::default_true_dto;
+use crate::error::ApiError;
+use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
+
+fn default_max_stalled_mins_dto() -> i32 {
+    180
+}
+
+fn default_max_metadata_mins_dto() -> i32 {
+    60
+}
+
+fn default_sweep_batch_size_dto() -> i32 {
+    25
+}
+
+fn default_sweep_cooldown_hours_dto() -> i32 {
+    24
+}
+
+fn default_max_auto_grabs_per_hour_dto() -> i32 {
+    10
+}
+
+fn default_protocol_preference_dto() -> String {
+    "none".to_string()
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AutomationSettingsDto {
+    pub rss_sync_interval_minutes: i32,
+    pub missing_upgrade_sweep_interval_minutes: i32,
+    pub cdh_interval_seconds: i32,
+    pub max_concurrent_downloads: i32,
+    pub auto_search_on_add: bool,
+    pub auto_blocklist_on_failure: bool,
+    pub seadex_enabled: bool,
+    pub seadex_preferred_bonus: i32,
+    pub seadex_best_bonus: i32,
+    pub bad_groups_enabled: bool,
+    #[serde(default)]
+    pub stalled_cleanup_enabled: bool,
+    #[serde(default = "default_max_stalled_mins_dto")]
+    pub max_stalled_mins: i32,
+    #[serde(default = "default_max_metadata_mins_dto")]
+    pub max_metadata_mins: i32,
+    #[serde(default = "default_sweep_batch_size_dto")]
+    pub sweep_batch_size: i32,
+    #[serde(default = "default_sweep_cooldown_hours_dto")]
+    pub sweep_cooldown_hours: i32,
+    #[serde(default = "default_max_auto_grabs_per_hour_dto")]
+    pub max_auto_grabs_per_hour: i32,
+    #[serde(default)]
+    pub default_seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_protocol_preference_dto")]
+    pub protocol_preference: String,
+    #[serde(default = "default_true_dto")]
+    pub broadcast_pre_air_guard_enabled: bool,
+    #[serde(default = "default_true_dto")]
+    pub warn_on_copy_fallback: bool,
+    #[serde(default)]
+    pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub has_cross_seed_api_key: bool,
+    /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
+    #[serde(default, skip_serializing)]
+    #[schema(value_type = Option<String>)]
+    pub cross_seed_api_key: Option<SecretString>,
+}
+
+impl fmt::Debug for AutomationSettingsDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutomationSettingsDto")
+            .field("rss_sync_interval_minutes", &self.rss_sync_interval_minutes)
+            .field("max_concurrent_downloads", &self.max_concurrent_downloads)
+            .field("cross_seed_webhook_url", &self.cross_seed_webhook_url)
+            .field("has_cross_seed_api_key", &self.has_cross_seed_api_key)
+            .field(
+                "cross_seed_api_key",
+                &self.cross_seed_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<AutomationSettingsView> for AutomationSettingsDto {
+    fn from(v: AutomationSettingsView) -> Self {
+        let s = v.settings;
+        Self {
+            rss_sync_interval_minutes: s.rss_sync_interval_minutes,
+            missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
+            cdh_interval_seconds: s.cdh_interval_seconds,
+            max_concurrent_downloads: s.max_concurrent_downloads,
+            auto_search_on_add: s.auto_search_on_add,
+            auto_blocklist_on_failure: s.auto_blocklist_on_failure,
+            seadex_enabled: s.seadex_enabled,
+            seadex_preferred_bonus: s.seadex_preferred_bonus,
+            seadex_best_bonus: s.seadex_best_bonus,
+            bad_groups_enabled: s.bad_groups_enabled,
+            stalled_cleanup_enabled: s.stalled_cleanup_enabled,
+            max_stalled_mins: s.max_stalled_mins,
+            max_metadata_mins: s.max_metadata_mins,
+            sweep_batch_size: s.sweep_batch_size,
+            sweep_cooldown_hours: s.sweep_cooldown_hours,
+            max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
+            default_seed_ratio_limit: s.default_seed_ratio_limit,
+            default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+            protocol_preference: s.protocol_preference,
+            broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
+            warn_on_copy_fallback: s.warn_on_copy_fallback,
+            cross_seed_webhook_url: s.cross_seed_webhook_url,
+            has_cross_seed_api_key: v.has_cross_seed_api_key,
+            cross_seed_api_key: None,
+        }
+    }
+}
+
+impl From<AutomationSettingsDto> for UpdateAutomationSettingsInput {
+    fn from(s: AutomationSettingsDto) -> Self {
+        Self {
+            settings: AutomationSettings {
+                rss_sync_interval_minutes: s.rss_sync_interval_minutes,
+                missing_upgrade_sweep_interval_minutes: s.missing_upgrade_sweep_interval_minutes,
+                cdh_interval_seconds: s.cdh_interval_seconds,
+                max_concurrent_downloads: s.max_concurrent_downloads,
+                auto_search_on_add: s.auto_search_on_add,
+                auto_blocklist_on_failure: s.auto_blocklist_on_failure,
+                seadex_enabled: s.seadex_enabled,
+                seadex_preferred_bonus: s.seadex_preferred_bonus,
+                seadex_best_bonus: s.seadex_best_bonus,
+                bad_groups_enabled: s.bad_groups_enabled,
+                stalled_cleanup_enabled: s.stalled_cleanup_enabled,
+                max_stalled_mins: s.max_stalled_mins,
+                max_metadata_mins: s.max_metadata_mins,
+                sweep_batch_size: s.sweep_batch_size,
+                sweep_cooldown_hours: s.sweep_cooldown_hours,
+                max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
+                default_seed_ratio_limit: s.default_seed_ratio_limit,
+                default_seed_time_limit_mins: s.default_seed_time_limit_mins,
+                protocol_preference: s.protocol_preference,
+                broadcast_pre_air_guard_enabled: s.broadcast_pre_air_guard_enabled,
+                warn_on_copy_fallback: s.warn_on_copy_fallback,
+                cross_seed_webhook_url: s.cross_seed_webhook_url,
+            },
+            cross_seed_api_key: s
+                .cross_seed_api_key
+                .map(|v| v.expose_secret().to_string()),
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/settings/automation",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Automation settings", body = AutomationSettingsDto))
+)]
+async fn get_automation(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<AutomationSettingsDto>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cfg = state.runtime.settings.get_automation_view().await?;
+    Ok(Json(cfg.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/settings/automation",
+    tag = "Settings",
+    request_body = AutomationSettingsDto,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Automation settings updated", body = AutomationSettingsDto))
+)]
+async fn update_automation(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<AutomationSettingsDto>,
+) -> Result<Json<AutomationSettingsDto>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cross_seed_key_updated = body.cross_seed_api_key.is_some();
+    let updated = state
+        .runtime
+        .settings
+        .update_automation_with_secrets(body.into())
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.automation_updated",
+            None,
+            &ctx,
+            json!({
+                "cross_seed_webhook_url": updated.settings.cross_seed_webhook_url,
+                "cross_seed_api_key_updated": cross_seed_key_updated,
+                "auto_search_on_add": updated.settings.auto_search_on_add,
+                "auto_blocklist_on_failure": updated.settings.auto_blocklist_on_failure,
+            }),
+        )
+        .await;
+    Ok(Json(updated.into()))
+}
+
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new().routes(routes!(get_automation, update_automation))
+}

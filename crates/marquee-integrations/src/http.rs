@@ -247,6 +247,9 @@ pub fn validate_base_url(raw: &str, default_url: &str) -> Result<String> {
     };
     reject_cloud_metadata_url(&clean)?;
     let parsed = Url::parse(&clean).context("Invalid base URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Base URL must not contain embedded credentials");
+    }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         bail!("Base URL must not contain a query string or fragment");
     }

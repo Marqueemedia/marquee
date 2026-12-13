@@ -12,8 +12,8 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    CreateLibraryInput, EnqueueJobRequest, LibraryTagRef, LibraryView, RootFolderView,
-    UpdateLibraryInput,
+    CreateLibraryInput, EnqueueJobRequest, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryTagRef,
+    LibraryView, RootFolderView, UpdateLibraryInput,
 };
 use marquee_domain::{
     LibraryId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, QueueClass,
@@ -196,6 +196,7 @@ async fn list_libraries(
 )]
 async fn create_library(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Json(body): Json<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
@@ -232,6 +233,19 @@ async fn create_library(
             default_tag_ids: body.default_tag_ids,
         })
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.created",
+            None,
+            &ctx,
+            json!({
+                "library_id": created.id.as_i64(),
+                "name": created.name,
+                "media_type": created.media_type,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(created.into())))
 }
 
@@ -352,6 +366,7 @@ async fn delete_library(
 )]
 async fn add_root_folder(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
     Json(body): Json<AddRootFolderBody>,
@@ -362,6 +377,19 @@ async fn add_root_folder(
         .libraries
         .add_root_folder(LibraryId::new(id), &body.path, body.is_default)
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "library.root_folder_added",
+            None,
+            &ctx,
+            json!({
+                "library_id": id,
+                "root_folder_id": rf.id.as_i64(),
+                "path": rf.path,
+            }),
+        )
+        .await;
     Ok((StatusCode::CREATED, Json(rf.into())))
 }
 
@@ -423,7 +451,7 @@ async fn scan_library(
         .runtime
         .jobs
         .enqueue(EnqueueJobRequest {
-            kind: "library_scan".to_string(),
+            kind: JOB_LIBRARY_SCAN.to_string(),
             queue_class: QueueClass::DiskIo,
             dedup_key: Some(format!("scan:library:{id}")),
             priority: 5,
@@ -453,7 +481,7 @@ async fn scan_all_libraries(
         .runtime
         .jobs
         .enqueue(EnqueueJobRequest {
-            kind: "library_scan_all".to_string(),
+            kind: JOB_LIBRARY_SCAN_ALL.to_string(),
             queue_class: QueueClass::DiskIo,
             dedup_key: Some("scan:all".to_string()),
             priority: 5,

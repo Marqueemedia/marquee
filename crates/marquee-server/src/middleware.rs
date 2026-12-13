@@ -126,6 +126,7 @@ pub struct ServerState {
     pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
     pub security_audit_limiter: Arc<SecurityAuditLimiter>,
+    pub general_settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ServerState {
@@ -459,6 +460,10 @@ pub async fn csrf_guard_middleware(
             | "/api/v1/auth/login"
             | "/auth/setup"
             | "/api/v1/auth/setup"
+            | "/auth/change-password"
+            | "/api/v1/auth/change-password"
+            | "/auth/me/preferences"
+            | "/api/v1/auth/me/preferences"
             | "/auth/jellyfin/login"
             | "/api/v1/auth/jellyfin/login"
             | "/auth/plex/start"
@@ -527,44 +532,73 @@ pub async fn csrf_guard_middleware(
                 return reject_csrf(&state, &method, &path, req_ctx, reason, msg).await;
             }
         }
-    } else if let Some(referer_val) = req.headers().get(header::REFERER) {
-        let Ok(raw) = referer_val.to_str() else {
+    } else {
+        let referer_headers: Vec<&HeaderValue> =
+            req.headers().get_all(header::REFERER).iter().collect();
+        if referer_headers.len() > 1 {
             return reject_csrf(
                 &state,
                 &method,
                 &path,
                 req_ctx,
-                "invalid_referer_header",
-                "Invalid Referer header".to_string(),
-            )
-            .await;
-        };
-        let Ok(parsed) = Url::parse(raw.trim()) else {
-            return reject_csrf(
-                &state,
-                &method,
-                &path,
-                req_ctx,
-                "malformed_referer_header",
-                "Malformed Referer header".to_string(),
-            )
-            .await;
-        };
-        let origin = parsed.origin().ascii_serialization();
-        if origin == "null" {
-            return reject_csrf(
-                &state,
-                &method,
-                &path,
-                req_ctx,
-                "opaque_referer_origin",
-                "Opaque Referer origin rejected".to_string(),
+                "multiple_referer_headers",
+                "Multiple Referer headers rejected".to_string(),
             )
             .await;
         }
-        Some(origin)
-    } else {
-        None
+        if let Some(referer_val) = referer_headers.first() {
+            let Ok(raw) = referer_val.to_str() else {
+                return reject_csrf(
+                    &state,
+                    &method,
+                    &path,
+                    req_ctx,
+                    "invalid_referer_header",
+                    "Invalid Referer header".to_string(),
+                )
+                .await;
+            };
+            let Ok(parsed) = Url::parse(raw.trim()) else {
+                return reject_csrf(
+                    &state,
+                    &method,
+                    &path,
+                    req_ctx,
+                    "malformed_referer_header",
+                    "Malformed Referer header".to_string(),
+                )
+                .await;
+            };
+            if !matches!(parsed.scheme(), "http" | "https")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return reject_csrf(
+                    &state,
+                    &method,
+                    &path,
+                    req_ctx,
+                    "malformed_referer_header",
+                    "Malformed Referer header".to_string(),
+                )
+                .await;
+            }
+            let origin = parsed.origin().ascii_serialization();
+            if origin == "null" {
+                return reject_csrf(
+                    &state,
+                    &method,
+                    &path,
+                    req_ctx,
+                    "opaque_referer_origin",
+                    "Opaque Referer origin rejected".to_string(),
+                )
+                .await;
+            }
+            Some(origin)
+        } else {
+            None
+        }
     };
 
     if let Some(origin) = origin_header {

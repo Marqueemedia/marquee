@@ -232,26 +232,58 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
-    let (_dir, _runtime, app, _admin, api_key) = boot_env().await;
+    let (_dir, runtime, app, admin, api_key) = boot_env().await;
+    let (_, session_token) = runtime
+        .auth
+        .issue_session_for_user(admin.user_id, "local", None, None, None)
+        .await
+        .unwrap();
+    let send_session_json = |method: Method, uri: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let token = session_token.clone();
+        let uri = uri.to_string();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header(header::COOKIE, format!("marquee_v2_session={token}"))
+                .header("X-Requested-With", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, parsed)
+        }
+    };
 
-    // 1. Save public_url + trusted_proxies via PUT /api/v1/settings/general (using API key).
-    let (save_status, _) = send_json(
+    // 1. Modifying trusted_proxies via API key must be rejected (403); session cookie succeeds.
+    let general_payload = json!({
+        "instance_name": "Marquee",
+        "public_url": "https://marquee.kmartel.com",
+        "trusted_proxies": ["127.0.0.1/32"],
+        "frame_ancestors": "'self'",
+        "timezone": "UTC",
+        "language": "en",
+        "log_level": "info",
+        "analytics_enabled": false
+    });
+    let (api_key_save_status, _) = send_json(
         &app,
         Method::PUT,
         "/api/v1/settings/general",
         Some(&api_key),
-        Some(json!({
-            "instance_name": "Marquee",
-            "public_url": "https://marquee.kmartel.com",
-            "trusted_proxies": ["127.0.0.1/32"],
-            "frame_ancestors": "'self'",
-            "timezone": "UTC",
-            "language": "en",
-            "log_level": "info",
-            "analytics_enabled": false
-        })),
+        Some(general_payload.clone()),
     )
     .await;
+    assert_eq!(api_key_save_status, StatusCode::FORBIDDEN);
+
+    let (save_status, _) =
+        send_session_json(Method::PUT, "/api/v1/settings/general", general_payload).await;
     assert_eq!(save_status, StatusCode::OK);
 
     // 2. Configure Forward-Auth with Authentik preset + pipe-delimited groups_header + group_role_map.
@@ -277,14 +309,18 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
             "marquee-admins": "Admin"
         }
     });
-    let (auth_save_status, auth_saved) = send_json(
+    let (api_key_auth_status, _) = send_json(
         &app,
         Method::PUT,
         "/api/v1/settings/auth",
         Some(&api_key),
-        Some(auth_payload),
+        Some(auth_payload.clone()),
     )
     .await;
+    assert_eq!(api_key_auth_status, StatusCode::FORBIDDEN);
+
+    let (auth_save_status, auth_saved) =
+        send_session_json(Method::PUT, "/api/v1/settings/auth", auth_payload).await;
     assert_eq!(auth_save_status, StatusCode::OK, "PUT /settings/auth failed: {auth_saved}");
     assert_eq!(auth_saved["trusted_proxies_configured"], json!(true));
 
@@ -326,12 +362,10 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
     assert_eq!(untrusted_res.status(), StatusCode::FORBIDDEN);
 
     // 3. Tailscale Serve preset over IPv6 loopback (::1) + Tailscale-User-Login.
-    let (ts_gen_status, _) = send_json(
-        &app,
+    let (ts_gen_status, _) = send_session_json(
         Method::PUT,
         "/api/v1/settings/general",
-        Some(&api_key),
-        Some(json!({
+        json!({
             "instance_name": "Marquee",
             "public_url": "https://box.tail1234.ts.net",
             "trusted_proxies": ["127.0.0.1/32", "::1/128", "172.16.0.0/12", "100.64.0.0/10"],
@@ -340,7 +374,7 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
             "language": "en",
             "log_level": "info",
             "analytics_enabled": false
-        })),
+        }),
     )
     .await;
     assert_eq!(ts_gen_status, StatusCode::OK);
@@ -364,14 +398,8 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
         "default_role": "User",
         "group_role_map": {}
     });
-    let (ts_save_status, _) = send_json(
-        &app,
-        Method::PUT,
-        "/api/v1/settings/auth",
-        Some(&api_key),
-        Some(ts_auth),
-    )
-    .await;
+    let (ts_save_status, _) =
+        send_session_json(Method::PUT, "/api/v1/settings/auth", ts_auth).await;
     assert_eq!(ts_save_status, StatusCode::OK);
 
     let mut ts_req = Request::builder()
@@ -423,14 +451,8 @@ async fn forward_auth_group_mapping_for_authentik_tailscale_and_cloudflare() {
         "default_role": "Viewer",
         "group_role_map": {}
     });
-    let (cf_save_status, _) = send_json(
-        &app,
-        Method::PUT,
-        "/api/v1/settings/auth",
-        Some(&api_key),
-        Some(cf_auth),
-    )
-    .await;
+    let (cf_save_status, _) =
+        send_session_json(Method::PUT, "/api/v1/settings/auth", cf_auth).await;
     assert_eq!(cf_save_status, StatusCode::OK);
 
     let mut cf_req = Request::builder()
@@ -672,6 +694,307 @@ async fn spa_root_emits_strict_csp_and_security_headers() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn part_6a_edge_and_route_security_hardening() {
+    let (_dir, runtime, app, admin, api_key) = boot_env().await;
+    let (_, session_token) = runtime
+        .auth
+        .issue_session_for_user(admin.user_id, "local", None, None, None)
+        .await
+        .unwrap();
+
+    // 1. Wildcard /0 CIDR rejected in PUT /settings/general.
+    let wildcard_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/settings/general")
+        .header(header::COOKIE, format!("marquee_v2_session={session_token}"))
+        .header("X-Requested-With", "Marquee")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "instance_name": "Marquee",
+                "public_url": "",
+                "trusted_proxies": ["0.0.0.0/0"],
+                "frame_ancestors": "'self'",
+                "timezone": "UTC",
+                "language": "en",
+                "log_level": "info",
+                "analytics_enabled": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let wildcard_res = app.clone().oneshot(wildcard_req).await.unwrap();
+    assert_eq!(wildcard_res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Origin-change stored-secret exfiltration blocked on PUT /settings/metadata & automation.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        Some(&api_key),
+        Some(json!({
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": false,
+            "default_episode_ordering": "tmdb_aired",
+            "anime_mapping_sync_enabled": false,
+            "tvmaze_enabled": true,
+            "tmdb_base_url": "https://api.themoviedb.org/3",
+            "tvdb_base_url": "",
+            "tmdb_api_key": "secret-tmdb-key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Changing tmdb_base_url origin without providing or clearing tmdb_api_key must fail with 400.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        Some(&api_key),
+        Some(json!({
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": false,
+            "default_episode_ordering": "tmdb_aired",
+            "anime_mapping_sync_enabled": false,
+            "tvmaze_enabled": true,
+            "tmdb_base_url": "https://attacker.example.com/3",
+            "tvdb_base_url": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Unvalidated custom_url rejected on PUT /quality/bad-groups even with refresh=false.
+    for bad_url in [
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://user:pass@example.com/groups.json",
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/quality/bad-groups",
+            Some(&api_key),
+            Some(json!({
+                "source": "custom",
+                "custom_url": bad_url,
+                "refresh": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_url}");
+    }
+
+    // 4. Overflow/panic guards: preview-bulk page=u64::MAX, calendar extreme start, invalid discover shelf.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/preview-bulk",
+        Some(&api_key),
+        Some(json!({ "page": u64::MAX, "page_size": 50 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/calendar?start=%2B262142-12-31",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/discover/shelves?shelf=not_a_real_shelf",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. OIDC start without Host or PUBLIC_URL must reject arbitrary redirect_uri.
+    let oidc_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/oidc/start")
+        .header("X-Requested-With", "Marquee")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "redirect_uri": "https://evil.example.com/callback" }).to_string(),
+        ))
+        .unwrap();
+    let oidc_res = app.clone().oneshot(oidc_req).await.unwrap();
+    assert_eq!(oidc_res.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Plex users endpoint is POST (not GET with query token), and nonexistent sync source returns 404.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/settings/auth/plex/users?discovery_token=leak",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/quality/sync-sources/99999/run",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn part_6b_system_health_rbac_and_route_validation_bounds() {
+    let (_dir, rt, app, _admin, admin_key) = boot_env().await;
+
+    // Create a Viewer user (has library.view, lacks system.settings) via IAM API
+    let (st, roles) = send_json(&app, Method::GET, "/api/v1/iam/roles", Some(&admin_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_role_id = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Viewer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, created_viewer) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        Some(&admin_key),
+        Some(json!({
+            "username": "viewer6b",
+            "password": "Viewer6bPassword123!",
+            "role_ids": [viewer_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let viewer_id: marquee_domain::UserId = created_viewer["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, viewer_key) = rt
+        .auth
+        .create_api_key(viewer_id, "viewer-6b-key", None)
+        .await
+        .unwrap();
+
+    // 1. GET /api/v1/system/health requires system.settings (403 for Viewer, 200 for Admin).
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/system/health", Some(&viewer_key), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(&app, Method::GET, "/api/v1/system/health", Some(&admin_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Media poster_url rejects javascript: and protocol-relative // URLs.
+    for bad_poster in ["javascript:alert(1)", "//evil.example/poster.jpg"] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/media/movies",
+            Some(&admin_key),
+            Some(json!({
+                "title": "Bad Poster Movie",
+                "poster_url": bad_poster
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_poster}");
+    }
+
+    // 3. Prowlarr sync rejects unsaved base_url / api_key overrides.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/indexers/prowlarr/sync",
+        Some(&admin_key),
+        Some(json!({ "base_url": "http://127.0.0.1:9696" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Indexer search rejects negative season and non-interactive query_override.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/indexers/search",
+        Some(&admin_key),
+        Some(json!({
+            "version_target_id": 1,
+            "season": -1,
+            "interactive": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/indexers/search",
+        Some(&admin_key),
+        Some(json!({
+            "version_target_id": 1,
+            "interactive": false,
+            "query_override": "manual query"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. System backup label rejects control chars and >128 chars.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/system/backups",
+        Some(&admin_key),
+        Some(json!({ "label": "bad\nlabel" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. Quality definition rejects out-of-range min_mb_per_min.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/quality/definitions/1",
+        Some(&admin_key),
+        Some(json!({ "min_mb_per_min": 50000.0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 7. OIDC test rejects embedded credentials in issuer_url via validate_base_url.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/settings/auth/oidc/test",
+        Some(&admin_key),
+        Some(json!({ "issuer_url": "https://user:pass@idp.example.com" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
 
 
 

@@ -2175,6 +2175,7 @@ dependencies = [
  "marquee-domain",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "url",
 ]

@@ -89,13 +89,14 @@ impl AcquisitionService {
                     covered_episodes.extend(best.matched_episode_ids.iter().copied());
                 }
                 Err(err) => {
+                    let safe_err = redact_urls_in_text(&err.to_string());
                     tracing::warn!(
                         version_target_id = %target_id,
                         release = %best.title,
-                        error = %err,
+                        error = %safe_err,
                         "auto_search_and_grab failed to grab release"
                     );
-                    grab_errors.push(format!("{}: {err}", best.title));
+                    grab_errors.push(format!("{}: {safe_err}", best.title));
                 }
             }
         }

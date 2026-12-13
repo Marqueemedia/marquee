@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -15,6 +16,7 @@ use marquee_domain::TagId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TagResponse {
@@ -129,11 +131,38 @@ async fn rename_tag(
 )]
 async fn delete_tag(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
-    state.runtime.tags.delete(TagId::new(id)).await?;
+    principal.require_permission("library.delete")?;
+    let tag_id = TagId::new(id);
+    if !principal.has_permission("system.settings") {
+        let tags = state.runtime.tags.list().await?;
+        if let Some(summary) = tags.into_iter().find(|t| t.id == tag_id) {
+            let admin_usages = summary.indexers
+                + summary.download_clients
+                + summary.delay_profiles
+                + summary.release_profiles
+                + summary.routing_rules;
+            if admin_usages > 0 {
+                return Err(ApiError::Forbidden(
+                    "Deleting a tag attached to indexers, download clients, quality profiles, or routing rules requires system.settings permission"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    state.runtime.tags.delete(tag_id).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "tag.deleted",
+            None,
+            &ctx,
+            json!({ "tag_id": id }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

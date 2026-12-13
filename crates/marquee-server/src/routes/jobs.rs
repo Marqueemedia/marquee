@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -17,6 +17,7 @@ use marquee_domain::{JobId, JobState, QueueClass};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AsyncJobAcceptedResponse {
@@ -118,7 +119,20 @@ pub struct ListJobsQuery {
 }
 
 pub(crate) fn is_library_job_kind(kind: &str) -> bool {
-    kind.starts_with("library.") || kind.starts_with("library_")
+    kind.starts_with("library.")
+        || matches!(
+            kind,
+            marquee_core::JOB_LIBRARY_SCAN
+                | marquee_core::JOB_LIBRARY_RESCAN
+                | marquee_core::JOB_LIBRARY_SCAN_ALL
+                | marquee_core::JOB_ORGANIZE_APPLY
+                | marquee_core::JOB_ORGANIZE_APPLY_BULK
+                | marquee_core::JOB_ROUTING_RECONCILE_APPLY
+                | marquee_core::JOB_TARGET_MOVE
+                | marquee_core::JOB_TARGET_SEARCH
+                | marquee_core::JOB_COLLECTION_SYNC
+                | marquee_core::JOB_METADATA_REFRESH
+        )
 }
 
 #[utoipa::path(
@@ -222,6 +236,7 @@ async fn get_job(
 )]
 async fn cancel_job(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<JobResponse>, ApiError> {
@@ -245,6 +260,15 @@ async fn cancel_job(
         ));
     }
     let job = state.runtime.jobs.cancel(JobId::new(id)).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "jobs.cancelled",
+            None,
+            &ctx,
+            json!({ "job_id": id, "kind": job.kind }),
+        )
+        .await;
     Ok(Json(job.into()))
 }
 
@@ -279,6 +303,7 @@ async fn list_schedules(
 )]
 async fn run_schedule_now(
     State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
     Path(task_key): Path<String>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
@@ -288,6 +313,15 @@ async fn run_schedule_now(
         .jobs
         .trigger_schedule_now(&task_key, Some(principal.user_id))
         .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "schedules.triggered",
+            None,
+            &ctx,
+            json!({ "task_key": task_key, "job_id": res.job_id.as_i64() }),
+        )
+        .await;
     Ok((StatusCode::ACCEPTED, Json(res.into())))
 }
 

@@ -1,0 +1,345 @@
+use std::sync::Arc;
+
+use axum::{Json, extract::State, http::StatusCode};
+use serde_json::{Value, json};
+
+use marquee_core::{
+    AppRuntime, DelayProfileView, PreferredProtocol, ReleaseProfileView, SaveDelayProfileInput,
+    SaveReleaseProfileInput,
+};
+use marquee_domain::{DelayProfileId, IndexerId, ReleaseProfileId, TagId};
+
+use crate::{ArrError, ArrId, ArrPrincipal};
+
+// ---------------------------------------------------------------------------
+// Delay Profiles (`/delayprofile`)
+// ---------------------------------------------------------------------------
+
+fn delay_to_arr_json(dp: &DelayProfileView) -> Value {
+    let pref = match dp.preferred_protocol {
+        PreferredProtocol::Usenet => "usenet",
+        PreferredProtocol::Torrent => "torrent",
+        PreferredProtocol::None => "usenet",
+    };
+    json!({
+        "id": dp.id.as_i64(),
+        "enableUsenet": dp.enabled,
+        "enableTorrent": dp.enabled,
+        "preferredProtocol": pref,
+        "usenetDelay": dp.usenet_delay_mins,
+        "torrentDelay": dp.torrent_delay_mins,
+        "bypassIfHighestQuality": dp.bypass_if_highest_quality,
+        "bypassIfAboveCustomFormatScore": dp.bypass_if_above_cf_score.is_some(),
+        "minimumCustomFormatScore": dp.bypass_if_above_cf_score.unwrap_or(0),
+        "order": dp.priority,
+        "tags": dp.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
+    })
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn clamp_non_neg_i32(v: i64) -> i32 {
+    v.clamp(0, i64::from(i32::MAX)) as i32
+}
+
+fn parse_delay_input(body: &Value) -> SaveDelayProfileInput {
+    let pref = match body
+        .get("preferredProtocol")
+        .and_then(Value::as_str)
+        .unwrap_or("usenet")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "torrent" => PreferredProtocol::Torrent,
+        "usenet" => PreferredProtocol::Usenet,
+        _ => PreferredProtocol::None,
+    };
+    let bypass_cf = body
+        .get("bypassIfAboveCustomFormatScore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let min_cf = body
+        .get("minimumCustomFormatScore")
+        .and_then(Value::as_i64)
+        .map(clamp_i32);
+    let tag_ids: Vec<TagId> = body
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|v| *v > 0)
+                .map(TagId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Delay Profile ({})", pref.as_str()));
+
+    SaveDelayProfileInput {
+        name,
+        priority: clamp_i32(body.get("order").and_then(Value::as_i64).unwrap_or(1)),
+        enabled: body
+            .get("enableUsenet")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+            || body
+                .get("enableTorrent")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        is_default: tag_ids.is_empty(),
+        preferred_protocol: pref,
+        usenet_delay_mins: clamp_non_neg_i32(
+            body.get("usenetDelay").and_then(Value::as_i64).unwrap_or(0),
+        ),
+        torrent_delay_mins: clamp_non_neg_i32(
+            body.get("torrentDelay")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        ),
+        fallback_protocol_delay_mins: 0,
+        min_usenet_age_mins: 0,
+        bypass_if_highest_quality: body
+            .get("bypassIfHighestQuality")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        bypass_if_above_cf_score: if bypass_cf {
+            Some(min_cf.unwrap_or(0))
+        } else {
+            None
+        },
+        tag_ids,
+    }
+}
+
+pub async fn list_delay_profiles(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let rows = runtime.quality.list_delay_profiles().await?;
+    Ok(Json(Value::Array(
+        rows.iter().map(delay_to_arr_json).collect(),
+    )))
+}
+
+pub async fn get_delay_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let row = runtime
+        .quality
+        .get_delay_profile(DelayProfileId::new(id))
+        .await?;
+    Ok(Json(delay_to_arr_json(&row)))
+}
+
+pub async fn create_delay_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    principal.require_permission("system.settings")?;
+    let created = runtime
+        .quality
+        .create_delay_profile(parse_delay_input(&body))
+        .await?;
+    Ok((StatusCode::CREATED, Json(delay_to_arr_json(&created))))
+}
+
+pub async fn update_delay_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("system.settings")?;
+    let updated = runtime
+        .quality
+        .update_delay_profile(DelayProfileId::new(id), parse_delay_input(&body))
+        .await?;
+    Ok(Json(delay_to_arr_json(&updated)))
+}
+
+pub async fn delete_delay_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("system.settings")?;
+    runtime
+        .quality
+        .delete_delay_profile(DelayProfileId::new(id))
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+// ---------------------------------------------------------------------------
+// Release Profiles (`/releaseprofile`)
+// ---------------------------------------------------------------------------
+
+fn release_profile_to_arr_json(rp: &ReleaseProfileView) -> Value {
+    json!({
+        "id": rp.id.as_i64(),
+        "name": rp.name,
+        "enabled": rp.enabled,
+        "required": rp.required,
+        "ignored": rp.ignored,
+        "indexerId": rp.indexer_id.map(|i| i.as_i64()).unwrap_or(0),
+        "tags": rp.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
+    })
+}
+
+fn parse_release_profile_input(body: &Value) -> SaveReleaseProfileInput {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Release Profile")
+        .to_string();
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let required = parse_string_or_array(body.get("required"));
+    let ignored = parse_string_or_array(body.get("ignored"));
+    let indexer_id = body
+        .get("indexerId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .map(IndexerId::new);
+    let tag_ids: Vec<TagId> = body
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|v| *v > 0)
+                .map(TagId::new)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    SaveReleaseProfileInput {
+        name,
+        enabled,
+        required,
+        ignored,
+        indexer_id,
+        tag_ids,
+    }
+}
+
+fn parse_string_or_array(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub async fn list_release_profiles(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let rows = runtime.quality.list_release_profiles().await?;
+    Ok(Json(Value::Array(
+        rows.iter().map(release_profile_to_arr_json).collect(),
+    )))
+}
+
+pub async fn get_release_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let row = runtime
+        .quality
+        .get_release_profile(ReleaseProfileId::new(id))
+        .await?;
+    Ok(Json(release_profile_to_arr_json(&row)))
+}
+
+pub async fn create_release_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    principal.require_permission("system.settings")?;
+    let created = runtime
+        .quality
+        .create_release_profile(parse_release_profile_input(&body))
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(release_profile_to_arr_json(&created)),
+    ))
+}
+
+pub async fn update_release_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("system.settings")?;
+    let updated = runtime
+        .quality
+        .update_release_profile(ReleaseProfileId::new(id), parse_release_profile_input(&body))
+        .await?;
+    Ok(Json(release_profile_to_arr_json(&updated)))
+}
+
+pub async fn delete_release_profile(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("system.settings")?;
+    runtime
+        .quality
+        .delete_release_profile(ReleaseProfileId::new(id))
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_profile_clamps_bounds_and_defaults_bypass_cf_score() {
+        let parsed = parse_delay_input(&json!({
+            "preferredProtocol": "torrent",
+            "usenetDelay": -50,
+            "torrentDelay": 9_999_999_999_i64,
+            "bypassIfAboveCustomFormatScore": true
+        }));
+        assert_eq!(parsed.usenet_delay_mins, 0);
+        assert_eq!(parsed.torrent_delay_mins, i32::MAX);
+        assert_eq!(parsed.bypass_if_above_cf_score, Some(0));
+    }
+}

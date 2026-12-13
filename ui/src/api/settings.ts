@@ -59,11 +59,11 @@ export function testJellyfinAuth(body: TestJellyfinAuthBody): Promise<TestJellyf
   return api.post('/api/v1/settings/auth/jellyfin/test', { body });
 }
 
-export function listPlexAuthUsers(query?: {
+export function listPlexAuthUsers(body?: {
   discovery_token?: string | null;
   machine_id?: string | null;
 }): Promise<ExternalAuthUsersResponse> {
-  return api.get('/api/v1/settings/auth/plex/users', { query });
+  return api.post('/api/v1/settings/auth/plex/users', { body: body ?? null });
 }
 
 export function listJellyfinAuthUsers(query?: {

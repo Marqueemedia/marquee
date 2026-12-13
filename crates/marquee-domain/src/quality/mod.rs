@@ -752,9 +752,32 @@ pub fn simulate_profile_with_bad_groups(
     runtime_mins: i32,
     community_bad_groups: &[String],
 ) -> SimulationResponse {
+    let ruleset = CompiledRuleset::from_custom_formats(formats);
+    simulate_profile_with_ruleset(
+        profile,
+        formats,
+        &ruleset,
+        global_limits,
+        extra_title,
+        extra_size_gb,
+        runtime_mins,
+        community_bad_groups,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_profile_with_ruleset(
+    profile: &QualityProfile,
+    formats: &[CustomFormat],
+    ruleset: &CompiledRuleset,
+    global_limits: &GlobalSizeLimits,
+    extra_title: Option<&str>,
+    extra_size_gb: Option<f64>,
+    runtime_mins: i32,
+    community_bad_groups: &[String],
+) -> SimulationResponse {
     let effective = profile.with_global_size_limits(global_limits);
     let summary = build_profile_summary(&effective, formats);
-    let ruleset = CompiledRuleset::from_custom_formats(formats);
 
     let is_tv = profile.media_type.eq_ignore_ascii_case("tv")
         || profile.media_type.eq_ignore_ascii_case("series")
@@ -895,7 +918,7 @@ pub fn simulate_profile_with_bad_groups(
                 size_bytes,
                 Some(effective_runtime),
                 &effective,
-                &ruleset,
+                ruleset,
                 community_bad_groups,
             );
             let verdict = SimulatedReleaseVerdict {

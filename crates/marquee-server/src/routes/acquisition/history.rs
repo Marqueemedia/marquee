@@ -1,0 +1,280 @@
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{
+    ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
+};
+use marquee_db::{PageRequest, Paginated};
+use marquee_domain::{
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, EpisodeId, MediaItemId,
+    TrackedDownloadId, VersionTargetId,
+};
+
+use crate::error::ApiError;
+use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BlocklistEntryResponse {
+    pub id: BlocklistId,
+    pub media_item_id: Option<MediaItemId>,
+    pub indexer_name: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub release_title: String,
+    pub download_id: Option<String>,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<BlocklistEntryView> for BlocklistEntryResponse {
+    fn from(v: BlocklistEntryView) -> Self {
+        Self {
+            id: v.id,
+            media_item_id: v.media_item_id,
+            indexer_name: v.indexer_name,
+            protocol: v.protocol,
+            release_title: v.release_title,
+            download_id: v.download_id,
+            reason: v.reason,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AddBlocklistBody {
+    pub media_item_id: Option<MediaItemId>,
+    pub indexer_name: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub release_title: String,
+    pub download_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct BlocklistQueryParams {
+    pub media_item_id: Option<i64>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct HistoryQueryParams {
+    pub media_item_id: Option<i64>,
+    pub version_target_id: Option<i64>,
+    pub event_type: Option<ActivityEventType>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ActivityHistoryResponse {
+    pub id: ActivityHistoryId,
+    pub event_type: ActivityEventType,
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub episode_id: Option<EpisodeId>,
+    pub tracked_download_id: Option<TrackedDownloadId>,
+    pub source_title: String,
+    pub quality: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub protocol: Option<DownloadProtocol>,
+    pub indexer_name: Option<String>,
+    pub download_client_name: Option<String>,
+    pub details: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ActivityHistoryView> for ActivityHistoryResponse {
+    fn from(v: ActivityHistoryView) -> Self {
+        Self {
+            id: v.id,
+            event_type: v.event_type,
+            media_item_id: v.media_item_id,
+            version_target_id: v.version_target_id,
+            episode_id: v.episode_id,
+            tracked_download_id: v.tracked_download_id,
+            source_title: v.source_title,
+            quality: v.quality,
+            custom_format_score: v.custom_format_score,
+            protocol: v.protocol,
+            indexer_name: v.indexer_name,
+            download_client_name: v.download_client_name,
+            details: v.details,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeletedCountResponse {
+    pub deleted: u64,
+}
+
+#[utoipa::path(
+    get,
+    path = "/downloads/history",
+    tag = "Downloads",
+    params(HistoryQueryParams),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Paginated download & import activity history", body = Paginated<ActivityHistoryResponse>))
+)]
+async fn list_history(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<HistoryQueryParams>,
+) -> Result<Json<Paginated<ActivityHistoryResponse>>, ApiError> {
+    principal.require_permission("queue.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .acquisition
+        .list_activity_history(
+            ActivityHistoryFilter {
+                media_item_id: q.media_item_id.map(MediaItemId::new),
+                version_target_id: q.version_target_id.map(VersionTargetId::new),
+                event_type: q.event_type,
+                ..Default::default()
+            },
+            page,
+        )
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/downloads/blocklist",
+    tag = "Downloads",
+    params(BlocklistQueryParams),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Paginated blocklist entries", body = Paginated<BlocklistEntryResponse>))
+)]
+async fn list_blocklist(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<BlocklistQueryParams>,
+) -> Result<Json<Paginated<BlocklistEntryResponse>>, ApiError> {
+    principal.require_permission("queue.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .acquisition
+        .list_blocklist(q.media_item_id.map(MediaItemId::new), page)
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/downloads/blocklist",
+    tag = "Downloads",
+    request_body = AddBlocklistBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 201, description = "Blocklist entry added", body = BlocklistEntryResponse))
+)]
+async fn add_blocklist(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<AddBlocklistBody>,
+) -> Result<(StatusCode, Json<BlocklistEntryResponse>), ApiError> {
+    principal.require_permission("queue.manage")?;
+    let saved = state
+        .runtime
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: body.media_item_id,
+            indexer_name: body.indexer_name,
+            protocol: body.protocol,
+            release_title: body.release_title,
+            download_id: body.download_id,
+            reason: body.reason,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(saved.into())))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/downloads/blocklist/{id}",
+    tag = "Downloads",
+    params(("id" = BlocklistId, Path, description = "Blocklist entry ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Blocklist entry deleted"))
+)]
+async fn delete_blocklist_entry(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("queue.manage")?;
+    state
+        .runtime
+        .acquisition
+        .delete_blocklist_entry(BlocklistId::new(id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/downloads/blocklist",
+    tag = "Downloads",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Blocklist cleared", body = DeletedCountResponse))
+)]
+async fn clear_blocklist(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    ) -> Result<Json<DeletedCountResponse>, ApiError> {
+    principal.require_permission("queue.manage")?;
+    let deleted = state.runtime.acquisition.clear_blocklist().await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.blocklist_cleared",
+            None,
+            &ctx,
+            json!({ "deleted": deleted }),
+        )
+        .await;
+    Ok(Json(DeletedCountResponse { deleted }))
+}
+
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_history))
+        .routes(routes!(list_blocklist, add_blocklist, clear_blocklist))
+        .routes(routes!(delete_blocklist_entry))
+}

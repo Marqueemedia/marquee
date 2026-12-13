@@ -243,19 +243,20 @@ impl MediaServerService {
                     Some("plex_discovery_token"),
                 ));
             };
-            if input
+            let machine_id = input
                 .plex_machine_id
                 .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(CoreError::validation(
-                    "plex_machine_id is required when using plex_discovery_token",
-                    Some("plex_machine_id"),
-                ));
-            }
-            let resolved = self
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "plex_machine_id is required when using plex_discovery_token",
+                        Some("plex_machine_id"),
+                    )
+                })?;
+            let (resolved, discovered_uris) = self
                 .plex_discovery
-                .resolve_token(uid, disc_tok, input.plex_machine_id.as_deref())
+                .resolve_token_with_uris(uid, disc_tok, machine_id)
                 .await
                 .ok_or_else(|| {
                     CoreError::validation(
@@ -263,6 +264,16 @@ impl MediaServerService {
                         Some("plex_discovery_token"),
                     )
                 })?;
+            let target_url = input.base_url.trim();
+            if !discovered_uris
+                .iter()
+                .any(|uri| same_url_origin(uri, target_url))
+            {
+                return Err(CoreError::validation(
+                    "Plex base_url origin must match one of the discovered server connections when using plex_discovery_token",
+                    Some("base_url"),
+                ));
+            }
             return Ok(Some(resolved));
         }
         Ok(None)

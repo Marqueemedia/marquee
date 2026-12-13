@@ -281,9 +281,9 @@ impl ImportService {
         &self,
         query: BulkOrganizePreviewQuery,
     ) -> Result<BulkOrganizePreviewResponse, CoreError> {
-        let page = query.page.max(1);
+        let page = query.page.clamp(1, 10_000);
         let page_size = query.page_size.clamp(1, 200);
-        let offset = ((page - 1) * page_size) as usize;
+        let offset = usize::try_from((page - 1).saturating_mul(page_size)).unwrap_or(usize::MAX);
         let limit = page_size as usize;
 
         let mut cfg = load_media_management_config(&self.config_store).await?;
