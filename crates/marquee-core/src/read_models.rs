@@ -1892,6 +1892,7 @@ impl ReadModelService {
         term: Option<&str>,
         tvdb_id: Option<i32>,
         tmdb_id: Option<i32>,
+        imdb_id: Option<&str>,
     ) -> Result<Vec<LookupResultView>, CoreError> {
         let mut results: Vec<LookupResultView> = Vec::new();
         let mut seen_tmdb: HashSet<i32> = HashSet::new();
@@ -1910,6 +1911,14 @@ impl ReadModelService {
             let rows = media_external_ids::Entity::find()
                 .filter(media_external_ids::Column::Provider.eq(ExternalIdProvider::TmdbTv.as_str()))
                 .filter(media_external_ids::Column::ExternalId.eq(tid.to_string()))
+                .all(conn)
+                .await?;
+            local_ids.extend(rows.into_iter().map(|r| r.media_item_id));
+        }
+        if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let rows = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::Provider.eq(ExternalIdProvider::Imdb.as_str()))
+                .filter(media_external_ids::Column::ExternalId.eq(imdb))
                 .all(conn)
                 .await?;
             local_ids.extend(rows.into_iter().map(|r| r.media_item_id));
@@ -2010,6 +2019,22 @@ impl ReadModelService {
                             tmdb_id: Some(hit.tmdb_id),
                             tvdb_id: Some(tvdb),
                             imdb_id: None,
+                            local_media_item_id: None,
+                        });
+                    }
+                } else if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(Some(hit)) = client.find_tv_by_imdb_id(imdb).await
+                        && seen_tmdb.insert(hit.tmdb_id)
+                    {
+                        results.push(LookupResultView {
+                            media_type: MediaType::Series,
+                            title: hit.title,
+                            year: hit.year,
+                            overview: hit.overview,
+                            poster_url: hit.poster_url,
+                            tmdb_id: Some(hit.tmdb_id),
+                            tvdb_id: None,
+                            imdb_id: Some(imdb.to_string()),
                             local_media_item_id: None,
                         });
                     }

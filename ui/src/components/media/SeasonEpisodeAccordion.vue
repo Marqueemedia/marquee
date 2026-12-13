@@ -6,6 +6,8 @@ import {
   Calendar,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Download,
   Link2,
   Loader2,
   Search,
@@ -15,6 +17,7 @@ import {
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { type LifecycleTone, toneColorVar } from '@/components/primitives/types';
+import type { PendingDelayedGrabResponse, QueueEntryResponse } from '@/api/acquisition';
 import {
   assignFileEpisodes,
   deleteMediaFile,
@@ -57,6 +60,8 @@ const props = withDefaults(
     readOnlyMode?: boolean;
     recycleBinPath?: string | null;
     busyAction?: string | null;
+    queueEntries?: QueueEntryResponse[];
+    delayedGrabs?: PendingDelayedGrabResponse[];
   }>(),
   {
     canDelete: false,
@@ -64,6 +69,8 @@ const props = withDefaults(
     readOnlyMode: false,
     recycleBinPath: null,
     busyAction: null,
+    queueEntries: () => [],
+    delayedGrabs: () => [],
   },
 );
 
@@ -85,13 +92,13 @@ const emit = defineEmits<{
 
 const expandedSeasons = ref<Record<number, boolean>>({});
 const initializedForItem = ref(false);
-const episodeFilter = ref<'all' | 'missing' | 'on_disk'>('all');
+const episodeFilter = ref<'all' | 'missing' | 'upgrade' | 'on_disk'>('all');
 const busyKey = ref<string | null>(null);
 const monitorError = ref('');
 
 // Match / reassign file to episode modal state
 const fileToMatch = ref<MediaFileResponse | null>(null);
-const matchEpisodeId = ref('');
+const matchEpisodeIds = ref<string[]>([]);
 const savingFileMatch = ref(false);
 const fileMatchError = ref('');
 
@@ -159,6 +166,71 @@ function episodeMonitored(ep: EpisodeResponse): boolean {
   const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
   if (!activeId) return false;
   return episodeStateForTarget(activeId, String(ep.id))?.monitored ?? false;
+}
+
+function episodeCutoffMet(ep: EpisodeResponse): boolean {
+  const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
+  if (!activeId) return false;
+  return episodeStateForTarget(activeId, String(ep.id))?.cutoff_met ?? false;
+}
+
+function activeEpisodeState(ep: EpisodeResponse): TargetEpisodeResponse | null {
+  const activeId = props.activeTarget ? String(props.activeTarget.summary.id) : null;
+  if (!activeId) return null;
+  return episodeStateForTarget(activeId, String(ep.id));
+}
+
+function episodeRowBorderClass(ep: EpisodeResponse): string {
+  const state = activeEpisodeState(ep);
+  const hasFile = episodeHasFile(ep);
+  if (hasFile) {
+    if (state?.monitored && !state.cutoff_met) return 'border-l-warn';
+    return 'border-l-ok';
+  }
+  if (!state?.monitored) return 'border-l-border';
+  if (isEpisodeUpcoming(ep)) return 'border-l-info';
+  return 'border-l-err';
+}
+
+function episodeQueueBadge(epId: string | number): { label: string; tone: 'accent' | 'warn' } | null {
+  const key = String(epId);
+  const q = props.queueEntries.find((entry) =>
+    entry.tracked_download?.episode_ids?.some((id) => String(id) === key),
+  );
+  if (q) {
+    if (q.tracked_download?.state === 'needs_manual_import') {
+      return { label: 'Manual Import', tone: 'warn' };
+    }
+    if (q.item.is_stalled) {
+      return { label: 'Stalled', tone: 'warn' };
+    }
+    return {
+      label: `Downloading ${Math.round((q.item.progress ?? 0) * 100)}%`,
+      tone: 'accent',
+    };
+  }
+  const dg = props.delayedGrabs.find((d) => d.episode_ids.some((id) => String(id) === key));
+  if (dg) {
+    return { label: 'Delayed', tone: 'warn' };
+  }
+  return null;
+}
+
+function episodeSceneBadge(ep: EpisodeResponse): string | null {
+  const hasSceneSe =
+    ep.scene_season_number != null &&
+    ep.scene_episode_number != null &&
+    (ep.scene_season_number !== ep.season_number || ep.scene_episode_number !== ep.episode_number);
+  if (hasSceneSe) {
+    return `Scene S${pad2(ep.scene_season_number!)}E${pad2(ep.scene_episode_number!)}`;
+  }
+  if (
+    ep.scene_absolute_number != null &&
+    ep.scene_absolute_number !== ep.absolute_number
+  ) {
+    return `Scene #${ep.scene_absolute_number}`;
+  }
+  return null;
 }
 
 function pad2(n: number): string {
@@ -233,6 +305,7 @@ function seasonStats(season: SeasonWithEpisodesResponse): {
   owned: number;
   total: number;
   allMonitored: boolean;
+  someMonitored: boolean;
 } {
   let owned = 0;
   let monitoredCount = 0;
@@ -244,17 +317,40 @@ function seasonStats(season: SeasonWithEpisodesResponse): {
     owned,
     total: season.episodes.length,
     allMonitored: season.episodes.length > 0 && monitoredCount === season.episodes.length,
+    someMonitored: monitoredCount > 0 && monitoredCount < season.episodes.length,
   };
 }
 
 function filteredEpisodesForSeason(season: SeasonWithEpisodesResponse): EpisodeResponse[] {
   if (episodeFilter.value === 'missing') {
-    return season.episodes.filter((e) => !episodeHasFile(e));
+    return season.episodes.filter(
+      (e) => episodeMonitored(e) && !episodeHasFile(e) && !isEpisodeUpcoming(e),
+    );
+  }
+  if (episodeFilter.value === 'upgrade') {
+    return season.episodes.filter(
+      (e) => episodeMonitored(e) && episodeHasFile(e) && !episodeCutoffMet(e),
+    );
   }
   if (episodeFilter.value === 'on_disk') {
     return season.episodes.filter((e) => episodeHasFile(e));
   }
   return season.episodes;
+}
+
+const allSeasonsExpanded = computed(
+  () =>
+    orderedSeasons.value.length > 0 &&
+    orderedSeasons.value.every((s) => Boolean(expandedSeasons.value[s.season_number])),
+);
+
+function toggleAllSeasons(): void {
+  const nextVal = !allSeasonsExpanded.value;
+  const next: Record<number, boolean> = {};
+  for (const s of orderedSeasons.value) {
+    next[s.season_number] = nextVal;
+  }
+  expandedSeasons.value = next;
 }
 
 function initExpandedSeasons(seasons: SeasonWithEpisodesResponse[]): void {
@@ -352,8 +448,16 @@ async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
 function openMatchFile(file: MediaFileResponse): void {
   if (!props.canManage) return;
   fileToMatch.value = file;
-  matchEpisodeId.value = file.episode_ids[0] ? String(file.episode_ids[0]) : '';
+  matchEpisodeIds.value = file.episode_ids.map(String);
   fileMatchError.value = '';
+}
+
+function toggleMatchEpisode(epId: string): void {
+  if (matchEpisodeIds.value.includes(epId)) {
+    matchEpisodeIds.value = matchEpisodeIds.value.filter((id) => id !== epId);
+  } else {
+    matchEpisodeIds.value = [...matchEpisodeIds.value, epId];
+  }
 }
 
 defineExpose({ openMatchFile });
@@ -364,7 +468,7 @@ async function saveFileMatch(): Promise<void> {
   fileMatchError.value = '';
   try {
     await assignFileEpisodes(String(fileToMatch.value.id), {
-      episode_ids: matchEpisodeId.value ? [matchEpisodeId.value] : [],
+      episode_ids: matchEpisodeIds.value,
     });
     fileToMatch.value = null;
     emit('changed');
@@ -466,6 +570,18 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
             type="button"
             class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
             :class="
+              episodeFilter === 'upgrade'
+                ? 'bg-accent text-accent-fg font-medium'
+                : 'text-muted hover:text-fg'
+            "
+            @click="episodeFilter = 'upgrade'"
+          >
+            Upgrade
+          </button>
+          <button
+            type="button"
+            class="min-h-9 sm:min-h-7 px-2.5 sm:px-2 py-1 rounded-chip transition-colors cursor-pointer"
+            :class="
               episodeFilter === 'on_disk'
                 ? 'bg-accent text-accent-fg font-medium'
                 : 'text-muted hover:text-fg'
@@ -475,6 +591,15 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
             On Disk
           </button>
         </div>
+
+        <button
+          v-if="orderedSeasons.length > 1"
+          type="button"
+          class="btn btn-sm"
+          @click="toggleAllSeasons"
+        >
+          {{ allSeasonsExpanded ? 'Collapse All' : 'Expand All' }}
+        </button>
       </div>
     </div>
 
@@ -508,6 +633,11 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
               class="h-4 w-4 animate-spin"
             />
             <BookmarkCheck v-else-if="seasonStats(season).allMonitored" class="h-4 w-4 text-ok" />
+            <BookmarkCheck
+              v-else-if="seasonStats(season).someMonitored"
+              class="h-4 w-4 text-warn"
+              title="Partially monitored"
+            />
             <Bookmark v-else class="h-4 w-4 opacity-50" />
           </button>
 
@@ -587,7 +717,11 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
           {{
             season.episodes.length === 0
               ? 'No episodes listed for this season.'
-              : `No ${episodeFilter === 'missing' ? 'missing' : 'on-disk'} episodes in this season.`
+              : episodeFilter === 'missing'
+                ? 'No missing monitored episodes in this season.'
+                : episodeFilter === 'upgrade'
+                  ? 'No upgrade-wanted episodes in this season.'
+                  : 'No on-disk episodes in this season.'
           }}
         </div>
 
@@ -595,13 +729,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
           v-for="ep in filteredEpisodesForSeason(season)"
           :key="String(ep.id)"
           class="border-l-4 px-3.5 py-3 sm:px-5 sm:py-2.5 transition-colors hover:bg-obi/40"
-          :class="
-            episodeHasFile(ep)
-              ? 'border-l-ok'
-              : isEpisodeUpcoming(ep)
-                ? 'border-l-info'
-                : 'border-l-warn'
-          "
+          :class="episodeRowBorderClass(ep)"
         >
           <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             <!-- Left: Bookmark + Code + Title + Spec Strip / Status -->
@@ -634,8 +762,34 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                   >
                     #{{ ep.absolute_number }}
                   </span>
+                  <span
+                    v-if="episodeSceneBadge(ep)"
+                    class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip shrink-0"
+                    title="Scene numbering differs from canonical metadata numbering"
+                  >
+                    {{ episodeSceneBadge(ep) }}
+                  </span>
                   <span class="font-semibold text-sm sm:text-xs text-fg break-words">
                     {{ ep.title || `Episode ${ep.episode_number}` }}
+                  </span>
+                  <span
+                    v-if="episodeHasFile(ep) && episodeMonitored(ep) && !episodeCutoffMet(ep)"
+                    class="px-1.5 py-0.5 font-mono text-[10px] border border-warn/40 bg-warn-soft text-warn rounded-chip shrink-0"
+                  >
+                    Upgrade Wanted
+                  </span>
+                  <span
+                    v-if="episodeQueueBadge(ep.id)"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] border rounded-chip shrink-0"
+                    :class="
+                      episodeQueueBadge(ep.id)?.tone === 'warn'
+                        ? 'border-warn/40 bg-warn-soft text-warn'
+                        : 'border-accent/40 bg-accent-soft text-accent'
+                    "
+                  >
+                    <Clock v-if="episodeQueueBadge(ep.id)?.label === 'Delayed'" class="h-2.5 w-2.5" />
+                    <Download v-else class="h-2.5 w-2.5" />
+                    <span>{{ episodeQueueBadge(ep.id)?.label }}</span>
                   </span>
                   <span
                     v-if="filesForEpisode(ep.id).length > 1"
@@ -714,14 +868,20 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                   </div>
                 </template>
 
-                <!-- Unaired or Missing status sub-line -->
+                <!-- Unaired, Unmonitored, or Missing status sub-line -->
+                <div
+                  v-else-if="!episodeMonitored(ep)"
+                  class="text-[11px] font-medium text-muted"
+                >
+                  {{ isEpisodeUpcoming(ep) ? 'Unaired · Unmonitored' : 'Unmonitored' }}
+                </div>
                 <div
                   v-else-if="isEpisodeUpcoming(ep)"
                   class="text-[11px] font-medium text-info"
                 >
                   Unaired
                 </div>
-                <div v-else class="text-[11px] font-medium text-warn">
+                <div v-else class="text-[11px] font-medium text-err">
                   Missing
                 </div>
 
@@ -846,24 +1006,51 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
           {{ fileMatchError }}
         </div>
 
-        <div class="space-y-1.5">
-          <label for="match-episode-select" class="micro-label block">ASSIGN TO EPISODE</label>
-          <select
-            id="match-episode-select"
-            v-model="matchEpisodeId"
-            class="field w-full text-base sm:text-sm"
-          >
-            <option value="">Unmatched (no episode)</option>
-            <optgroup
-              v-for="s in orderedSeasons"
-              :key="String(s.id)"
-              :label="seasonLabel(s)"
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="micro-label">
+              ASSIGN TO EPISODE(S)
+              <span class="text-subtle">({{ matchEpisodeIds.length }} selected)</span>
+            </span>
+            <button
+              v-if="matchEpisodeIds.length > 0"
+              type="button"
+              class="text-xs font-mono text-muted hover:text-fg underline"
+              @click="matchEpisodeIds = []"
             >
-              <option v-for="ep in s.episodes" :key="String(ep.id)" :value="String(ep.id)">
-                S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }} — {{ ep.title || `Episode ${ep.episode_number}` }}
-              </option>
-            </optgroup>
-          </select>
+              Unmatch (clear all)
+            </button>
+          </div>
+          <p v-if="matchEpisodeIds.length === 0" class="text-xs text-muted font-mono">
+            Saving with no episodes selected will mark this file as unmatched.
+          </p>
+          <div class="max-h-72 overflow-y-auto border border-border rounded-ui divide-y divide-border bg-bg">
+            <div v-for="s in orderedSeasons" :key="String(s.id)">
+              <div class="px-3 py-1.5 bg-obi font-mono text-[11px] font-semibold text-muted sticky top-0">
+                {{ seasonLabel(s) }}
+              </div>
+              <div class="divide-y divide-border/50">
+                <label
+                  v-for="ep in s.episodes"
+                  :key="String(ep.id)"
+                  class="flex items-center gap-2.5 px-3 py-2 text-xs cursor-pointer hover:bg-obi/50"
+                >
+                  <input
+                    type="checkbox"
+                    class="h-4 w-4 accent-[var(--accent)]"
+                    :checked="matchEpisodeIds.includes(String(ep.id))"
+                    @change="toggleMatchEpisode(String(ep.id))"
+                  />
+                  <span class="font-mono text-muted shrink-0">
+                    S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}
+                  </span>
+                  <span class="text-fg truncate">
+                    {{ ep.title || `Episode ${ep.episode_number}` }}
+                  </span>
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 

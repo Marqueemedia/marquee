@@ -23,6 +23,18 @@ const previewOrganizeMock = vi.fn();
 const applyOrganizeMock = vi.fn().mockResolvedValue({ job_id: '88' });
 const applyMonitorPresetMock = vi.fn().mockResolvedValue({});
 const assignFileEpisodesMock = vi.fn().mockResolvedValue(undefined);
+const getQueueMock = vi.fn().mockResolvedValue([]);
+const listDelayedGrabsMock = vi.fn().mockResolvedValue({
+  items: [],
+  total: 0,
+  page: 1,
+  page_size: 50,
+  has_more: false,
+});
+const grabDelayedNowMock = vi.fn().mockResolvedValue({});
+const cancelDelayedGrabMock = vi.fn().mockResolvedValue(undefined);
+const removeQueueItemMock = vi.fn().mockResolvedValue(undefined);
+const importFileMock = vi.fn().mockResolvedValue({ destination_path: '/movies/Dune (2021)/Dune.mkv' });
 
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
@@ -36,6 +48,7 @@ vi.mock('@/api/media', () => ({
   upsertMovie: vi.fn().mockResolvedValue({}),
   upsertSeries: vi.fn().mockResolvedValue({}),
   updateMediaItem: (...args: unknown[]) => updateMediaItemMock(...args),
+  getAnimeMappings: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('@/api/targets', () => ({
@@ -54,6 +67,11 @@ vi.mock('@/api/acquisition', () => ({
   interactiveSearch: (...args: unknown[]) => interactiveSearchMock(...args),
   grabRelease: (...args: unknown[]) => grabReleaseMock(...args),
   listHistory: (...args: unknown[]) => listHistoryMock(...args),
+  getQueue: (...args: unknown[]) => getQueueMock(...args),
+  listDelayedGrabs: (...args: unknown[]) => listDelayedGrabsMock(...args),
+  grabDelayedNow: (...args: unknown[]) => grabDelayedNowMock(...args),
+  cancelDelayedGrab: (...args: unknown[]) => cancelDelayedGrabMock(...args),
+  removeQueueItem: (...args: unknown[]) => removeQueueItemMock(...args),
 }));
 
 vi.mock('@/api/mediaManagement', () => ({
@@ -63,6 +81,7 @@ vi.mock('@/api/mediaManagement', () => ({
   }),
   previewOrganize: (...args: unknown[]) => previewOrganizeMock(...args),
   applyOrganize: (...args: unknown[]) => applyOrganizeMock(...args),
+  importFile: (...args: unknown[]) => importFileMock(...args),
 }));
 
 vi.mock('@/api/quality', () => ({
@@ -255,7 +274,14 @@ describe('MediaDetailView', () => {
       username: 'admin',
       email: null,
       roles: ['Admin'],
-      permissions: permissions ?? ['library.view', 'library.manage', 'library.delete', 'queue.manage', 'system.settings'],
+      permissions: permissions ?? [
+        'library.view',
+        'library.manage',
+        'library.delete',
+        'queue.view',
+        'queue.manage',
+        'system.settings',
+      ],
     };
 
     const shell = useShellStore();
@@ -453,7 +479,7 @@ describe('MediaDetailView', () => {
     wrapper.unmount();
   });
 
-  it('omits duplicate folder path in version targets box and uses Unmonitored instead of Paused', async () => {
+  it('shows folder path on single-version target card and uses Unmonitored instead of Paused', async () => {
     const unmonitoredTarget = {
       ...sampleTarget,
       summary: { ...sampleTarget.summary, monitored: false },
@@ -469,7 +495,7 @@ describe('MediaDetailView', () => {
 
     const { wrapper } = await mountDetail();
 
-    expect(wrapper.text()).not.toContain('/movies/Dune (2021)');
+    expect(wrapper.text()).toContain('/movies/Dune (2021)');
     expect(wrapper.text()).toContain('Dune (2021) [Remux-2160p][DV][TrueHD Atmos 7.1]-FraMeSToR.mkv');
     expect(wrapper.text()).toContain('Unmonitored');
     expect(wrapper.text()).not.toContain('Paused');
@@ -1280,10 +1306,14 @@ describe('MediaDetailView', () => {
     await assignBtn.trigger('click');
     await flushPromises();
 
-    const select = document.body.querySelector('#match-episode-select') as HTMLSelectElement | null;
-    expect(select).not.toBeNull();
-    select!.value = '101';
-    select!.dispatchEvent(new Event('change'));
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const checkboxes = Array.from(
+      dialog!.querySelectorAll('input[type="checkbox"]'),
+    ) as HTMLInputElement[];
+    expect(checkboxes.length).toBeGreaterThan(0);
+    checkboxes[0].checked = true;
+    checkboxes[0].dispatchEvent(new Event('change'));
     await flushPromises();
 
     const saveMatchBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
@@ -1294,6 +1324,216 @@ describe('MediaDetailView', () => {
     await flushPromises();
 
     expect(assignFileEpisodesMock).toHaveBeenCalledWith('701', { episode_ids: ['101'] });
+
+    wrapper.unmount();
+  });
+
+  it('MDR-003/009/010/016: Fix Match numeric title searches by term, Read-Only allows DB-only delete, queue.view gates history, and collection_name renders', async () => {
+    getMediaMock.mockResolvedValueOnce({
+      ...sampleMovie,
+      collection_id: '9',
+      collection_name: 'Dune Collection',
+    });
+    listHistoryMock.mockClear();
+
+    const { wrapper } = await mountDetail(['library.view', 'library.manage', 'library.delete']);
+    const auth = useAuthStore();
+    auth.readOnlyMode = true;
+    await flushPromises();
+
+    // MDR-016: collection_name shown in Hero pill
+    expect(wrapper.text()).toContain('Dune Collection');
+    // MDR-010: without queue.view, Activity History is hidden and listHistory is not called
+    expect(wrapper.text()).not.toContain('ACTIVITY HISTORY');
+    expect(listHistoryMock).not.toHaveBeenCalled();
+
+    // MDR-009: Hero Delete remains clickable in Read-Only mode for DB-only deletion
+    const heroDeleteBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Delete');
+    expect(heroDeleteBtn).toBeDefined();
+    expect(heroDeleteBtn!.attributes('disabled')).toBeUndefined();
+    await heroDeleteBtn!.trigger('click');
+    await flushPromises();
+    const deleteDialog = document.body.querySelector('[role="dialog"]');
+    const deleteFilesCheckbox = deleteDialog?.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+    expect(deleteFilesCheckbox?.disabled).toBe(true);
+
+    const cancelDelete = Array.from(deleteDialog!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Cancel'),
+    ) as HTMLButtonElement | undefined;
+    cancelDelete?.click();
+    await flushPromises();
+
+    // MDR-003: numeric title "1917" searches by term, explicit "tmdb:530915" searches by tmdb_id
+    lookupMediaMock.mockClear().mockResolvedValue([]);
+    const fixMatchBtn = wrapper.findAll('button').find((b) => b.text().includes('Fix Match'));
+    await fixMatchBtn!.trigger('click');
+    await flushPromises();
+
+    const searchInput = document.body.querySelector('input[type="search"]') as HTMLInputElement;
+    searchInput.value = '1917';
+    searchInput.dispatchEvent(new Event('input'));
+    const form = searchInput.closest('form')!;
+    form.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(lookupMediaMock).toHaveBeenLastCalledWith({ media_type: 'movie', term: '1917' });
+
+    searchInput.value = 'tmdb:530915';
+    searchInput.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(lookupMediaMock).toHaveBeenLastCalledWith({ media_type: 'movie', tmdb_id: 530915 });
+
+    wrapper.unmount();
+  });
+
+  it('MDR-002/011/017 & Spec Gaps #1/#4/#5: TV missing_monitored_count, scene badge, live delayed grab, custom query & episode override fallback', async () => {
+    const tvMedia = {
+      ...sampleMovie,
+      id: '77',
+      media_type: 'series',
+      title: 'Andor',
+      seasons: [
+        {
+          id: '10',
+          season_number: 1,
+          name: 'Season 1',
+          episodes: [
+            {
+              id: '501',
+              season_number: 1,
+              episode_number: 1,
+              scene_season_number: 2,
+              scene_episode_number: 1,
+              title: 'Kassa',
+              air_date: '2022-09-21',
+            },
+            {
+              id: '502',
+              season_number: 1,
+              episode_number: 2,
+              title: 'That Would Be Me',
+              air_date: '2022-09-21',
+            },
+          ],
+        },
+      ],
+    };
+    const tvTarget = {
+      ...sampleTarget,
+      summary: {
+        ...sampleTarget.summary,
+        id: '300',
+        media_item_id: '77',
+        label: '1080p',
+        monitored: true,
+        cutoff_met: false,
+        file_count: 1,
+        missing_monitored_count: 1,
+        best_resolution: '1080p',
+        best_hdr: null,
+      },
+      files: [
+        {
+          ...sampleTarget.files[0],
+          id: '901',
+          episode_ids: ['501'],
+          release_group: 'NTb',
+        },
+      ],
+      episodes: [
+        { episode_id: '501', monitored: true, has_file: true, cutoff_met: true },
+        { episode_id: '502', monitored: true, has_file: false, cutoff_met: false },
+      ],
+    };
+
+    getMediaMock.mockResolvedValueOnce(tvMedia);
+    listTargetsMock.mockResolvedValueOnce({
+      items: [tvTarget.summary],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(tvTarget);
+    listDelayedGrabsMock.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'dg-1',
+          media_item_id: '77',
+          episode_ids: ['502'],
+          release_title: 'Andor.S01E02.1080p.WEB-DL-NTb',
+          protocol: 'torrent',
+          grab_after_at: '2026-01-01T12:00:00Z',
+          created_at: '2026-01-01T11:00:00Z',
+          published_at: '2026-01-01T10:00:00Z',
+          reason: 'Delay profile',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 50,
+      has_more: false,
+    });
+
+    const { wrapper } = await mountDetail();
+
+    // MDR-011: Missing (1) takes precedence over Upgrade Wanted
+    expect(wrapper.text()).toContain('Missing (1)');
+    // Spec Gap #4: Scene numbering badge shown when scene_season_number differs
+    expect(wrapper.text()).toContain('Scene S02E01');
+    // Spec Gap #1: Delayed grab strip shown + Grab Now invokes grabDelayedNow
+    expect(wrapper.text()).toContain('Andor.S01E02.1080p.WEB-DL-NTb');
+    const grabNowBtn = wrapper.findAll('button').find((b) => b.text().includes('Grab Now'));
+    expect(grabNowBtn).toBeDefined();
+    await grabNowBtn!.trigger('click');
+    await flushPromises();
+    expect(grabDelayedNowMock).toHaveBeenCalledWith('dg-1');
+
+    // MDR-002 + Spec Gap #5: Episode interactive search passes scope episode fallback on Override & supports query_override + indexer_telemetry
+    interactiveSearchMock.mockResolvedValueOnce({
+      version_target_id: '300',
+      query_used: 'Andor S01E02',
+      has_quality_profile: true,
+      indexers_queried: 1,
+      indexer_errors: [],
+      indexer_telemetry: [{ indexer_id: 'ix-1', indexer_name: 'BTN', status: 'ok', result_count: 1, latency_ms: 42, error: null }],
+      releases: [
+        {
+          indexer_id: 'ix-1',
+          indexer_name: 'BTN',
+          title: 'Andor.S01E02.720p.WEB-DL-NTb',
+          protocol: 'torrent',
+          download_url: 'https://example.invalid/andor.torrent',
+          size_bytes: 1_000_000_000,
+          accepted: false,
+          rejection_reasons: ['Below cutoff'],
+          matched_episode_ids: [],
+          custom_format_score: 0,
+        },
+      ],
+    });
+    grabReleaseMock.mockClear().mockResolvedValueOnce({ outcome: 'grabbed' });
+
+    const epInteractiveBtn = wrapper.find('button[aria-label="Interactive search S01E02"]');
+    await epInteractiveBtn.trigger('click');
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('BTN');
+    expect(document.body.textContent).toContain('42ms');
+
+    const overrideBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Override'),
+    ) as HTMLButtonElement | undefined;
+    expect(overrideBtn).toBeDefined();
+    overrideBtn!.click();
+    await flushPromises();
+
+    expect(grabReleaseMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        version_target_id: '300',
+        episode_ids: ['502'],
+      }),
+    );
 
     wrapper.unmount();
   });

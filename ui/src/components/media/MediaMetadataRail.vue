@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { ExternalLink } from 'lucide-vue-next';
-import type { ExternalIdDto, MediaItemDetailResponse } from '@/api/media';
+import {
+  getAnimeMappings,
+  type AnimeMappingResponse,
+  type ExternalIdDto,
+  type MediaItemDetailResponse,
+} from '@/api/media';
 import type { VersionTargetDetailResponse } from '@/api/targets';
 import { formatBytes, formatDate, formatDateTime } from '@/lib/format';
 
@@ -19,6 +24,9 @@ const props = withDefaults(
   },
 );
 
+const showAllAliases = ref(false);
+const animeMappings = ref<AnimeMappingResponse[]>([]);
+
 const totalBytes = computed(() =>
   props.targets.reduce((acc, t) => acc + (t.summary.total_size_bytes || 0), 0),
 );
@@ -34,6 +42,51 @@ const animeIds = computed(() =>
 
 const showAnimeBlock = computed(
   () => props.media.media_type === 'anime' || animeIds.value.length > 0,
+);
+
+const primaryExternalIds = computed(() => {
+  if (!showAnimeBlock.value) return props.media.external_ids;
+  return props.media.external_ids.filter(
+    (e) => e.provider !== 'anilist' && e.provider !== 'mal' && e.provider !== 'anidb',
+  );
+});
+
+const visibleAliases = computed(() =>
+  showAllAliases.value ? props.media.aliases : props.media.aliases.slice(0, 8),
+);
+
+const anilistIdForSeadex = computed(() => {
+  const fromExt = animeIds.value.find((e) => e.provider === 'anilist')?.external_id;
+  if (fromExt) return fromExt;
+  const fromMap = animeMappings.value.find((m) => m.anilist_id)?.anilist_id;
+  return fromMap ? String(fromMap) : null;
+});
+
+watch(
+  () => [props.media.id, showAnimeBlock.value, props.media.external_ids] as const,
+  async ([, isAnime, extIds]) => {
+    showAllAliases.value = false;
+    animeMappings.value = [];
+    if (!isAnime) return;
+    const tmdb = extIds.find((e) => e.provider === 'tmdb_tv' || e.provider === 'tmdb_movie')?.external_id;
+    const tvdb = extIds.find((e) => e.provider === 'tvdb')?.external_id;
+    const anilist = extIds.find((e) => e.provider === 'anilist')?.external_id;
+    const mal = extIds.find((e) => e.provider === 'mal')?.external_id;
+    const anidb = extIds.find((e) => e.provider === 'anidb')?.external_id;
+    const query: Record<string, number> = {};
+    if (tmdb && Number.isFinite(Number(tmdb))) query.tmdb_id = Number(tmdb);
+    else if (tvdb && Number.isFinite(Number(tvdb))) query.tvdb_id = Number(tvdb);
+    else if (anilist && Number.isFinite(Number(anilist))) query.anilist_id = Number(anilist);
+    else if (mal && Number.isFinite(Number(mal))) query.mal_id = Number(mal);
+    else if (anidb && Number.isFinite(Number(anidb))) query.anidb_id = Number(anidb);
+    else return;
+    try {
+      animeMappings.value = await getAnimeMappings(query);
+    } catch {
+      animeMappings.value = [];
+    }
+  },
+  { immediate: true },
 );
 
 function externalLink(ext: ExternalIdDto): { label: string; url: string | null } {
@@ -181,7 +234,7 @@ function formatMinAvailability(val: string | null | undefined): string {
         </span>
       </header>
       <div class="p-3.5 space-y-3 text-xs">
-        <div v-if="animeIds.length > 0" class="flex flex-wrap gap-1.5">
+        <div v-if="animeIds.length > 0 || anilistIdForSeadex" class="flex flex-wrap gap-1.5">
           <a
             v-for="ext in animeIds"
             :key="`${ext.provider}-${ext.external_id}`"
@@ -193,13 +246,39 @@ function formatMinAvailability(val: string | null | undefined): string {
             <span>{{ externalLink(ext).label }}</span>
             <ExternalLink class="h-3 w-3 text-subtle" />
           </a>
+          <a
+            v-if="anilistIdForSeadex"
+            :href="`https://releases.moe/${anilistIdForSeadex}`"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 px-2 py-1 font-mono text-[11px] border border-accent/40 bg-accent-soft text-accent hover:border-accent rounded-chip"
+          >
+            <span>SeaDex</span>
+            <ExternalLink class="h-3 w-3" />
+          </a>
+        </div>
+
+        <div v-if="animeMappings.length > 0" class="space-y-1">
+          <div class="micro-label text-[10px]">ANIME MAPPINGS ({{ animeMappings.length }})</div>
+          <ul class="space-y-1">
+            <li
+              v-for="m in animeMappings.slice(0, 6)"
+              :key="String(m.id)"
+              class="font-mono text-[11px] text-muted flex flex-wrap items-center gap-x-2 gap-y-0.5"
+            >
+              <span v-if="m.season_tmdb != null" class="text-fg">S{{ m.season_tmdb }}</span>
+              <span v-if="m.anilist_id">AniList #{{ m.anilist_id }}</span>
+              <span v-if="m.mal_id">MAL #{{ m.mal_id }}</span>
+              <span v-if="m.anidb_id">AniDB #{{ m.anidb_id }}</span>
+            </li>
+          </ul>
         </div>
 
         <div v-if="media.aliases.length > 0" class="space-y-1">
           <div class="micro-label text-[10px]">ALIASES ({{ media.aliases.length }})</div>
           <ul class="space-y-1">
             <li
-              v-for="(alias, i) in media.aliases.slice(0, 8)"
+              v-for="(alias, i) in visibleAliases"
               :key="`${alias.alias}-${i}`"
               class="font-mono text-[11px] text-muted break-words"
             >
@@ -207,6 +286,14 @@ function formatMinAvailability(val: string | null | undefined): string {
               <span v-if="alias.language" class="text-subtle">({{ alias.language }})</span>
             </li>
           </ul>
+          <button
+            v-if="media.aliases.length > 8"
+            type="button"
+            class="font-mono text-[11px] text-accent hover:underline cursor-pointer pt-0.5"
+            @click="showAllAliases = !showAllAliases"
+          >
+            {{ showAllAliases ? 'Show fewer' : `Show all ${media.aliases.length} aliases` }}
+          </button>
         </div>
       </div>
     </section>
@@ -246,8 +333,8 @@ function formatMinAvailability(val: string | null | undefined): string {
         <span class="micro-label">IDENTIFIERS &amp; LINKS</span>
       </header>
       <div class="p-3.5 space-y-3 text-xs">
-        <div v-if="media.external_ids.length > 0" class="flex flex-wrap gap-1.5">
-          <template v-for="ext in media.external_ids" :key="`${ext.provider}-${ext.external_id}`">
+        <div v-if="primaryExternalIds.length > 0" class="flex flex-wrap gap-1.5">
+          <template v-for="ext in primaryExternalIds" :key="`${ext.provider}-${ext.external_id}`">
             <a
               v-if="externalLink(ext).url"
               :href="externalLink(ext).url!"

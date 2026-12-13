@@ -244,6 +244,7 @@ pub struct MediaItemDetailResponse {
     pub content_rating: Option<String>,
     pub original_language: Option<String>,
     pub collection_id: Option<CollectionId>,
+    pub collection_name: Option<String>,
     pub last_metadata_sync_at: Option<DateTime<Utc>>,
     pub movie_details: Option<MovieDetailsResponse>,
     pub series_details: Option<SeriesDetailsResponse>,
@@ -271,6 +272,7 @@ impl From<MediaItemDetail> for MediaItemDetailResponse {
             content_rating: v.content_rating,
             original_language: v.original_language,
             collection_id: v.collection_id,
+            collection_name: v.collection_name,
             last_metadata_sync_at: v.last_metadata_sync_at,
             movie_details: v.movie_details.map(Into::into),
             series_details: v.series_details.map(Into::into),
@@ -348,6 +350,7 @@ fn default_episode_ordering() -> EpisodeOrdering {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateMediaItemBody {
+    pub media_type: Option<MediaType>,
     pub title: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<i32>)]
@@ -358,6 +361,21 @@ pub struct UpdateMediaItemBody {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub status: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub poster_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub backdrop_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<i32>)]
+    pub runtime_mins: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub content_rating: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub original_language: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub in_cinemas_date: Option<Option<String>>,
@@ -371,11 +389,15 @@ pub struct UpdateMediaItemBody {
     pub episode_ordering: Option<EpisodeOrdering>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
+    pub tmdb_episode_group_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
     pub network_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
     pub broadcast_type: Option<Option<String>>,
     pub aliases: Option<Vec<MediaAliasDto>>,
+    pub genres: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1162,7 +1184,7 @@ async fn lookup_media(
             let mut rows = state
                 .runtime
                 .read_models
-                .lookup_series(term, q.tvdb_id, q.tmdb_id)
+                .lookup_series(term, q.tvdb_id, q.tmdb_id, q.imdb_id.as_deref())
                 .await?;
             if other == MediaType::Anime {
                 for row in &mut rows {
@@ -1252,21 +1274,42 @@ async fn update_media_item(
     Json(body): Json<UpdateMediaItemBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
+    if let Some(ref aliases) = body.aliases
+        && aliases.len() > 100
+    {
+        return Err(ApiError::BadRequest(
+            "aliases cannot exceed 100 entries".to_string(),
+        ));
+    }
+    if let Some(ref genres) = body.genres
+        && genres.len() > 50
+    {
+        return Err(ApiError::BadRequest(
+            "genres cannot exceed 50 entries".to_string(),
+        ));
+    }
     let updated = state
         .runtime
         .catalog
         .update_media_item(
             MediaItemId::new(id),
             UpdateMediaItemInput {
+                media_type: body.media_type,
                 title: body.title,
                 year: body.year,
                 overview: body.overview,
                 status: body.status,
+                poster_url: body.poster_url,
+                backdrop_url: body.backdrop_url,
+                runtime_mins: body.runtime_mins,
+                content_rating: body.content_rating,
+                original_language: body.original_language,
                 in_cinemas_date: body.in_cinemas_date,
                 digital_release_date: body.digital_release_date,
                 physical_release_date: body.physical_release_date,
                 series_type: body.series_type,
                 episode_ordering: body.episode_ordering,
+                tmdb_episode_group_id: body.tmdb_episode_group_id,
                 network_name: body.network_name,
                 broadcast_type: body.broadcast_type,
                 aliases: body.aliases.map(|list| {
@@ -1278,6 +1321,7 @@ async fn update_media_item(
                         })
                         .collect()
                 }),
+                genres: body.genres,
             },
         )
         .await?;
@@ -2245,7 +2289,12 @@ async fn refresh_media_metadata(
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_tmdb(MediaItemId::new(id), &tmdb, None)
+        .refresh_metadata_with_tmdb_and_quality(
+            MediaItemId::new(id),
+            &tmdb,
+            None,
+            Some(&state.runtime.quality),
+        )
         .await?;
     Ok(Json(updated.into()))
 }
@@ -2267,11 +2316,32 @@ async fn rematch_media_item(
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
     let tmdb = state.runtime.settings.tmdb_client().await?;
+    let mid = MediaItemId::new(id);
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_tmdb(MediaItemId::new(id), &tmdb, Some(body.tmdb_id))
+        .refresh_metadata_with_tmdb_and_quality(
+            mid,
+            &tmdb,
+            Some(body.tmdb_id),
+            Some(&state.runtime.quality),
+        )
         .await?;
+    if updated.media_type != MediaType::Movie {
+        let _ = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_LIBRARY_RESCAN.to_string(),
+                queue_class: QueueClass::DiskIo,
+                dedup_key: Some(format!("rescan:media:{id}")),
+                priority: 5,
+                payload: json!({ "media_item_id": mid }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
     Ok(Json(updated.into()))
 }
 

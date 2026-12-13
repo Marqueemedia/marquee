@@ -31,7 +31,8 @@ pub use marquee_integrations::http::{
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
     AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
-    DownloadClientView, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest, IndexerView,
+    DownloadClientView, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest,
+    IndexerSearchTelemetry, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
     JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, PendingDelayedGrabView, ProwlarrConfigView,
     ProwlarrSyncSummary, ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,

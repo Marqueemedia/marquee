@@ -12,7 +12,8 @@ pub use grab::{
     TrackedDownloadView,
 };
 pub use search::{
-    AutoSearchOutcome, EvaluatedReleaseView, RssSyncSummary, SweepSummary, TargetSearchResult,
+    AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, RssSyncSummary, SweepSummary,
+    TargetSearchResult,
 };
 
 use std::collections::{BTreeSet, HashMap};

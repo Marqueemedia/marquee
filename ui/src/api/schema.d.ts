@@ -3993,6 +3993,15 @@ export interface components {
             updated_at: string;
             use_proxy: boolean;
         };
+        IndexerSearchTelemetryResponse: {
+            error?: string | null;
+            indexer_id: components["schemas"]["IndexerId"];
+            indexer_name: string;
+            /** Format: int32 */
+            latency_ms: number;
+            result_count: number;
+            status: string;
+        };
         JellyfinAuthConfigDto: {
             allow_insecure_tls?: boolean;
             auto_provision?: boolean;
@@ -4154,6 +4163,7 @@ export interface components {
             aliases: components["schemas"]["MediaAliasDto"][];
             backdrop_url?: string | null;
             collection_id?: components["schemas"]["CollectionId"] | null;
+            collection_name?: string | null;
             content_rating?: string | null;
             /** Format: date-time */
             created_at: string;
@@ -4840,6 +4850,8 @@ export interface components {
         PrincipalResponse: {
             email?: string | null;
             permissions: string[];
+            read_only_mode: boolean;
+            recycle_bin_path?: string | null;
             roles: string[];
             user_id: components["schemas"]["UserId"];
             username: string;
@@ -5415,6 +5427,7 @@ export interface components {
             /** Format: int32 */
             episode?: number | null;
             interactive?: boolean;
+            query_override?: string | null;
             /** Format: int32 */
             season?: number | null;
             version_target_id: components["schemas"]["VersionTargetId"];
@@ -5616,6 +5629,7 @@ export interface components {
             grabbed: number;
             has_quality_profile: boolean;
             indexer_errors: string[];
+            indexer_telemetry: components["schemas"]["IndexerSearchTelemetryResponse"][];
             indexers_queried: number;
             query_used: string;
             releases: components["schemas"]["EvaluatedReleaseResponse"][];
@@ -5816,16 +5830,25 @@ export interface components {
         };
         UpdateMediaItemBody: {
             aliases?: components["schemas"]["MediaAliasDto"][] | null;
+            backdrop_url?: string | null;
             broadcast_type?: string | null;
+            content_rating?: string | null;
             digital_release_date?: string | null;
             episode_ordering?: components["schemas"]["EpisodeOrdering"] | null;
+            genres?: string[] | null;
             in_cinemas_date?: string | null;
+            media_type?: components["schemas"]["MediaType"] | null;
             network_name?: string | null;
+            original_language?: string | null;
             overview?: string | null;
             physical_release_date?: string | null;
+            poster_url?: string | null;
+            /** Format: int32 */
+            runtime_mins?: number | null;
             series_type?: components["schemas"]["SeriesType"] | null;
             status?: string | null;
             title?: string | null;
+            tmdb_episode_group_id?: string | null;
             /** Format: int32 */
             year?: number | null;
         };

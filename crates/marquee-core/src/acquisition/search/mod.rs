@@ -55,12 +55,23 @@ pub struct EvaluatedReleaseView {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct IndexerSearchTelemetry {
+    pub indexer_id: IndexerId,
+    pub indexer_name: String,
+    pub status: String,
+    pub result_count: usize,
+    pub latency_ms: i32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TargetSearchResult {
     pub version_target_id: VersionTargetId,
     pub query_used: String,
     pub has_quality_profile: bool,
     pub indexers_queried: usize,
     pub indexer_errors: Vec<String>,
+    pub indexer_telemetry: Vec<IndexerSearchTelemetry>,
     pub releases: Vec<EvaluatedReleaseView>,
 }
 

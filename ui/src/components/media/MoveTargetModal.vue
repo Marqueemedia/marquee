@@ -23,10 +23,12 @@ const props = withDefaults(
     allTargets: VersionTargetDetailResponse[];
     libraries: LibraryResponse[];
     canDelete?: boolean;
+    readOnlyMode?: boolean;
     initialSuggestion?: RoutingSuggestionResponse | null;
   }>(),
   {
     canDelete: false,
+    readOnlyMode: false,
     initialSuggestion: null,
   },
 );
@@ -72,6 +74,11 @@ const destSiblings = computed(() => {
 });
 
 const hasSiblingCollision = computed(() => destSiblings.value.length > 0);
+const replaceBlockedByReadOnly = computed(
+  () =>
+    props.readOnlyMode &&
+    destSiblings.value.some((s) => s.summary.file_count > 0),
+);
 
 function hydrate(): void {
   errorMsg.value = '';
@@ -103,7 +110,7 @@ function hydrate(): void {
   }
 
   form.new_edition = t.summary.edition ?? '';
-  form.move_files = true;
+  form.move_files = !props.readOnlyMode;
   form.collision_mode = 'keep_both';
   form.replace_target_id = destSiblings.value[0] ? String(destSiblings.value[0].summary.id) : '';
 }
@@ -139,7 +146,12 @@ async function submit(): Promise<void> {
 
   let collision_action: MoveCollisionActionBody = { action: 'fail' };
   if (hasSiblingCollision.value) {
-    if (form.collision_mode === 'replace_existing' && props.canDelete && form.replace_target_id) {
+    if (
+      form.collision_mode === 'replace_existing' &&
+      props.canDelete &&
+      !replaceBlockedByReadOnly.value &&
+      form.replace_target_id
+    ) {
       collision_action = {
         action: 'replace_existing',
         replace_target_id: form.replace_target_id,
@@ -158,7 +170,7 @@ async function submit(): Promise<void> {
       dest_folder_path: form.dest_folder_path.trim() || null,
       new_label: form.new_label.trim() || null,
       new_edition: form.new_edition.trim() || null,
-      move_files: form.move_files,
+      move_files: props.readOnlyMode ? false : form.move_files,
       collision_action,
       routing_mode: form.routing_mode,
       routed_by_rule_id: props.initialSuggestion ? String(props.initialSuggestion.matched_rule_id) : null,
@@ -239,18 +251,29 @@ async function submit(): Promise<void> {
             </span>
           </label>
 
-          <label v-if="canDelete" class="flex items-start gap-2 cursor-pointer">
+          <label
+            v-if="canDelete"
+            class="flex items-start gap-2"
+            :class="replaceBlockedByReadOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+          >
             <input
               v-model="form.collision_mode"
               type="radio"
               value="replace_existing"
+              :disabled="replaceBlockedByReadOnly"
               class="mt-0.5 accent-[var(--accent)]"
             />
             <span class="flex-1">
               <strong class="block text-err">Replace Existing Version</strong>
-              <span class="text-muted block">Recycles the replaced sibling's files after this move succeeds.</span>
+              <span class="text-muted block">
+                {{
+                  replaceBlockedByReadOnly
+                    ? 'Disabled in Read-Only Safe Mode while the existing sibling has files on disk.'
+                    : "Recycles the replaced sibling's files after this move succeeds."
+                }}
+              </span>
               <select
-                v-if="form.collision_mode === 'replace_existing' && destSiblings.length > 1"
+                v-if="form.collision_mode === 'replace_existing' && !replaceBlockedByReadOnly && destSiblings.length > 1"
                 v-model="form.replace_target_id"
                 class="field mt-1.5 text-base sm:text-xs"
               >
@@ -280,10 +303,23 @@ async function submit(): Promise<void> {
       </label>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-        <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-          <input v-model="form.move_files" type="checkbox" class="accent-[var(--accent)]" />
-          <span>Move files &amp; sidecars on disk</span>
-        </label>
+        <div class="space-y-1">
+          <label
+            class="flex items-center gap-2 text-xs text-fg"
+            :class="readOnlyMode ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
+          >
+            <input
+              v-model="form.move_files"
+              type="checkbox"
+              :disabled="readOnlyMode"
+              class="accent-[var(--accent)]"
+            />
+            <span>Move files &amp; sidecars on disk</span>
+          </label>
+          <p v-if="readOnlyMode" class="text-[11px] text-warn">
+            Read-Only Safe Mode: DB-only move (files on disk will not be moved).
+          </p>
+        </div>
 
         <label class="block space-y-1">
           <span class="micro-label">Routing Mode After Move</span>

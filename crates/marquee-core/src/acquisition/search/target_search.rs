@@ -26,7 +26,9 @@ use super::matching::{
     ItemExternalIds, UpgradeTargetContext, evaluate_upgrade_over_target, looks_like_tv_release,
     match_release_to_item_episodes, release_external_id_matches,
 };
-use super::{EvaluatedReleaseView, TargetSearchResult, indexer_matches_target_tags};
+use super::{
+    EvaluatedReleaseView, IndexerSearchTelemetry, TargetSearchResult, indexer_matches_target_tags,
+};
 
 struct TargetSearchContext {
     target: version_targets::Model,
@@ -64,6 +66,18 @@ impl AcquisitionService {
         episode: Option<i32>,
         interactive: bool,
     ) -> Result<TargetSearchResult, CoreError> {
+        self.search_target_with_query(target_id, season, episode, interactive, None)
+            .await
+    }
+
+    pub async fn search_target_with_query(
+        &self,
+        target_id: VersionTargetId,
+        season: Option<i32>,
+        episode: Option<i32>,
+        interactive: bool,
+        query_override: Option<&str>,
+    ) -> Result<TargetSearchResult, CoreError> {
         let now = Utc::now();
         let ctx = self
             .load_target_search_context(target_id, interactive, now)
@@ -84,9 +98,22 @@ impl AcquisitionService {
             }
         };
         let ruleset = self.quality.compiled_ruleset().await?;
-        let query_params = build_search_query_params(&ctx.item, &ctx.ext_ids, season, episode);
+        let mut query_params = build_search_query_params(&ctx.item, &ctx.ext_ids, season, episode);
+        let custom_query = query_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(256).collect::<String>());
+        if let Some(ref q) = custom_query {
+            query_params.query = Some(q.clone());
+            query_params.imdb_id = None;
+            query_params.tmdb_id = None;
+            query_params.tvdb_id = None;
+            query_params.season = None;
+            query_params.episode = None;
+        }
+        let query_used = custom_query.unwrap_or_else(|| ctx.item.title.clone());
 
-        let (raw_hits, indexer_errors) = self
+        let (raw_hits, indexer_errors, indexer_telemetry) = self
             .query_eligible_indexers(&ctx.eligible_indexers, &query_params)
             .await;
 
@@ -136,10 +163,11 @@ impl AcquisitionService {
 
         Ok(TargetSearchResult {
             version_target_id: target_id,
-            query_used: ctx.item.title,
+            query_used,
             has_quality_profile: profile.is_some(),
             indexers_queried: ctx.eligible_indexers.len(),
             indexer_errors,
+            indexer_telemetry,
             releases: evaluated,
         })
     }
@@ -274,7 +302,11 @@ impl AcquisitionService {
         &self,
         eligible_indexers: &'a [indexers::Model],
         query_params: &SearchQueryParams,
-    ) -> (Vec<(&'a indexers::Model, RawRelease)>, Vec<String>) {
+    ) -> (
+        Vec<(&'a indexers::Model, RawRelease)>,
+        Vec<String>,
+        Vec<IndexerSearchTelemetry>,
+    ) {
         const MAX_CONCURRENT_INDEXER_QUERIES: usize = 6;
         let semaphore = tokio::sync::Semaphore::new(MAX_CONCURRENT_INDEXER_QUERIES);
 
@@ -298,7 +330,19 @@ impl AcquisitionService {
                             true,
                         )
                         .await;
-                        return (Vec::new(), Some(format!("{}: {}", idx_row.name, msg)));
+                        let telem = IndexerSearchTelemetry {
+                            indexer_id: IndexerId::new(idx_row.id),
+                            indexer_name: idx_row.name.clone(),
+                            status: "error".to_string(),
+                            result_count: 0,
+                            latency_ms: 0,
+                            error: Some(msg.clone()),
+                        };
+                        return (
+                            Vec::new(),
+                            Some(format!("{}: {}", idx_row.name, msg)),
+                            telem,
+                        );
                     }
                 };
                 let started = Instant::now();
@@ -306,10 +350,19 @@ impl AcquisitionService {
                     Ok(releases) => {
                         let latency =
                             i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        let count = releases.len();
                         self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
                             .await;
                         let hits = releases.into_iter().map(|rel| (idx_row, rel)).collect();
-                        (hits, None)
+                        let telem = IndexerSearchTelemetry {
+                            indexer_id: IndexerId::new(idx_row.id),
+                            indexer_name: idx_row.name.clone(),
+                            status: "ok".to_string(),
+                            result_count: count,
+                            latency_ms: latency,
+                            error: None,
+                        };
+                        (hits, None, telem)
                     }
                     Err(err) => {
                         let latency =
@@ -325,7 +378,19 @@ impl AcquisitionService {
                             is_local,
                         )
                         .await;
-                        (Vec::new(), Some(format!("{}: {}", idx_row.name, msg)))
+                        let telem = IndexerSearchTelemetry {
+                            indexer_id: IndexerId::new(idx_row.id),
+                            indexer_name: idx_row.name.clone(),
+                            status: "error".to_string(),
+                            result_count: 0,
+                            latency_ms: latency,
+                            error: Some(msg.clone()),
+                        };
+                        (
+                            Vec::new(),
+                            Some(format!("{}: {}", idx_row.name, msg)),
+                            telem,
+                        )
                     }
                 }
             }
@@ -334,14 +399,16 @@ impl AcquisitionService {
 
         let mut raw_hits: Vec<(&'a indexers::Model, RawRelease)> = Vec::new();
         let mut indexer_errors = Vec::new();
-        for (hits, err_opt) in outcomes {
+        let mut telemetry = Vec::with_capacity(outcomes.len());
+        for (hits, err_opt, telem) in outcomes {
             raw_hits.extend(hits);
             if let Some(err) = err_opt {
                 indexer_errors.push(err);
             }
+            telemetry.push(telem);
         }
 
-        (raw_hits, indexer_errors)
+        (raw_hits, indexer_errors, telemetry)
     }
 
     async fn evaluate_target_release(

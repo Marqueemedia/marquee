@@ -176,6 +176,7 @@ pub struct MediaItemDetail {
     pub content_rating: Option<String>,
     pub original_language: Option<String>,
     pub collection_id: Option<CollectionId>,
+    pub collection_name: Option<String>,
     pub last_metadata_sync_at: Option<DateTime<Utc>>,
     pub movie_details: Option<MovieDetailsView>,
     pub series_details: Option<SeriesDetailsView>,
@@ -240,18 +241,26 @@ pub struct UpsertSeriesInput {
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdateMediaItemInput {
+    pub media_type: Option<MediaType>,
     pub title: Option<String>,
     pub year: Option<Option<i32>>,
     pub overview: Option<Option<String>>,
     pub status: Option<Option<String>>,
+    pub poster_url: Option<Option<String>>,
+    pub backdrop_url: Option<Option<String>>,
+    pub runtime_mins: Option<Option<i32>>,
+    pub content_rating: Option<Option<String>>,
+    pub original_language: Option<Option<String>>,
     pub in_cinemas_date: Option<Option<String>>,
     pub digital_release_date: Option<Option<String>>,
     pub physical_release_date: Option<Option<String>>,
     pub series_type: Option<SeriesType>,
     pub episode_ordering: Option<EpisodeOrdering>,
+    pub tmdb_episode_group_id: Option<Option<String>>,
     pub network_name: Option<Option<String>>,
     pub broadcast_type: Option<Option<String>>,
     pub aliases: Option<Vec<UpsertAliasInput>>,
+    pub genres: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -773,9 +782,24 @@ impl CatalogService {
                             id.as_i64()
                         )));
                     };
-                    let is_movie = existing.media_type == MediaType::Movie.as_str();
+                    let existing_mt = existing
+                        .media_type
+                        .parse::<MediaType>()
+                        .unwrap_or(MediaType::Movie);
+                    let is_movie = existing_mt == MediaType::Movie;
 
                     let mut active: media_items::ActiveModel = existing.into();
+                    if let Some(new_mt) = input.media_type
+                        && new_mt != existing_mt
+                    {
+                        if is_movie || new_mt == MediaType::Movie {
+                            return Err(CoreError::validation(
+                                "media_type can only be switched between series and anime",
+                                Some("media_type"),
+                            ));
+                        }
+                        active.media_type = Set(new_mt.as_str().to_string());
+                    }
                     if let Some(title) = clean_title {
                         let sort_title = compute_sort_title(&title);
                         active.title = Set(title);
@@ -802,6 +826,29 @@ impl CatalogService {
                             .take(32)
                             .collect::<String>();
                         active.status = Set(status);
+                    }
+                    if let Some(poster) = input.poster_url {
+                        active.poster_url = Set(clean_opt_len(poster, 1024));
+                    }
+                    if let Some(backdrop) = input.backdrop_url {
+                        active.backdrop_url = Set(clean_opt_len(backdrop, 1024));
+                    }
+                    if let Some(runtime) = input.runtime_mins {
+                        if let Some(r) = runtime
+                            && r < 0
+                        {
+                            return Err(CoreError::validation(
+                                "runtime_mins cannot be negative",
+                                Some("runtime_mins"),
+                            ));
+                        }
+                        active.runtime_mins = Set(runtime);
+                    }
+                    if let Some(cr) = input.content_rating {
+                        active.content_rating = Set(clean_opt_len(cr, 32));
+                    }
+                    if let Some(lang) = input.original_language {
+                        active.original_language = Set(clean_opt_len(lang, 16));
                     }
                     active.updated_at = Set(now);
                     active.update(tx).await.map_err(map_catalog_db_err)?;
@@ -849,6 +896,7 @@ impl CatalogService {
                         }
                     } else if input.series_type.is_some()
                         || input.episode_ordering.is_some()
+                        || input.tmdb_episode_group_id.is_some()
                         || input.network_name.is_some()
                         || input.broadcast_type.is_some()
                     {
@@ -863,6 +911,9 @@ impl CatalogService {
                             }
                             if let Some(eo) = input.episode_ordering {
                                 sd.episode_ordering = Set(eo.as_str().to_string());
+                            }
+                            if let Some(eg) = input.tmdb_episode_group_id {
+                                sd.tmdb_episode_group_id = Set(clean_opt_len(eg, 64));
                             }
                             if let Some(net) = input.network_name {
                                 sd.network_name = Set(clean_opt_len(net, 128));
@@ -892,7 +943,10 @@ impl CatalogService {
                                     .unwrap_or(EpisodeOrdering::TmdbAired)
                                     .as_str()
                                     .to_string()),
-                                tmdb_episode_group_id: Set(None),
+                                tmdb_episode_group_id: Set(clean_opt_len(
+                                    input.tmdb_episode_group_id.flatten(),
+                                    64,
+                                )),
                             }
                             .insert(tx)
                             .await?;
@@ -900,7 +954,15 @@ impl CatalogService {
                     }
 
                     if let Some(aliases) = clean_aliases {
-                        sync_aliases(tx, id.as_i64(), &aliases).await?;
+                        replace_aliases(tx, id.as_i64(), &aliases).await?;
+                    }
+                    if let Some(genres) = input.genres {
+                        let cleaned_genres: Vec<String> = genres
+                            .into_iter()
+                            .map(|g| g.trim().chars().take(64).collect::<String>())
+                            .filter(|g| !g.is_empty())
+                            .collect();
+                        sync_genres(tx, id.as_i64(), &cleaned_genres).await?;
                     }
 
                     Ok::<(), CoreError>(())
@@ -2143,6 +2205,17 @@ impl CatalogService {
         tmdb: &TmdbClient,
         override_tmdb_id: Option<i32>,
     ) -> Result<MediaItemDetail, CoreError> {
+        self.refresh_metadata_with_tmdb_and_quality(id, tmdb, override_tmdb_id, None)
+            .await
+    }
+
+    pub async fn refresh_metadata_with_tmdb_and_quality(
+        &self,
+        id: MediaItemId,
+        tmdb: &TmdbClient,
+        override_tmdb_id: Option<i32>,
+        quality: Option<&QualityService>,
+    ) -> Result<MediaItemDetail, CoreError> {
         let existing = self.get_item(id).await?;
         let provider = match existing.media_type {
             MediaType::Movie => ExternalIdProvider::TmdbMovie,
@@ -2379,16 +2452,21 @@ impl CatalogService {
                         am.updated_at = Set(now);
                         am.update(tx).await?;
 
-                        if let Some(network) = clean_opt_len(details.network_name, 128) {
+                        let cleaned_network = clean_opt_len(details.network_name, 128);
+                        if is_rematch || cleaned_network.is_some() {
                             if let Some(existing_sd) =
                                 series_details::Entity::find_by_id(id.as_i64())
                                     .one(tx)
                                     .await?
                             {
                                 let mut sd_am: series_details::ActiveModel = existing_sd.into();
-                                sd_am.network_name = Set(Some(network));
+                                sd_am.network_name = Set(cleaned_network);
+                                if is_rematch {
+                                    sd_am.broadcast_type = Set(None);
+                                    sd_am.tmdb_episode_group_id = Set(None);
+                                }
                                 sd_am.update(tx).await?;
-                            } else {
+                            } else if let Some(network) = cleaned_network {
                                 let default_series_type = if existing.media_type == MediaType::Anime
                                 {
                                     SeriesType::Anime
@@ -2462,7 +2540,7 @@ impl CatalogService {
                 .await?;
 
             if !seasons_input.is_empty() || is_rematch {
-                self.sync_seasons_and_episodes(id, seasons_input, None)
+                self.sync_seasons_and_episodes(id, seasons_input, quality)
                     .await?;
             }
         }
@@ -2787,6 +2865,43 @@ async fn sync_external_ids(
     Ok(())
 }
 
+async fn replace_aliases(
+    tx: &DatabaseTransaction,
+    media_item_id: i64,
+    aliases: &[(String, String, Option<String>, String)],
+) -> Result<(), CoreError> {
+    let existing = media_aliases::Entity::find()
+        .filter(media_aliases::Column::MediaItemId.eq(media_item_id))
+        .all(tx)
+        .await?;
+    let desired_norms: BTreeSet<&str> = aliases.iter().map(|(_, norm, _, _)| norm.as_str()).collect();
+    let mut existing_norms: BTreeSet<String> = BTreeSet::new();
+    for row in existing {
+        if !desired_norms.contains(row.normalized_alias.as_str()) {
+            media_aliases::Entity::delete_by_id(row.id).exec(tx).await?;
+        } else {
+            existing_norms.insert(row.normalized_alias);
+        }
+    }
+    for (alias, norm, lang, source) in aliases {
+        if existing_norms.contains(norm) {
+            continue;
+        }
+        existing_norms.insert(norm.clone());
+        media_aliases::ActiveModel {
+            media_item_id: Set(media_item_id),
+            alias: Set(alias.clone()),
+            normalized_alias: Set(norm.clone()),
+            language: Set(lang.clone()),
+            source: Set(source.clone()),
+            ..Default::default()
+        }
+        .insert(tx)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn sync_aliases(
     tx: &DatabaseTransaction,
     media_item_id: i64,
@@ -3009,6 +3124,15 @@ async fn hydrate_media_item_detail(
         })
         .collect();
 
+    let collection_name = if let Some(cid) = row.collection_id {
+        collections::Entity::find_by_id(cid)
+            .one(conn)
+            .await?
+            .map(|c| c.title)
+    } else {
+        None
+    };
+
     Ok(MediaItemDetail {
         id: MediaItemId::new(row.id),
         media_type,
@@ -3023,6 +3147,7 @@ async fn hydrate_media_item_detail(
         content_rating: row.content_rating,
         original_language: row.original_language,
         collection_id: row.collection_id.map(CollectionId::new),
+        collection_name,
         last_metadata_sync_at: row.last_metadata_sync_at.map(|ts| ts.with_timezone(&Utc)),
         movie_details: movie_details_row.map(|md| MovieDetailsView {
             in_cinemas_date: md.in_cinemas_date,

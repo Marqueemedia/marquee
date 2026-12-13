@@ -15953,6 +15953,41 @@
           }
         }
       },
+      "IndexerSearchTelemetryResponse": {
+        "type": "object",
+        "required": [
+          "indexer_id",
+          "indexer_name",
+          "status",
+          "result_count",
+          "latency_ms"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "indexer_id": {
+            "$ref": "#/components/schemas/IndexerId"
+          },
+          "indexer_name": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "result_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "JellyfinAuthConfigDto": {
         "type": "object",
         "properties": {
@@ -16610,6 +16645,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "collection_name": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "content_rating": {
@@ -19197,7 +19238,8 @@
           "user_id",
           "username",
           "roles",
-          "permissions"
+          "permissions",
+          "read_only_mode"
         ],
         "properties": {
           "email": {
@@ -19211,6 +19253,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "read_only_mode": {
+            "type": "boolean"
+          },
+          "recycle_bin_path": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "roles": {
             "type": "array",
@@ -21432,6 +21483,12 @@
           "interactive": {
             "type": "boolean"
           },
+          "query_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "season": {
             "type": [
               "integer",
@@ -22109,6 +22166,7 @@
           "has_quality_profile",
           "indexers_queried",
           "indexer_errors",
+          "indexer_telemetry",
           "releases",
           "grabbed",
           "delayed",
@@ -22136,6 +22194,12 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "indexer_telemetry": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerSearchTelemetryResponse"
             }
           },
           "indexers_queried": {
@@ -23018,7 +23082,19 @@
               "$ref": "#/components/schemas/MediaAliasDto"
             }
           },
+          "backdrop_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "broadcast_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_rating": {
             "type": [
               "string",
               "null"
@@ -23040,13 +23116,38 @@
               }
             ]
           },
+          "genres": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
           "in_cinemas_date": {
             "type": [
               "string",
               "null"
             ]
           },
+          "media_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "network_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_language": {
             "type": [
               "string",
               "null"
@@ -23063,6 +23164,19 @@
               "string",
               "null"
             ]
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "series_type": {
             "oneOf": [
@@ -23081,6 +23195,12 @@
             ]
           },
           "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb_episode_group_id": {
             "type": [
               "string",
               "null"

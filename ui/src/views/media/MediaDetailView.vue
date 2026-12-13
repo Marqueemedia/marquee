@@ -1,7 +1,16 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { AlertCircle, AlertTriangle, CheckCircle2, History, Loader2, Search, Sparkles } from 'lucide-vue-next';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  FolderInput,
+  History,
+  Loader2,
+  Search,
+  Sparkles,
+} from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
@@ -16,8 +25,15 @@ import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
 import type { LifecycleTone } from '@/components/primitives/types';
 import {
   automaticSearch,
+  cancelDelayedGrab,
+  getQueue,
+  grabDelayedNow,
+  listDelayedGrabs,
   listHistory,
+  removeQueueItem,
   type ActivityHistoryResponse,
+  type PendingDelayedGrabResponse,
+  type QueueEntryResponse,
 } from '@/api/acquisition';
 import {
   deleteMedia,
@@ -26,10 +42,11 @@ import {
   refreshMediaMetadata,
   rematchMediaItem,
   rescanMedia,
+  type EpisodeResponse,
   type MediaItemDetailResponse,
   type MediaLookupResult,
 } from '@/api/media';
-import { getMediaManagementConfig } from '@/api/mediaManagement';
+import { getMediaManagementConfig, importFile, type ImportModeDto } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import { listTags, type TagResponse } from '@/api/tags';
@@ -44,6 +61,7 @@ import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDateTime } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
 const props = defineProps<{
@@ -53,6 +71,7 @@ const props = defineProps<{
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const jobsStore = useJobsStore();
 const shell = useShellStore();
 
 const loading = ref(true);
@@ -90,8 +109,31 @@ const fixMatchApplying = ref<number | null>(null);
 const fixMatchResults = ref<MediaLookupResult[]>([]);
 const fixMatchError = ref('');
 
-// Per-item activity history
+// Per-item activity history (MDR-010)
 const itemHistory = ref<ActivityHistoryResponse[]>([]);
+const itemHistoryTotal = ref(0);
+const itemHistoryHasMore = ref(false);
+const itemHistoryPage = ref(1);
+const loadingMoreHistory = ref(false);
+
+// Live queue & delayed grabs for this item (Spec Gap #1)
+const itemQueueEntries = ref<QueueEntryResponse[]>([]);
+const itemDelayedGrabs = ref<PendingDelayedGrabResponse[]>([]);
+
+// Inline background job progress strip (Spec Gap #2)
+const itemTrackedJobIds = ref<string[]>([]);
+
+// Inline Manual Import modal (Spec Gap #3)
+const manualImportOpen = ref(false);
+const manualImportTargetId = ref<string | null>(null);
+const manualImportForm = reactive({
+  source_path: '',
+  mode: 'auto' as ImportModeDto,
+  replace_existing: false,
+  episode_ids: [] as string[],
+});
+const manualImportSubmitting = ref(false);
+const manualImportError = ref('');
 
 // Delete title / library copy
 const deleteMediaOpen = ref(false);
@@ -110,7 +152,9 @@ const removeError = ref<string | null>(null);
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canDelete = computed(() => auth.hasPermission('library.delete'));
 const canGrab = computed(() => auth.hasPermission('queue.manage'));
+const canViewQueue = computed(() => auth.hasPermission('queue.view'));
 const effectiveReadOnly = computed(() => auth.readOnlyMode || readOnlyMode.value);
+const effectiveRecycleBinPath = computed(() => recycleBinPath.value ?? auth.recycleBinPath);
 
 // Move Target modal & non-blocking routing suggestion banner
 const moveModalOpen = ref(false);
@@ -129,7 +173,30 @@ function openMoveModal(targetId: string, suggestion: RoutingSuggestionResponse |
   moveModalOpen.value = true;
 }
 
+function trackItemJob(jobId: string, kind: string): void {
+  jobsStore.track(jobId, kind);
+  if (!itemTrackedJobIds.value.includes(jobId)) {
+    itemTrackedJobIds.value = [...itemTrackedJobIds.value, jobId];
+  }
+}
+
+const activeItemJobs = computed(() =>
+  itemTrackedJobIds.value
+    .map((id) => jobsStore.jobs[id])
+    .filter((j): j is NonNullable<typeof j> => Boolean(j) && (j.state === 'running' || j.state === 'failed')),
+);
+
 function handleRoutingSuggestion(payload: { targetId: string; suggestion: RoutingSuggestionResponse }): void {
+  if (payload.suggestion.auto_move_job_id) {
+    const jobId = String(payload.suggestion.auto_move_job_id);
+    trackItemJob(jobId, 'target_move');
+    pendingSuggestion.value = null;
+    banner.value = {
+      tone: 'ok',
+      text: `Routing rule "${payload.suggestion.matched_rule_name}" automatically queued move to ${payload.suggestion.dest_library_name} (job #${jobId}).`,
+    };
+    return;
+  }
   pendingSuggestion.value = payload;
 }
 
@@ -154,8 +221,38 @@ async function dismissAndPinSuggestion(): Promise<void> {
 
 function handleMoveQueued(jobId: string): void {
   pendingSuggestion.value = null;
+  trackItemJob(jobId, 'target_move');
   banner.value = { tone: 'ok', text: `Version move queued (job #${jobId}).` };
 }
+
+function selectActiveTarget(id: string): void {
+  activeTargetId.value = id;
+  if (String(route.query.target ?? '') !== id) {
+    void router.replace({ query: { ...route.query, target: id } });
+  }
+}
+
+const allItemEpisodes = computed<EpisodeResponse[]>(() => {
+  if (!media.value) return [];
+  const list: EpisodeResponse[] = [];
+  for (const s of media.value.seasons) {
+    for (const ep of s.episodes) list.push(ep);
+  }
+  return list;
+});
+
+const releasePickerScopeEpisodeIds = computed<string[]>(() => {
+  if (!media.value || media.value.media_type === 'movie') return [];
+  const { season, episode } = releasePickerScope.value;
+  if (season === null) return [];
+  const matchingSeason = media.value.seasons.find((s) => s.season_number === season);
+  if (!matchingSeason) return [];
+  if (episode !== null) {
+    const ep = matchingSeason.episodes.find((e) => e.episode_number === episode);
+    return ep ? [String(ep.id)] : [];
+  }
+  return matchingSeason.episodes.map((e) => String(e.id));
+});
 
 const activeTarget = computed(
   () =>
@@ -179,6 +276,13 @@ const lifecycleSummary = computed<{ tone: LifecycleTone; label: string }>(() => 
   const monitored = targets.value.filter((t) => t.summary.monitored);
   if (monitored.length === 0) return { tone: 'muted', label: 'Unmonitored' };
   if (monitored.every((t) => t.summary.cutoff_met)) return { tone: 'ok', label: 'Cutoff Met' };
+  if (
+    media.value &&
+    media.value.media_type !== 'movie' &&
+    monitored.some((t) => (t.summary.missing_monitored_count ?? 0) > 0)
+  ) {
+    return { tone: 'err', label: 'Missing' };
+  }
   if (monitored.some((t) => t.summary.file_count > 0)) return { tone: 'warn', label: 'Upgrade Wanted' };
   return { tone: 'err', label: 'Missing' };
 });
@@ -216,9 +320,9 @@ async function loadAll(preferredTargetId?: string): Promise<void> {
     );
     targets.value = detailResults;
 
-    // Pick active target: explicit arg -> query ?target= -> previous -> first
+    // Pick active target: explicit arg -> current active tab -> query ?target= -> first (MDR-007)
     const queryTarget = route.query.target ? String(route.query.target) : null;
-    const candidate = preferredTargetId ?? queryTarget ?? activeTargetId.value;
+    const candidate = preferredTargetId ?? activeTargetId.value ?? queryTarget;
     if (candidate && detailResults.some((t) => String(t.summary.id) === candidate)) {
       activeTargetId.value = candidate;
     } else {
@@ -234,12 +338,58 @@ async function loadAll(preferredTargetId?: string): Promise<void> {
   }
 }
 
+async function loadItemHistory(page = 1, append = false): Promise<void> {
+  if (!canViewQueue.value) {
+    itemHistory.value = [];
+    itemHistoryTotal.value = 0;
+    itemHistoryHasMore.value = false;
+    return;
+  }
+  if (append) loadingMoreHistory.value = true;
+  try {
+    const res = await listHistory({ media_item_id: props.id, page, page_size: 25 });
+    itemHistory.value = append ? [...itemHistory.value, ...res.items] : res.items;
+    itemHistoryTotal.value = res.total;
+    itemHistoryHasMore.value = res.has_more;
+    itemHistoryPage.value = page;
+  } catch {
+    if (!append) {
+      itemHistory.value = [];
+      itemHistoryTotal.value = 0;
+      itemHistoryHasMore.value = false;
+    }
+  } finally {
+    loadingMoreHistory.value = false;
+  }
+}
+
+async function loadItemQueue(): Promise<void> {
+  if (!canViewQueue.value) {
+    itemQueueEntries.value = [];
+    itemDelayedGrabs.value = [];
+    return;
+  }
+  const [queueRes, delayedRes] = await Promise.allSettled([
+    getQueue(),
+    listDelayedGrabs({ media_item_id: props.id, page: 1, page_size: 50 }),
+  ]);
+  if (queueRes.status === 'fulfilled') {
+    itemQueueEntries.value = queueRes.value.filter(
+      (entry) =>
+        entry.tracked_download?.media_item_id &&
+        String(entry.tracked_download.media_item_id) === String(props.id),
+    );
+  }
+  if (delayedRes.status === 'fulfilled') {
+    itemDelayedGrabs.value = delayedRes.value.items;
+  }
+}
+
 async function loadAuxiliary(): Promise<void> {
-  const [profilesRes, tagsRes, mmRes, histRes] = await Promise.allSettled([
+  const [profilesRes, tagsRes, mmRes] = await Promise.allSettled([
     listQualityProfiles(),
     listTags(),
     auth.hasPermission('system.settings') ? getMediaManagementConfig() : Promise.reject(new Error('no-perm')),
-    listHistory({ media_item_id: props.id, page: 1, page_size: 25 }),
   ]);
   if (profilesRes.status === 'fulfilled') profiles.value = profilesRes.value;
   if (tagsRes.status === 'fulfilled') tags.value = tagsRes.value;
@@ -247,9 +397,7 @@ async function loadAuxiliary(): Promise<void> {
     readOnlyMode.value = Boolean(mmRes.value.read_only_mode);
     recycleBinPath.value = mmRes.value.recycle_bin_path ?? null;
   }
-  if (histRes.status === 'fulfilled') {
-    itemHistory.value = histRes.value.items;
-  }
+  await Promise.all([loadItemHistory(1, false), loadItemQueue()]);
 }
 
 watch(
@@ -259,6 +407,22 @@ watch(
     targets.value = [];
     activeTargetId.value = null;
     banner.value = null;
+    pendingSuggestion.value = null;
+    releasePickerOpen.value = false;
+    organizeOpen.value = false;
+    editDrawerOpen.value = false;
+    fixMatchOpen.value = false;
+    moveModalOpen.value = false;
+    deleteMediaOpen.value = false;
+    removeTargetId.value = null;
+    manualImportOpen.value = false;
+    itemHistory.value = [];
+    itemHistoryTotal.value = 0;
+    itemHistoryHasMore.value = false;
+    itemHistoryPage.value = 1;
+    itemQueueEntries.value = [];
+    itemDelayedGrabs.value = [];
+    itemTrackedJobIds.value = [];
     void loadAll();
     void loadAuxiliary();
   },
@@ -289,10 +453,20 @@ useSseEvent('media.updated', (ev) => {
   if (deletingMedia.value || ev.reason === 'media.deleted') return;
   if (!ev.media_item_id || String(ev.media_item_id) === String(props.id)) {
     void loadAll();
+    void loadItemHistory(1, false);
+    void loadItemQueue();
   }
 });
 useSseEvent('download.imported', () => {
   void loadAll();
+  void loadItemHistory(1, false);
+  void loadItemQueue();
+});
+useSseEvent('job.completed', (ev) => {
+  if (itemTrackedJobIds.value.includes(String(ev.job_id))) {
+    void loadAll();
+    void loadItemHistory(1, false);
+  }
 });
 
 // ── Actions ───────────────────────────────────────────────────────────────
@@ -386,6 +560,7 @@ async function handleRescan(): Promise<void> {
   banner.value = null;
   try {
     const res = await rescanMedia(props.id);
+    trackItemJob(String(res.job_id), res.kind ?? 'library_rescan');
     banner.value = {
       tone: 'ok',
       text: `Disk rescan queued (job #${res.job_id}).`,
@@ -454,7 +629,8 @@ async function runFixMatchSearch(): Promise<void> {
   fixMatchSearching.value = true;
   fixMatchError.value = '';
   try {
-    const tmdbMatch = /^(?:tmdb:)?(\d+)$/i.exec(raw);
+    // Require explicit tmdb: prefix so numeric titles like "1917" or "300" search by title (MDR-003)
+    const tmdbMatch = /^tmdb:(\d+)$/i.exec(raw);
     const imdbMatch = /^(tt\d{5,})$/i.exec(raw);
     const query: {
       media_type: MediaItemDetailResponse['media_type'];
@@ -464,7 +640,7 @@ async function runFixMatchSearch(): Promise<void> {
     } = { media_type: media.value.media_type };
     if (tmdbMatch) {
       query.tmdb_id = Number(tmdbMatch[1]);
-    } else if (imdbMatch && media.value.media_type === 'movie') {
+    } else if (imdbMatch) {
       query.imdb_id = imdbMatch[1].toLowerCase();
     } else {
       query.term = raw;
@@ -524,8 +700,14 @@ const deleteSelectedFilesCount = computed(() => {
   return totalMediaFilesCount.value;
 });
 
+watch(deleteSelectedFilesCount, (count) => {
+  if (count === 0 && deleteMediaFiles.value) {
+    deleteMediaFiles.value = false;
+  }
+});
+
 function requestDeleteMedia(): void {
-  if (!media.value || effectiveReadOnly.value) return;
+  if (!media.value) return;
   deleteMediaOpen.value = true;
   deleteMediaScope.value = targets.value.length > 1 ? 'active_target' : 'all_libraries';
   deleteMediaFiles.value = false;
@@ -538,10 +720,11 @@ async function confirmDeleteMedia(): Promise<void> {
   deletingMedia.value = true;
   deleteMediaError.value = null;
   const libId = sourceLibrary.value ? String(sourceLibrary.value.id) : null;
+  const deleteDiskFiles = effectiveReadOnly.value ? false : deleteMediaFiles.value;
   try {
     if (targets.value.length > 1 && deleteMediaScope.value === 'active_target' && activeTarget.value) {
       await deleteTarget(String(activeTarget.value.summary.id), {
-        deleteFiles: deleteMediaFiles.value,
+        deleteFiles: deleteDiskFiles,
       });
       deleteMediaOpen.value = false;
       activeTargetId.value = null;
@@ -549,7 +732,7 @@ async function confirmDeleteMedia(): Promise<void> {
       return;
     }
     await deleteMedia(String(media.value.id), {
-      deleteFiles: deleteMediaFiles.value,
+      deleteFiles: deleteDiskFiles,
       addImportExclusion: deleteMediaExclusion.value,
     });
     deleteMediaOpen.value = false;
@@ -564,7 +747,7 @@ async function confirmDeleteMedia(): Promise<void> {
 
 function requestRemoveTarget(targetId?: string): void {
   const id = targetId ?? activeTargetId.value;
-  if (!id || effectiveReadOnly.value || targets.value.length <= 1) return;
+  if (!id || targets.value.length <= 1) return;
   removeTargetId.value = id;
   removeTargetDeleteFiles.value = false;
   removeError.value = null;
@@ -576,7 +759,7 @@ async function confirmRemoveTarget(): Promise<void> {
   removeError.value = null;
   try {
     await deleteTarget(removeTargetId.value, {
-      deleteFiles: removeTargetDeleteFiles.value,
+      deleteFiles: effectiveReadOnly.value ? false : removeTargetDeleteFiles.value,
     });
     removeTargetId.value = null;
     await loadAll();
@@ -585,6 +768,121 @@ async function confirmRemoveTarget(): Promise<void> {
   } finally {
     removingTarget.value = false;
   }
+}
+
+async function handleGrabDelayedNow(delayedGrabId: string): Promise<void> {
+  if (!canGrab.value) return;
+  try {
+    await grabDelayedNow(delayedGrabId);
+    banner.value = { tone: 'ok', text: 'Delayed release sent to download client.' };
+    await Promise.all([loadItemQueue(), loadItemHistory(1, false)]);
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to grab delayed release.',
+    };
+  }
+}
+
+async function handleCancelDelayedGrab(delayedGrabId: string): Promise<void> {
+  if (!canGrab.value) return;
+  try {
+    await cancelDelayedGrab(delayedGrabId);
+    banner.value = { tone: 'ok', text: 'Delayed grab cancelled.' };
+    await loadItemQueue();
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to cancel delayed grab.',
+    };
+  }
+}
+
+async function handleRemoveQueueEntry(payload: {
+  clientId: string;
+  externalId: string;
+  blocklist: boolean;
+}): Promise<void> {
+  if (!canGrab.value) return;
+  try {
+    await removeQueueItem(payload.clientId, payload.externalId, {
+      blocklist: payload.blocklist,
+    });
+    banner.value = {
+      tone: 'ok',
+      text: payload.blocklist
+        ? 'Removed from queue and added to blocklist.'
+        : 'Removed from download queue.',
+    };
+    await Promise.all([loadItemQueue(), loadItemHistory(1, false)]);
+  } catch (err) {
+    banner.value = {
+      tone: 'err',
+      text: err instanceof ApiClientError ? err.message : 'Failed to remove queue item.',
+    };
+  }
+}
+
+function openManualImport(targetId: string): void {
+  if (effectiveReadOnly.value) return;
+  manualImportTargetId.value = targetId;
+  manualImportForm.source_path = '';
+  manualImportForm.mode = 'auto';
+  manualImportForm.replace_existing = false;
+  manualImportForm.episode_ids = [];
+  manualImportError.value = '';
+  manualImportOpen.value = true;
+}
+
+function toggleManualImportEpisode(epId: string): void {
+  const idx = manualImportForm.episode_ids.indexOf(epId);
+  if (idx >= 0) manualImportForm.episode_ids.splice(idx, 1);
+  else manualImportForm.episode_ids.push(epId);
+}
+
+async function submitManualImport(): Promise<void> {
+  if (!manualImportTargetId.value || !manualImportForm.source_path.trim()) {
+    manualImportError.value = 'Enter the full source file path on disk.';
+    return;
+  }
+  manualImportSubmitting.value = true;
+  manualImportError.value = '';
+  try {
+    const res = await importFile({
+      version_target_id: manualImportTargetId.value,
+      source_path: manualImportForm.source_path.trim(),
+      mode: manualImportForm.mode,
+      replace_existing: manualImportForm.replace_existing,
+      episode_ids:
+        media.value?.media_type !== 'movie' && manualImportForm.episode_ids.length > 0
+          ? manualImportForm.episode_ids
+          : undefined,
+    });
+    manualImportOpen.value = false;
+    banner.value = {
+      tone: 'ok',
+      text: `Imported file to ${res.destination_path}.`,
+    };
+    await Promise.all([loadAll(manualImportTargetId.value), loadItemHistory(1, false)]);
+  } catch (err) {
+    manualImportError.value =
+      err instanceof ApiClientError ? err.message : 'Manual import failed.';
+  } finally {
+    manualImportSubmitting.value = false;
+  }
+}
+
+function handleOrganizeApplied(jobIds?: string[]): void {
+  if (jobIds) {
+    for (const id of jobIds) trackItemJob(id, 'organize');
+  }
+  void loadAll();
+}
+
+function handleReleaseGrabbed(): void {
+  void loadAll();
+  void loadItemHistory(1, false);
+  void loadItemQueue();
 }
 
 const organizeTargets = computed(() =>
@@ -661,6 +959,47 @@ const organizeSubtitle = computed(() => {
         </button>
       </div>
 
+      <!-- Inline Background Job Progress Strip (Spec Gap #2) -->
+      <div
+        v-if="activeItemJobs.length > 0"
+        class="space-y-1.5"
+        role="status"
+      >
+        <div
+          v-for="job in activeItemJobs"
+          :key="job.jobId"
+          class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border rounded-ui text-xs font-mono"
+          :class="
+            job.state === 'failed'
+              ? 'border-err/40 bg-err-soft text-err'
+              : 'border-accent/40 bg-accent-soft text-accent'
+          "
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <Loader2 v-if="job.state === 'running'" class="h-3.5 w-3.5 animate-spin shrink-0" />
+            <AlertCircle v-else class="h-3.5 w-3.5 shrink-0" />
+            <span class="truncate">
+              {{ job.kind }} #{{ job.jobId }}
+              <template v-if="job.message"> · {{ job.message }}</template>
+              <template v-else-if="job.state === 'failed' && job.error"> · {{ job.error }}</template>
+            </span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <span v-if="job.total > 0" class="tabular-nums">
+              {{ job.current }} / {{ job.total }}
+            </span>
+            <button
+              v-if="job.state === 'failed'"
+              type="button"
+              class="underline cursor-pointer"
+              @click="itemTrackedJobIds = itemTrackedJobIds.filter((id) => id !== job.jobId)"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Non-blocking Routing Suggestion Banner -->
       <div
         v-if="pendingSuggestion"
@@ -679,8 +1018,7 @@ const organizeSubtitle = computed(() => {
             v-if="canManage"
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="effectiveReadOnly"
-            :title="effectiveReadOnly ? 'Disabled in Read-Only Safe Mode' : undefined"
+            :title="effectiveReadOnly ? 'DB-only move in Read-Only Safe Mode' : undefined"
             @click="openMoveModal(pendingSuggestion.targetId, pendingSuggestion.suggestion)"
           >
             Move now
@@ -746,13 +1084,19 @@ const organizeSubtitle = computed(() => {
             :can-grab="canGrab"
             :read-only-mode="effectiveReadOnly"
             :busy-action="busyAction"
-            @update:active-target-id="(id) => (activeTargetId = id)"
+            :queue-entries="itemQueueEntries"
+            :delayed-grabs="itemDelayedGrabs"
+            @update:active-target-id="selectActiveTarget"
             @changed="(id) => loadAll(id)"
             @auto-search-target="(tid) => handleAutoSearch({ targetId: tid })"
             @interactive-search-target="(tid) => openInteractiveSearch({ targetId: tid })"
             @organize-target="(tid) => openOrganize(tid)"
+            @manual-import-target="(tid) => openManualImport(tid)"
             @move-target="(tid) => openMoveModal(tid)"
             @remove-target="(tid) => requestRemoveTarget(tid)"
+            @grab-delayed-now="handleGrabDelayedNow"
+            @cancel-delayed-grab="handleCancelDelayedGrab"
+            @remove-queue-entry="handleRemoveQueueEntry"
             @routing-suggestion="handleRoutingSuggestion"
           >
             <template #files="{ target }">
@@ -762,7 +1106,7 @@ const organizeSubtitle = computed(() => {
                 :can-manage="canManage"
                 :can-delete="canDelete"
                 :read-only-mode="effectiveReadOnly"
-                :recycle-bin-path="recycleBinPath"
+                :recycle-bin-path="effectiveRecycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
               />
               <OwnedFilesLedger
@@ -773,7 +1117,7 @@ const organizeSubtitle = computed(() => {
                 :can-delete="canDelete"
                 :can-assign="canManage && media.seasons.some((s) => s.episodes.length > 0)"
                 :read-only-mode="effectiveReadOnly"
-                :recycle-bin-path="recycleBinPath"
+                :recycle-bin-path="effectiveRecycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
                 @assign="(file) => seasonAccordionRef?.openMatchFile(file)"
               />
@@ -792,45 +1136,69 @@ const organizeSubtitle = computed(() => {
             :can-delete="canDelete"
             :can-grab="canGrab"
             :read-only-mode="effectiveReadOnly"
-            :recycle-bin-path="recycleBinPath"
+            :recycle-bin-path="effectiveRecycleBinPath"
             :busy-action="busyAction"
+            :queue-entries="itemQueueEntries"
+            :delayed-grabs="itemDelayedGrabs"
             @changed="loadAll()"
             @auto-search-scope="(scope) => handleAutoSearch(scope)"
             @interactive-search-scope="(scope) => openInteractiveSearch(scope)"
           />
 
-          <!-- Per-Item Activity History -->
-          <section class="border border-border bg-card rounded-ui overflow-hidden">
+          <!-- Per-Item Activity History (MDR-010: gated on queue.view + Load More) -->
+          <section v-if="canViewQueue" class="border border-border bg-card rounded-ui overflow-hidden">
             <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2">
               <div class="flex items-center gap-2">
                 <History class="h-3.5 w-3.5 text-accent" />
-                <span class="micro-label">ACTIVITY HISTORY ({{ itemHistory.length }})</span>
+                <span class="micro-label">
+                  ACTIVITY HISTORY ({{
+                    itemHistoryTotal > itemHistory.length
+                      ? `${itemHistory.length} / ${itemHistoryTotal}`
+                      : itemHistory.length
+                  }})
+                </span>
               </div>
             </header>
             <div v-if="itemHistory.length === 0" class="px-4 py-6 text-center text-xs font-mono text-muted">
               No grabs, imports, or upgrades recorded for this title yet.
             </div>
-            <ul v-else class="divide-y divide-border">
-              <li
-                v-for="ev in itemHistory"
-                :key="String(ev.id)"
-                class="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <div class="min-w-0 space-y-0.5">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-fg rounded-chip">
-                      {{ ev.event_type }}
-                    </span>
-                    <span v-if="ev.quality" class="font-mono text-[11px] text-accent">{{ ev.quality }}</span>
-                    <span v-if="ev.indexer_name" class="font-mono text-[11px] text-muted">{{ ev.indexer_name }}</span>
+            <template v-else>
+              <ul class="divide-y divide-border">
+                <li
+                  v-for="ev in itemHistory"
+                  :key="String(ev.id)"
+                  class="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                >
+                  <div class="min-w-0 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-obi text-fg rounded-chip">
+                        {{ ev.event_type }}
+                      </span>
+                      <span v-if="ev.quality" class="font-mono text-[11px] text-accent">{{ ev.quality }}</span>
+                      <span v-if="ev.indexer_name" class="font-mono text-[11px] text-muted">{{ ev.indexer_name }}</span>
+                    </div>
+                    <div class="font-mono text-[11px] text-fg break-all">{{ ev.source_title }}</div>
                   </div>
-                  <div class="font-mono text-[11px] text-fg break-all">{{ ev.source_title }}</div>
-                </div>
-                <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
-                  {{ formatDateTime(ev.created_at) }}
-                </span>
-              </li>
-            </ul>
+                  <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
+                    {{ formatDateTime(ev.created_at) }}
+                  </span>
+                </li>
+              </ul>
+              <div
+                v-if="itemHistoryHasMore"
+                class="border-t border-border bg-obi/50 px-4 py-2 text-center"
+              >
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="loadingMoreHistory"
+                  @click="loadItemHistory(itemHistoryPage + 1, true)"
+                >
+                  <Loader2 v-if="loadingMoreHistory" class="h-3.5 w-3.5 animate-spin" />
+                  <span>Load more</span>
+                </button>
+              </div>
+            </template>
           </section>
         </div>
 
@@ -840,7 +1208,7 @@ const organizeSubtitle = computed(() => {
             :media="media"
             :targets="targets"
             :active-target="activeTarget"
-            :recycle-bin-path="recycleBinPath"
+            :recycle-bin-path="effectiveRecycleBinPath"
             :read-only-mode="effectiveReadOnly"
           />
         </div>
@@ -851,12 +1219,15 @@ const organizeSubtitle = computed(() => {
         :open="releasePickerOpen"
         :target-id="releasePickerScope.targetId"
         :title="media.title"
+        :media-type="media.media_type"
         :scope-label="releasePickerScope.label"
         :season="releasePickerScope.season"
         :episode="releasePickerScope.episode"
+        :scope-episode-ids="releasePickerScopeEpisodeIds"
+        :available-episodes="allItemEpisodes"
         :can-grab="canGrab"
         @close="releasePickerOpen = false"
-        @grabbed="loadAll()"
+        @grabbed="handleReleaseGrabbed"
       />
 
       <!-- Organize / Rename Drawer -->
@@ -867,7 +1238,7 @@ const organizeSubtitle = computed(() => {
         :subtitle="organizeSubtitle"
         :read-only-mode="effectiveReadOnly"
         @close="organizeOpen = false"
-        @applied="loadAll()"
+        @applied="handleOrganizeApplied"
       />
 
       <!-- Move Version Target Modal -->
@@ -879,6 +1250,7 @@ const organizeSubtitle = computed(() => {
         :all-targets="targets"
         :libraries="shell.libraries"
         :can-delete="canDelete"
+        :read-only-mode="effectiveReadOnly"
         :initial-suggestion="moveInitialSuggestion"
         @close="moveModalOpen = false"
         @queued="handleMoveQueued"
@@ -897,6 +1269,7 @@ const organizeSubtitle = computed(() => {
         :open="fixMatchOpen"
         title="Fix Match (Identify via TMDB)"
         size="md"
+        :busy="fixMatchApplying !== null"
         @close="fixMatchOpen = false"
       >
         <div class="space-y-3">
@@ -1084,9 +1457,11 @@ const organizeSubtitle = computed(() => {
               }}
               <span class="block text-[11px] text-muted">
                 {{
-                  recycleBinPath
-                    ? `Files will be moved to the recycle bin (${recycleBinPath}).`
-                    : 'Files will be permanently deleted from disk. This cannot be undone.'
+                  effectiveReadOnly
+                    ? 'Disabled in Read-Only Safe Mode (files on disk will not be touched).'
+                    : effectiveRecycleBinPath
+                      ? `Files will be moved to the recycle bin (${effectiveRecycleBinPath}).`
+                      : 'Files will be permanently deleted from disk. This cannot be undone.'
                 }}
               </span>
             </span>
@@ -1141,15 +1516,100 @@ const organizeSubtitle = computed(() => {
               Delete attached files for this version from disk
               <span class="block text-[11px] text-muted">
                 {{
-                  recycleBinPath
-                    ? `Files will be moved to the recycle bin (${recycleBinPath}).`
-                    : 'Files will be permanently deleted from disk. This cannot be undone.'
+                  effectiveReadOnly
+                    ? 'Disabled in Read-Only Safe Mode (files on disk will not be touched).'
+                    : effectiveRecycleBinPath
+                      ? `Files will be moved to the recycle bin (${effectiveRecycleBinPath}).`
+                      : 'Files will be permanently deleted from disk. This cannot be undone.'
                 }}
               </span>
             </span>
           </label>
         </div>
       </ConfirmModal>
+
+      <!-- Inline Manual Import Modal (Spec Gap #3) -->
+      <ArchitecturalModal
+        :open="manualImportOpen"
+        title="Manual File Import"
+        :subtitle="media.title"
+        size="md"
+        :busy="manualImportSubmitting"
+        @close="manualImportOpen = false"
+      >
+        <form class="space-y-3" @submit.prevent="submitManualImport">
+          <p v-if="manualImportError" class="alert alert-err" role="alert">{{ manualImportError }}</p>
+
+          <label class="block space-y-1">
+            <span class="micro-label">Source File Path on Disk</span>
+            <input
+              v-model="manualImportForm.source_path"
+              type="text"
+              class="field font-mono text-base sm:text-sm"
+              placeholder="/downloads/Movie.2024.2160p.mkv"
+              required
+            />
+          </label>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="micro-label">Import Mode</span>
+              <select v-model="manualImportForm.mode" class="field text-base sm:text-sm">
+                <option value="auto">Auto (configured default)</option>
+                <option value="hardlink">Hardlink</option>
+                <option value="copy">Copy</option>
+                <option value="move">Move</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-2 text-xs text-fg pt-5 cursor-pointer">
+              <input
+                v-model="manualImportForm.replace_existing"
+                type="checkbox"
+                class="accent-[var(--accent)]"
+              />
+              <span>Replace existing file(s)</span>
+            </label>
+          </div>
+
+          <div v-if="media.media_type !== 'movie' && allItemEpisodes.length > 0" class="space-y-1.5">
+            <span class="micro-label">Assign Episodes (optional)</span>
+            <div class="max-h-40 overflow-y-auto border border-border rounded-ui bg-bg divide-y divide-border">
+              <label
+                v-for="ep in allItemEpisodes"
+                :key="String(ep.id)"
+                class="flex items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-obi/40 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  class="accent-[var(--accent)]"
+                  :checked="manualImportForm.episode_ids.includes(String(ep.id))"
+                  @change="toggleManualImportEpisode(String(ep.id))"
+                />
+                <span class="font-mono text-muted shrink-0">
+                  S{{ String(ep.season_number).padStart(2, '0') }}E{{ String(ep.episode_number).padStart(2, '0') }}
+                </span>
+                <span class="truncate text-fg">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2 border-t border-border">
+            <button
+              type="button"
+              class="btn"
+              :disabled="manualImportSubmitting"
+              @click="manualImportOpen = false"
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" :disabled="manualImportSubmitting">
+              <Loader2 v-if="manualImportSubmitting" class="h-3.5 w-3.5 animate-spin" />
+              <FolderInput v-else class="h-3.5 w-3.5" />
+              <span>Import File</span>
+            </button>
+          </div>
+        </form>
+      </ArchitecturalModal>
     </template>
   </div>
 </template>

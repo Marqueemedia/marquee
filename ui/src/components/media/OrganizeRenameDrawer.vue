@@ -9,6 +9,7 @@ import {
 } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
 import { useSseEvent } from '@/composables/useSseEvent';
+import { useJobsStore } from '@/stores/jobs';
 
 export interface OrganizeTargetScope {
   id: string;
@@ -37,12 +38,14 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   close: [];
-  applied: [];
+  applied: [jobIds: string[]];
 }>();
 
+const jobsStore = useJobsStore();
 const loading = ref(false);
 const applying = ref(false);
 const queued = ref(false);
+const pendingJobIds = ref<string[]>([]);
 const error = ref('');
 const feedback = ref('');
 const items = ref<ScopedPreviewItem[]>([]);
@@ -87,9 +90,11 @@ watch(
   () => (props.open ? props.targets.map((t) => t.id).join(',') : ''),
   (openKey) => {
     if (openKey) {
+      pendingJobIds.value = [];
       void loadPreview();
     } else {
       queued.value = false;
+      pendingJobIds.value = [];
       feedback.value = '';
     }
   },
@@ -101,7 +106,26 @@ useSseEvent('media.updated', (ev) => {
   if (props.mediaItemId && ev.media_item_id && String(ev.media_item_id) !== String(props.mediaItemId)) {
     return;
   }
+  pendingJobIds.value = [];
   void loadPreview('Rename complete. Preview updated.');
+});
+
+useSseEvent('job.completed', (ev) => {
+  if (!props.open || !pendingJobIds.value.includes(String(ev.job_id))) return;
+  pendingJobIds.value = pendingJobIds.value.filter((id) => id !== String(ev.job_id));
+  if (pendingJobIds.value.length === 0) {
+    void loadPreview('Rename job completed. Preview updated.');
+  }
+});
+
+useSseEvent('job.failed', (ev) => {
+  if (!props.open || !pendingJobIds.value.includes(String(ev.job_id))) return;
+  pendingJobIds.value = pendingJobIds.value.filter((id) => id !== String(ev.job_id));
+  if (pendingJobIds.value.length === 0) {
+    queued.value = false;
+  }
+  feedback.value = '';
+  error.value = ev.error ? `Rename job failed: ${ev.error}` : 'Rename job failed.';
 });
 
 async function handleApply(): Promise<void> {
@@ -111,6 +135,11 @@ async function handleApply(): Promise<void> {
   feedback.value = '';
   try {
     const results = await Promise.all(changedTargetIds.value.map((id) => applyOrganize(id)));
+    const jobIds = results.map((r) => String(r.job_id));
+    for (const jid of jobIds) {
+      jobsStore.track(jid, 'media.organize');
+    }
+    pendingJobIds.value = jobIds;
     queued.value = true;
     if (results.length === 1) {
       feedback.value = `Rename job queued (#${results[0].job_id}). Files will update automatically on completion.`;
@@ -118,7 +147,7 @@ async function handleApply(): Promise<void> {
       const ids = results.map((r) => `#${r.job_id}`).join(', ');
       feedback.value = `${results.length} rename jobs queued (${ids}). Files will update automatically on completion.`;
     }
-    emit('applied');
+    emit('applied', jobIds);
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to queue organize job.';
   } finally {

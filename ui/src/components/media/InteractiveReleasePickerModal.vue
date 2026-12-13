@@ -18,6 +18,7 @@ import {
   type EvaluatedReleaseResponse,
   type TargetSearchResponse,
 } from '@/api/acquisition';
+import type { EpisodeResponse, MediaType } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 
@@ -26,15 +27,21 @@ const props = withDefaults(
     open: boolean;
     targetId: string | null;
     title: string;
+    mediaType?: MediaType;
     scopeLabel?: string | null;
     season?: number | null;
     episode?: number | null;
+    scopeEpisodeIds?: string[];
+    availableEpisodes?: EpisodeResponse[];
     canGrab?: boolean;
   }>(),
   {
+    mediaType: 'movie',
     scopeLabel: null,
     season: null,
     episode: null,
+    scopeEpisodeIds: () => [],
+    availableEpisodes: () => [],
     canGrab: true,
   },
 );
@@ -51,10 +58,12 @@ const response = ref<TargetSearchResponse | null>(null);
 const filterTab = ref<'all' | 'accepted' | 'rejected'>('all');
 const protocolFilter = ref<'all' | 'torrent' | 'usenet'>('all');
 const searchQuery = ref('');
+const customQuery = ref('');
 const sortBy = ref<'recommended' | 'score' | 'quality' | 'size' | 'seeders' | 'age'>('recommended');
 
 const grabbingKey = ref<string | null>(null);
 const grabStatus = ref<Record<string, { outcome: 'grabbed' | 'delayed' | 'error'; message: string }>>({});
+const overridePrompt = ref<{ rel: EvaluatedReleaseResponse; bypassDelay: boolean; selectedIds: string[] } | null>(null);
 
 function releaseKey(rel: EvaluatedReleaseResponse): string {
   return `${rel.indexer_id}:${rel.guid || rel.title}`;
@@ -70,12 +79,15 @@ async function runSearch(): Promise<void> {
   loading.value = true;
   error.value = '';
   grabStatus.value = {};
+  overridePrompt.value = null;
   try {
+    const qOverride = customQuery.value.trim();
     response.value = await interactiveSearch(
       {
         version_target_id: props.targetId,
         season: props.season ?? undefined,
         episode: props.episode ?? undefined,
+        query_override: qOverride || undefined,
       },
       abortController.signal,
     );
@@ -94,7 +106,9 @@ watch(
       filterTab.value = 'all';
       protocolFilter.value = 'all';
       searchQuery.value = '';
+      customQuery.value = '';
       sortBy.value = 'recommended';
+      overridePrompt.value = null;
       void runSearch();
     } else if (abortController) {
       abortController.abort();
@@ -187,7 +201,24 @@ function formatCf(score: number): string {
   return score > 0 ? `+${score}` : String(score);
 }
 
-async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): Promise<void> {
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function toggleOverrideEpisode(epId: string): void {
+  if (!overridePrompt.value) return;
+  const list = overridePrompt.value.selectedIds;
+  overridePrompt.value = {
+    ...overridePrompt.value,
+    selectedIds: list.includes(epId) ? list.filter((id) => id !== epId) : [...list, epId],
+  };
+}
+
+async function submitGrab(
+  rel: EvaluatedReleaseResponse,
+  bypassDelay: boolean,
+  episodeIds: string[],
+): Promise<void> {
   if (!props.targetId || !props.canGrab || grabbingKey.value) return;
   const key = releaseKey(rel);
   grabbingKey.value = key;
@@ -203,7 +234,7 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
       size_bytes: rel.size_bytes ?? null,
       quality: rel.quality,
       custom_format_score: rel.custom_format_score,
-      episode_ids: rel.matched_episode_ids,
+      episode_ids: episodeIds,
       is_season_pack: rel.is_season_pack,
       published_at: rel.published_at ?? null,
       bypass_delay: bypassDelay,
@@ -212,6 +243,7 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
       outcome: res.outcome,
       message: res.outcome === 'delayed' ? 'Queued (Delayed)' : 'Grabbed',
     };
+    overridePrompt.value = null;
     emit('grabbed');
   } catch (err) {
     grabStatus.value[key] = {
@@ -221,6 +253,28 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
   } finally {
     grabbingKey.value = null;
   }
+}
+
+async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): Promise<void> {
+  if (!props.targetId || !props.canGrab || grabbingKey.value) return;
+  const matched = (rel.matched_episode_ids ?? []).map(String);
+  if (matched.length > 0 || props.mediaType === 'movie') {
+    await submitGrab(rel, bypassDelay, matched);
+    return;
+  }
+  if (props.scopeEpisodeIds.length > 0) {
+    await submitGrab(rel, bypassDelay, props.scopeEpisodeIds);
+    return;
+  }
+  if (props.availableEpisodes.length > 0) {
+    overridePrompt.value = {
+      rel,
+      bypassDelay,
+      selectedIds: [String(props.availableEpisodes[0]!.id)],
+    };
+    return;
+  }
+  await submitGrab(rel, bypassDelay, []);
 }
 function safeExternalUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -245,40 +299,114 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
     @close="emit('close')"
   >
     <div class="space-y-4">
-      <!-- Indexer Telemetry Strip -->
+      <!-- Indexer Telemetry & Custom Query Strip -->
       <div
         v-if="response"
-        class="flex flex-wrap items-center justify-between gap-2 border border-border bg-obi px-3 py-2 rounded-ui font-mono text-xs"
+        class="border border-border bg-obi px-3 py-2.5 rounded-ui font-mono text-xs space-y-2"
       >
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted">
-          <span>
-            Query: <strong class="text-fg">{{ response.query_used || '—' }}</strong>
-          </span>
-          <span class="tabular-nums">
-            Indexers: <strong class="text-fg">{{ response.indexers_queried }}</strong>
-          </span>
-          <span class="tabular-nums">
-            Matches: <strong class="text-ok">{{ acceptedCount }}</strong> accepted /
-            <strong class="text-fg">{{ allReleases.length }}</strong> total
-          </span>
-          <span
-            v-if="!hasQualityProfile"
-            class="px-1.5 py-0.5 border border-warn/40 bg-warn-soft text-warn rounded-chip text-[10px]"
-          >
-            No quality profile · unscored
-          </span>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted">
+            <span>
+              Query: <strong class="text-fg">{{ response.query_used || '—' }}</strong>
+            </span>
+            <span class="tabular-nums">
+              Indexers: <strong class="text-fg">{{ response.indexers_queried }}</strong>
+            </span>
+            <span class="tabular-nums">
+              Matches: <strong class="text-ok">{{ acceptedCount }}</strong> accepted /
+              <strong class="text-fg">{{ allReleases.length }}</strong> total
+            </span>
+            <span
+              v-if="!hasQualityProfile"
+              class="px-1.5 py-0.5 border border-warn/40 bg-warn-soft text-warn rounded-chip text-[10px]"
+            >
+              No quality profile · unscored
+            </span>
+          </div>
+
+          <form class="flex items-center gap-1.5 w-full sm:w-auto" @submit.prevent="runSearch">
+            <input
+              v-model="customQuery"
+              type="text"
+              class="field h-8 text-base sm:text-xs flex-1 sm:w-56"
+              placeholder="Custom query override…"
+              aria-label="Custom indexer search query"
+            />
+            <button
+              type="submit"
+              class="btn btn-sm shrink-0"
+              :disabled="loading"
+            >
+              <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              <span>{{ customQuery.trim() ? 'Search' : 'Re-search' }}</span>
+            </button>
+          </form>
         </div>
 
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="loading"
-          @click="runSearch"
+        <div
+          v-if="response.indexer_telemetry && response.indexer_telemetry.length > 0"
+          class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-border/60"
         >
-          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
-          <RefreshCw v-else class="h-3.5 w-3.5" />
-          <span>Re-search</span>
-        </button>
+          <span
+            v-for="t in response.indexer_telemetry"
+            :key="String(t.indexer_id)"
+            class="inline-flex items-center gap-1.5 px-2 py-0.5 text-[10px] border rounded-chip tabular-nums"
+            :class="
+              t.status === 'ok'
+                ? 'border-border bg-bg text-muted'
+                : 'border-err/40 bg-err-soft text-err'
+            "
+            :title="t.error || `${t.indexer_name}: ${t.result_count} releases in ${t.latency_ms}ms`"
+          >
+            <span class="font-semibold text-fg" :class="t.status !== 'ok' ? '!text-err' : ''">
+              {{ t.indexer_name }}
+            </span>
+            <span v-if="t.status === 'ok'">{{ t.result_count }} · {{ t.latency_ms }}ms</span>
+            <span v-else>error · {{ t.latency_ms }}ms</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Inline Episode Target Picker for Unmatched TV/Anime Overrides -->
+      <div
+        v-if="overridePrompt"
+        class="border border-accent/40 bg-accent-soft/40 rounded-ui p-3 space-y-2.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="micro-label text-accent">SELECT TARGET EPISODE(S) FOR OVERRIDE</div>
+            <div class="font-mono text-xs text-fg break-all mt-0.5">{{ overridePrompt.rel.title }}</div>
+          </div>
+          <button type="button" class="btn btn-sm" @click="overridePrompt = null">Cancel</button>
+        </div>
+        <div class="max-h-40 overflow-y-auto border border-border rounded-ui bg-bg divide-y divide-border/50">
+          <label
+            v-for="ep in availableEpisodes"
+            :key="String(ep.id)"
+            class="flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer hover:bg-obi/50"
+          >
+            <input
+              type="checkbox"
+              class="h-4 w-4 accent-[var(--accent)]"
+              :checked="overridePrompt.selectedIds.includes(String(ep.id))"
+              @change="toggleOverrideEpisode(String(ep.id))"
+            />
+            <span class="font-mono text-muted">S{{ pad2(ep.season_number) }}E{{ pad2(ep.episode_number) }}</span>
+            <span class="text-fg truncate">{{ ep.title || `Episode ${ep.episode_number}` }}</span>
+          </label>
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="overridePrompt.selectedIds.length === 0 || Boolean(grabbingKey)"
+            @click="submitGrab(overridePrompt.rel, overridePrompt.bypassDelay, overridePrompt.selectedIds)"
+          >
+            <Download class="h-3.5 w-3.5" />
+            <span>Grab for {{ overridePrompt.selectedIds.length }} Episode(s)</span>
+          </button>
+        </div>
       </div>
 
       <!-- Indexer Errors -->
@@ -552,8 +680,51 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
             :key="releaseKey(rel)"
             class="border border-border bg-bg rounded-ui p-3 space-y-2 min-w-0"
           >
-            <div class="font-mono text-xs text-fg break-all leading-snug">
-              {{ rel.title }}
+            <div class="flex items-start gap-1.5">
+              <div class="font-mono text-xs text-fg break-all leading-snug flex-1 min-w-0">
+                {{ rel.title }}
+              </div>
+              <a
+                v-if="safeExternalUrl(rel.info_url)"
+                :href="safeExternalUrl(rel.info_url)!"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-muted hover:text-accent shrink-0 mt-0.5"
+                title="Open release details"
+              >
+                <ExternalLink class="h-3.5 w-3.5" />
+              </a>
+            </div>
+
+            <div
+              v-if="rel.is_freeleech || rel.is_season_pack || rel.is_upgrade || (rel.matched_formats?.length ?? 0) > 0"
+              class="flex flex-wrap items-center gap-1"
+            >
+              <span
+                v-if="rel.is_freeleech"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-ok/40 bg-ok-soft text-ok rounded-chip"
+              >
+                FL
+              </span>
+              <span
+                v-if="rel.is_season_pack"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
+              >
+                SEASON PACK
+              </span>
+              <span
+                v-if="rel.is_upgrade"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-accent/40 bg-accent-soft text-accent rounded-chip"
+              >
+                UPGRADE
+              </span>
+              <span
+                v-for="mf in rel.matched_formats"
+                :key="mf.format_id"
+                class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
+              >
+                {{ mf.name }} {{ formatCf(mf.score) }}
+              </span>
             </div>
 
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted tabular-nums">

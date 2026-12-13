@@ -1008,6 +1008,50 @@ impl TmdbClient {
         }))
     }
 
+    pub async fn find_tv_by_imdb_id(&self, imdb_id: &str) -> Result<Option<TmdbSearchResult>> {
+        let clean = imdb_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let url = format!("{}/find/{clean}", self.base_url);
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
+            self.build_get(&client, &url).query(&[
+                ("external_source", "imdb_id"),
+                ("language", self.preferences.language.as_str()),
+            ])
+        })
+        .await
+        .context("TMDB find TV by IMDb ID failed")?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            bail!("TMDB find/{clean} returned HTTP {}", res.status());
+        }
+
+        let raw: TmdbFindResponse = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .context("Invalid TMDB find JSON")?;
+
+        Ok(raw.tv_results.into_iter().next().map(|r| {
+            let title = non_empty_trimmed(r.name)
+                .or_else(|| non_empty_trimmed(r.title))
+                .unwrap_or_default();
+            let year = parse_year(r.first_air_date.as_deref().or(r.release_date.as_deref()));
+            TmdbSearchResult {
+                tmdb_id: r.id,
+                title,
+                year,
+                overview: non_empty(r.overview),
+                poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
+                backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
+                vote_average: r.vote_average.filter(|&v| v > 0.0),
+            }
+        }))
+    }
+
     pub async fn tv_episode_groups(&self, tmdb_id: i32) -> Result<Vec<TmdbEpisodeGroupSummary>> {
         let path = format!("/tv/{tmdb_id}/episode_groups");
         let raw: TmdbEpisodeGroupsResponse = self

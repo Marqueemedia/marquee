@@ -35,6 +35,8 @@ const DEMO_PRINCIPAL: PrincipalResponse = {
     'system.users',
     'system.audit',
   ],
+  read_only_mode: false,
+  recycle_bin_path: null,
 };
 
 export const useAuthStore = defineStore('auth', () => {
@@ -45,7 +47,22 @@ export const useAuthStore = defineStore('auth', () => {
   const demoPreview = ref<boolean>(false);
   const readOnlyMode = ref<boolean>(false);
   const readOnlyEnvLocked = ref<boolean>(false);
+  const recycleBinPath = ref<string | null>(null);
   const providers = ref<AuthProvidersResponse | null>(null);
+
+  function applyPrincipalRuntimeFlags(user: PrincipalResponse | null): void {
+    if (!user) {
+      readOnlyMode.value = false;
+      recycleBinPath.value = null;
+      return;
+    }
+    if (typeof user.read_only_mode === 'boolean') {
+      readOnlyMode.value = user.read_only_mode;
+    }
+    if ('recycle_bin_path' in user) {
+      recycleBinPath.value = user.recycle_bin_path ?? null;
+    }
+  }
 
   const isAuthenticated = computed(() => principal.value !== null);
   /** True when mutations are possible (not in Read-Only Safe Mode). */
@@ -75,16 +92,19 @@ export const useAuthStore = defineStore('auth', () => {
     return providers.value;
   }
 
-  /** Reads app-level Read-Only Safe Mode (requires `system.settings`; others rely on server enforcement). */
+  /** Reads app-level Read-Only Safe Mode (non-admins receive flags from `/api/v1/auth/me`). */
   async function refreshReadOnlyMode(): Promise<void> {
     if (!hasPermission('system.settings')) return;
     try {
       const [cfg, refInfo] = await Promise.all([
-        apiFetch<{ read_only_mode?: boolean }>('/api/v1/media-management/config'),
+        apiFetch<{ read_only_mode?: boolean; recycle_bin_path?: string | null }>('/api/v1/media-management/config'),
         apiFetch<{ read_only_env_locked?: boolean }>('/api/v1/media-management/naming/reference').catch(() => null),
       ]);
       readOnlyEnvLocked.value = Boolean(refInfo?.read_only_env_locked);
       readOnlyMode.value = Boolean(refInfo?.read_only_env_locked || cfg.read_only_mode);
+      if ('recycle_bin_path' in cfg) {
+        recycleBinPath.value = cfg.recycle_bin_path ?? null;
+      }
     } catch {
       // keep previous value
     }
@@ -112,6 +132,7 @@ export const useAuthStore = defineStore('auth', () => {
       }
       try {
         principal.value = await getCurrentUser();
+        applyPrincipalRuntimeFlags(principal.value);
         void hydrateSession();
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 401) {
@@ -142,6 +163,7 @@ export const useAuthStore = defineStore('auth', () => {
     const user = await loginLocal(body);
     initialized.value = true;
     principal.value = user;
+    applyPrincipalRuntimeFlags(user);
     demoPreview.value = false;
     void hydrateSession();
     return user;
@@ -151,6 +173,7 @@ export const useAuthStore = defineStore('auth', () => {
   function adoptPrincipal(user: PrincipalResponse): void {
     initialized.value = true;
     principal.value = user;
+    applyPrincipalRuntimeFlags(user);
     demoPreview.value = false;
     void hydrateSession();
   }
@@ -159,6 +182,7 @@ export const useAuthStore = defineStore('auth', () => {
     const user = await setupInitialAdmin(body);
     initialized.value = true;
     principal.value = user;
+    applyPrincipalRuntimeFlags(user);
     demoPreview.value = false;
     void hydrateSession();
     return user;
@@ -172,6 +196,7 @@ export const useAuthStore = defineStore('auth', () => {
     principal.value = null;
     demoPreview.value = false;
     readOnlyMode.value = false;
+    recycleBinPath.value = null;
     usePreferencesStore().reset();
     useJobsStore().reset();
   }
@@ -197,6 +222,7 @@ export const useAuthStore = defineStore('auth', () => {
     demoPreview,
     readOnlyMode,
     readOnlyEnvLocked,
+    recycleBinPath,
     providers,
     canWrite,
     isAuthenticated,

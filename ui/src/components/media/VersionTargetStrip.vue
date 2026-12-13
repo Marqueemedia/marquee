@@ -3,8 +3,11 @@ import { computed, reactive, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Clock,
+  Download,
   Eye,
   EyeOff,
+  FolderInput,
   FolderSync,
   Loader2,
   Pencil,
@@ -12,11 +15,13 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
   Zap,
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import SignalChainCard from '@/components/primitives/SignalChainCard.vue';
 import { type LifecycleTone } from '@/components/primitives/types';
+import type { PendingDelayedGrabResponse, QueueEntryResponse } from '@/api/acquisition';
 import type { LibraryResponse } from '@/api/libraries';
 import type { MediaType } from '@/api/media';
 import type { QualityProfileResponse } from '@/api/quality';
@@ -53,12 +58,16 @@ const props = withDefaults(
     canGrab?: boolean;
     readOnlyMode?: boolean;
     busyAction?: string | null;
+    queueEntries?: QueueEntryResponse[];
+    delayedGrabs?: PendingDelayedGrabResponse[];
   }>(),
   {
     canDelete: undefined,
     canGrab: undefined,
     readOnlyMode: false,
     busyAction: null,
+    queueEntries: () => [],
+    delayedGrabs: () => [],
   },
 );
 
@@ -71,8 +80,12 @@ const emit = defineEmits<{
   autoSearchTarget: [targetId: string];
   interactiveSearchTarget: [targetId: string];
   organizeTarget: [targetId: string];
+  manualImportTarget: [targetId: string];
   moveTarget: [targetId: string];
   removeTarget: [targetId: string];
+  grabDelayedNow: [delayedGrabId: string];
+  cancelDelayedGrab: [delayedGrabId: string];
+  removeQueueEntry: [payload: { clientId: string; externalId: string; blocklist: boolean }];
   routingSuggestion: [payload: { targetId: string; suggestion: RoutingSuggestionResponse }];
 }>();
 
@@ -134,10 +147,26 @@ const activeSearchDisabledReason = computed(() => {
   return undefined;
 });
 
+const profileCutoffMap = computed<Record<string, number>>(() => {
+  const m: Record<string, number> = {};
+  for (const p of props.profiles) {
+    if (typeof p.cutoff_format_score === 'number' && p.cutoff_format_score > 0) {
+      m[String(p.id)] = p.cutoff_format_score;
+    }
+  }
+  return m;
+});
+
+function targetCfCutoff(t: VersionTargetDetailResponse): number | null {
+  const pid = t.summary.quality_profile_id ? String(t.summary.quality_profile_id) : null;
+  return pid && pid in profileCutoffMap.value ? profileCutoffMap.value[pid] : null;
+}
+
 function targetTone(t: VersionTargetDetailResponse): LifecycleTone {
   const s = t.summary;
   if (!s.monitored) return 'muted';
   if (s.cutoff_met) return 'ok';
+  if (props.mediaType !== 'movie' && (s.missing_monitored_count ?? 0) > 0) return 'err';
   if (s.file_count > 0) return 'warn';
   return 'err';
 }
@@ -146,24 +175,41 @@ function targetStatusLabel(t: VersionTargetDetailResponse): string {
   const s = t.summary;
   if (!s.monitored) return 'Unmonitored';
   if (s.cutoff_met) return 'Cutoff Met';
+  if (props.mediaType !== 'movie' && (s.missing_monitored_count ?? 0) > 0) {
+    return `Missing (${s.missing_monitored_count})`;
+  }
   if (s.file_count > 0) return 'Upgrade Wanted';
   return 'Missing';
 }
 
 function targetSpecs(t: VersionTargetDetailResponse): string | null {
-  const first = t.files[0];
-  if (first) {
-    const parts = [
-      first.resolution,
-      first.hdr_format,
-      first.video_codec,
-      first.audio_codec,
-      first.audio_channels,
+  if (props.mediaType === 'movie') {
+    const first = t.files[0];
+    if (first) {
+      const parts = [
+        first.resolution,
+        first.hdr_format,
+        first.video_codec,
+        first.audio_codec,
+        first.audio_channels,
+      ].filter((x): x is string => Boolean(x));
+      if (parts.length) return parts.join(' · ');
+    }
+  } else {
+    const rollup = [
+      t.summary.best_resolution,
+      t.summary.best_hdr,
+      t.summary.file_count > 0 ? `${t.summary.file_count} file${t.summary.file_count === 1 ? '' : 's'}` : null,
     ].filter((x): x is string => Boolean(x));
-    if (parts.length) return parts.join(' · ');
+    if (rollup.length) return rollup.join(' · ');
   }
   const fallback = [t.summary.best_resolution, t.summary.best_hdr].filter((x): x is string => Boolean(x));
   return fallback.length ? fallback.join(' · ') : null;
+}
+
+function targetReleaseGroup(t: VersionTargetDetailResponse): string | null {
+  if (props.mediaType !== 'movie') return null;
+  return t.files[0]?.release_group ?? null;
 }
 
 function targetCfScore(t: VersionTargetDetailResponse): number | null {
@@ -193,6 +239,7 @@ const form = reactive({
   monitor_preset: 'all' as MonitorPreset,
   use_season_folders: true,
   monitored: true,
+  search_on_add: false,
   tag_ids: [] as string[],
   routing_mode: 'auto' as RoutingMode,
 });
@@ -288,7 +335,6 @@ function openCreateModal(): void {
   const defaultLib =
     compatibleLibraries.value.find((l) => !existingLibIds.has(String(l.id))) ??
     compatibleLibraries.value[0] ??
-    props.libraries[0] ??
     null;
   form.id = '';
   form.library_id = defaultLib ? String(defaultLib.id) : '';
@@ -312,6 +358,7 @@ function openCreateModal(): void {
   form.monitor_preset = (defaultLib?.default_monitor_preset ?? 'all') as MonitorPreset;
   form.use_season_folders = defaultLib?.default_use_season_folders ?? true;
   form.monitored = true;
+  form.search_on_add = false;
   form.tag_ids = [];
   form.routing_mode = 'auto';
   modalOpen.value = true;
@@ -370,6 +417,7 @@ async function submitTarget(): Promise<void> {
         monitor_preset: form.monitor_preset,
         use_season_folders: form.use_season_folders,
         monitored: form.monitored,
+        search_on_add: form.search_on_add,
         tag_ids: form.tag_ids,
         routing_mode: form.routing_mode,
         routed_by_rule_id:
@@ -472,7 +520,7 @@ async function toggleActiveMonitor(): Promise<void> {
             :key="String(target.summary.id)"
             :label="target.summary.label"
             :library-name="libraryNameMap[String(target.summary.library_id)] ?? null"
-            :folder-path="targets.length > 1 ? targetDisplayPath(target) : null"
+            :folder-path="targetDisplayPath(target)"
             :profile-name="
               target.summary.quality_profile_id
                 ? profileNameMap[String(target.summary.quality_profile_id)] ?? 'Profile'
@@ -482,8 +530,9 @@ async function toggleActiveMonitor(): Promise<void> {
             :status-label="targetStatusLabel(target)"
             :size-label="target.summary.total_size_bytes > 0 ? formatBytes(target.summary.total_size_bytes) : '0 B'"
             :specs="targetSpecs(target)"
-            :release-group="target.files[0]?.release_group ?? null"
+            :release-group="targetReleaseGroup(target)"
             :cf-score="targetCfScore(target)"
+            :cf-cutoff="targetCfCutoff(target)"
             :monitored="target.summary.monitored"
             :routing-mode="target.summary.routing_mode ?? null"
             :active="String(target.summary.id) === String(activeTarget?.summary.id)"
@@ -545,6 +594,17 @@ async function toggleActiveMonitor(): Promise<void> {
               </button>
 
               <button
+                v-if="!readOnlyMode"
+                type="button"
+                class="btn btn-sm"
+                title="Manually import a file on disk into this version target"
+                @click="emit('manualImportTarget', String(activeTarget.summary.id))"
+              >
+                <FolderInput class="h-3.5 w-3.5" />
+                <span>Manual Import</span>
+              </button>
+
+              <button
                 type="button"
                 class="btn btn-sm"
                 @click="openEditModal(activeTarget)"
@@ -557,8 +617,7 @@ async function toggleActiveMonitor(): Promise<void> {
                 v-if="canMoveTarget"
                 type="button"
                 class="btn btn-sm"
-                :disabled="readOnlyMode"
-                :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Move version to another library or root folder'"
+                :title="readOnlyMode ? 'Move version (DB-only in Read-Only Safe Mode)' : 'Move version to another library or root folder'"
                 @click="emit('moveTarget', String(activeTarget.summary.id))"
               >
                 <ArrowRightLeft class="h-3.5 w-3.5" />
@@ -569,8 +628,7 @@ async function toggleActiveMonitor(): Promise<void> {
                 v-if="targets.length > 1 && effectiveCanDelete"
                 type="button"
                 class="btn btn-sm text-err hover:bg-err-soft"
-                :disabled="readOnlyMode"
-                :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete version'"
+                :title="readOnlyMode ? 'Remove version from Marquee (DB-only in Read-Only Safe Mode)' : 'Delete version'"
                 aria-label="Delete version"
                 @click="emit('removeTarget', String(activeTarget.summary.id))"
               >
@@ -592,6 +650,95 @@ async function toggleActiveMonitor(): Promise<void> {
               >
                 #{{ tagNameMap[String(tid)] ?? tid }}
               </span>
+            </div>
+          </div>
+
+          <!-- Live Queue & Delayed Grabs Strip (Spec Gap #1) -->
+          <div
+            v-if="queueEntries.length > 0 || delayedGrabs.length > 0"
+            class="space-y-1.5 border border-border bg-card rounded-ui p-2.5 text-xs"
+          >
+            <div
+              v-for="entry in queueEntries"
+              :key="`${entry.item.client_id}-${entry.item.external_id}`"
+              class="flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <Download class="h-3.5 w-3.5 shrink-0 text-accent" />
+                <span class="font-medium text-fg truncate">{{ entry.item.title }}</span>
+                <span class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip shrink-0">
+                  {{
+                    entry.tracked_download?.state === 'needs_manual_import'
+                      ? 'Manual Import'
+                      : entry.item.is_stalled
+                        ? 'Stalled'
+                        : `${Math.round((entry.item.progress ?? 0) * 100)}%`
+                  }}
+                </span>
+              </div>
+              <div v-if="effectiveCanGrab" class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  class="btn btn-xs text-muted hover:text-err"
+                  title="Remove from download queue"
+                  @click="
+                    emit('removeQueueEntry', {
+                      clientId: entry.item.client_id,
+                      externalId: entry.item.external_id,
+                      blocklist: false,
+                    })
+                  "
+                >
+                  <X class="h-3 w-3" />
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs text-err hover:bg-err-soft"
+                  title="Remove and blocklist release"
+                  @click="
+                    emit('removeQueueEntry', {
+                      clientId: entry.item.client_id,
+                      externalId: entry.item.external_id,
+                      blocklist: true,
+                    })
+                  "
+                >
+                  <span>Blocklist</span>
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-for="dg in delayedGrabs"
+              :key="String(dg.id)"
+              class="flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <Clock class="h-3.5 w-3.5 shrink-0 text-warn" />
+                <span class="font-medium text-fg truncate">{{ dg.release_title }}</span>
+                <span class="px-1.5 py-0.5 font-mono text-[10px] border border-warn/40 bg-warn-soft text-warn rounded-chip shrink-0">
+                  Delayed
+                </span>
+              </div>
+              <div v-if="effectiveCanGrab" class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  class="btn btn-xs btn-primary"
+                  @click="emit('grabDelayedNow', String(dg.id))"
+                >
+                  <Zap class="h-3 w-3" />
+                  <span>Grab Now</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs text-muted hover:text-err"
+                  @click="emit('cancelDelayedGrab', String(dg.id))"
+                >
+                  <X class="h-3 w-3" />
+                  <span>Cancel</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -713,6 +860,19 @@ async function toggleActiveMonitor(): Promise<void> {
           </label>
         </div>
 
+        <label v-else-if="availableRootFolders.length > 0" class="block space-y-1">
+          <span class="micro-label">Root Folder</span>
+          <select
+            v-model="form.root_folder_id"
+            class="field text-base sm:text-sm"
+            required
+          >
+            <option v-for="rf in availableRootFolders" :key="String(rf.id)" :value="String(rf.id)">
+              {{ rf.path }}
+            </option>
+          </select>
+        </label>
+
         <!-- Inline Sibling Collision Notice -->
         <div
           v-if="destLibrarySiblings.length > 0"
@@ -790,6 +950,13 @@ async function toggleActiveMonitor(): Promise<void> {
           <label v-if="mediaType !== 'movie'" class="inline-flex items-center gap-2 text-sm text-fg cursor-pointer">
             <input v-model="form.use_season_folders" type="checkbox" class="accent-[var(--accent)]" />
             <span>Use Season Folders</span>
+          </label>
+          <label
+            v-if="modalMode === 'create'"
+            class="inline-flex items-center gap-2 text-sm text-fg cursor-pointer"
+          >
+            <input v-model="form.search_on_add" type="checkbox" class="accent-[var(--accent)]" />
+            <span>Search on Add</span>
           </label>
         </div>
 

@@ -78,6 +78,8 @@ pub struct PrincipalResponse {
     pub email: Option<String>,
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
+    pub read_only_mode: bool,
+    pub recycle_bin_path: Option<String>,
 }
 
 impl From<AuthPrincipal> for PrincipalResponse {
@@ -88,6 +90,8 @@ impl From<AuthPrincipal> for PrincipalResponse {
             email: p.email,
             roles: p.roles,
             permissions: p.permissions.into_iter().collect(),
+            read_only_mode: false,
+            recycle_bin_path: None,
         }
     }
 }
@@ -312,8 +316,16 @@ async fn logout(
         (status = 401, description = "Unauthorized", body = ErrorEnvelope)
     )
 )]
-async fn me(AuthUser(principal): AuthUser) -> Json<PrincipalResponse> {
-    Json(principal.into())
+async fn me(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Json<PrincipalResponse> {
+    let mut resp: PrincipalResponse = principal.into();
+    if let Ok(cfg) = state.runtime.importer.get_media_management_config().await {
+        resp.read_only_mode = cfg.read_only_mode;
+        resp.recycle_bin_path = cfg.recycle_bin_path;
+    }
+    Json(resp)
 }
 
 #[derive(Debug, Serialize, ToSchema)]

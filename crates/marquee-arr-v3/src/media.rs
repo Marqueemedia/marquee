@@ -1518,7 +1518,7 @@ pub async fn lookup_series(
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let (term, id_from_term, _) = parse_lookup_term(q.term.as_deref());
+    let (term, id_from_term, imdb_from_term) = parse_lookup_term(q.term.as_deref());
     let tvdb_from_term = q
         .term
         .as_deref()
@@ -1529,6 +1529,7 @@ pub async fn lookup_series(
             term.as_deref(),
             q.tvdb_id.or(tvdb_from_term),
             q.tmdb_id.or(id_from_term),
+            q.imdb_id.as_deref().or(imdb_from_term.as_deref()),
         )
         .await?;
     let out: Vec<Value> = hits

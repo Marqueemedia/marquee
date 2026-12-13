@@ -22,20 +22,29 @@ const emit = defineEmits<{
 const saving = ref(false);
 const error = ref('');
 const newAlias = ref('');
+const newGenre = ref('');
 
 const form = reactive({
+  media_type: 'movie' as 'movie' | 'series' | 'anime',
   title: '',
   year: '' as string | number,
   status: '',
   overview: '',
+  runtime_mins: '' as string | number,
+  content_rating: '',
+  original_language: '',
+  poster_url: '',
+  backdrop_url: '',
   series_type: 'standard' as 'standard' | 'daily' | 'anime',
   episode_ordering: 'tmdb_aired' as 'tmdb_aired' | 'tmdb_episode_group' | 'absolute' | 'tvdb_aired',
+  tmdb_episode_group_id: '',
   network_name: '',
   broadcast_type: '',
   in_cinemas_date: '',
   digital_release_date: '',
   physical_release_date: '',
   aliases: [] as MediaAliasDto[],
+  genres: [] as string[],
 });
 
 watch(
@@ -44,18 +53,27 @@ watch(
     if (!isOpen || !m) return;
     error.value = '';
     newAlias.value = '';
+    newGenre.value = '';
+    form.media_type = m.media_type;
     form.title = m.title;
     form.year = m.year ?? '';
     form.status = m.status ?? '';
     form.overview = m.overview ?? '';
+    form.runtime_mins = m.runtime_mins ?? '';
+    form.content_rating = m.content_rating ?? '';
+    form.original_language = m.original_language ?? '';
+    form.poster_url = m.poster_url ?? '';
+    form.backdrop_url = m.backdrop_url ?? '';
     form.series_type = m.series_details?.series_type ?? 'standard';
     form.episode_ordering = m.series_details?.episode_ordering ?? 'tmdb_aired';
+    form.tmdb_episode_group_id = m.series_details?.tmdb_episode_group_id ?? '';
     form.network_name = m.series_details?.network_name ?? '';
     form.broadcast_type = m.series_details?.broadcast_type ?? '';
     form.in_cinemas_date = m.movie_details?.in_cinemas_date ?? '';
     form.digital_release_date = m.movie_details?.digital_release_date ?? '';
     form.physical_release_date = m.movie_details?.physical_release_date ?? '';
     form.aliases = m.aliases.map((a) => ({ alias: a.alias, language: a.language ?? null, source: a.source }));
+    form.genres = m.genres.map((g) => g.name);
   },
   { immediate: true },
 );
@@ -73,6 +91,19 @@ function removeAlias(idx: number): void {
   form.aliases.splice(idx, 1);
 }
 
+function addGenre(): void {
+  const val = newGenre.value.trim();
+  if (!val) return;
+  if (!form.genres.some((g) => g.toLowerCase() === val.toLowerCase())) {
+    form.genres.push(val);
+  }
+  newGenre.value = '';
+}
+
+function removeGenre(idx: number): void {
+  form.genres.splice(idx, 1);
+}
+
 async function handleSave(): Promise<void> {
   if (!props.media) return;
   if (!form.title.trim()) {
@@ -83,6 +114,7 @@ async function handleSave(): Promise<void> {
   error.value = '';
   const m = props.media;
   const yearNum = form.year === '' ? null : Number(form.year);
+  const runtimeNum = form.runtime_mins === '' ? null : Number(form.runtime_mins);
   const aliases = form.aliases.map((a) => ({
     alias: a.alias,
     language: a.language ?? null,
@@ -91,11 +123,20 @@ async function handleSave(): Promise<void> {
 
   try {
     await updateMediaItem(String(m.id), {
+      ...(m.media_type !== 'movie' && form.media_type !== m.media_type
+        ? { media_type: form.media_type }
+        : {}),
       title: form.title.trim(),
       year: yearNum !== null && Number.isFinite(yearNum) ? yearNum : null,
       status: form.status.trim() || null,
       overview: form.overview.trim() || null,
+      runtime_mins: runtimeNum !== null && Number.isFinite(runtimeNum) ? runtimeNum : null,
+      content_rating: form.content_rating.trim() || null,
+      original_language: form.original_language.trim() || null,
+      poster_url: form.poster_url.trim() || null,
+      backdrop_url: form.backdrop_url.trim() || null,
       aliases,
+      genres: form.genres,
       ...(m.media_type === 'movie'
         ? {
             in_cinemas_date: form.in_cinemas_date.trim() || null,
@@ -105,6 +146,7 @@ async function handleSave(): Promise<void> {
         : {
             series_type: form.series_type,
             episode_ordering: form.episode_ordering,
+            tmdb_episode_group_id: form.tmdb_episode_group_id.trim() || null,
             network_name: form.network_name.trim() || null,
             broadcast_type: form.broadcast_type.trim() || null,
           }),
@@ -140,10 +182,34 @@ async function handleSave(): Promise<void> {
         </label>
       </div>
 
-      <label class="block space-y-1">
-        <span class="micro-label">Status</span>
-        <input v-model="form.status" type="text" class="field text-base sm:text-sm" />
-      </label>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <label class="block space-y-1">
+          <span class="micro-label">Status</span>
+          <input v-model="form.status" type="text" class="field text-base sm:text-sm" />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Runtime (min)</span>
+          <input v-model="form.runtime_mins" type="number" min="0" class="field font-mono text-base sm:text-sm" />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Content Rating</span>
+          <input v-model="form.content_rating" type="text" class="field font-mono text-base sm:text-sm" placeholder="PG-13 / TV-MA" />
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1">
+          <span class="micro-label">Original Language</span>
+          <input v-model="form.original_language" type="text" class="field font-mono text-base sm:text-sm" placeholder="en / ja" />
+        </label>
+        <label v-if="media.media_type !== 'movie'" class="block space-y-1">
+          <span class="micro-label">Media Type</span>
+          <select v-model="form.media_type" class="field text-base sm:text-sm">
+            <option value="series">TV Series</option>
+            <option value="anime">Anime</option>
+          </select>
+        </label>
+      </div>
 
       <template v-if="media.media_type !== 'movie'">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -165,6 +231,11 @@ async function handleSave(): Promise<void> {
             </select>
           </label>
         </div>
+
+        <label v-if="form.episode_ordering === 'tmdb_episode_group' || form.tmdb_episode_group_id" class="block space-y-1">
+          <span class="micro-label">TMDB Episode Group ID</span>
+          <input v-model="form.tmdb_episode_group_id" type="text" class="field font-mono text-base sm:text-sm" placeholder="e.g. 5f1a…" />
+        </label>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
@@ -199,6 +270,52 @@ async function handleSave(): Promise<void> {
         <span class="micro-label">Overview</span>
         <textarea v-model="form.overview" rows="3" class="field text-base sm:text-sm" />
       </label>
+
+      <!-- Artwork URLs -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="block space-y-1">
+          <span class="micro-label">Poster URL</span>
+          <input v-model="form.poster_url" type="url" class="field font-mono text-base sm:text-sm" placeholder="https://…" />
+        </label>
+        <label class="block space-y-1">
+          <span class="micro-label">Backdrop URL</span>
+          <input v-model="form.backdrop_url" type="url" class="field font-mono text-base sm:text-sm" placeholder="https://…" />
+        </label>
+      </div>
+
+      <!-- Genres -->
+      <div class="space-y-2">
+        <span class="micro-label">Genres</span>
+        <div class="flex items-center gap-2">
+          <input
+            v-model="newGenre"
+            type="text"
+            class="field text-base sm:text-sm flex-1"
+            placeholder="Add genre…"
+            @keydown.enter.prevent="addGenre"
+          />
+          <button type="button" class="btn" @click="addGenre">
+            <Plus class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div v-if="form.genres.length > 0" class="flex flex-wrap gap-1.5">
+          <span
+            v-for="(genre, i) in form.genres"
+            :key="`${genre}-${i}`"
+            class="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-xs border border-border bg-bg rounded-chip"
+          >
+            <span>{{ genre }}</span>
+            <button
+              type="button"
+              class="text-subtle hover:text-err cursor-pointer"
+              aria-label="Remove genre"
+              @click="removeGenre(i)"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </span>
+        </div>
+      </div>
 
       <!-- Aliases -->
       <div class="space-y-2">

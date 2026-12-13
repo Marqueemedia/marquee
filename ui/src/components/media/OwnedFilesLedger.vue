@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { FileVideo, Link2, Trash2 } from 'lucide-vue-next';
+import { FileVideo, Info, Link2, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import { deleteMediaFile, type MediaFileResponse } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
@@ -35,6 +35,23 @@ const emit = defineEmits<{
 const fileToDelete = ref<MediaFileResponse | null>(null);
 const deleting = ref(false);
 const deleteError = ref<string | null>(null);
+const expandedInfoIds = ref<Record<string, boolean>>({});
+
+function toggleMediaInfo(fileId: string): void {
+  expandedInfoIds.value = {
+    ...expandedInfoIds.value,
+    [fileId]: !expandedInfoIds.value[fileId],
+  };
+}
+
+function formattedMediaInfo(raw: string | null | undefined): string {
+  if (!raw) return '';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
 
 function specChips(file: MediaFileResponse): string[] {
   const chips: string[] = [];
@@ -132,6 +149,22 @@ async function confirmDelete(): Promise<void> {
             </span>
 
             <button
+              v-if="file.media_info_json"
+              type="button"
+              class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border rounded-ui transition-colors cursor-pointer"
+              :class="
+                expandedInfoIds[String(file.id)]
+                  ? 'border-accent bg-accent-soft text-accent'
+                  : 'border-border bg-bg text-muted hover:text-fg hover:bg-chip'
+              "
+              title="Inspect full MediaInfo tracks"
+              aria-label="Inspect full MediaInfo tracks"
+              @click="toggleMediaInfo(String(file.id))"
+            >
+              <Info class="h-3.5 w-3.5" />
+            </button>
+
+            <button
               v-if="canAssign"
               type="button"
               class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-chip rounded-ui transition-colors cursor-pointer"
@@ -170,6 +203,15 @@ async function confirmDelete(): Promise<void> {
           <span class="font-mono text-[10px] tabular-nums text-subtle shrink-0">
             Added {{ formatDate(file.discovered_at) }}
           </span>
+        </div>
+
+        <!-- Expandable MediaInfo Track Inspector -->
+        <div
+          v-if="file.media_info_json && expandedInfoIds[String(file.id)]"
+          class="ml-6 border border-border bg-bg rounded-ui p-2.5 space-y-1"
+        >
+          <div class="micro-label text-[10px]">MEDIAINFO INSPECTION</div>
+          <pre class="font-mono text-[11px] text-muted overflow-x-auto max-h-60 whitespace-pre-wrap break-all">{{ formattedMediaInfo(file.media_info_json) }}</pre>
         </div>
       </div>
     </div>

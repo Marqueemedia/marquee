@@ -350,6 +350,7 @@ pub struct SearchTargetBody {
     pub episode: Option<i32>,
     #[serde(default = "default_true")]
     pub interactive: bool,
+    pub query_override: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -418,12 +419,36 @@ impl From<EvaluatedReleaseView> for EvaluatedReleaseResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct IndexerSearchTelemetryResponse {
+    pub indexer_id: IndexerId,
+    pub indexer_name: String,
+    pub status: String,
+    pub result_count: usize,
+    pub latency_ms: i32,
+    pub error: Option<String>,
+}
+
+impl From<marquee_core::IndexerSearchTelemetry> for IndexerSearchTelemetryResponse {
+    fn from(v: marquee_core::IndexerSearchTelemetry) -> Self {
+        Self {
+            indexer_id: v.indexer_id,
+            indexer_name: v.indexer_name,
+            status: v.status,
+            result_count: v.result_count,
+            latency_ms: v.latency_ms,
+            error: v.error,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TargetSearchResponse {
     pub version_target_id: VersionTargetId,
     pub query_used: String,
     pub has_quality_profile: bool,
     pub indexers_queried: usize,
     pub indexer_errors: Vec<String>,
+    pub indexer_telemetry: Vec<IndexerSearchTelemetryResponse>,
     pub releases: Vec<EvaluatedReleaseResponse>,
     pub grabbed: usize,
     pub delayed: usize,
@@ -438,6 +463,7 @@ impl From<TargetSearchResult> for TargetSearchResponse {
             has_quality_profile: v.has_quality_profile,
             indexers_queried: v.indexers_queried,
             indexer_errors: v.indexer_errors,
+            indexer_telemetry: v.indexer_telemetry.into_iter().map(Into::into).collect(),
             releases: v.releases.into_iter().map(Into::into).collect(),
             grabbed: 0,
             delayed: 0,
@@ -923,11 +949,12 @@ async fn search_indexers(
         state
             .runtime
             .acquisition
-            .search_target(
+            .search_target_with_query(
                 body.version_target_id,
                 body.season,
                 body.episode,
                 true,
+                body.query_override.as_deref(),
             )
             .await?
             .into()

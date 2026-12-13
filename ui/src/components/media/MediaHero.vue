@@ -216,7 +216,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
               class="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider border border-border bg-bg text-accent hover:border-border-strong rounded-chip transition-colors"
             >
               <Layers class="h-3 w-3" aria-hidden="true" />
-              <span>Collection</span>
+              <span>{{ media.collection_name || 'Collection' }}</span>
             </RouterLink>
           </div>
 
@@ -331,9 +331,13 @@ const isBusy = computed(() => Boolean(props.busyAction));
           v-if="effectiveCanDelete"
           type="button"
           class="btn text-err hover:bg-err-soft hover:border-err/40"
-          :disabled="isBusy || readOnlyMode"
+          :disabled="isBusy"
           :aria-describedby="readOnlyMode ? 'media-hero-readonly-note' : undefined"
-          :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Delete title from library'"
+          :title="
+            readOnlyMode
+              ? 'Remove from library (deleting files from disk is disabled in Read-Only Safe Mode)'
+              : 'Delete title from library'
+          "
           @click="emit('delete')"
         >
           <Trash2 class="h-3.5 w-3.5" />
@@ -346,7 +350,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
         id="media-hero-readonly-note"
         class="text-xs text-warn font-mono"
       >
-        Read-Only Safe Mode: destructive actions are disabled; organize runs in preview only.
+        Read-Only Safe Mode: disk writes are disabled; DB-only actions and rename previews remain available.
       </p>
     </div>
   </section>

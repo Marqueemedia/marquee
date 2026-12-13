@@ -2829,3 +2829,179 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
     );
 }
 
+#[tokio::test]
+async fn mdr_alias_replacement_collection_name_and_extended_media_edit() {
+    use marquee_core::catalog::{UpdateMediaItemInput, UpsertAliasInput};
+    let (_tmp, rt) = test_runtime().await;
+
+    // 1. MDR-016: collection_name is populated on MediaItemDetail
+    let col = rt
+        .catalog
+        .upsert_collection(UpsertCollectionInput {
+            tmdb_id: 726871,
+            title: "Dune Collection".to_string(),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            parts: vec![],
+        })
+        .await
+        .unwrap();
+
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: Some("PG-13".to_string()),
+            original_language: Some("en".to_string()),
+            collection_id: Some(col.summary.id),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "438631".to_string())],
+            aliases: vec![
+                UpsertAliasInput {
+                    alias: "Dune: Part One".to_string(),
+                    source: "manual".to_string(),
+                    language: None,
+                },
+                UpsertAliasInput {
+                    alias: "Old Alias".to_string(),
+                    source: "manual".to_string(),
+                    language: None,
+                },
+            ],
+            genres: vec!["Sci-Fi".to_string()],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(movie.collection_name.as_deref(), Some("Dune Collection"));
+
+    // 2. MDR-001: update_media_item replaces aliases (removes "Old Alias", deduplicates, trims)
+    let updated_movie = rt
+        .catalog
+        .update_media_item(
+            movie.id,
+            UpdateMediaItemInput {
+                aliases: Some(vec![
+                    UpsertAliasInput {
+                        alias: " Dune Part 1 ".to_string(),
+                        source: "manual".to_string(),
+                        language: None,
+                    },
+                    UpsertAliasInput {
+                        alias: "Dune Part 1".to_string(),
+                        source: "manual".to_string(),
+                        language: None,
+                    },
+                    UpsertAliasInput {
+                        alias: "".to_string(),
+                        source: "manual".to_string(),
+                        language: None,
+                    },
+                ]),
+                genres: Some(vec!["Sci-Fi".to_string(), "Adventure".to_string()]),
+                content_rating: Some(Some("PG-13".to_string())),
+                runtime_mins: Some(Some(156)),
+                original_language: Some(Some("en".to_string())),
+                poster_url: Some(Some("https://image.tmdb.org/t/p/w500/dune.jpg".to_string())),
+                backdrop_url: Some(Some("https://image.tmdb.org/t/p/w1280/dune-bg.jpg".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let alias_names: Vec<&str> = updated_movie.aliases.iter().map(|a| a.alias.as_str()).collect();
+    let genre_names: Vec<&str> = updated_movie.genres.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(alias_names, vec!["Dune Part 1"]);
+    assert_eq!(genre_names, vec!["Adventure", "Sci-Fi"]);
+    assert_eq!(updated_movie.runtime_mins, Some(156));
+    assert_eq!(
+        updated_movie.poster_url.as_deref(),
+        Some("https://image.tmdb.org/t/p/w500/dune.jpg")
+    );
+
+    // Clearing aliases via Some(vec![]) removes all aliases
+    let cleared = rt
+        .catalog
+        .update_media_item(
+            movie.id,
+            UpdateMediaItemInput {
+                aliases: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cleared.aliases.is_empty());
+
+    // 3. Spec Gap #6: series <-> anime media_type reclassification & tmdb_episode_group_id
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Frieren".to_string(),
+            year: Some(2023),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "209867".to_string())],
+            aliases: vec![],
+            genres: vec!["Animation".to_string()],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let as_anime = rt
+        .catalog
+        .update_media_item(
+            show.id,
+            UpdateMediaItemInput {
+                media_type: Some(MediaType::Anime),
+                tmdb_episode_group_id: Some(Some("651234abcd".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(as_anime.media_type, MediaType::Anime);
+    assert_eq!(
+        as_anime
+            .series_details
+            .as_ref()
+            .and_then(|d| d.tmdb_episode_group_id.as_deref()),
+        Some("651234abcd")
+    );
+
+    // Movie -> Series reclassification must be rejected
+    let invalid = rt
+        .catalog
+        .update_media_item(
+            movie.id,
+            UpdateMediaItemInput {
+                media_type: Some(MediaType::Series),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(invalid.is_err());
+}
+
+
