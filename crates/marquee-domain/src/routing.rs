@@ -81,7 +81,10 @@ impl Default for RoutingConditions {
 }
 
 impl RoutingConditions {
-    /// Returns `true` if no condition is configured (catch-all rule).
+    /// Returns `true` if no condition is configured.
+    ///
+    /// Rules with empty conditions fail closed during evaluation (`skipped_reason: "empty_conditions"`)
+    /// so deleting a referenced tag, genre, or quality profile never turns a rule into a catch-all.
     pub fn is_empty(&self) -> bool {
         self.tag_ids.is_empty()
             && self.genre_ids.is_empty()
@@ -172,20 +175,31 @@ pub fn normalize_resolution_token(raw: &str) -> Option<&'static str> {
     if lower.is_empty() {
         return None;
     }
-    if lower == "2160p" || lower == "4k" || lower == "uhd" || lower.ends_with("-2160p") {
+    if matches!(lower.as_str(), "4320p" | "8k" | "2160p" | "4k" | "uhd")
+        || lower.ends_with("-2160p")
+        || lower.ends_with("-4320p")
+    {
         return Some("2160p");
     }
-    if lower == "1080p" || lower == "fhd" || lower.ends_with("-1080p") {
+    if matches!(lower.as_str(), "1080p" | "1080i" | "fhd")
+        || lower.ends_with("-1080p")
+        || lower.ends_with("-1080i")
+    {
         return Some("1080p");
     }
-    if lower == "720p" || lower == "hd" || lower.ends_with("-720p") {
+    if matches!(lower.as_str(), "720p" | "720i" | "hd")
+        || lower.ends_with("-720p")
+        || lower.ends_with("-720i")
+    {
         return Some("720p");
     }
     if matches!(
         lower.as_str(),
-        "sd" | "480p" | "576p" | "telesync" | "cam" | "dvd"
+        "sd" | "480p" | "480i" | "576p" | "576i" | "telesync" | "cam" | "dvd"
     ) || lower.ends_with("-480p")
+        || lower.ends_with("-480i")
         || lower.ends_with("-576p")
+        || lower.ends_with("-576i")
         || lower.ends_with("-sd")
     {
         return Some("SD");
@@ -262,9 +276,300 @@ fn file_matches_hdr_token(file_hdr_format: &str, expected_token: &str) -> bool {
         "hdr10+" | "hdr10plus" => actual.contains("hdr10+") || actual.contains("hdr10plus"),
         "hdr10" => actual.contains("hdr10"),
         "hlg" => actual.contains("hlg"),
-        "hdr" => actual != "sdr" && (actual.contains("hdr") || actual.contains("dv") || actual.contains("hlg")),
+        "hdr" => {
+            actual != "sdr"
+                && (actual.contains("hdr")
+                    || actual.contains("dv")
+                    || actual.contains("dolby vision")
+                    || actual.contains("dovi")
+                    || actual.contains("hlg"))
+        }
         "sdr" => actual == "sdr",
         other => actual == other || actual.contains(other),
+    }
+}
+
+fn original_language_matches(actual: &str, expected: &str) -> bool {
+    let actual_trimmed = actual.trim();
+    let expected_trimmed = expected.trim();
+    if actual_trimmed.is_empty() || expected_trimmed.is_empty() {
+        return false;
+    }
+    if actual_trimmed.eq_ignore_ascii_case(expected_trimmed) {
+        return true;
+    }
+    match (
+        crate::quality::normalize_language_code_or_name(actual_trimmed),
+        crate::quality::normalize_language_code_or_name(expected_trimmed),
+    ) {
+        (Some(a), Some(e)) => a.eq_ignore_ascii_case(e),
+        (Some(a), None) => a.eq_ignore_ascii_case(expected_trimmed),
+        (None, Some(e)) => actual_trimmed.eq_ignore_ascii_case(e),
+        (None, None) => false,
+    }
+}
+
+struct CompiledRoutingRule {
+    spec: RoutingRuleSpec,
+    allowed_resolutions: Vec<&'static str>,
+    edition_regex: Option<Result<Regex, ()>>,
+}
+
+/// Pre-compiled routing ruleset ordered deterministically by `(priority ASC, id ASC)`.
+///
+/// Pre-compiles each rule's `edition_regex` and normalizes `resolutions` once so bulk
+/// reconciliation (`preview_reconcile`) avoids recompiling regexes per target.
+pub struct CompiledRoutingRuleset {
+    rules: Vec<CompiledRoutingRule>,
+}
+
+impl CompiledRoutingRuleset {
+    pub fn compile(mut rules: Vec<RoutingRuleSpec>) -> Self {
+        rules.sort_by_key(|r| (r.priority, r.id));
+        let compiled = rules
+            .into_iter()
+            .map(|spec| {
+                let allowed_resolutions = spec
+                    .conditions
+                    .resolutions
+                    .iter()
+                    .filter_map(|r| normalize_resolution_token(r))
+                    .collect();
+                let edition_regex = spec
+                    .conditions
+                    .edition_regex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| compile_edition_regex(p).map_err(|_| ()));
+                CompiledRoutingRule {
+                    spec,
+                    allowed_resolutions,
+                    edition_regex,
+                }
+            })
+            .collect();
+        Self { rules: compiled }
+    }
+
+    pub fn evaluate(&self, ctx: &RoutingEvalContext<'_>) -> RoutingEvaluationResult {
+        evaluate_compiled_rules(&self.rules, ctx)
+    }
+}
+
+fn evaluate_compiled_rules(
+    rules: &[CompiledRoutingRule],
+    ctx: &RoutingEvalContext<'_>,
+) -> RoutingEvaluationResult {
+    let mut winner: Option<&RoutingRuleSpec> = None;
+    let mut trace = Vec::with_capacity(rules.len());
+    let file_resolution = ctx.file_resolution.map(str::trim).filter(|s| !s.is_empty());
+    let file_hdr_format = ctx.file_hdr_format.map(str::trim).filter(|s| !s.is_empty());
+    let file_present = ctx.has_file || file_resolution.is_some() || file_hdr_format.is_some();
+
+    for entry in rules {
+        let rule = &entry.spec;
+        if !rule.enabled {
+            trace.push(RuleEvaluationTrace {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                priority: rule.priority,
+                enabled: false,
+                matched: false,
+                skipped_reason: Some("disabled".to_string()),
+                failed_conditions: Vec::new(),
+            });
+            continue;
+        }
+
+        if rule.media_type != ctx.media_type {
+            trace.push(RuleEvaluationTrace {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                priority: rule.priority,
+                enabled: true,
+                matched: false,
+                skipped_reason: Some("media_type_mismatch".to_string()),
+                failed_conditions: Vec::new(),
+            });
+            continue;
+        }
+
+        // Fail closed if a rule has no configured conditions (for example, after CASCADE
+        // deletes the sole referenced tag, genre, or quality profile).
+        if rule.conditions.is_empty() {
+            trace.push(RuleEvaluationTrace {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                priority: rule.priority,
+                enabled: true,
+                matched: false,
+                skipped_reason: Some("empty_conditions".to_string()),
+                failed_conditions: Vec::new(),
+            });
+            continue;
+        }
+
+        let mut failed: Vec<String> = Vec::new();
+        let cond = &rule.conditions;
+
+        // 1. Tags (OR within list)
+        if !cond.tag_ids.is_empty() && !cond.tag_ids.iter().any(|t| ctx.tag_ids.contains(t)) {
+            failed.push("tag_ids".to_string());
+        }
+
+        // 2. Genres (OR within list)
+        if !cond.genre_ids.is_empty() && !cond.genre_ids.iter().any(|g| ctx.genre_ids.contains(g)) {
+            failed.push("genre_ids".to_string());
+        }
+
+        // 3. Quality profiles (OR within list)
+        if !cond.quality_profile_ids.is_empty() {
+            let ok = ctx
+                .quality_profile_id
+                .is_some_and(|pid| cond.quality_profile_ids.contains(&pid));
+            if !ok {
+                failed.push("quality_profile_ids".to_string());
+            }
+        }
+
+        // 4. Resolutions (file resolution if known, else strict profile resolution subset)
+        if !cond.resolutions.is_empty() {
+            let ok = if entry.allowed_resolutions.is_empty() {
+                false
+            } else if let Some(file_res) = file_resolution {
+                normalize_resolution_token(file_res)
+                    .is_some_and(|norm| entry.allowed_resolutions.contains(&norm))
+            } else if !ctx.profile_strict_resolutions.is_empty() {
+                ctx.profile_strict_resolutions.iter().all(|prof_res| {
+                    normalize_resolution_token(prof_res)
+                        .is_some_and(|norm| entry.allowed_resolutions.contains(&norm))
+                })
+            } else {
+                false
+            };
+
+            if !ok {
+                failed.push("resolutions".to_string());
+            }
+        }
+
+        // 5. HDR mode (requires a file context so Add/Retag without a file never mis-fires SdrOnly)
+        match cond.hdr_mode {
+            HdrMatchMode::Any => {}
+            HdrMatchMode::HdrOnly => {
+                if !file_present || !is_file_hdr(file_hdr_format) {
+                    failed.push("hdr_mode".to_string());
+                }
+            }
+            HdrMatchMode::SdrOnly => {
+                if !file_present || is_file_hdr(file_hdr_format) {
+                    failed.push("hdr_mode".to_string());
+                }
+            }
+        }
+
+        // 6. Specific HDR formats (OR within list; supports "SDR" when file has no HDR metadata)
+        if !cond.hdr_formats.is_empty() {
+            let ok = if !file_present {
+                false
+            } else if let Some(actual) = file_hdr_format {
+                cond.hdr_formats
+                    .iter()
+                    .any(|expected| file_matches_hdr_token(actual, expected))
+            } else {
+                cond.hdr_formats
+                    .iter()
+                    .any(|expected| expected.trim().eq_ignore_ascii_case("sdr"))
+            };
+            if !ok {
+                failed.push("hdr_formats".to_string());
+            }
+        }
+
+        // 7. Content ratings (case-insensitive exact match)
+        if !cond.content_ratings.is_empty() {
+            let ok = ctx.content_rating.map(str::trim).is_some_and(|actual| {
+                !actual.is_empty()
+                    && cond
+                        .content_ratings
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(actual))
+            });
+            if !ok {
+                failed.push("content_ratings".to_string());
+            }
+        }
+
+        // 8. Original languages (ISO-639 / BCP-47 normalized, fallback to CI exact match)
+        if !cond.original_languages.is_empty() {
+            let ok = ctx.original_language.map(str::trim).is_some_and(|actual| {
+                !actual.is_empty()
+                    && cond
+                        .original_languages
+                        .iter()
+                        .any(|l| original_language_matches(actual, l))
+            });
+            if !ok {
+                failed.push("original_languages".to_string());
+            }
+        }
+
+        // 9. Edition regex (pre-compiled; short-circuits when edition is absent/blank)
+        if let Some(ref compiled_re) = entry.edition_regex {
+            let ok = match ctx.edition.map(str::trim).filter(|ed| !ed.is_empty()) {
+                Some(ed) => match compiled_re {
+                    Ok(re) => re.is_match(ed),
+                    Err(()) => false,
+                },
+                None => false,
+            };
+            if !ok {
+                failed.push("edition_regex".to_string());
+            }
+        }
+
+        let matched = failed.is_empty();
+        if matched && winner.is_none() {
+            winner = Some(rule);
+        }
+
+        trace.push(RuleEvaluationTrace {
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            priority: rule.priority,
+            enabled: true,
+            matched,
+            skipped_reason: None,
+            failed_conditions: failed,
+        });
+    }
+
+    match winner {
+        Some(rule) => RoutingEvaluationResult {
+            matched_rule_id: Some(rule.id),
+            matched_rule_name: Some(rule.name.clone()),
+            target_library_id: Some(rule.target_library_id),
+            target_root_folder_id: Some(rule.target_root_folder_id),
+            default_label: rule.default_label.clone(),
+            relocate_on_import: rule.relocate_on_import,
+            auto_move_on_retag: rule.auto_move_on_retag,
+            import_conflict_policy: Some(rule.import_conflict_policy),
+            apply_to_unified_arr: rule.apply_to_unified_arr,
+            trace,
+        },
+        None => RoutingEvaluationResult {
+            matched_rule_id: None,
+            matched_rule_name: None,
+            target_library_id: None,
+            target_root_folder_id: None,
+            default_label: None,
+            relocate_on_import: false,
+            auto_move_on_retag: false,
+            import_conflict_policy: None,
+            apply_to_unified_arr: false,
+            trace,
+        },
     }
 }
 
@@ -282,8 +587,9 @@ pub fn evaluate_routing_rules(
 
     let mut winner: Option<&RoutingRuleSpec> = None;
     let mut trace = Vec::with_capacity(ordered.len());
-    let file_present =
-        ctx.has_file || ctx.file_resolution.is_some() || ctx.file_hdr_format.is_some();
+    let file_resolution = ctx.file_resolution.map(str::trim).filter(|s| !s.is_empty());
+    let file_hdr_format = ctx.file_hdr_format.map(str::trim).filter(|s| !s.is_empty());
+    let file_present = ctx.has_file || file_resolution.is_some() || file_hdr_format.is_some();
 
     for rule in ordered {
         if !rule.enabled {
@@ -307,6 +613,19 @@ pub fn evaluate_routing_rules(
                 enabled: true,
                 matched: false,
                 skipped_reason: Some("media_type_mismatch".to_string()),
+                failed_conditions: Vec::new(),
+            });
+            continue;
+        }
+
+        if rule.conditions.is_empty() {
+            trace.push(RuleEvaluationTrace {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                priority: rule.priority,
+                enabled: true,
+                matched: false,
+                skipped_reason: Some("empty_conditions".to_string()),
                 failed_conditions: Vec::new(),
             });
             continue;
@@ -345,7 +664,7 @@ pub fn evaluate_routing_rules(
 
             let ok = if allowed_res.is_empty() {
                 false
-            } else if let Some(file_res) = ctx.file_resolution {
+            } else if let Some(file_res) = file_resolution {
                 normalize_resolution_token(file_res)
                     .is_some_and(|norm| allowed_res.contains(&norm))
             } else if !ctx.profile_strict_resolutions.is_empty() {
@@ -366,24 +685,30 @@ pub fn evaluate_routing_rules(
         match cond.hdr_mode {
             HdrMatchMode::Any => {}
             HdrMatchMode::HdrOnly => {
-                if !file_present || !is_file_hdr(ctx.file_hdr_format) {
+                if !file_present || !is_file_hdr(file_hdr_format) {
                     failed.push("hdr_mode".to_string());
                 }
             }
             HdrMatchMode::SdrOnly => {
-                if !file_present || is_file_hdr(ctx.file_hdr_format) {
+                if !file_present || is_file_hdr(file_hdr_format) {
                     failed.push("hdr_mode".to_string());
                 }
             }
         }
 
-        // 6. Specific HDR formats (OR within list)
+        // 6. Specific HDR formats (OR within list; supports "SDR" when file has no HDR metadata)
         if !cond.hdr_formats.is_empty() {
-            let ok = ctx.file_hdr_format.is_some_and(|actual| {
+            let ok = if !file_present {
+                false
+            } else if let Some(actual) = file_hdr_format {
                 cond.hdr_formats
                     .iter()
                     .any(|expected| file_matches_hdr_token(actual, expected))
-            });
+            } else {
+                cond.hdr_formats
+                    .iter()
+                    .any(|expected| expected.trim().eq_ignore_ascii_case("sdr"))
+            };
             if !ok {
                 failed.push("hdr_formats".to_string());
             }
@@ -403,33 +728,30 @@ pub fn evaluate_routing_rules(
             }
         }
 
-        // 8. Original languages (case-insensitive exact match)
+        // 8. Original languages (ISO-639 / BCP-47 normalized, fallback to CI exact match)
         if !cond.original_languages.is_empty() {
             let ok = ctx.original_language.map(str::trim).is_some_and(|actual| {
                 !actual.is_empty()
                     && cond
                         .original_languages
                         .iter()
-                        .any(|l| l.trim().eq_ignore_ascii_case(actual))
+                        .any(|l| original_language_matches(actual, l))
             });
             if !ok {
                 failed.push("original_languages".to_string());
             }
         }
 
-        // 9. Edition regex (bounded compilation)
+        // 9. Edition regex (short-circuits before compilation when edition is absent/blank)
         if let Some(pattern) = cond
             .edition_regex
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            let ok = match compile_edition_regex(pattern) {
-                Ok(re) => ctx
-                    .edition
-                    .map(str::trim)
-                    .is_some_and(|ed| !ed.is_empty() && re.is_match(ed)),
-                Err(_) => false,
+            let ok = match ctx.edition.map(str::trim).filter(|ed| !ed.is_empty()) {
+                Some(ed) => compile_edition_regex(pattern).is_ok_and(|re| re.is_match(ed)),
+                None => false,
             };
             if !ok {
                 failed.push("edition_regex".to_string());
@@ -520,6 +842,7 @@ fn sanitize_folder_segment(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
             _ => c,
@@ -608,23 +931,29 @@ pub fn assess_target_collision(
         let c = normalize_label(candidate);
         siblings.iter().any(|s| normalize_label(&s.label) == c)
     };
-    let base_label = {
-        let trimmed = proposed_label.trim();
-        if trimmed.is_empty() {
-            proposed_edition
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .unwrap_or("Default")
-        } else {
-            trimmed
-        }
+    let trimmed_proposed = proposed_label.trim();
+    let clean_edition = proposed_edition.map(str::trim).filter(|e| !e.is_empty());
+    let base_label = if trimmed_proposed.is_empty() {
+        clean_edition.unwrap_or("Default")
+    } else {
+        trimmed_proposed
     };
-    let suggested_label = if label_taken(base_label) {
+    let default_shared_collision = layout == VersionFolderLayout::SharedFolder
+        && level == CollisionLevel::PathOrLabelCollision
+        && normalize_label(base_label) == "default";
+    let empty_proposed_with_edition_collision =
+        trimmed_proposed.is_empty() && clean_edition.is_some() && !hard_collisions.is_empty();
+
+    let suggested_label = if label_taken(base_label) || default_shared_collision {
         let mut candidate = None;
-        if let Some(ed) = proposed_edition.map(str::trim).filter(|e| !e.is_empty()) {
-            let with_ed = format!("{base_label} ({ed})");
-            if !label_taken(&with_ed) {
-                candidate = Some(with_ed);
+        if let Some(ed) = clean_edition {
+            let ed_cand = if normalize_label(base_label) == "default" {
+                ed.to_string()
+            } else {
+                format!("{base_label} ({ed})")
+            };
+            if !label_taken(&ed_cand) && normalize_label(&ed_cand) != "default" {
+                candidate = Some(ed_cand);
             }
         }
         if candidate.is_none() {
@@ -637,6 +966,8 @@ pub fn assess_target_collision(
             }
         }
         candidate
+    } else if empty_proposed_with_edition_collision {
+        Some(base_label.to_string())
     } else {
         None
     };
@@ -976,5 +1307,110 @@ mod tests {
             VersionFolderLayout::SeparateFolders,
         );
         assert_eq!(self_only.level, CollisionLevel::None);
+    }
+
+    #[test]
+    fn empty_conditions_rule_fails_closed_and_compiled_ruleset_matches_evaluator() {
+        let empty_rule = base_rule(1, 10, "Orphaned Rule", 2, 20);
+        assert!(empty_rule.conditions.is_empty());
+
+        let direct = evaluate_routing_rules(std::slice::from_ref(&empty_rule), &base_ctx());
+        assert_eq!(direct.matched_rule_id, None);
+        assert_eq!(
+            direct.trace[0].skipped_reason.as_deref(),
+            Some("empty_conditions")
+        );
+
+        let compiled = CompiledRoutingRuleset::compile(vec![empty_rule]);
+        let compiled_res = compiled.evaluate(&base_ctx());
+        assert_eq!(compiled_res.matched_rule_id, None);
+        assert_eq!(
+            compiled_res.trace[0].skipped_reason.as_deref(),
+            Some("empty_conditions")
+        );
+    }
+
+    #[test]
+    fn routing_handles_sdr_format_blank_file_attrs_interlaced_res_and_language_codes() {
+        let mut sdr_fmt_rule = base_rule(1, 10, "SDR Format", 2, 20);
+        sdr_fmt_rule.conditions.hdr_formats = vec!["SDR".into()];
+
+        let mut lang_res_rule = base_rule(2, 20, "Anime 1080", 3, 30);
+        lang_res_rule.conditions.original_languages = vec!["Japanese".into()];
+        lang_res_rule.conditions.resolutions = vec!["1080p".into()];
+
+        // Blank file_resolution/file_hdr_format must NOT count as file_present for SdrOnly/hdr_formats
+        let blank_ctx = RoutingEvalContext {
+            has_file: false,
+            file_resolution: Some("   "),
+            file_hdr_format: Some(""),
+            ..base_ctx()
+        };
+        let blank_res = evaluate_routing_rules(std::slice::from_ref(&sdr_fmt_rule), &blank_ctx);
+        assert_eq!(blank_res.matched_rule_id, None);
+
+        // Actual SDR file (has_file=true, file_hdr_format=None) matches hdr_formats: ["SDR"]
+        let sdr_ctx = RoutingEvalContext {
+            has_file: true,
+            file_resolution: Some("1080p"),
+            file_hdr_format: None,
+            ..base_ctx()
+        };
+        let sdr_res = evaluate_routing_rules(std::slice::from_ref(&sdr_fmt_rule), &sdr_ctx);
+        assert_eq!(sdr_res.matched_rule_id, Some(RoutingRuleId::new(1)));
+
+        // Interlaced 1080i + ISO language "ja" matches 1080p + "Japanese"
+        let interlaced_ctx = RoutingEvalContext {
+            has_file: true,
+            file_resolution: Some("1080i"),
+            original_language: Some("ja"),
+            ..base_ctx()
+        };
+        let compiled = CompiledRoutingRuleset::compile(vec![lang_res_rule]);
+        let lang_res = compiled.evaluate(&interlaced_ctx);
+        assert_eq!(lang_res.matched_rule_id, Some(RoutingRuleId::new(2)));
+    }
+
+    #[test]
+    fn collision_assessment_suggests_labels_for_default_shared_and_empty_with_edition() {
+        let named_sibling = SiblingTargetInfo {
+            version_target_id: VersionTargetId::new(100),
+            root_folder_id: RootFolderId::new(10),
+            folder_path: "Inception (2010)".to_string(),
+            label: "4K".to_string(),
+            edition: None,
+        };
+        // SharedFolder: Default in same folder as named sibling is a hard collision and MUST suggest a label
+        let res_default = assess_target_collision(
+            std::slice::from_ref(&named_sibling),
+            None,
+            RootFolderId::new(10),
+            "Inception (2010)",
+            "Default",
+            None,
+            VersionFolderLayout::SharedFolder,
+        );
+        assert_eq!(res_default.level, CollisionLevel::PathOrLabelCollision);
+        assert_eq!(res_default.suggested_label.as_deref(), Some("Default (2)"));
+
+        // SharedFolder: empty label + edition colliding with Default sibling suggests the edition label
+        let default_sibling = SiblingTargetInfo {
+            version_target_id: VersionTargetId::new(101),
+            root_folder_id: RootFolderId::new(10),
+            folder_path: "Inception (2010)".to_string(),
+            label: "Default".to_string(),
+            edition: None,
+        };
+        let res_empty_ed = assess_target_collision(
+            std::slice::from_ref(&default_sibling),
+            None,
+            RootFolderId::new(10),
+            "Inception (2010)",
+            "",
+            Some("IMAX"),
+            VersionFolderLayout::SharedFolder,
+        );
+        assert_eq!(res_empty_ed.level, CollisionLevel::PathOrLabelCollision);
+        assert_eq!(res_empty_ed.suggested_label.as_deref(), Some("IMAX"));
     }
 }

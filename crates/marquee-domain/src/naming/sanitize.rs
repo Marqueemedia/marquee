@@ -1,0 +1,170 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::config::{ColonReplacement, MediaManagementConfig, NamingContext};
+
+pub(super) static RE_MULTI_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s{2,}").unwrap());
+
+pub(super) fn sanitize_extension(extension: &str) -> String {
+    extension
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect()
+}
+
+fn is_unsafe_unicode_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        )
+}
+
+/// Sanitize a single directory or filename segment for safe cross-platform SMB/Windows/Linux use.
+pub fn sanitize_segment(raw: &str, config: &MediaManagementConfig) -> String {
+    let mut s = raw.trim().to_string();
+
+    // Always strip path separators & NUL to guarantee single path segment safety.
+    s = s.replace(['/', '\\', '\0'], " ");
+
+    if config.replace_illegal_characters {
+        s = replace_colons(&s, config.colon_replacement);
+        // Remove Windows/SMB illegal chars: < > " | ? * and control / BiDi / invisible format chars.
+        s = s
+            .chars()
+            .filter(|&c| !matches!(c, '<' | '>' | '"' | '|' | '?' | '*') && !is_unsafe_unicode_char(c))
+            .collect();
+    } else {
+        s = s.chars().filter(|&c| !is_unsafe_unicode_char(c)).collect();
+    }
+
+    s = RE_MULTI_SPACE.replace_all(&s, " ").into_owned();
+    // Strip leading dots/spaces (avoids creating hidden dotfiles/dotdirs on Unix/SMB)
+    // and trailing dots/spaces (forbidden on Windows/SMB).
+    s = s
+        .trim()
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' '])
+        .to_string();
+
+    // Cap segment byte length to <= 220 bytes on a UTF-8 char boundary so extensions,
+    // disambiguation suffixes, sidecar extensions, and recycle prefixes stay <= 255 bytes.
+    const MAX_SEGMENT_BYTES: usize = 220;
+    if s.len() > MAX_SEGMENT_BYTES {
+        let mut end = MAX_SEGMENT_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s = s.trim_end_matches(['.', ' ']).to_string();
+    }
+
+    neutralize_windows_reserved_name(s)
+}
+
+fn neutralize_windows_reserved_name(s: String) -> String {
+    if is_windows_reserved_name(&s) {
+        if let Some(dot_idx) = s.find('.') {
+            format!("{}_{}", &s[..dot_idx], &s[dot_idx..])
+        } else {
+            format!("{s}_")
+        }
+    } else {
+        s
+    }
+}
+
+fn replace_colons(input: &str, mode: ColonReplacement) -> String {
+    if !input.contains(':') {
+        return input.to_string();
+    }
+    match mode {
+        ColonReplacement::Delete => input.replace(':', ""),
+        ColonReplacement::Dash => input.replace(':', "-"),
+        ColonReplacement::SpaceDash => input.replace(": ", " -").replace(':', " -"),
+        ColonReplacement::SpaceDashSpace => input.replace(": ", " - ").replace(':', " - "),
+        ColonReplacement::Smart => {
+            // TRaSH / Sonarr / Radarr "Smart Replace":
+            // "Title: Subtitle" -> "Title - Subtitle"
+            // "12:30" or "S:T" -> "12-30"
+            input.replace(": ", " - ").replace(':', "-")
+        }
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+pub(super) fn fallback_title_year(
+    title: &str,
+    year: Option<i32>,
+    config: &MediaManagementConfig,
+) -> String {
+    let raw = match year {
+        Some(y) => format!("{title} ({y})"),
+        None => title.to_string(),
+    };
+    let clean = sanitize_segment(&raw, config);
+    if clean.is_empty() {
+        "Untitled".to_string()
+    } else {
+        clean
+    }
+}
+
+pub(super) fn fallback_episode_name(
+    ctx: &NamingContext,
+    config: &MediaManagementConfig,
+) -> String {
+    let raw = match (ctx.season, ctx.episode) {
+        (Some(s), Some(e)) => format!("{} - S{:02}E{:02}", ctx.title, s.max(0), e.max(0)),
+        _ => ctx.title.clone(),
+    };
+    let clean = sanitize_segment(&raw, config);
+    if clean.is_empty() {
+        "Episode".to_string()
+    } else {
+        clean
+    }
+}

@@ -7,8 +7,9 @@ use marquee_db::entities::{
     library_routing_rule_tags, library_routing_rules, quality_profiles, root_folders, tags,
 };
 use marquee_domain::{
-    GenreId, ImportConflictPolicy, LibraryId, MediaType, QualityProfileId, RootFolderId,
-    RoutingConditions, RoutingRuleId, TagId, compile_edition_regex,
+    GenreId, HdrMatchMode, ImportConflictPolicy, LibraryId, MediaType, QualityProfileId,
+    RootFolderId, RoutingConditions, RoutingRuleId, TagId, compile_edition_regex,
+    normalize_resolution_token,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
@@ -413,7 +414,26 @@ fn normalize_and_validate_conditions(
     cond.tag_ids = dedup_preserve_order(cond.tag_ids);
     cond.genre_ids = dedup_preserve_order(cond.genre_ids);
     cond.quality_profile_ids = dedup_preserve_order(cond.quality_profile_ids);
-    cond.resolutions = dedup_strings_ci(cond.resolutions, false);
+    {
+        let mut seen_res = BTreeSet::new();
+        let mut norm_res = Vec::with_capacity(cond.resolutions.len());
+        for raw in std::mem::take(&mut cond.resolutions) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(canonical) = normalize_resolution_token(trimmed) else {
+                return Err(CoreError::validation(
+                    format!("Unrecognized resolution '{trimmed}' in routing rule conditions"),
+                    Some("conditions.resolutions"),
+                ));
+            };
+            if seen_res.insert(canonical) {
+                norm_res.push(canonical.to_string());
+            }
+        }
+        cond.resolutions = norm_res;
+    }
     cond.hdr_formats = dedup_strings_ci(cond.hdr_formats, false);
     cond.content_ratings = dedup_strings_ci(cond.content_ratings, false);
     cond.original_languages = dedup_strings_ci(cond.original_languages, true);
@@ -625,6 +645,79 @@ async fn replace_rule_joins_tx<C: ConnectionTrait>(
             library_routing_rule_profiles::Entity::insert_many(chunk.to_vec())
                 .exec(tx)
                 .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Auto-disable any enabled routing rules in `candidate_rule_ids` whose remaining conditions
+/// became empty after a referenced tag, genre, or quality profile was deleted via CASCADE.
+pub(crate) async fn disable_emptied_routing_rules_tx<C: ConnectionTrait>(
+    tx: &C,
+    candidate_rule_ids: &[i64],
+) -> Result<(), CoreError> {
+    let unique_ids: Vec<i64> = candidate_rule_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(());
+    }
+
+    let now = Utc::now().fixed_offset();
+    for chunk in unique_ids.chunks(ROUTING_BATCH_CHUNK_SIZE) {
+        let enabled_rules = library_routing_rules::Entity::find()
+            .filter(library_routing_rules::Column::Id.is_in(chunk.to_vec()))
+            .filter(library_routing_rules::Column::Enabled.eq(true))
+            .all(tx)
+            .await?;
+
+        for rule in enabled_rules {
+            let scalar: ScalarConditionsJson =
+                serde_json::from_str(&rule.conditions_json).unwrap_or_default();
+            let has_scalar = !scalar.resolutions.is_empty()
+                || scalar.hdr_mode != HdrMatchMode::Any
+                || !scalar.hdr_formats.is_empty()
+                || !scalar.content_ratings.is_empty()
+                || !scalar.original_languages.is_empty()
+                || scalar
+                    .edition_regex
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            if has_scalar {
+                continue;
+            }
+
+            let tag_cnt = library_routing_rule_tags::Entity::find()
+                .filter(library_routing_rule_tags::Column::RuleId.eq(rule.id))
+                .count(tx)
+                .await?;
+            if tag_cnt > 0 {
+                continue;
+            }
+            let genre_cnt = library_routing_rule_genres::Entity::find()
+                .filter(library_routing_rule_genres::Column::RuleId.eq(rule.id))
+                .count(tx)
+                .await?;
+            if genre_cnt > 0 {
+                continue;
+            }
+            let prof_cnt = library_routing_rule_profiles::Entity::find()
+                .filter(library_routing_rule_profiles::Column::RuleId.eq(rule.id))
+                .count(tx)
+                .await?;
+            if prof_cnt > 0 {
+                continue;
+            }
+
+            let mut active: library_routing_rules::ActiveModel = rule.into();
+            active.enabled = Set(false);
+            active.updated_at = Set(now);
+            active.update(tx).await?;
         }
     }
 

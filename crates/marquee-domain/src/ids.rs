@@ -246,7 +246,7 @@ impl FromStr for UserId {
     type Err = uuid::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(s).map(Self)
+        Uuid::parse_str(s.trim()).map(Self)
     }
 }
 
@@ -291,7 +291,7 @@ impl FromStr for SessionId {
     type Err = uuid::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(s).map(Self)
+        Uuid::parse_str(s.trim()).map(Self)
     }
 }
 
@@ -337,5 +337,35 @@ mod tests {
 
         let s1 = SessionId::new_v4();
         assert_eq!(s1.0.get_version_num(), 4);
+
+        assert_eq!(
+            UserId::from_str(&format!("  {u1}  ")).unwrap(),
+            u1
+        );
+        assert_eq!(
+            SessionId::from_str(&format!("  {s1}  ")).unwrap(),
+            s1
+        );
+    }
+
+    #[test]
+    fn arr_opt_int_serde_and_u64_overflow_rejected() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OptDto {
+            #[serde(with = "arr_opt_int_serde")]
+            id: Option<QualityProfileId>,
+        }
+        let some_dto = OptDto {
+            id: Some(QualityProfileId::new(7)),
+        };
+        assert_eq!(serde_json::to_string(&some_dto).unwrap(), "{\"id\":7}");
+        assert_eq!(serde_json::from_str::<OptDto>("{\"id\":7}").unwrap(), some_dto);
+
+        let none_dto = OptDto { id: None };
+        assert_eq!(serde_json::to_string(&none_dto).unwrap(), "{\"id\":null}");
+        assert_eq!(serde_json::from_str::<OptDto>("{\"id\":null}").unwrap(), none_dto);
+
+        assert!(serde_json::from_str::<LibraryId>(&u64::MAX.to_string()).is_err());
+        assert!(serde_json::from_str::<LibraryId>("\"not-a-number\"").is_err());
     }
 }

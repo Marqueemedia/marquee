@@ -69,10 +69,14 @@ impl DownloadState {
 
             (S::Importing, E::ImportSucceededSeeding) => S::ImportedSeeding,
             (S::Importing, E::ImportSucceededFinal) => S::Imported,
-            (S::Importing, E::ImportNeedsManual) => S::NeedsManualImport,
+            (
+                S::Queued | S::Downloading | S::Relocating | S::Importing,
+                E::ImportNeedsManual,
+            ) => S::NeedsManualImport,
 
             (S::NeedsManualImport, E::ManualImportStarted) => S::Importing,
             (S::ImportedSeeding, E::SeedingCompleted) => S::Imported,
+            (S::ImportedSeeding, E::SeedingFailed) => S::Imported,
             (S::ImportedSeeding, E::RemovedFromClient) => S::Imported,
 
             (
@@ -143,6 +147,7 @@ pub enum DownloadEvent {
     ImportNeedsManual,
     ManualImportStarted,
     SeedingCompleted,
+    SeedingFailed,
     DownloadFailed,
     RemovedFromClient,
 }
@@ -160,6 +165,7 @@ impl DownloadEvent {
             Self::ImportNeedsManual => "import_needs_manual",
             Self::ManualImportStarted => "manual_import_started",
             Self::SeedingCompleted => "seeding_completed",
+            Self::SeedingFailed => "seeding_failed",
             Self::DownloadFailed => "download_failed",
             Self::RemovedFromClient => "removed_from_client",
         }
@@ -234,5 +240,44 @@ mod tests {
                 .unwrap(),
             DownloadState::Imported
         );
+        assert_eq!(
+            DownloadState::ImportedSeeding
+                .transition(DownloadEvent::SeedingFailed)
+                .unwrap(),
+            DownloadState::Imported
+        );
+        // Import retries exhausted from pre-import states escalate cleanly to NeedsManualImport.
+        for pre in [
+            DownloadState::Queued,
+            DownloadState::Downloading,
+            DownloadState::Relocating,
+            DownloadState::Importing,
+        ] {
+            assert_eq!(
+                pre.transition(DownloadEvent::ImportNeedsManual).unwrap(),
+                DownloadState::NeedsManualImport
+            );
+        }
+        // Submitting failure & removal
+        assert_eq!(
+            DownloadState::Submitting
+                .transition(DownloadEvent::SubmitFailed)
+                .unwrap(),
+            DownloadState::Failed
+        );
+        assert_eq!(
+            DownloadState::Submitting
+                .transition(DownloadEvent::RemovedFromClient)
+                .unwrap(),
+            DownloadState::Removed
+        );
+        assert_eq!(
+            DownloadState::NeedsManualImport
+                .transition(DownloadEvent::DownloadFailed)
+                .unwrap(),
+            DownloadState::Failed
+        );
+        assert!(DownloadState::from_str("  IMPORTED_SEEDING ").unwrap() == DownloadState::ImportedSeeding);
+        assert!(DownloadState::from_str("bogus").is_err());
     }
 }

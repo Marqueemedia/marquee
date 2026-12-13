@@ -5,9 +5,10 @@ use marquee_db::entities::{
     libraries, media_item_genres, media_items, root_folders, version_target_tags, version_targets,
 };
 use marquee_domain::{
-    GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId, RootFolderId,
-    RoutingEvalContext, RoutingRuleId, RoutingRuleSpec, RoutingStage, SiblingTargetInfo, TagId,
-    VersionTargetId, assess_target_collision, evaluate_routing_rules, profile_strict_resolutions,
+    CompiledRoutingRuleset, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId,
+    RootFolderId, RoutingEvalContext, RoutingRuleId, RoutingRuleSpec, RoutingStage,
+    SiblingTargetInfo, TagId, VersionTargetId, assess_target_collision, evaluate_routing_rules,
+    profile_strict_resolutions,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -154,6 +155,7 @@ impl RoutingService {
             return Ok(Vec::new());
         }
         let specs: Vec<RoutingRuleSpec> = rules.iter().map(RoutingRuleView::to_spec).collect();
+        let compiled_rules = CompiledRoutingRuleset::compile(specs);
         let rules_by_id: HashMap<RoutingRuleId, &RoutingRuleView> =
             rules.iter().map(|r| (r.id, r)).collect();
 
@@ -315,7 +317,7 @@ impl RoutingService {
                 edition: target.edition.as_deref(),
             };
 
-            let eval = evaluate_routing_rules(&specs, &eval_ctx);
+            let eval = compiled_rules.evaluate(&eval_ctx);
             let (Some(rule_id), Some(dest_lib_id), Some(dest_rf_id)) = (
                 eval.matched_rule_id,
                 eval.target_library_id,

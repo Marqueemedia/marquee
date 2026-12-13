@@ -187,6 +187,17 @@ impl QualityService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let affected_rule_ids: Vec<i64> =
+                        marquee_db::entities::library_routing_rule_profiles::Entity::find()
+                            .filter(
+                                marquee_db::entities::library_routing_rule_profiles::Column::QualityProfileId
+                                    .eq(id.as_i64()),
+                            )
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|r| r.rule_id)
+                            .collect();
                     let referencing_targets = version_targets::Entity::find()
                         .filter(version_targets::Column::QualityProfileId.eq(id.as_i64()))
                         .all(tx)
@@ -200,6 +211,8 @@ impl QualityService {
                             id.as_i64()
                         )));
                     }
+                    crate::routing::disable_emptied_routing_rules_tx(tx, &affected_rule_ids)
+                        .await?;
                     for target in referencing_targets {
                         recompute_target_rollups(
                             tx,

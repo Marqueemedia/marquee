@@ -154,7 +154,11 @@ impl AcquisitionService {
                 .parse::<DownloadState>()
                 .unwrap_or(DownloadState::Queued);
             let event = if blocklist {
-                DownloadEvent::DownloadFailed
+                match cur_state {
+                    DownloadState::Submitting => DownloadEvent::SubmitFailed,
+                    DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
+                    _ => DownloadEvent::DownloadFailed,
+                }
             } else {
                 DownloadEvent::RemovedFromClient
             };

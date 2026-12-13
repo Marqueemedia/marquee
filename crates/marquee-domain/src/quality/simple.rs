@@ -3,24 +3,26 @@ use utoipa::ToSchema;
 
 use crate::parser::ParsedRelease;
 
-use super::SeaDexMatch;
 use super::QualityTierConfig;
+use super::SeaDexMatch;
 use super::scorer::{MatchedFormat, normalize_language_code_or_name};
 
 /// Canonical Quality Group assignment for Simple Lifecycle Mode profiles.
 ///
-/// Multi-tier Simple stages (such as `1080p WEB`, `4K WEB`, `720p`, `SD / HDTV`, and `Disc`)
-/// share an equal effective rank so every allowed tier inside a Simple target stage satisfies
-/// that stage's cutoff instead of staying permanently "cutoff unmet".
+/// Multi-tier Simple stages (such as `1080p WEB`, `4K WEB`, `720p HD` / `WEB 720p`, `SD / HDTV`,
+/// and `Disc`) share an equal effective rank so every allowed tier inside a Simple target stage
+/// satisfies that stage's cutoff instead of staying permanently "cutoff unmet".
 ///
-/// Note: For `movie` profiles, `Remux-2160p` and `Bluray-2160p` remain ungrouped because Movie
-/// Simple Profiles expose `4K Blu-ray` and `4K Remux` as distinct upgrade stages.
+/// Notes:
+/// - For `movie` profiles, `Remux-2160p` and `Bluray-2160p` remain ungrouped because Movie
+///   Simple Profiles expose `4K Blu-ray` and `4K Remux` as distinct upgrade stages.
+/// - For `movie` profiles, `HDTV-720p` remains ungrouped so `"720p HD"` stays contiguous
+///   (`Bluray-720p`, `WEBDL-720p`, `WEBRip-720p`) and never outranks `HDTV-1080p`.
 pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<&'static str> {
     let is_tv = matches!(
         media_type.trim().to_ascii_lowercase().as_str(),
         "series" | "tv" | "anime"
     );
-    let is_movie = media_type.trim().eq_ignore_ascii_case("movie");
 
     match tier_name.trim().to_ascii_lowercase().as_str() {
         "remux-2160p" | "bluray-2160p" if is_tv => Some("Bluray 2160p"),
@@ -28,18 +30,9 @@ pub fn simple_stage_group_for_tier(media_type: &str, tier_name: &str) -> Option<
         "remux-1080p" | "bluray-1080p" => Some("Bluray 1080p"),
         "webdl-1080p" | "webrip-1080p" => Some("WEB 1080p"),
         "bluray-720p" | "webdl-720p" | "webrip-720p" => {
-            Some(if is_movie { "720p HD" } else { "WEB 720p" })
+            Some(if is_tv { "WEB 720p" } else { "720p HD" })
         }
-        "hdtv-720p" => {
-            if is_movie {
-                Some("720p HD")
-            } else if is_tv {
-                Some("SD / HDTV")
-            } else {
-                None
-            }
-        }
-        "sd" if is_tv => Some("SD / HDTV"),
+        "hdtv-720p" | "sd" if is_tv => Some("SD / HDTV"),
         _ => None,
     }
 }
@@ -282,6 +275,14 @@ impl Default for BadGroupsFeed {
     }
 }
 
+fn is_whitelisted_raw_group(group: Option<&str>) -> bool {
+    let Some(g) = group.map(str::trim) else {
+        return false;
+    };
+    let norm = g.to_ascii_lowercase().replace(['.', '_', ' '], "-");
+    matches!(norm.as_str(), "erai-raws" | "tsundere-raws")
+}
+
 /// Evaluate plain-English Simple Lifecycle Mode rules against a parsed release.
 pub fn evaluate_simple_rules(
     raw_title: &str,
@@ -305,11 +306,15 @@ pub fn evaluate_simple_rules(
     let is_h264 = codec.contains("264") || codec.contains("avc");
     let is_h265 = codec.contains("265") || codec.contains("hevc");
     let is_av1 = codec.contains("av1") || upper.contains(".AV1.") || upper.contains(" AV1 ");
+    let is_other_non_h264 = !codec.is_empty() && !is_h264;
 
     match cfg.codec.to_ascii_lowercase().as_str() {
         "h264_only" => {
-            if is_h265 || is_av1 {
-                rejections.push("Blocked: H.264 only (release is H.265/HEVC or AV1)".to_string());
+            if is_h265 || is_av1 || is_other_non_h264 {
+                rejections.push(format!(
+                    "Blocked: H.264 only (release uses {})",
+                    parsed.video_codec.as_deref().unwrap_or("non-H.264")
+                ));
             } else if is_h264 {
                 score += 150;
                 matched.push(MatchedFormat {
@@ -368,51 +373,100 @@ pub fn evaluate_simple_rules(
         });
     }
 
-    // 4. Surround / Atmos preference
-    if cfg.prefer_surround
-        && let Some(audio) = parsed.audio_codec.as_deref()
-    {
+    // 4. Surround / Atmos preference (includes DTS:X and 5.1+/7.1 tracks; never rewards 2.0/1.0 stereo/mono)
+    if cfg.prefer_surround {
+        let channels = parsed.audio_channels.as_deref().unwrap_or("");
+        let is_stereo_or_mono = matches!(channels, "2.0" | "1.0" | "2.1");
+        let has_surround_channels = matches!(channels, "5.1" | "6.1" | "7.1" | "7.1.4" | "5.0");
+        let audio = parsed.audio_codec.as_deref().unwrap_or("");
         let a_low = audio.to_ascii_lowercase();
-        if a_low.contains("atmos")
+        let is_object_or_hd_surround = a_low.contains("atmos")
             || a_low.contains("truehd")
             || a_low.contains("dts-hd")
-            || a_low.contains("ddp")
-            || a_low.contains("eac3")
+            || a_low.contains("dts:x");
+        let is_multichannel_codec =
+            a_low.contains("ddp") || a_low.contains("eac3") || a_low == "dts" || a_low == "ac3";
+
+        if is_object_or_hd_surround
+            || (has_surround_channels && (is_multichannel_codec || !a_low.is_empty()))
+            || (!is_stereo_or_mono && (a_low.contains("ddp") || a_low.contains("eac3")))
         {
             score += 150;
+            let label = if !audio.is_empty() && !channels.is_empty() {
+                format!("{audio} {channels}")
+            } else if !audio.is_empty() {
+                audio.to_string()
+            } else {
+                format!("Surround {channels}")
+            };
             matched.push(MatchedFormat {
                 id: "simple:surround".to_string(),
-                name: audio.to_string(),
+                name: label,
                 score: 150,
             });
         }
     }
 
-    // 5. Junk / hardcoded subs / 3D / raw disc images (token-boundary aware to avoid
-    // blocking titles like "The.Isolation.2024...").
+    // 5. Junk / hardcoded subs / 3D / raw disc images (checks both hyphen-preserving and
+    //    alphanumeric-split tokens so `3D-SBS`, `BD-25`, `BD-ISO`, `HARDSUB`, `DVD5/9` are caught
+    //    while titles like "The.Isolation.2024" stay safe).
     if cfg.block_junk {
-        let has_junk_tok = upper
+        let has_junk_compound = upper
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .any(|tok| {
                 matches!(
                     tok,
                     "HC" | "KORSUB"
+                        | "HARDSUB"
+                        | "HARDSUBS"
                         | "3D"
                         | "HSBS"
                         | "H-SBS"
+                        | "HALF-SBS"
+                        | "HALF-OU"
                         | "HOU"
+                        | "3D-SBS"
+                        | "3D-OU"
                         | "BR-DISK"
                         | "BRDISK"
                         | "BDMV"
                         | "BD25"
+                        | "BD-25"
                         | "BD50"
+                        | "BD-50"
+                        | "BD66"
+                        | "BD100"
                         | "DVD-R"
                         | "DVDR"
+                        | "DVD5"
+                        | "DVD9"
+                        | "BD-ISO"
                         | "ISO"
                 )
             });
+        let has_junk_split = upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "KORSUB"
+                        | "HARDSUB"
+                        | "HARDSUBS"
+                        | "HSBS"
+                        | "BRDISK"
+                        | "BDMV"
+                        | "BD25"
+                        | "BD50"
+                        | "BD66"
+                        | "BD100"
+                        | "DVDR"
+                        | "DVD5"
+                        | "DVD9"
+                )
+            });
         let has_iso_ext = upper.ends_with(".ISO");
-        if has_junk_tok
+        if has_junk_compound
+            || has_junk_split
             || has_iso_ext
             || parsed
                 .quality_modifier
@@ -536,18 +590,33 @@ pub fn evaluate_simple_rules(
     }
 
     // 8. Anime Simple Lifecycle Presets & Native SeaDex Scoring
+    let effective_dual_audio = parsed.dual_audio || seadex_match.is_some_and(|s| s.dual_audio);
+    let is_dual_audio_preset = cfg
+        .anime_preset
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("dual_audio"));
+
     if let Some(preset) = cfg
         .anime_preset
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let has_raw_token = upper
+        // Strip a leading whitelisted `[Erai-raws]` / `[Erai.raws]` / `[Tsundere-Raws]` group tag
+        // before checking for `RAW`/`RAWS`/`NOSUB`/`NO SUB` so `[Erai.raws]` is allowed while
+        // `[Erai-raws] Show - 01 [RAW]` is still properly blocked.
+        let check_slice = if is_whitelisted_raw_group(parsed.release_group.as_deref())
+            && raw_title.starts_with('[')
+            && let Some(end) = raw_title.find(']')
+        {
+            raw_title[end + 1..].to_ascii_uppercase()
+        } else {
+            upper.clone()
+        };
+        let has_raw_token = check_slice
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|tok| matches!(tok, "RAW" | "RAWS" | "NOSUB"));
-        let is_raw_only = (has_raw_token || upper.contains("NO SUB"))
-            && !upper.contains("ERAI-RAWS")
-            && !upper.contains("TSUNDERE-RAWS");
+        let is_raw_only = has_raw_token || check_slice.contains("NO SUB");
         if is_raw_only {
             rejections.push("Blocked: Raw anime release without subtitles".to_string());
         }
@@ -564,7 +633,7 @@ pub fn evaluate_simple_rules(
                 }
             }
             "dual_audio" => {
-                if parsed.dual_audio {
+                if effective_dual_audio {
                     score += 2000;
                     matched.push(MatchedFormat {
                         id: "simple:anime_dual_audio".to_string(),
@@ -606,7 +675,7 @@ pub fn evaluate_simple_rules(
                         score: 200,
                     });
                 }
-                if parsed.dual_audio {
+                if effective_dual_audio {
                     score += 200;
                     matched.push(MatchedFormat {
                         id: "simple:anime_dual_audio".to_string(),
@@ -636,7 +705,10 @@ pub fn evaluate_simple_rules(
             .anime_preset
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"));
-    if boost_seadex && let Some(sd) = seadex_match {
+    // In `dual_audio` preset, only grant SeaDex bonuses to Dual Audio releases so a subbed-only
+    // SeaDex Best release never outranks or prematurely cuts off a true Dual Audio upgrade.
+    let allow_seadex_boost = boost_seadex && (!is_dual_audio_preset || effective_dual_audio);
+    if allow_seadex_boost && let Some(sd) = seadex_match {
         if sd.is_best {
             score += 3000;
             matched.push(MatchedFormat {
@@ -655,4 +727,146 @@ pub fn evaluate_simple_rules(
     }
 
     (score, matched, rejections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_release_name;
+    use crate::quality::default_all_tiers;
+
+    #[test]
+    fn movie_stage_groups_accept_plural_movies_and_keep_hdtv_1080p_above_720p() {
+        assert_eq!(
+            simple_stage_group_for_tier("movies", "WEBDL-720p"),
+            Some("720p HD")
+        );
+        assert_eq!(simple_stage_group_for_tier("movie", "HDTV-720p"), None);
+        assert_eq!(simple_stage_group_for_tier("series", "HDTV-720p"), Some("SD / HDTV"));
+
+        let mut tiers = default_all_tiers(true);
+        apply_simple_stage_groups("movie", &mut tiers);
+        let r_1080 = crate::quality::effective_quality_rank(&tiers, "HDTV-1080p").unwrap();
+        let r_720 = crate::quality::effective_quality_rank(&tiers, "HDTV-720p").unwrap();
+        assert!(
+            r_1080 < r_720,
+            "HDTV-1080p ({r_1080}) must outrank HDTV-720p ({r_720}) in Movie Simple Profiles"
+        );
+    }
+
+    #[test]
+    fn surround_junk_and_anime_raw_rules_evaluate_accurately() {
+        let cfg = SimpleProfileConfig {
+            prefer_surround: true,
+            ..SimpleProfileConfig::default()
+        };
+
+        let dts_x = parse_release_name("Movie.2024.2160p.BluRay.DTS:X.7.1.x265-GRP");
+        let (_, m_dtsx, _) = evaluate_simple_rules(
+            "Movie.2024.2160p.BluRay.DTS:X.7.1.x265-GRP",
+            &dts_x,
+            &cfg,
+            &[],
+            None,
+            None,
+        );
+        assert!(m_dtsx.iter().any(|m| m.id == "simple:surround"));
+
+        let ddp20 = parse_release_name("Movie.2024.1080p.WEB-DL.DDP2.0.x264-GRP");
+        let (_, m_ddp20, _) = evaluate_simple_rules(
+            "Movie.2024.1080p.WEB-DL.DDP2.0.x264-GRP",
+            &ddp20,
+            &cfg,
+            &[],
+            None,
+            None,
+        );
+        assert!(
+            !m_ddp20.iter().any(|m| m.id == "simple:surround"),
+            "DDP 2.0 stereo must not receive surround bonus"
+        );
+
+        let junk = parse_release_name("Movie.2024.1080p.WEB-DL.3D-SBS.HARDSUB-GRP");
+        let (_, _, rej) = evaluate_simple_rules(
+            "Movie.2024.1080p.WEB-DL.3D-SBS.HARDSUB-GRP",
+            &junk,
+            &cfg,
+            &[],
+            None,
+            None,
+        );
+        assert!(!rej.is_empty());
+
+        // Anime raw check allows [Erai.raws] normal subbed episode, but blocks [Erai-raws] ... [RAW]
+        let anime_cfg = SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap();
+        let erai_dot = parse_release_name("[Erai.raws] Frieren - 01 [1080p].mkv");
+        let (_, _, rej_dot) = evaluate_simple_rules(
+            "[Erai.raws] Frieren - 01 [1080p].mkv",
+            &erai_dot,
+            &anime_cfg,
+            &[],
+            None,
+            None,
+        );
+        assert!(rej_dot.is_empty(), "[Erai.raws] must not be blocked as raw");
+
+        let erai_raw = parse_release_name("[Erai-raws] Frieren - 01 [1080p][RAW].mkv");
+        let (_, _, rej_raw) = evaluate_simple_rules(
+            "[Erai-raws] Frieren - 01 [1080p][RAW].mkv",
+            &erai_raw,
+            &anime_cfg,
+            &[],
+            None,
+            None,
+        );
+        assert!(!rej_raw.is_empty(), "[Erai-raws] ... [RAW] must be blocked");
+    }
+
+    #[test]
+    fn anime_dual_audio_preset_honors_seadex_dual_audio_and_blocks_subbed_only_hijack() {
+        let dual_cfg = SimpleProfileConfig::for_anime_preset("dual_audio").unwrap();
+
+        let subbed_best = SeaDexMatch {
+            is_best: true,
+            dual_audio: false,
+            release_group: Some("SCY".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let p_sub = parse_release_name("[SCY] Frieren - 01 [1080p BluRay].mkv");
+        let (sub_score, _, _) = evaluate_simple_rules(
+            "[SCY] Frieren - 01 [1080p BluRay].mkv",
+            &p_sub,
+            &dual_cfg,
+            &[],
+            None,
+            Some(&subbed_best),
+        );
+
+        let dual_best = SeaDexMatch {
+            is_best: true,
+            dual_audio: true,
+            release_group: Some("Judas".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let p_dual = parse_release_name("[Judas] Frieren - 01 [1080p BluRay].mkv");
+        let (dual_score, _, _) = evaluate_simple_rules(
+            "[Judas] Frieren - 01 [1080p BluRay].mkv",
+            &p_dual,
+            &dual_cfg,
+            &[],
+            None,
+            Some(&dual_best),
+        );
+
+        assert!(
+            sub_score < 2000,
+            "subbed-only SeaDex Best must not outscore Dual Audio ({sub_score})"
+        );
+        assert!(
+            dual_score >= 5000,
+            "SeaDex dual_audio=true must award both Dual Audio and SeaDex Best ({dual_score})"
+        );
+    }
 }

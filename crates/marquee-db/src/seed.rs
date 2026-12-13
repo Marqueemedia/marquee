@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::{Duration, Utc};
+use marquee_domain::permissions::{
+    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER,
+};
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, CompiledRuleset, FormatCondition, SimpleProfileConfig,
     anime_simple_presets, simple_stage_group_for_tier,
@@ -20,18 +23,6 @@ use crate::entities::{
 use crate::pools::DbPools;
 use crate::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 
-const ALL_PERMISSIONS: &[&str] = &[
-    "library.view",
-    "library.manage",
-    "library.delete",
-    "calendar.view",
-    "queue.view",
-    "queue.manage",
-    "system.settings",
-    "system.users",
-    "system.audit",
-];
-
 struct BuiltInRoleSpec {
     name: &'static str,
     description: &'static str,
@@ -41,13 +32,13 @@ struct BuiltInRoleSpec {
 
 const ROLE_SPECS: &[BuiltInRoleSpec] = &[
     BuiltInRoleSpec {
-        name: "Admin",
+        name: ROLE_ADMIN,
         description: "Full administrative access to all settings, users, and media.",
         is_system: true,
         permissions: ALL_PERMISSIONS,
     },
     BuiltInRoleSpec {
-        name: "Moderator",
+        name: ROLE_MODERATOR,
         description: "Manage library, delete media, control download queue, and view audit logs without changing system settings or users.",
         is_system: false,
         permissions: &[
@@ -61,13 +52,13 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
         ],
     },
     BuiltInRoleSpec {
-        name: "User",
+        name: ROLE_USER,
         description: "Standard user able to browse, add, and manage library items and view queue and calendar.",
         is_system: false,
         permissions: &["library.view", "library.manage", "queue.view", "calendar.view"],
     },
     BuiltInRoleSpec {
-        name: "Viewer",
+        name: ROLE_VIEWER,
         description: "Read-only access to browse the library and calendar.",
         is_system: false,
         permissions: &["library.view", "calendar.view"],

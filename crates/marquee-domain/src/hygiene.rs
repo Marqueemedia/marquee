@@ -9,7 +9,8 @@ pub fn default_blocked_extensions() -> Vec<String> {
     [
         ".lnk", ".exe", ".scr", ".bat", ".cmd", ".com", ".pif", ".vbs", ".vbe", ".js", ".jse",
         ".msi", ".msp", ".ps1", ".hta", ".arj", ".zipx", ".url", ".wsf", ".wsh", ".reg", ".dll",
-        ".jar", ".cpl", ".inf", ".dmg", ".pkg",
+        ".jar", ".cpl", ".inf", ".dmg", ".pkg", ".chm", ".msc", ".sct", ".sh", ".command",
+        ".desktop", ".vhd", ".vhdx", ".img", ".msix", ".appx",
     ]
     .into_iter()
     .map(str::to_string)
@@ -78,23 +79,70 @@ impl CompiledHygienePolicy {
         let mut archive_count = 0usize;
 
         for raw in paths {
+            if raw.contains('\0') {
+                return HygieneVerdict::Blocked {
+                    reason: "invalid_file_path:nul_byte".to_string(),
+                    offending_file: (*raw).to_string(),
+                };
+            }
+            if raw.chars().any(is_bidi_override_char) {
+                return HygieneVerdict::Blocked {
+                    reason: "invalid_file_path:bidi_override".to_string(),
+                    offending_file: (*raw).to_string(),
+                };
+            }
+            if raw.split(['/', '\\']).any(|seg| seg == "..") {
+                return HygieneVerdict::Blocked {
+                    reason: "invalid_file_path:path_traversal".to_string(),
+                    offending_file: (*raw).to_string(),
+                };
+            }
+
             let filename_raw = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-            let filename_trimmed =
-                filename_raw.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
-            if let Some(ext) = extract_filename_extension(filename_trimmed) {
-                if self
-                    .blocked_exts_no_dot
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(ext))
+            let filename_trimmed = filename_raw.trim_end_matches(|c: char| {
+                c == '.' || c.is_whitespace() || c.is_control() || is_invisible_format_char(c)
+            });
+
+            // Block NTFS Alternate Data Streams (`::$DATA` or `Payload.exe:stream`).
+            if filename_trimmed.to_ascii_lowercase().contains("::$data") {
+                return HygieneVerdict::Blocked {
+                    reason: "invalid_file_path:ntfs_ads".to_string(),
+                    offending_file: (*raw).to_string(),
+                };
+            }
+
+            // Check both the full trimmed filename and (if a colon is present) the prefix before
+            // the first `:` so NTFS ADS suffixes like `Payload.exe:hidden.mkv` cannot bypass
+            // blocked-extension detection while legitimate Linux titles like `Dune: Part Two.mkv`
+            // remain clean.
+            let mut candidates = [Some(filename_trimmed), None];
+            if let Some((before_colon, _)) = filename_trimmed.split_once(':') {
+                let prefix_trimmed = before_colon.trim_end_matches(|c: char| {
+                    c == '.' || c.is_whitespace() || c.is_control() || is_invisible_format_char(c)
+                });
+                if !prefix_trimmed.is_empty() {
+                    candidates[1] = Some(prefix_trimmed);
+                }
+            }
+
+            for cand in candidates.into_iter().flatten() {
+                if let Some(ext) = extract_filename_extension(cand)
+                    && self
+                        .blocked_exts_no_dot
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(ext))
                 {
                     return HygieneVerdict::Blocked {
                         reason: format!("blocked_file_extension:.{}", ext.to_ascii_lowercase()),
                         offending_file: (*raw).to_string(),
                     };
                 }
-                if is_archive_extension(ext) {
-                    archive_count += 1;
-                }
+            }
+
+            if let Some(ext) = extract_filename_extension(filename_trimmed)
+                && is_archive_extension(ext)
+            {
+                archive_count += 1;
             }
 
             if is_video_file(Path::new(filename_trimmed)) && !is_in_extra_subdir(raw) {
@@ -124,6 +172,17 @@ pub fn inspect_file_paths(paths: &[&str], policy: &HygienePolicy) -> HygieneVerd
         return HygieneVerdict::Clean;
     }
     CompiledHygienePolicy::compile(policy).inspect(paths)
+}
+
+fn is_bidi_override_char(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+    )
 }
 
 fn extract_filename_extension(filename: &str) -> Option<&str> {
@@ -291,6 +350,45 @@ mod tests {
                 reason: "blocked_file_extension:.exe".to_string(),
                 offending_file: "Movie.2026/Payload.exe\r".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn blocks_nul_traversal_bidi_zero_width_ads_and_new_malware_extensions() {
+        let policy = HygienePolicy::default();
+
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Payload.exe\0.mkv"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:nul_byte"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["../outside/Movie.mkv"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:path_traversal"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Payload\u{202E}vkm.exe"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:bidi_override"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Payload.exe\u{200B}"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.exe"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Payload.exe::$DATA"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:ntfs_ads"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Payload.exe:stream.mkv"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.exe"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Movie.mkv", "Movie.2026/run.sh"], &policy),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.sh"
+        ));
+        // Legitimate Linux title with a colon and absolute path from local disk remain clean.
+        assert_eq!(
+            inspect_file_paths(&["/downloads/Dune: Part Two (2024)/Dune: Part Two.mkv"], &policy),
+            HygieneVerdict::Clean
         );
     }
 }

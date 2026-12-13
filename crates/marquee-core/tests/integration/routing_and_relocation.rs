@@ -1595,5 +1595,68 @@ async fn filesystem_safety_audit_regressions() {
     );
 }
 
+#[tokio::test]
+async fn deleting_sole_tag_on_routing_rule_auto_disables_rule_and_fails_closed() {
+    let (dir, rt) = test_runtime().await;
+    let (_std_lib, _std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let tag = rt.tags.create("sole-routing-tag").await.unwrap();
+
+    let rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "Sole Tag Rule".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::WarnKeepCurrent,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+    assert!(rule.enabled);
+
+    // Deleting the sole referenced tag must auto-disable the emptied routing rule.
+    rt.tags.delete(tag.id).await.unwrap();
+    let after = rt.routing.get_rule(rule.id).await.unwrap();
+    assert!(!after.enabled, "emptied routing rule must be auto-disabled");
+    assert!(after.conditions.is_empty());
+
+    // Even if re-evaluated via domain with enabled=true, an empty rule fails closed.
+    let mut forced_enabled = after.to_spec();
+    forced_enabled.enabled = true;
+    let eval = marquee_domain::evaluate_routing_rules(
+        &[forced_enabled],
+        &marquee_domain::RoutingEvalContext {
+            stage: marquee_domain::RoutingStage::Add,
+            media_type: MediaType::Movie,
+            tag_ids: &[],
+            genre_ids: &[],
+            quality_profile_id: None,
+            profile_strict_resolutions: &[],
+            has_file: false,
+            file_resolution: None,
+            file_hdr_format: None,
+            content_rating: None,
+            original_language: None,
+            edition: None,
+        },
+    );
+    assert_eq!(eval.matched_rule_id, None);
+    assert_eq!(
+        eval.trace[0].skipped_reason.as_deref(),
+        Some("empty_conditions")
+    );
+}
+
+
 
 

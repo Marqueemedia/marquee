@@ -129,6 +129,12 @@ define_str_enum!(DownloadProtocol, "download_protocol" {
     Usenet => "usenet",
 });
 
+define_str_enum!(PreferredProtocol, "preferred_protocol" {
+    Usenet => "usenet",
+    Torrent => "torrent",
+    None => "none",
+});
+
 define_str_enum!(IndexerProtocol, "indexer_protocol" {
     Newznab => "newznab",
     Torznab => "torznab",
@@ -257,15 +263,161 @@ define_str_enum!(CollisionLevel, "collision_level" {
 mod tests {
     use super::*;
 
-    #[test]
-    fn enum_roundtrip_and_case_insensitive_parse() {
-        assert_eq!(MediaType::from_str("ANIME").unwrap(), MediaType::Anime);
-        assert_eq!(MediaType::Anime.as_str(), "anime");
-        assert!(MediaType::from_str("bogus").is_err());
+    fn assert_roundtrip<T>(variants: &[T])
+    where
+        T: Copy + fmt::Debug + fmt::Display + PartialEq + FromStr + Serialize + for<'de> Deserialize<'de>,
+        <T as FromStr>::Err: fmt::Debug,
+    {
+        for &v in variants {
+            let s = v.to_string();
+            assert_eq!(T::from_str(&s).unwrap(), v);
+            assert_eq!(T::from_str(&s.to_ascii_uppercase()).unwrap(), v);
+            assert_eq!(T::from_str(&format!("  {s}  ")).unwrap(), v);
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json, format!("\"{s}\""));
+            let back: T = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, v);
+        }
+        assert!(T::from_str("__invalid_enum_variant__").is_err());
+    }
 
-        let s = serde_json::to_string(&QueueClass::ExternalApi).unwrap();
-        assert_eq!(s, "\"external_api\"");
-        let parsed: QueueClass = serde_json::from_str(&s).unwrap();
-        assert_eq!(parsed, QueueClass::ExternalApi);
+    #[test]
+    fn all_domain_enums_roundtrip_str_and_serde() {
+        assert_roundtrip(&[MediaType::Movie, MediaType::Series, MediaType::Anime]);
+        assert_roundtrip(&[
+            VirtualMediaType::Any,
+            VirtualMediaType::Movie,
+            VirtualMediaType::Series,
+            VirtualMediaType::Anime,
+        ]);
+        assert_roundtrip(&[SeriesType::Standard, SeriesType::Daily, SeriesType::Anime]);
+        assert_roundtrip(&[
+            EpisodeOrdering::TmdbAired,
+            EpisodeOrdering::TmdbEpisodeGroup,
+            EpisodeOrdering::Absolute,
+            EpisodeOrdering::TvdbAired,
+        ]);
+        assert_roundtrip(&[
+            MinimumAvailability::Announced,
+            MinimumAvailability::InCinemas,
+            MinimumAvailability::Released,
+        ]);
+        assert_roundtrip(&[
+            MonitorPreset::All,
+            MonitorPreset::Future,
+            MonitorPreset::Missing,
+            MonitorPreset::Existing,
+            MonitorPreset::FirstSeason,
+            MonitorPreset::LatestSeason,
+            MonitorPreset::Pilot,
+            MonitorPreset::None,
+        ]);
+        assert_roundtrip(&[
+            ScanProfileMode::None,
+            ScanProfileMode::LibraryDefault,
+            ScanProfileMode::Explicit,
+            ScanProfileMode::BestMatch,
+        ]);
+        assert_roundtrip(&[
+            SourceKind::Manual,
+            SourceKind::Scan,
+            SourceKind::Collection,
+            SourceKind::ArrApi,
+        ]);
+        assert_roundtrip(&[
+            ExternalIdProvider::TmdbMovie,
+            ExternalIdProvider::TmdbTv,
+            ExternalIdProvider::Tvdb,
+            ExternalIdProvider::Imdb,
+            ExternalIdProvider::Tvmaze,
+            ExternalIdProvider::Anilist,
+            ExternalIdProvider::Anidb,
+            ExternalIdProvider::Mal,
+        ]);
+        assert_roundtrip(&[ProfileMode::Simple, ProfileMode::Advanced]);
+        assert_roundtrip(&[DownloadProtocol::Torrent, DownloadProtocol::Usenet]);
+        assert_roundtrip(&[
+            PreferredProtocol::Usenet,
+            PreferredProtocol::Torrent,
+            PreferredProtocol::None,
+        ]);
+        assert_roundtrip(&[
+            IndexerProtocol::Newznab,
+            IndexerProtocol::Torznab,
+            IndexerProtocol::TorrentRss,
+        ]);
+        assert_roundtrip(&[
+            DownloadClientType::Qbittorrent,
+            DownloadClientType::Transmission,
+            DownloadClientType::Deluge,
+            DownloadClientType::Rtorrent,
+            DownloadClientType::Sabnzbd,
+            DownloadClientType::Nzbget,
+            DownloadClientType::TorrentBlackhole,
+            DownloadClientType::UsenetBlackhole,
+        ]);
+        assert_roundtrip(&[FreeleechMode::None, FreeleechMode::Prefer, FreeleechMode::Only]);
+        assert_roundtrip(&[
+            DelayedGrabState::Pending,
+            DelayedGrabState::Grabbed,
+            DelayedGrabState::Superseded,
+            DelayedGrabState::Cancelled,
+        ]);
+        assert_roundtrip(&[
+            ActivityEventType::Grabbed,
+            ActivityEventType::Imported,
+            ActivityEventType::Upgraded,
+            ActivityEventType::Failed,
+            ActivityEventType::Blocklisted,
+            ActivityEventType::ImportFailed,
+            ActivityEventType::Relocated,
+            ActivityEventType::Deleted,
+        ]);
+        assert_roundtrip(&[MediaServerType::Plex, MediaServerType::Jellyfin, MediaServerType::Emby]);
+        assert_roundtrip(&[
+            NotificationChannelType::Discord,
+            NotificationChannelType::Ntfy,
+            NotificationChannelType::Gotify,
+            NotificationChannelType::Pushover,
+            NotificationChannelType::Telegram,
+            NotificationChannelType::Webhook,
+        ]);
+        assert_roundtrip(&[PermissionEffect::Grant, PermissionEffect::Deny]);
+        assert_roundtrip(&[QueueClass::DiskIo, QueueClass::ExternalApi, QueueClass::Fast]);
+        assert_roundtrip(&[
+            JobState::Queued,
+            JobState::Running,
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::Cancelled,
+        ]);
+        assert_roundtrip(&[
+            OutboxState::Pending,
+            OutboxState::Processing,
+            OutboxState::Sent,
+            OutboxState::Dead,
+        ]);
+        assert_roundtrip(&[RoutingMode::Auto, RoutingMode::Pinned]);
+        assert_roundtrip(&[
+            ImportConflictPolicy::WarnKeepCurrent,
+            ImportConflictPolicy::KeepBothDisambiguate,
+            ImportConflictPolicy::ReplaceExisting,
+        ]);
+        assert_roundtrip(&[
+            RoutingStage::Add,
+            RoutingStage::Import,
+            RoutingStage::Retag,
+            RoutingStage::Reconcile,
+        ]);
+        assert_roundtrip(&[HdrMatchMode::Any, HdrMatchMode::HdrOnly, HdrMatchMode::SdrOnly]);
+        assert_roundtrip(&[
+            VersionFolderLayout::SharedFolder,
+            VersionFolderLayout::SeparateFolders,
+        ]);
+        assert_roundtrip(&[
+            CollisionLevel::None,
+            CollisionLevel::LibrarySibling,
+            CollisionLevel::PathOrLabelCollision,
+        ]);
     }
 }

@@ -195,12 +195,27 @@ impl AcquisitionService {
 
             // Handle client-reported failure
             if status == "failed" {
-                if let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed) {
-                    let msg = live
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "Download failed in client".to_string());
-                    if self
+                let msg = live
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "Download failed in client".to_string());
+                if cur_state == DownloadState::ImportedSeeding {
+                    // Release is already imported; finalize without blocklisting so the row never wedges.
+                    if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingFailed)
+                        && self
+                            .transition_simple(
+                                td.id,
+                                cur_state,
+                                next_state,
+                                Some(&redact_urls_in_text(&msg)),
+                                None,
+                            )
+                            .await?
+                    {
+                        any_changed = true;
+                    }
+                } else if let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed)
+                    && self
                         .fail_and_blocklist_tracked(
                             &td,
                             cur_state,
@@ -210,17 +225,16 @@ impl AcquisitionService {
                             ActivityEventType::Failed,
                         )
                         .await?
+                {
+                    any_changed = true;
+                    summary.failed += 1;
+                    if !media_cfg.read_only_mode
+                        && client_row.remove_failed
+                        && let Ok(adapter) = self.build_client_adapter(client_row)
                     {
-                        any_changed = true;
-                        summary.failed += 1;
-                        if !media_cfg.read_only_mode
-                            && client_row.remove_failed
-                            && let Ok(adapter) = self.build_client_adapter(client_row)
-                        {
-                            let _ = adapter.remove(&ext_id, true).await;
-                        }
-                        self.try_trigger_fallback_search(&td, td_eps).await;
+                        let _ = adapter.remove(&ext_id, true).await;
                     }
+                    self.try_trigger_fallback_search(&td, td_eps).await;
                 }
                 continue;
             }
@@ -1360,7 +1374,9 @@ impl AcquisitionService {
         let msg_owned = msg.to_string();
 
         if reached_max {
-            let next_state = DownloadState::NeedsManualImport;
+            let Ok(next_state) = cur_state.transition(DownloadEvent::ImportNeedsManual) else {
+                return Ok(false);
+            };
             self.db
                 .write_tx(|tx| {
                     let msg_owned = msg_owned.clone();

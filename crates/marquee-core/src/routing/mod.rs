@@ -14,6 +14,7 @@ pub const JOB_ROUTING_RECONCILE_APPLY: &str = "routing_reconcile_apply";
 pub(super) const ROUTING_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::RoutingReconcileApplyJobHandler;
+pub(crate) use rules::disable_emptied_routing_rules_tx;
 pub use types::{
     CreateRoutingRuleInput, EvaluateRoutingInput, EvaluateRoutingOutput, ReconcileApplyItem,
     ReconcileApplyReport, ReconcileItemError, ReconcileItemPreview, ReconcilePreviewFilter,

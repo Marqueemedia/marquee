@@ -300,10 +300,20 @@ impl TagService {
                         }
                     }
 
+                    let affected_rule_ids: Vec<i64> = library_routing_rule_tags::Entity::find()
+                        .filter(library_routing_rule_tags::Column::TagId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.rule_id)
+                        .collect();
+
                     let res = tags::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
                     }
+                    crate::routing::disable_emptied_routing_rules_tx(tx, &affected_rule_ids)
+                        .await?;
                     Ok(())
                 })
             })

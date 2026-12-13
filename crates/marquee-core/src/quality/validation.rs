@@ -221,6 +221,29 @@ pub(super) fn validate_custom_format_input(
                 Some("conditions"),
             ));
         }
+        if cond.pattern.len() > marquee_domain::quality::compiled::MAX_REGEX_PATTERN_BYTES {
+            return Err(CoreError::validation(
+                format!(
+                    "Custom format condition pattern exceeds {} bytes",
+                    marquee_domain::quality::compiled::MAX_REGEX_PATTERN_BYTES
+                ),
+                Some("conditions"),
+            ));
+        }
+        let kind = marquee_domain::quality::compiled::ConditionKind::from_str_lossy(
+            &cond.condition_type,
+        );
+        if kind.uses_regex() {
+            let compiled = marquee_domain::quality::compiled::CompiledPattern::compile_case_insensitive(
+                &cond.pattern,
+            );
+            if let Some(err) = compiled.error() {
+                return Err(CoreError::validation(
+                    format!("Invalid custom format regex pattern: {err}"),
+                    Some("conditions"),
+                ));
+            }
+        }
     }
     Ok(input)
 }

@@ -7,7 +7,7 @@ use serde_json::json;
 use marquee_db::entities::{role_permissions, roles};
 use marquee_domain::{
     RoleId, UserId,
-    permissions::{ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER},
+    permissions::{ALL_PERMISSIONS, is_builtin_role_case_insensitive},
 };
 
 use crate::auth::{AuditContext, record_audit_tx};
@@ -17,12 +17,6 @@ use super::{IamService, RoleView, SaveRoleInput};
 
 const MAX_ROLE_NAME_LEN: usize = 64;
 const MAX_ROLE_DESC_LEN: usize = 512;
-
-fn is_builtin_role_case_insensitive(name: &str) -> bool {
-    [ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER]
-        .iter()
-        .any(|builtin| builtin.eq_ignore_ascii_case(name))
-}
 
 fn validate_role_name(raw: &str) -> Result<String, CoreError> {
     let name = raw.trim();

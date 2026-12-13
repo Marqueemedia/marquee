@@ -8,9 +8,7 @@ use marquee_domain::{
     CustomFormatId, DelayProfileId, IndexerId, JobId, ProfileMode, ProfileSyncSourceId,
     QualityDefinitionId, QualityProfileId, ReleaseProfileId, TagId, VirtualMediaType,
 };
-use serde::{Deserialize, Serialize};
-
-use crate::error::CoreError;
+use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QualityDefinitionView {
@@ -112,35 +110,7 @@ pub struct SaveReleaseProfileInput {
     pub tag_ids: Vec<TagId>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PreferredProtocol {
-    Usenet,
-    Torrent,
-    None,
-}
-
-impl PreferredProtocol {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Usenet => "usenet",
-            Self::Torrent => "torrent",
-            Self::None => "none",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, CoreError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "usenet" => Ok(Self::Usenet),
-            "torrent" => Ok(Self::Torrent),
-            "none" => Ok(Self::None),
-            _ => Err(CoreError::validation(
-                "preferred_protocol must be 'usenet', 'torrent', or 'none'",
-                Some("preferred_protocol"),
-            )),
-        }
-    }
-}
+pub use marquee_domain::PreferredProtocol;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DelayProfileView {

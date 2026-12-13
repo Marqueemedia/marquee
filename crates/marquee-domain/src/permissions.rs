@@ -17,6 +17,16 @@ pub fn is_builtin_role(name: &str) -> bool {
     matches!(name, ROLE_ADMIN | ROLE_MODERATOR | ROLE_USER | ROLE_VIEWER)
 }
 
+/// Case-insensitive check for built-in role names (used when preventing custom
+/// roles from colliding with seeded built-in role names).
+pub fn is_builtin_role_case_insensitive(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case(ROLE_ADMIN)
+        || trimmed.eq_ignore_ascii_case(ROLE_MODERATOR)
+        || trimmed.eq_ignore_ascii_case(ROLE_USER)
+        || trimmed.eq_ignore_ascii_case(ROLE_VIEWER)
+}
+
 /// All 9 canonical permissions actively enforced across Marquee's API and scoped API keys.
 pub const ALL_PERMISSIONS: &[&str] = &[
     // Library & Calendar
@@ -159,6 +169,9 @@ mod tests {
         assert!(is_builtin_role(ROLE_USER));
         assert!(is_builtin_role(ROLE_VIEWER));
         assert!(!is_builtin_role("CustomRole"));
+        assert!(is_builtin_role_case_insensitive("admin"));
+        assert!(is_builtin_role_case_insensitive("  VIEWER "));
+        assert!(!is_builtin_role_case_insensitive("CustomRole"));
 
         assert_eq!(ALL_PERMISSIONS.len(), 9);
         assert!(is_valid_permission("library.view"));

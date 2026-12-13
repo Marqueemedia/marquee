@@ -1,0 +1,401 @@
+mod config;
+mod previews;
+mod sanitize;
+mod template;
+
+pub use config::{
+    ColonReplacement, MediaManagementConfig, MultiEpisodeStyle, NamingContext, NamingPreviewSet,
+    TokenDoc, token_reference,
+};
+pub use previews::generate_previews;
+pub use sanitize::sanitize_segment;
+pub use template::render_template;
+
+use sanitize::{fallback_episode_name, fallback_title_year, sanitize_extension};
+
+/// Render a movie folder name (single path segment).
+pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
+    let rendered = render_template(&config.movie_folder_format, config, ctx);
+    let sanitized = sanitize_segment(&rendered, config);
+    if sanitized.is_empty() {
+        fallback_title_year(&ctx.title, ctx.year, config)
+    } else {
+        sanitized
+    }
+}
+
+/// Render a movie file name (including `.ext`).
+pub fn render_movie_filename(
+    config: &MediaManagementConfig,
+    ctx: &NamingContext,
+    extension: &str,
+) -> String {
+    let ext = sanitize_extension(extension);
+    let stem = if config.rename_movies {
+        let rendered = render_template(&config.movie_file_format, config, ctx);
+        let sanitized = sanitize_segment(&rendered, config);
+        if sanitized.is_empty() {
+            fallback_title_year(&ctx.title, ctx.year, config)
+        } else {
+            sanitized
+        }
+    } else {
+        ctx.original_filename
+            .as_deref()
+            .map(crate::parser::strip_known_extension)
+            .map(|s| sanitize_segment(s, config))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_title_year(&ctx.title, ctx.year, config))
+    };
+
+    if ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    }
+}
+
+/// Render a series root folder name.
+pub fn render_series_folder(config: &MediaManagementConfig, ctx: &NamingContext) -> String {
+    let rendered = render_template(&config.series_folder_format, config, ctx);
+    let sanitized = sanitize_segment(&rendered, config);
+    if sanitized.is_empty() {
+        fallback_title_year(&ctx.title, ctx.year, config)
+    } else {
+        sanitized
+    }
+}
+
+/// Render a season subfolder name (handles Season 0 -> Specials).
+pub fn render_season_folder(config: &MediaManagementConfig, season_number: i32) -> String {
+    let template = if season_number == 0 {
+        &config.specials_folder_format
+    } else {
+        &config.season_folder_format
+    };
+    let ctx = NamingContext {
+        season: Some(season_number),
+        ..Default::default()
+    };
+    let rendered = render_template(template, config, &ctx);
+    let sanitized = sanitize_segment(&rendered, config);
+    if sanitized.is_empty() {
+        if season_number == 0 {
+            "Specials".to_string()
+        } else {
+            format!("Season {:02}", season_number.max(0))
+        }
+    } else {
+        sanitized
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeFormatKind {
+    Standard,
+    Daily,
+    Anime,
+}
+
+/// Render an episode filename (including `.ext`).
+pub fn render_episode_filename(
+    config: &MediaManagementConfig,
+    ctx: &NamingContext,
+    kind: EpisodeFormatKind,
+    extension: &str,
+) -> String {
+    let ext = sanitize_extension(extension);
+    let stem = if config.rename_episodes {
+        let template = match kind {
+            EpisodeFormatKind::Standard => &config.standard_episode_format,
+            EpisodeFormatKind::Daily => &config.daily_episode_format,
+            EpisodeFormatKind::Anime => &config.anime_episode_format,
+        };
+        let rendered = render_template(template, config, ctx);
+        let sanitized = sanitize_segment(&rendered, config);
+        if sanitized.is_empty() {
+            fallback_episode_name(ctx, config)
+        } else {
+            sanitized
+        }
+    } else {
+        ctx.original_filename
+            .as_deref()
+            .map(crate::parser::strip_known_extension)
+            .map(|s| sanitize_segment(s, config))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_episode_name(ctx, config))
+    };
+
+    if ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template::make_title_the;
+    use super::*;
+
+    #[test]
+    fn renders_trash_movie_with_smart_colon_and_omits_empty_tokens() {
+        let cfg = MediaManagementConfig::preset_trash();
+        let ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            tmdb_id: Some(693134),
+            edition: None,
+            quality_source: Some("REMUX".into()),
+            resolution: Some("2160p".into()),
+            video_codec: Some("HEVC".into()),
+            hdr_format: Some("DV HDR10".into()),
+            audio_codec: Some("TrueHD Atmos".into()),
+            audio_channels: Some("7.1".into()),
+            release_group: Some("FraMeSToR".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            render_movie_folder(&cfg, &ctx),
+            "Dune - Part Two (2024) {tmdb-693134}"
+        );
+        assert_eq!(
+            render_movie_filename(&cfg, &ctx, "mkv"),
+            "Dune - Part Two (2024) [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][HEVC]-FraMeSToR.mkv"
+        );
+    }
+
+    #[test]
+    fn omits_empty_release_group_empty_brackets_jellyfin_tmdb_and_nested_edition() {
+        let cfg = MediaManagementConfig::preset_trash();
+        let ctx = NamingContext {
+            title: "Inception".into(),
+            year: Some(2010),
+            quality_source: Some("BluRay".into()),
+            resolution: Some("1080p".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            render_movie_filename(&cfg, &ctx, "mkv"),
+            "Inception (2010) [BluRay-1080p].mkv"
+        );
+
+        // Jellyfin preset omits `[tmdbid-]` when tmdb_id is None, keeps it when Some.
+        let jf = MediaManagementConfig::preset_jellyfin();
+        assert_eq!(render_movie_folder(&jf, &ctx), "Inception (2010)");
+        let ctx_with_tmdb = NamingContext {
+            tmdb_id: Some(27205),
+            ..ctx.clone()
+        };
+        assert_eq!(
+            render_movie_folder(&jf, &ctx_with_tmdb),
+            "Inception (2010) [tmdbid-27205]"
+        );
+
+        // Multi-hyphen nested `{edition-cut-{Edition}}` omits cleanly when Edition is None.
+        assert_eq!(
+            render_template("{Movie Title} {edition-cut-{Edition}}", &cfg, &ctx),
+            "Inception"
+        );
+
+        // Empty Episode Title must not leave dangling ` - [` before `[Quality Full]`.
+        let ep_ctx = NamingContext {
+            title: "Breaking Bad".into(),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: None,
+            quality_source: Some("WEB-DL".into()),
+            resolution: Some("1080p".into()),
+            release_group: Some("NTb".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_episode_filename(&cfg, &ep_ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01 [WEB-DL-1080p]-NTb.mkv"
+        );
+    }
+
+    #[test]
+    fn formats_all_multi_episode_styles() {
+        let mut cfg = MediaManagementConfig::preset_plex();
+        let ctx = NamingContext {
+            title: "Breaking Bad".into(),
+            season: Some(1),
+            episode: Some(1),
+            episodes: vec![1, 2, 3],
+            episode_title: Some("Pilot".into()),
+            ..Default::default()
+        };
+
+        cfg.multi_episode_style = MultiEpisodeStyle::PrefixedRange;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01-E03 - Pilot.mkv"
+        );
+
+        cfg.multi_episode_style = MultiEpisodeStyle::Range;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01-03 - Pilot.mkv"
+        );
+
+        cfg.multi_episode_style = MultiEpisodeStyle::Repeat;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01E02E03 - Pilot.mkv"
+        );
+
+        cfg.multi_episode_style = MultiEpisodeStyle::Scene;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01-E02-E03 - Pilot.mkv"
+        );
+
+        cfg.multi_episode_style = MultiEpisodeStyle::Extend;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01-02-03 - Pilot.mkv"
+        );
+
+        cfg.multi_episode_style = MultiEpisodeStyle::Duplicate;
+        assert_eq!(
+            render_episode_filename(&cfg, &ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Breaking Bad - S01E01.S01E02.S01E03 - Pilot.mkv"
+        );
+    }
+
+    #[test]
+    fn sanitizes_illegal_characters_colon_modes_bidi_dotfiles_and_reserved_names() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        assert_eq!(
+            sanitize_segment("What If...?: Part 1* <HD>", &cfg),
+            "What If... - Part 1 HD"
+        );
+
+        cfg.colon_replacement = ColonReplacement::Delete;
+        assert_eq!(sanitize_segment("Dune: Part Two", &cfg), "Dune Part Two");
+
+        cfg.colon_replacement = ColonReplacement::Dash;
+        assert_eq!(sanitize_segment("12:30", &cfg), "12-30");
+
+        cfg.colon_replacement = ColonReplacement::SpaceDash;
+        assert_eq!(sanitize_segment("Dune: Part Two", &cfg), "Dune -Part Two");
+
+        cfg.colon_replacement = ColonReplacement::SpaceDashSpace;
+        assert_eq!(sanitize_segment("12:30", &cfg), "12 - 30");
+
+        assert_eq!(sanitize_segment("CON", &cfg), "CON_");
+        assert_eq!(sanitize_segment("CON.2024", &cfg), "CON_.2024");
+        assert_eq!(sanitize_segment("COM\u{00B9}", &cfg), "COM\u{00B9}_");
+        assert_eq!(sanitize_segment("..", &cfg), "");
+        assert_eq!(sanitize_segment(".hack//SIGN", &cfg), "hack SIGN");
+        assert_eq!(sanitize_segment("Movie\u{202E}vkm", &cfg), "Movievkm");
+        assert_eq!(make_title_the("the matrix"), "matrix, The");
+
+        // Multibyte UTF-8 truncation at 220 bytes never panics.
+        let long_cjk = "進撃の巨人".repeat(30);
+        let truncated = sanitize_segment(&long_cjk, &cfg);
+        assert!(truncated.len() <= 220);
+
+        // Extension path traversal & colon inside edition must be sanitized/preserved safely.
+        let ext_ctx = NamingContext {
+            title: "Movie {Raw}".into(),
+            edition: Some("Part 1: Cut".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_template("{Movie Title} {edition-{Edition}}", &cfg, &ext_ctx),
+            "Movie {Raw} {edition-Part 1: Cut}"
+        );
+        cfg.colon_replacement = ColonReplacement::Smart;
+        assert_eq!(
+            render_movie_filename(&cfg, &ext_ctx, "mkv/../../evil"),
+            "Movie {Raw} {edition-Part 1 - Cut}.mkvevil"
+        );
+    }
+
+    #[test]
+    fn normalize_octal_enforces_owner_bits_and_config_normalization() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.chmod_folder = "400".to_string(); // missing owner wx
+        cfg.chmod_file = "400".to_string(); // missing owner w
+        cfg.extra_file_extensions = vec![".SRT".into(), "ass".into(), "srt".into(), " ".into()];
+        cfg.normalize();
+        assert_eq!(cfg.chmod_folder, "755");
+        assert_eq!(cfg.chmod_file, "644");
+        assert_eq!(cfg.extra_file_extensions, vec!["ass", "srt"]);
+
+        cfg.chmod_folder = "750".to_string();
+        cfg.chmod_file = "640".to_string();
+        cfg.normalize();
+        assert_eq!(cfg.chmod_folder, "750");
+        assert_eq!(cfg.chmod_file, "640");
+    }
+
+    #[test]
+    fn renders_season_and_specials_folders_and_previews() {
+        let cfg = MediaManagementConfig::preset_trash();
+        assert_eq!(render_season_folder(&cfg, 1), "Season 01");
+        assert_eq!(render_season_folder(&cfg, 12), "Season 12");
+        assert_eq!(render_season_folder(&cfg, 0), "Specials");
+
+        let p = generate_previews(&cfg);
+        assert!(p.movie_folder.contains("Dune - Part Two (2024)"));
+        assert!(p.movie_file.ends_with(".mkv"));
+        assert!(p.multi_episode.contains("S01E01-E02"));
+        assert!(p.daily_episode.contains("2024-05-14"));
+        assert!(p.anime_episode.contains("012"));
+    }
+
+    #[test]
+    fn deeply_nested_braces_in_template_terminate_without_stack_overflow() {
+        let cfg = MediaManagementConfig::preset_trash();
+        let ctx = NamingContext::default();
+        let deep = format!("{}{}", "{".repeat(20_000), "}".repeat(20_000));
+        let rendered = render_template(&deep, &cfg, &ctx);
+        assert!(rendered.len() <= deep.len());
+    }
+
+    #[test]
+    fn original_title_and_unrenamed_files_preserve_dotted_release_titles_and_windows_paths() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.rename_movies = false;
+        cfg.rename_episodes = false;
+
+        let dotted_ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            original_filename: Some("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_movie_filename(&cfg, &dotted_ctx, "mkv"),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR.mkv"
+        );
+        assert_eq!(
+            render_template("{Original Title}", &cfg, &dotted_ctx),
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-FraMeSToR"
+        );
+
+        let win_ep_ctx = NamingContext {
+            title: "Show".into(),
+            season: Some(1),
+            episode: Some(1),
+            original_filename: Some(
+                r"C:\Downloads\Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv".into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_episode_filename(&cfg, &win_ep_ctx, EpisodeFormatKind::Standard, "mkv"),
+            "Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv"
+        );
+        assert_eq!(
+            render_template("{Original Title}", &cfg, &win_ep_ctx),
+            "Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb"
+        );
+    }
+}

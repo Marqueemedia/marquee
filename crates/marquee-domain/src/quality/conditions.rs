@@ -1,0 +1,328 @@
+use crate::parser::ParsedRelease;
+
+use super::compiled::{CompiledCondition, CompiledCustomFormat, ConditionKind};
+use super::scorer::ScoreContext;
+
+/// Evaluate all conditions of a pre-compiled Custom Format using exact Radarr/Sonarr v3 semantics:
+/// - All `required == true` conditions MUST pass.
+/// - `required == false` (optional) conditions are grouped by specification type
+///   (`condition_type`): within each type group, at least ONE condition must pass
+///   (OR within a type, AND across different types).
+pub fn matches_custom_format(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cf: &CompiledCustomFormat,
+) -> bool {
+    matches_custom_format_with_context(raw_title, parsed, cf, &ScoreContext::default())
+}
+
+pub fn matches_custom_format_with_context(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cf: &CompiledCustomFormat,
+    ctx: &ScoreContext<'_>,
+) -> bool {
+    if cf.conditions.is_empty() {
+        return false;
+    }
+
+    for cond in &cf.conditions {
+        if cond.condition.required && !evaluate_condition(raw_title, parsed, cond, ctx) {
+            return false;
+        }
+    }
+
+    let mut builtin_groups: [Option<bool>; 12] = [None; 12];
+    let mut other_groups: Vec<(&str, bool)> = Vec::new();
+
+    for cond in &cf.conditions {
+        if cond.condition.required {
+            continue;
+        }
+        let passed = evaluate_condition(raw_title, parsed, cond, ctx);
+        if let Some(idx) = cond.kind.group_index() {
+            let slot = &mut builtin_groups[idx];
+            *slot = Some(slot.unwrap_or(false) || passed);
+        } else {
+            let key = cond.kind.group_key();
+            if let Some((_, val)) = other_groups.iter_mut().find(|(k, _)| *k == key) {
+                *val |= passed;
+            } else {
+                other_groups.push((key, passed));
+            }
+        }
+    }
+
+    builtin_groups.into_iter().flatten().all(|passed| passed)
+        && other_groups.into_iter().all(|(_, passed)| passed)
+}
+
+fn map_language_token(low: &str) -> Option<&'static str> {
+    match low {
+        "en" | "eng" | "english" => Some("English"),
+        "ja" | "jpn" | "japanese" => Some("Japanese"),
+        "ko" | "kor" | "korean" => Some("Korean"),
+        "fr" | "fre" | "fra" | "french" => Some("French"),
+        "es" | "spa" | "spanish" => Some("Spanish"),
+        "de" | "ger" | "deu" | "german" => Some("German"),
+        "it" | "ita" | "italian" => Some("Italian"),
+        "zh" | "zho" | "chi" | "cn" | "cmn" | "yue" | "chinese" | "mandarin" | "cantonese" => {
+            Some("Chinese")
+        }
+        "pt" | "por" | "portuguese" => Some("Portuguese"),
+        "ru" | "rus" | "russian" => Some("Russian"),
+        "hi" | "hin" | "hindi" => Some("Hindi"),
+        "nl" | "nld" | "dut" | "dutch" => Some("Dutch"),
+        "sv" | "swe" | "swedish" => Some("Swedish"),
+        "no" | "nor" | "nb" | "nn" | "norwegian" => Some("Norwegian"),
+        "da" | "dan" | "danish" => Some("Danish"),
+        "fi" | "fin" | "finnish" => Some("Finnish"),
+        "pl" | "pol" | "polish" => Some("Polish"),
+        "tr" | "tur" | "turkish" => Some("Turkish"),
+        "ar" | "ara" | "arabic" => Some("Arabic"),
+        "th" | "tha" | "thai" => Some("Thai"),
+        "vi" | "vie" | "vietnamese" => Some("Vietnamese"),
+        "cs" | "ces" | "cze" | "czech" => Some("Czech"),
+        "hu" | "hun" | "hungarian" => Some("Hungarian"),
+        "el" | "ell" | "gre" | "greek" => Some("Greek"),
+        "he" | "heb" | "iw" | "hebrew" => Some("Hebrew"),
+        "uk" | "ukr" | "ukrainian" => Some("Ukrainian"),
+        "ro" | "ron" | "rum" | "romanian" => Some("Romanian"),
+        "id" | "ind" | "in" | "indonesian" => Some("Indonesian"),
+        "fa" | "fas" | "per" | "persian" | "farsi" => Some("Persian"),
+        "sr" | "srp" | "serbian" => Some("Serbian"),
+        "hr" | "hrv" | "croatian" => Some("Croatian"),
+        "bg" | "bul" | "bulgarian" => Some("Bulgarian"),
+        "ta" | "tam" | "tamil" => Some("Tamil"),
+        "te" | "tel" | "telugu" => Some("Telugu"),
+        "sk" | "slk" | "slo" | "slovak" => Some("Slovak"),
+        "sl" | "slv" | "slovenian" => Some("Slovenian"),
+        "ms" | "msa" | "may" | "malay" => Some("Malay"),
+        "tl" | "tgl" | "fil" | "tagalog" | "filipino" => Some("Tagalog"),
+        "ca" | "cat" | "catalan" => Some("Catalan"),
+        "is" | "isl" | "ice" | "icelandic" => Some("Icelandic"),
+        "lt" | "lit" | "lithuanian" => Some("Lithuanian"),
+        "lv" | "lav" | "latvian" => Some("Latvian"),
+        "et" | "est" | "estonian" => Some("Estonian"),
+        "bn" | "ben" | "bengali" => Some("Bengali"),
+        "ml" | "mal" | "malayalam" => Some("Malayalam"),
+        "kn" | "kan" | "kannada" => Some("Kannada"),
+        "mr" | "mar" | "marathi" => Some("Marathi"),
+        "ur" | "urd" | "urdu" => Some("Urdu"),
+        "pa" | "pan" | "punjabi" => Some("Punjabi"),
+        _ => None,
+    }
+}
+
+/// Normalize ISO 639-1 / ISO 639-2 / BCP-47 language codes or names to canonical language names
+/// used by `parser` (e.g. `"ja"` -> `"Japanese"`, `"zh-CN"` -> `"Chinese"`, `"pt_BR"` -> `"Portuguese"`).
+pub fn normalize_language_code_or_name(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some(mapped) = map_language_token(&low) {
+        return Some(mapped);
+    }
+    // Strip BCP-47 region/script subtags (e.g. "zh-cn", "pt-br", "en_us", "es-419")
+    if let Some((primary, _)) = low.split_once(['-', '_']) {
+        return map_language_token(primary);
+    }
+    None
+}
+
+fn parse_non_neg_finite_f64(raw: &str) -> Option<f64> {
+    let val = raw.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+/// Evaluate a `SizeSpecification` condition.
+///
+/// Returns `None` if `pattern` itself is malformed (empty, non-numeric, negative, NaN/Inf, or
+/// inverted range `min > max`) so callers fail closed even when `negate == true`.
+/// Returns `Some(false)` when the pattern is valid but `size_bytes` is unavailable.
+fn evaluate_size_condition(pattern: &str, size_bytes: Option<u64>) -> Option<bool> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let gb = size_bytes.map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+
+    if let Some((min_s, max_s)) = trimmed.split_once("..") {
+        let min_clean = min_s.trim();
+        let max_clean = max_s.trim();
+        if min_clean.is_empty() && max_clean.is_empty() {
+            return None;
+        }
+        let min_gb = if min_clean.is_empty() {
+            0.0
+        } else {
+            parse_non_neg_finite_f64(min_clean)?
+        };
+        let max_gb = if max_clean.is_empty() {
+            f64::INFINITY
+        } else {
+            parse_non_neg_finite_f64(max_clean)?
+        };
+        if min_gb > max_gb {
+            return None;
+        }
+        return Some(gb.is_some_and(|v| v >= min_gb && v <= max_gb));
+    }
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        let min_gb = parse_non_neg_finite_f64(rest)?;
+        return Some(gb.is_some_and(|v| v >= min_gb));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<=") {
+        let max_gb = parse_non_neg_finite_f64(rest)?;
+        return Some(gb.is_some_and(|v| v <= max_gb));
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let min_gb = parse_non_neg_finite_f64(rest)?;
+        return Some(gb.is_some_and(|v| v > min_gb));
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        let max_gb = parse_non_neg_finite_f64(rest)?;
+        return Some(gb.is_some_and(|v| v < max_gb));
+    }
+    let min_gb = parse_non_neg_finite_f64(trimmed)?;
+    Some(gb.is_some_and(|v| v >= min_gb))
+}
+
+fn canonicalize_flag_token(raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match clean.as_str() {
+        "1" | "freeleech" | "g_freeleech" => "freeleech".to_string(),
+        "2" | "halfleech" | "g_halfleech" => "halfleech".to_string(),
+        "4" | "doubleupload" | "double_upload" | "g_doubleupload" => "doubleupload".to_string(),
+        "8" | "ptp_golden" => "ptp_golden".to_string(),
+        "16" | "ptp_approved" => "ptp_approved".to_string(),
+        "32" | "internal" | "g_internal" => "internal".to_string(),
+        "64" | "scene" | "g_scene" => "scene".to_string(),
+        "128" | "freeleech75" | "g_freeleech75" => "freeleech75".to_string(),
+        "256" | "freeleech25" | "g_freeleech25" => "freeleech25".to_string(),
+        "512" | "nuked" | "g_nuked" => "nuked".to_string(),
+        other => other.strip_prefix("g_").unwrap_or(other).to_string(),
+    }
+}
+
+/// Evaluate an `IndexerFlagSpecification` condition.
+///
+/// Returns `None` if `pattern` canonicalizes to empty so callers fail closed even when `negate == true`.
+fn evaluate_indexer_flag_condition(pattern: &str, indexer_flags: &[String]) -> Option<bool> {
+    let expected = canonicalize_flag_token(pattern);
+    if expected.is_empty() {
+        return None;
+    }
+    if indexer_flags.is_empty() {
+        return Some(false);
+    }
+    Some(
+        indexer_flags
+            .iter()
+            .any(|flag| canonicalize_flag_token(flag) == expected),
+    )
+}
+
+fn evaluate_condition(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cond: &CompiledCondition,
+    ctx: &ScoreContext<'_>,
+) -> bool {
+    match &cond.kind {
+        ConditionKind::Size => {
+            let Some(matched) = evaluate_size_condition(&cond.condition.pattern, ctx.size_bytes)
+            else {
+                return false;
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
+        ConditionKind::IndexerFlag => {
+            let Some(matched) =
+                evaluate_indexer_flag_condition(&cond.condition.pattern, ctx.indexer_flags)
+            else {
+                return false;
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
+        ConditionKind::Language => {
+            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
+            let matched = if pat_low == "any" || pat_low == "-1" {
+                true
+            } else if pat_low == "original" || pat_low == "-2" {
+                let expected_lang = match ctx.original_language.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
+                    None => "English",
+                };
+                parsed.dual_audio
+                    || parsed.languages.iter().any(|l| {
+                        l.eq_ignore_ascii_case(expected_lang)
+                            || normalize_language_code_or_name(l)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(expected_lang))
+                            || l.eq_ignore_ascii_case("multi")
+                            || l.eq_ignore_ascii_case("dual")
+                            || l.eq_ignore_ascii_case("dual-audio")
+                            || l.eq_ignore_ascii_case("dual audio")
+                    })
+            } else if !cond.compiled_pattern.is_valid() {
+                return false;
+            } else if parsed.languages.is_empty() {
+                false
+            } else {
+                let joined = parsed.languages.join(" ");
+                let Some(hit) = cond.compiled_pattern.is_match_checked(&joined) else {
+                    return false;
+                };
+                hit
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
+        ConditionKind::Other(_) => false,
+        kind => {
+            if !cond.compiled_pattern.is_valid() {
+                return false;
+            }
+            let is_source = kind.is_source_like();
+            let target = match kind {
+                ConditionKind::ReleaseTitle => Some(raw_title),
+                ConditionKind::ReleaseGroup => parsed.release_group.as_deref(),
+                ConditionKind::Resolution => parsed.resolution.as_deref(),
+                ConditionKind::Source => parsed.quality_source.as_deref(),
+                ConditionKind::QualityModifier => parsed.quality_modifier.as_deref(),
+                ConditionKind::Hdr => parsed.hdr_format.as_deref(),
+                ConditionKind::AudioCodec => parsed.audio_codec.as_deref(),
+                ConditionKind::VideoCodec => parsed.video_codec.as_deref(),
+                ConditionKind::Edition => parsed.edition.as_deref(),
+                ConditionKind::Language
+                | ConditionKind::Size
+                | ConditionKind::IndexerFlag
+                | ConditionKind::Other(_) => {
+                    unreachable!()
+                }
+            };
+
+            let matched = match target {
+                Some(text) => {
+                    let Some(direct) = cond.compiled_pattern.is_match_checked(text) else {
+                        return false;
+                    };
+                    if !direct && is_source && text.contains('-') {
+                        // Allow patterns like "WEBDL" (from TRaSH guides) to match normalized "WEB-DL".
+                        let Some(alt) = cond
+                            .compiled_pattern
+                            .is_match_checked(&text.replace('-', ""))
+                        else {
+                            return false;
+                        };
+                        alt
+                    } else {
+                        direct
+                    }
+                }
+                None => false,
+            };
+
+            if cond.condition.negate { !matched } else { matched }
+        }
+    }
+}

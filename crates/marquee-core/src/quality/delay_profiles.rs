@@ -233,8 +233,10 @@ pub(super) async fn hydrate_delay_profiles(
     for row in rows {
         let mut tag_ids = tag_map.remove(&row.id).unwrap_or_default();
         tag_ids.sort_by_key(|t| t.as_i64());
-        let preferred_protocol =
-            PreferredProtocol::parse(&row.preferred_protocol).unwrap_or(PreferredProtocol::Usenet);
+        let preferred_protocol = row
+            .preferred_protocol
+            .parse::<PreferredProtocol>()
+            .unwrap_or(PreferredProtocol::Usenet);
         out.push(DelayProfileView {
             id: DelayProfileId::new(row.id),
             name: row.name,
