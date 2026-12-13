@@ -800,4 +800,236 @@ describe('LibraryView', () => {
 
     wrapper.unmount();
   });
+
+  it('auto-loads next page when scrolling to the infinite-scroll sentinel without a Load More button', async () => {
+    type ObserverRecord = {
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      observe: ReturnType<typeof vi.fn>;
+      unobserve: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    };
+    const observers: ObserverRecord[] = [];
+    const OriginalIO = globalThis.IntersectionObserver;
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin: string;
+      readonly thresholds = [0];
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.rootMargin = options?.rootMargin ?? '0px';
+        observers.push({
+          callback,
+          options,
+          observe: this.observe,
+          unobserve: this.unobserve,
+          disconnect: this.disconnect,
+        });
+      }
+    }
+
+    globalThis.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    try {
+      const card1 = { ...sampleBrowse.items[0], version_target_id: '100', media_item_id: '10', title: 'Arrival' };
+      const card2 = { ...sampleBrowse.items[0], version_target_id: '200', media_item_id: '20', title: 'Blade Runner 2049' };
+      const card3 = { ...sampleBrowse.items[0], version_target_id: '300', media_item_id: '30', title: 'Dune' };
+
+      let resolvePage2!: (v: unknown) => void;
+      browseMock
+        .mockReset()
+        .mockResolvedValueOnce({
+          ...sampleBrowse,
+          items: [card1],
+          total: 3,
+          page: 1,
+          has_more: true,
+        })
+        .mockImplementationOnce(() => new Promise((r) => { resolvePage2 = r; }))
+        .mockResolvedValueOnce({
+          ...sampleBrowse,
+          items: [card2, card3], // card2 intentionally repeated to verify deduplication
+          total: 3,
+          page: 3,
+          has_more: false,
+        });
+
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/library/:libraryId', component: LibraryView },
+          { path: '/media/:id', component: { template: '<div />' } },
+        ],
+      });
+      await router.push('/library/1');
+      await router.isReady();
+
+      const wrapper = mount(LibraryView, {
+        props: { libraryId: '1', virtualLibraryId: null },
+        global: { plugins: [i18n, router] },
+      });
+
+      await flushPromises();
+      expect(browseMock).toHaveBeenCalledTimes(1);
+      expect(wrapper.text()).not.toContain('Load More');
+
+      const sentinel = wrapper.find('[data-infinite-scroll-sentinel]');
+      expect(sentinel.exists()).toBe(true);
+      expect(observers).toHaveLength(1);
+      expect(observers[0].observe).toHaveBeenCalledWith(sentinel.element);
+      expect(observers[0].options?.rootMargin).toBe('0px 0px 400px 0px');
+
+      // Trigger intersection -> starts page 2 load
+      const triggerIntersect = (isIntersecting: boolean) => {
+        const obs = observers.at(-1)!;
+        obs.callback(
+          [{ isIntersecting, target: sentinel.element } as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      };
+
+      triggerIntersect(true);
+      await flushPromises();
+      expect(browseMock).toHaveBeenCalledTimes(2);
+      expect(browseMock.mock.calls[1][0]).toMatchObject({ page: 2, include_facets: false });
+      expect(wrapper.text()).toContain('Loading more titles');
+
+      // Second intersection while page 2 is still in flight must NOT trigger a duplicate request
+      triggerIntersect(true);
+      await flushPromises();
+      expect(browseMock).toHaveBeenCalledTimes(2);
+
+      // Resolve page 2 (still has_more: true) -> should re-observe sentinel after DOM update
+      resolvePage2({
+        ...sampleBrowse,
+        items: [card2],
+        total: 3,
+        page: 2,
+        has_more: true,
+      });
+      await flushPromises();
+
+      expect(wrapper.text()).toContain('Arrival');
+      expect(wrapper.text()).toContain('Blade Runner 2049');
+      expect(observers[0].unobserve).toHaveBeenCalledWith(sentinel.element);
+      expect(observers[0].observe).toHaveBeenCalledTimes(2);
+
+      // Trigger intersection for page 3 (final page)
+      triggerIntersect(true);
+      await flushPromises();
+
+      expect(browseMock).toHaveBeenCalledTimes(3);
+      expect(browseMock.mock.calls[2][0]).toMatchObject({ page: 3 });
+      expect(wrapper.text()).toContain('Dune');
+      // Deduplicated card2 -> total 3 cards rendered
+      expect(wrapper.findAll('article[role="button"]')).toHaveLength(3);
+      // Sentinel unmounts and disconnects once has_more is false
+      expect(wrapper.find('[data-infinite-scroll-sentinel]').exists()).toBe(false);
+      expect(observers[0].disconnect).toHaveBeenCalled();
+
+      wrapper.unmount();
+    } finally {
+      globalThis.IntersectionObserver = OriginalIO;
+    }
+  });
+
+  it('pauses auto-load on append error and allows manual Retry', async () => {
+    let observerCb!: IntersectionObserverCallback;
+    const OriginalIO = globalThis.IntersectionObserver;
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0];
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+
+      constructor(callback: IntersectionObserverCallback) {
+        observerCb = callback;
+      }
+    }
+
+    globalThis.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    try {
+      const card1 = { ...sampleBrowse.items[0], version_target_id: '100', media_item_id: '10', title: 'Arrival' };
+      const card2 = { ...sampleBrowse.items[0], version_target_id: '200', media_item_id: '20', title: 'Dune' };
+
+      browseMock
+        .mockReset()
+        .mockResolvedValueOnce({
+          ...sampleBrowse,
+          items: [card1],
+          total: 2,
+          page: 1,
+          has_more: true,
+        })
+        .mockRejectedValueOnce(new Error('Network down'))
+        .mockResolvedValueOnce({
+          ...sampleBrowse,
+          items: [card2],
+          total: 2,
+          page: 2,
+          has_more: false,
+        });
+
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/library/:libraryId', component: LibraryView },
+          { path: '/media/:id', component: { template: '<div />' } },
+        ],
+      });
+      await router.push('/library/1');
+      await router.isReady();
+
+      const wrapper = mount(LibraryView, {
+        props: { libraryId: '1', virtualLibraryId: null },
+        global: { plugins: [i18n, router] },
+      });
+
+      await flushPromises();
+      const sentinel = wrapper.find('[data-infinite-scroll-sentinel]');
+      expect(sentinel.exists()).toBe(true);
+
+      // Intersect -> page 2 fails
+      observerCb(
+        [{ isIntersecting: true, target: sentinel.element } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await flushPromises();
+
+      expect(browseMock).toHaveBeenCalledTimes(2);
+      expect(sentinel.text()).toContain('Unable to load library titles.');
+      const retryBtn = sentinel.find('button');
+      expect(retryBtn.exists()).toBe(true);
+      expect(retryBtn.text()).toBe('Retry');
+
+      // Further scroll intersections while errored must NOT cause an infinite retry loop
+      observerCb(
+        [{ isIntersecting: true, target: sentinel.element } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await flushPromises();
+      expect(browseMock).toHaveBeenCalledTimes(2);
+
+      // Clicking Retry loads page 2 and clears the sentinel
+      await retryBtn.trigger('click');
+      await flushPromises();
+      expect(browseMock).toHaveBeenCalledTimes(3);
+      expect(wrapper.text()).toContain('Dune');
+      expect(wrapper.find('[data-infinite-scroll-sentinel]').exists()).toBe(false);
+
+      wrapper.unmount();
+    } finally {
+      globalThis.IntersectionObserver = OriginalIO;
+    }
+  });
 });

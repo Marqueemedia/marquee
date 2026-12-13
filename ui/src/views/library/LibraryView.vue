@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { onKeyStroke, useDebounceFn, useMediaQuery, useStorage } from '@vueuse/core';
 import {
@@ -124,6 +124,8 @@ const scrubber = ref<ScrubberBucketResponse[]>([]);
 const loading = ref(false);
 const loadingMore = ref(false);
 const errorMsg = ref('');
+const loadMoreError = ref('');
+const loadMoreSentinelRef = ref<HTMLElement | null>(null);
 
 // Filter metadata
 const profiles = ref<QualityProfileResponse[]>([]);
@@ -141,6 +143,44 @@ const scanNotice = ref('');
 const activeScanJobId = ref<string | null>(null);
 
 let activeAbort: AbortController | null = null;
+let loadMoreObserver: IntersectionObserver | null = null;
+
+function canAutoLoadMore(): boolean {
+  return (
+    hasMore.value &&
+    !loading.value &&
+    !loadingMore.value &&
+    !loadMoreError.value &&
+    !yearRangeInvalid.value &&
+    items.value.length > 0
+  );
+}
+
+function disconnectLoadMoreObserver(): void {
+  if (loadMoreObserver) {
+    loadMoreObserver.disconnect();
+    loadMoreObserver = null;
+  }
+}
+
+function observeLoadMoreSentinel(): void {
+  disconnectLoadMoreObserver();
+  const el = loadMoreSentinelRef.value;
+  if (!el || typeof IntersectionObserver === 'undefined') return;
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting) && canAutoLoadMore()) {
+        void fetchBrowse(true);
+      }
+    },
+    {
+      root: null,
+      rootMargin: '0px 0px 400px 0px',
+      threshold: 0,
+    },
+  );
+  loadMoreObserver.observe(el);
+}
 
 function setViewMode(mode: ViewMode): void {
   viewMode.value = mode;
@@ -431,14 +471,22 @@ function syncQueryParams(): void {
 
 async function fetchBrowse(append = false): Promise<void> {
   if (yearRangeInvalid.value) return;
+  if (append && (loading.value || loadingMore.value || !hasMore.value)) return;
   if (activeAbort) activeAbort.abort();
   const controller = new AbortController();
   activeAbort = controller;
 
+  const hadSentinelBefore = loadMoreSentinelRef.value !== null;
   const targetPage = append ? page.value + 1 : 1;
-  if (append) loadingMore.value = true;
-  else loading.value = true;
-  errorMsg.value = '';
+  if (append) {
+    loadingMore.value = true;
+    loadMoreError.value = '';
+  } else {
+    loading.value = true;
+    loadingMore.value = false;
+    errorMsg.value = '';
+    loadMoreError.value = '';
+  }
 
   try {
     const res = await browseLibrary(buildBrowseQuery(targetPage), controller.signal);
@@ -449,7 +497,14 @@ async function fetchBrowse(append = false): Promise<void> {
     totalMissingCount.value = typeof res.missing_count === 'number' ? res.missing_count : null;
     hasMore.value = res.has_more;
     if (append) {
-      items.value = [...items.value, ...res.items];
+      const seen = new Set(items.value.map((c) => String(c.version_target_id)));
+      const fresh = res.items.filter((c) => !seen.has(String(c.version_target_id)));
+      if (fresh.length > 0) {
+        items.value = [...items.value, ...fresh];
+      }
+      if (res.items.length === 0) {
+        hasMore.value = false;
+      }
     } else {
       items.value = res.items;
       facets.value = res.facets ?? null;
@@ -478,12 +533,25 @@ async function fetchBrowse(append = false): Promise<void> {
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return;
-    errorMsg.value =
+    const message =
       err instanceof ApiClientError ? err.message : 'Unable to load library titles.';
+    if (append) {
+      loadMoreError.value = message;
+    } else {
+      errorMsg.value = message;
+    }
   } finally {
     if (!controller.signal.aborted) {
       loading.value = false;
       loadingMore.value = false;
+      if (hadSentinelBefore && hasMore.value && !loadMoreError.value && items.value.length > 0) {
+        void nextTick(() => {
+          if (loadMoreObserver && loadMoreSentinelRef.value) {
+            loadMoreObserver.unobserve(loadMoreSentinelRef.value);
+            loadMoreObserver.observe(loadMoreSentinelRef.value);
+          }
+        });
+      }
     }
   }
 }
@@ -661,6 +729,9 @@ onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
       ? Math.min(items.value.length - 1, curIdx + 1)
       : Math.max(0, curIdx - 1);
   inspectedCard.value = items.value[nextIdx] ?? null;
+  if (e.key === 'ArrowDown' && nextIdx >= items.value.length - 5 && canAutoLoadMore()) {
+    void fetchBrowse(true);
+  }
 });
 
 const scheduleSseRefresh = useDebounceFn(() => {
@@ -694,6 +765,10 @@ useSseEvent('media.updated', () => {
   scheduleSseRefresh();
 });
 
+watch(loadMoreSentinelRef, () => {
+  observeLoadMoreSentinel();
+});
+
 onMounted(async () => {
   const [pRes, gRes, tRes] = await Promise.allSettled([
     listQualityProfiles(),
@@ -706,6 +781,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  disconnectLoadMoreObserver();
   if (activeAbort) activeAbort.abort();
 });
 </script>
@@ -1596,17 +1672,39 @@ onUnmounted(() => {
       />
     </div>
 
-    <!-- Load More -->
-    <div v-if="hasMore" class="flex justify-center pt-2">
-      <button
-        type="button"
-        :disabled="loadingMore"
-        class="inline-flex h-9 items-center gap-2 border border-border bg-card px-5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
-        @click="fetchBrowse(true)"
+    <!-- Infinite Scroll Sentinel -->
+    <div
+      v-if="hasMore && items.length > 0"
+      ref="loadMoreSentinelRef"
+      data-infinite-scroll-sentinel
+      class="flex min-h-10 items-center justify-center pt-2"
+    >
+      <div
+        v-if="loadingMore"
+        role="status"
+        aria-live="polite"
+        class="inline-flex items-center gap-2 font-mono text-xs text-muted tabular-nums"
       >
-        <Loader2 v-if="loadingMore" class="h-3.5 w-3.5 animate-spin" />
-        Load More ({{ items.length }} / {{ total }})
-      </button>
+        <Loader2 class="h-3.5 w-3.5 animate-spin text-accent" />
+        <span>Loading more titles… ({{ formatNumber(items.length) }} / {{ formatNumber(total) }})</span>
+      </div>
+      <div
+        v-else-if="loadMoreError"
+        role="alert"
+        class="inline-flex flex-wrap items-center justify-center gap-2 border border-err/40 bg-err-soft px-3 py-1.5 text-xs text-err rounded-ui"
+      >
+        <span>{{ loadMoreError }}</span>
+        <button
+          type="button"
+          class="border border-err/50 bg-card px-2.5 py-1 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer"
+          @click="fetchBrowse(true)"
+        >
+          Retry
+        </button>
+      </div>
+      <span v-else class="font-mono text-[11px] text-muted tabular-nums">
+        Showing {{ formatNumber(items.length) }} of {{ formatNumber(total) }}
+      </span>
     </div>
 
     <!-- Mobile / Tablet / Ledger Overlay Inspector -->
