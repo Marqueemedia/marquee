@@ -313,8 +313,8 @@ pub async fn add_download(
                 tracing::warn!(hash = %h, label = %cat_label, error = ?err, "Deluge label.set_torrent failed");
             }
         }
-        if let Some(ratio) = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0) {
-            rpc_call(
+        if let Some(ratio) = add.seed_ratio_limit.filter(|r| r.is_finite() && *r >= 0.0)
+            && let Err(err) = rpc_call(
                 http,
                 factory,
                 conn,
@@ -325,7 +325,12 @@ pub async fn add_download(
                 }]),
             )
             .await
-            .context("Deluge core.set_torrent_options failed")?;
+        {
+            tracing::warn!(
+                hash = %h,
+                error = ?err,
+                "Deluge core.set_torrent_options failed after torrent add succeeded; CDH will enforce seed limits"
+            );
         }
     }
 

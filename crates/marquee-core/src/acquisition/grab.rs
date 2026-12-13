@@ -4,8 +4,8 @@ use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
     active_download_claims, activity_history, download_client_tags, download_clients, episodes,
     indexers, media_file_episodes, media_files, media_items, pending_delayed_grab_episodes,
-    pending_delayed_grabs, tracked_download_episodes, tracked_downloads, version_target_episodes,
-    version_target_tags, version_targets,
+    pending_delayed_grabs, tags, tracked_download_episodes, tracked_downloads,
+    version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
@@ -35,6 +35,7 @@ use crate::events::DomainEvent;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::quality::{DelayProfileView, PreferredProtocol};
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::{AcquisitionService, aad_pending_grab, clean_opt};
 
@@ -188,7 +189,7 @@ impl AcquisitionService {
             .into_iter()
             .collect();
 
-        let (target, item, indexer_opt, client_row) = {
+        let (target, item, indexer_opt, client_row, client_tag_names) = {
             let conn = self.db.read().conn();
             let target = version_targets::Entity::find_by_id(req.version_target_id.as_i64())
                 .one(conn)
@@ -307,7 +308,27 @@ impl AcquisitionService {
                     })?
             };
 
-            (target, item, indexer_opt, client_row)
+            let client_tag_ids: Vec<i64> = download_client_tags::Entity::find()
+                .filter(download_client_tags::Column::DownloadClientId.eq(client_row.id))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|r| r.tag_id)
+                .collect();
+            let client_tag_names: Vec<String> = if client_tag_ids.is_empty() {
+                Vec::new()
+            } else {
+                tags::Entity::find()
+                    .filter(tags::Column::Id.is_in(client_tag_ids))
+                    .order_by_asc(tags::Column::Name)
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect()
+            };
+
+            (target, item, indexer_opt, client_row, client_tag_names)
         };
 
         let category = match item.media_type.as_str() {
@@ -315,14 +336,32 @@ impl AcquisitionService {
             "anime" => client_row.category_anime.clone(),
             _ => client_row.category_tv.clone(),
         };
-        let seed_ratio_limit = indexer_opt.as_ref().and_then(|i| i.seed_ratio_limit);
-        let seed_time_limit_mins = indexer_opt.as_ref().and_then(|i| {
+        let mut seed_ratio_limit = indexer_opt.as_ref().and_then(|i| i.seed_ratio_limit);
+        let mut seed_time_limit_mins = indexer_opt.as_ref().and_then(|i| {
             if req.is_season_pack {
                 i.season_pack_seed_time_mins.or(i.seed_time_limit_mins)
             } else {
                 i.seed_time_limit_mins
             }
         });
+        if req.protocol == DownloadProtocol::Torrent
+            && (seed_ratio_limit.is_none() || seed_time_limit_mins.is_none())
+        {
+            let auto_cfg: AutomationSettings = self
+                .config_store
+                .get_json(CONFIG_KEY_AUTOMATION)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            if seed_ratio_limit.is_none() {
+                seed_ratio_limit = auto_cfg.default_seed_ratio_limit;
+            }
+            if seed_time_limit_mins.is_none() {
+                seed_time_limit_mins = auto_cfg.default_seed_time_limit_mins;
+            }
+        }
         let claim_keys = build_claim_keys(target.id, &item.media_type, &ep_ids_raw);
         let effective_quality = clean_opt(req.quality.clone(), 64)
             .unwrap_or_else(|| resolve_quality_name(&parse_release_name(release_title)));
@@ -412,6 +451,7 @@ impl AcquisitionService {
                 download_url,
                 release_title,
                 &category,
+                &client_tag_names,
                 req.protocol,
                 req.info_hash.as_deref(),
                 allow_insecure,
@@ -1237,6 +1277,7 @@ impl AcquisitionService {
         download_url: &str,
         release_title: &str,
         category: &str,
+        client_tags: &[String],
         protocol: DownloadProtocol,
         info_hash_hint: Option<&str>,
         allow_insecure_tls: bool,
@@ -1274,7 +1315,7 @@ impl AcquisitionService {
                 torrent_bytes,
                 title: release_title.to_string(),
                 category: category.to_string(),
-                tags: Vec::new(),
+                tags: client_tags.to_vec(),
                 paused: client_row.add_paused,
                 seed_ratio_limit,
                 seed_time_limit_mins,

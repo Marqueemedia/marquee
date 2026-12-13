@@ -580,8 +580,9 @@ pub async fn remove_download(
 ) -> Result<()> {
     let hash = validate_rtorrent_hash(external_id)?;
     if delete_files {
-        bail!(
-            "rTorrent XML-RPC d.erase cannot delete downloaded files on disk safely (delete_files=true is unsupported)"
+        tracing::warn!(
+            hash,
+            "rTorrent XML-RPC d.erase removes the torrent from the client without deleting local files on disk"
         );
     }
     xmlrpc_call(http, conn, "d.erase", &[hash]).await?;

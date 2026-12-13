@@ -1881,7 +1881,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
                 remove_failed: true,
                 add_paused: false,
                 ignore_tls_errors: false,
-                seed_relocate_path: Some(seed_relocate_root.to_string_lossy().to_string()),
+                seed_relocate_path: None,
                 tag_ids: vec![],
         })
         .await
@@ -3044,5 +3044,257 @@ async fn interactive_search_allows_targets_without_quality_profile_and_exposes_l
         .await
         .expect_err("automatic search without profile should still fail");
     assert!(auto_err.to_string().contains("quality_profile_id"));
+}
+
+#[tokio::test]
+async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_stalled_cleanup() {
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("movies_lib");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &lib_root).await;
+
+    // Configure global AutomationSettings with default seed ratio, stalled cleanup, and cross-seed URL
+    let mut auto_cfg = rt.settings.get_automation().await.unwrap();
+    auto_cfg.default_seed_ratio_limit = Some(1.5);
+    auto_cfg.default_seed_time_limit_mins = Some(60);
+    auto_cfg.stalled_cleanup_enabled = true;
+    auto_cfg.max_stalled_mins = 10;
+    auto_cfg.cross_seed_webhook_url = Some("http://127.0.0.1:2468/api/webhook".to_string());
+    rt.settings.update_automation(auto_cfg).await.unwrap();
+
+    // Create a client tag so we can verify tag forwarding on grab
+    let client_tag = rt.tags.create("4k-seed").await.unwrap();
+
+    let cache_dir = dir.path().join("cache_dl").join("Matrix.1999");
+    let array_root = dir.path().join("array_dl");
+    let array_dir = array_root.join("Matrix.1999");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&array_dir).unwrap();
+    std::fs::write(
+        array_dir.join("The.Matrix.1999.2160p.UHD.BluRay.REMUX.DV.HEVC-GRP.mkv"),
+        b"matrix-video-bytes",
+    )
+    .unwrap();
+    // Create an active .part unpack marker initially
+    let part_marker = array_dir.join("The.Matrix.1999.mkv.part");
+    std::fs::write(&part_marker, b"partial").unwrap();
+
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(wiremock::matchers::body_string_contains("4k-seed"))
+        .and(wiremock::matchers::body_string_contains("1.50"))
+        .and(wiremock::matchers::body_string_contains("60"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setLocation"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&qbit_srv)
+        .await;
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_c = Arc::clone(&phase);
+    let cache_str = cache_dir.to_string_lossy().to_string();
+    let array_str = array_dir.to_string_lossy().to_string();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(move |_req: &Request| {
+            let p = phase_c.load(Ordering::SeqCst);
+            let body = match p {
+                // Phase 0: torrent not yet visible in qBittorrent (vanish grace period must keep it Queued)
+                0 => json!([]),
+                // Phase 1: completed/seeding on cache_dir -> should trigger setLocation relocation
+                1 => json!([{
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "The.Matrix.1999.2160p.REMUX",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 100,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "ratio": 0.2,
+                    "seeding_time": 10,
+                    "num_seeds": 3,
+                    "content_path": cache_str,
+                    "save_path": cache_str
+                }]),
+                // Phase 2: relocated to array_dir, still seeding below ratio limit (0.5 < 1.5)
+                2 => json!([{
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "The.Matrix.1999.2160p.REMUX",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 100,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "ratio": 0.5,
+                    "seeding_time": 100,
+                    "num_seeds": 3,
+                    "content_path": array_str,
+                    "save_path": array_str
+                }]),
+                // Phase 3: seeding reached ratio limit (1.8 >= 1.5) while still "uploading" -> CDH removes & finalizes
+                3 => json!([{
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "The.Matrix.1999.2160p.REMUX",
+                    "category": "movies",
+                    "state": "uploading",
+                    "size": 100,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "ratio": 1.8,
+                    "seeding_time": 200,
+                    "num_seeds": 3,
+                    "content_path": array_str,
+                    "save_path": array_str
+                }]),
+                _ => json!([]),
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&qbit_srv)
+        .await;
+
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit Lifecycle".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: Some(array_root.to_string_lossy().to_string()),
+            tag_ids: vec![client_tag.id],
+        })
+        .await
+        .unwrap();
+
+    let td = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "The.Matrix.1999.2160p.REMUX".to_string(),
+            download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(dc.id),
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(100),
+            size_bytes: Some(100),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+
+    // Phase 0: Missing from queue right after grab -> vanish grace keeps it Queued
+    let s0 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s0.removed, 0);
+    let r0 = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r0.state, DownloadState::Queued.as_str());
+
+    // Phase 1: Completed on cache_dir -> triggers relocation -> Relocating
+    phase.store(1, Ordering::SeqCst);
+    let _ = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    let r1 = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.state, DownloadState::Relocating.as_str());
+
+    // Phase 2a: Relocated to array_dir, but .part marker present -> retries (stays Relocating, retry_count=1)
+    phase.store(2, Ordering::SeqCst);
+    let s2a = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s2a.imported, 0);
+    assert_eq!(s2a.needs_manual, 0);
+    let r2a = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2a.state, DownloadState::Relocating.as_str());
+    assert_eq!(r2a.retry_count, 1);
+
+    // Phase 2b: Remove .part marker -> imports cleanly into ImportedSeeding (and enqueues Cross-Seed outbox)
+    std::fs::remove_file(&part_marker).unwrap();
+    let s2b = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s2b.imported, 1);
+    let r2b = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2b.state, DownloadState::ImportedSeeding.as_str());
+
+    // Phase 3: Seeding ratio 1.8 >= default 1.5 -> removes from client and finalizes Imported
+    phase.store(3, Ordering::SeqCst);
+    let s3 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s3.seeding_completed, 1);
+    let r3 = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r3.state, DownloadState::Imported.as_str());
 }
 

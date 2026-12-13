@@ -336,7 +336,11 @@ impl AcquisitionService {
                     .find(|i| {
                         !claimed_ext.contains(&(td.client_id, i.external_id.to_ascii_lowercase()))
                             && normalize_match_title(&i.title) == want_title
-                            && category_matches(td.category.as_deref(), i.category.as_deref())
+                            && category_matches(
+                                td.category.as_deref(),
+                                i.category.as_deref(),
+                                &i.labels,
+                            )
                     })
                     .map(|i| i.external_id.clone())
             });

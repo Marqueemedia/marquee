@@ -3,16 +3,16 @@ use std::path::PathBuf;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    active_download_claims, activity_history, download_blocklist, download_clients,
-    tracked_downloads,
+    active_download_claims, activity_history, download_blocklist, download_clients, episodes,
+    indexers, tracked_downloads,
 };
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{
-    ActivityEventType, DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, MediaItemId,
-    TrackedDownloadId, VersionTargetId,
+    ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
+    EpisodeId, MediaItemId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule};
+use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, is_blackhole};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
@@ -22,12 +22,17 @@ use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportMode};
-use crate::media_fs::{load_hygiene_policy, load_media_management_config};
+use crate::media_fs::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, load_hygiene_policy, load_media_management_config,
+};
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::discovery::discover_output_files;
 use super::{
-    CdhCycleSummary, apply_mapped_path, category_matches, load_tracked_episodes_map,
-    normalize_match_title,
+    CdhCycleSummary, apply_mapped_path, category_matches, has_active_unpack_markers,
+    is_ready_to_import, is_seeding_finished, load_tracked_episodes_map, normalize_match_title,
+    path_is_within,
 };
 
 struct PolledQueues {
@@ -49,7 +54,7 @@ impl AcquisitionService {
             .recover_stuck_downloads(Duration::minutes(5), Duration::minutes(15))
             .await?;
 
-        let (clients, active_rows, ep_map) = {
+        let (clients, active_rows, ep_map, indexers_by_id) = {
             let conn = self.db.read().conn();
             let clients = download_clients::Entity::find()
                 .filter(download_clients::Column::Enabled.eq(true))
@@ -64,11 +69,25 @@ impl AcquisitionService {
                 .all(conn)
                 .await?;
             let ep_map = load_tracked_episodes_map(conn, &active_rows).await?;
-            (clients, active_rows, ep_map)
+            let indexers_by_id: HashMap<i64, indexers::Model> = indexers::Entity::find()
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|i| (i.id, i))
+                .collect();
+            (clients, active_rows, ep_map, indexers_by_id)
         };
 
         let mappings = self.load_remote_path_rules().await?;
         let media_cfg = load_media_management_config(&self.config_store).await?;
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
         let hygiene = load_hygiene_policy(&self.config_store).await?;
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
 
@@ -134,7 +153,13 @@ impl AcquisitionService {
                 .live_items
                 .get(&(td.client_id, ext_id.to_ascii_lowercase()))
             else {
-                if let Ok(next_state) = cur_state.transition(DownloadEvent::RemovedFromClient)
+                // ImportedSeeding torrents that disappear from a healthy client are done seeding.
+                // For active downloads, wait 300s after grabbed_at before marking Removed so
+                // asynchronous torrent additions (e.g. qBittorrent/rTorrent) have time to appear.
+                let vanish_grace_elapsed = cur_state == DownloadState::ImportedSeeding
+                    || td.grabbed_at.with_timezone(&Utc) <= Utc::now() - Duration::seconds(300);
+                if vanish_grace_elapsed
+                    && let Ok(next_state) = cur_state.transition(DownloadEvent::RemovedFromClient)
                     && self
                         .transition_simple(
                             td.id,
@@ -160,6 +185,9 @@ impl AcquisitionService {
                 .protocol
                 .parse::<DownloadProtocol>()
                 .unwrap_or(DownloadProtocol::Torrent);
+            let td_eps = ep_map.get(&td.id).map(Vec::as_slice).unwrap_or(&[]);
+            let indexer_opt = td.indexer_id.and_then(|id| indexers_by_id.get(&id));
+            let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
 
             // Handle client-reported failure
             if status == "failed" {
@@ -186,14 +214,16 @@ impl AcquisitionService {
                         {
                             let _ = adapter.remove(&ext_id, true).await;
                         }
+                        self.try_trigger_fallback_search(&td, td_eps).await;
                     }
                 }
                 continue;
             }
 
-            // Early torrent file-list hygiene screening while active
+            // Early torrent file-list hygiene screening while active (once metadata is available)
             if protocol == DownloadProtocol::Torrent
                 && !td.files_checked
+                && !live.is_metadata_stalled
                 && cur_state.holds_active_claim()
                 && matches!(
                     self.screen_active_torrent_hygiene(
@@ -209,40 +239,86 @@ impl AcquisitionService {
                     EarlyHygieneResult::BlockedAndRemoved
                 )
             {
+                self.try_trigger_fallback_search(&td, td_eps).await;
                 continue;
             }
 
-            // ImportedSeeding -> completed when seeding finishes
+            // ImportedSeeding -> completed when seeding goal is met (client completed, ratio, or seed time)
             if cur_state == DownloadState::ImportedSeeding {
-                if status == "completed"
-                    && let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
-                    && self
-                        .transition_simple(
-                            td.id,
-                            cur_state,
-                            next_state,
-                            Some("Seeding completed"),
-                            None,
-                        )
-                        .await?
-                {
-                    any_changed = true;
-                    summary.seeding_completed += 1;
+                if is_seeding_finished(live, td_eps, &auto_cfg, indexer_opt) {
                     if client_row.remove_completed
                         && let Ok(adapter) = self.build_client_adapter(client_row)
+                        && let Err(err) = adapter.remove(&ext_id, true).await
                     {
-                        let _ = adapter.remove(&ext_id, true).await;
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            client_name = %client_row.name,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "CDH failed to remove finished seeding torrent; will retry next cycle"
+                        );
+                        continue;
+                    }
+                    if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
+                        && self
+                            .transition_simple(
+                                td.id,
+                                cur_state,
+                                next_state,
+                                Some("Seeding completed"),
+                                None,
+                            )
+                            .await?
+                    {
+                        any_changed = true;
+                        summary.seeding_completed += 1;
                     }
                 }
                 continue;
             }
 
-            // Active progress transition Queued -> Downloading or Relocating
+            // Relocating state monitoring: wait for client move to finish before importing
+            if cur_state == DownloadState::Relocating {
+                if status == "moving" {
+                    continue;
+                }
+                let reloc_target = if client_type.is_some_and(is_blackhole) {
+                    None
+                } else {
+                    client_row
+                        .seed_relocate_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let moved = match (reloc_target, live.remote_output_path.as_deref()) {
+                    (Some(target), Some(remote)) => path_is_within(remote, target),
+                    (None, _) => true,
+                    _ => false,
+                };
+                if !moved {
+                    if td.updated_at.with_timezone(&Utc) <= Utc::now() - Duration::minutes(10) {
+                        let msg = format!(
+                            "Torrent relocation to '{}' did not complete within 10 minutes (current path: '{}')",
+                            reloc_target.unwrap_or(""),
+                            live.remote_output_path.as_deref().unwrap_or("unknown")
+                        );
+                        if self.record_import_retry(&td, cur_state, &msg).await? {
+                            summary.needs_manual += 1;
+                        }
+                        any_changed = true;
+                    }
+                    continue;
+                }
+            }
+
+            // Active progress transition Queued -> Downloading or Relocating, plus stalled cleanup
             if matches!(
                 status.as_str(),
-                "downloading" | "verifying" | "repairing" | "unpacking" | "paused"
+                "queued" | "downloading" | "verifying" | "repairing" | "unpacking" | "paused"
             ) {
-                if cur_state == DownloadState::Queued
+                let mut effective_state = cur_state;
+                if status != "queued"
+                    && cur_state == DownloadState::Queued
                     && let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadStarted)
                     && self
                         .transition_simple(
@@ -254,7 +330,81 @@ impl AcquisitionService {
                         )
                         .await?
                 {
+                    effective_state = next_state;
                     any_changed = true;
+                }
+
+                if auto_cfg.stalled_cleanup_enabled
+                    && matches!(
+                        effective_state,
+                        DownloadState::Queued | DownloadState::Downloading
+                    )
+                {
+                    let exempt = indexer_opt.is_some_and(|i| i.skip_stalled_strikes);
+                    if exempt {
+                        if td.stalled_since.is_some() {
+                            let _ = self.set_stalled_since(td.id, None).await;
+                        }
+                    } else {
+                        let is_meta_stuck = live.is_metadata_stalled;
+                        let is_dl_stalled = !is_meta_stuck
+                            && live.progress_pct < 100.0
+                            && live.download_speed_bps == 0
+                            && (live.is_stalled
+                                || (status == "queued" && live.seeder_count == Some(0)));
+                        if is_meta_stuck || is_dl_stalled {
+                            let now_utc = Utc::now();
+                            if let Some(since) = td.stalled_since {
+                                let elapsed_mins =
+                                    (now_utc - since.with_timezone(&Utc)).num_minutes();
+                                let threshold_mins = if is_meta_stuck {
+                                    i64::from(auto_cfg.max_metadata_mins.max(1))
+                                } else {
+                                    i64::from(auto_cfg.max_stalled_mins.max(1))
+                                };
+                                if elapsed_mins >= threshold_mins
+                                    && let Ok(next_state) =
+                                        effective_state.transition(DownloadEvent::DownloadFailed)
+                                {
+                                    let msg = if is_meta_stuck {
+                                        format!(
+                                            "Stuck fetching torrent metadata for {elapsed_mins}m (limit {}m)",
+                                            auto_cfg.max_metadata_mins.max(1)
+                                        )
+                                    } else {
+                                        format!(
+                                            "Download stalled with 0 B/s for {elapsed_mins}m (limit {}m)",
+                                            auto_cfg.max_stalled_mins.max(1)
+                                        )
+                                    };
+                                    if self
+                                        .fail_and_blocklist_tracked(
+                                            &td,
+                                            effective_state,
+                                            client_row,
+                                            next_state,
+                                            &msg,
+                                            ActivityEventType::Failed,
+                                        )
+                                        .await?
+                                    {
+                                        any_changed = true;
+                                        summary.failed += 1;
+                                        if let Ok(adapter) = self.build_client_adapter(client_row) {
+                                            let _ = adapter.remove(&ext_id, true).await;
+                                        }
+                                        self.try_trigger_fallback_search(&td, td_eps).await;
+                                    }
+                                }
+                            } else {
+                                let _ = self.set_stalled_since(td.id, Some(now_utc)).await;
+                            }
+                        } else if td.stalled_since.is_some() {
+                            let _ = self.set_stalled_since(td.id, None).await;
+                        }
+                    }
+                } else if td.stalled_since.is_some() {
+                    let _ = self.set_stalled_since(td.id, None).await;
                 }
                 continue;
             }
@@ -275,24 +425,26 @@ impl AcquisitionService {
                 continue;
             }
 
-            // Completed / Seeding -> run Import pipeline
-            if matches!(status.as_str(), "completed" | "seeding")
+            // Completed / Seeding (at 100%) -> optional pre-import relocate, then Import pipeline
+            if is_ready_to_import(protocol, &status, live.progress_pct)
                 && matches!(
                     cur_state,
                     DownloadState::Queued | DownloadState::Downloading | DownloadState::Relocating
                 )
             {
-                let td_eps = ep_map.get(&td.id).map(Vec::as_slice).unwrap_or(&[]);
                 self.import_completed_tracked_download(
                     &td,
                     cur_state,
                     client_row,
+                    client_type,
                     &ext_id,
                     live,
                     &status,
                     protocol,
                     td_eps,
+                    indexer_opt,
                     &media_cfg,
+                    &auto_cfg,
                     &compiled_hygiene,
                     &mut summary,
                     &mut any_changed,
@@ -416,7 +568,11 @@ impl AcquisitionService {
             .filter(|item| {
                 !claimed_ext_ids.contains(&(td.client_id, item.external_id.to_ascii_lowercase()))
                     && normalize_match_title(&item.title) == want_title
-                    && category_matches(td.category.as_deref(), item.category.as_deref())
+                    && category_matches(
+                        td.category.as_deref(),
+                        item.category.as_deref(),
+                        &item.labels,
+                    )
             })
             .collect();
 
@@ -555,12 +711,15 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         cur_state: DownloadState,
         client_row: &download_clients::Model,
+        client_type: Option<DownloadClientType>,
         ext_id: &str,
         live: &QueueItem,
         status: &str,
         protocol: DownloadProtocol,
         td_eps: &[EpisodeId],
+        indexer_opt: Option<&indexers::Model>,
         media_cfg: &MediaManagementConfig,
+        auto_cfg: &AutomationSettings,
         compiled_hygiene: &CompiledHygienePolicy,
         summary: &mut CdhCycleSummary,
         any_changed: &mut bool,
@@ -573,36 +732,91 @@ impl AcquisitionService {
             );
             return Ok(());
         }
-        let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
-            return Ok(());
-        };
-        if !self
-            .transition_simple(td.id, cur_state, importing_state, Some("Importing"), None)
-            .await?
+
+        // Opt-in pre-import torrent relocation (non-Blackhole torrent clients only)
+        if cur_state != DownloadState::Relocating
+            && protocol == DownloadProtocol::Torrent
+            && !client_type.is_some_and(is_blackhole)
+            && let Some(reloc_path) = client_row
+                .seed_relocate_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
-            return Ok(());
+            let already_relocated = live
+                .remote_output_path
+                .as_deref()
+                .is_some_and(|r| path_is_within(r, reloc_path));
+            if !already_relocated {
+                match self.build_client_adapter(client_row) {
+                    Ok(adapter) => match adapter.relocate(ext_id, reloc_path).await {
+                        Ok(()) => {
+                            if let Ok(next_state) =
+                                cur_state.transition(DownloadEvent::RelocationStarted)
+                                && self
+                                    .transition_simple(
+                                        td.id,
+                                        cur_state,
+                                        next_state,
+                                        Some(&format!(
+                                            "Relocating torrent to '{reloc_path}' before import"
+                                        )),
+                                        None,
+                                    )
+                                    .await?
+                            {
+                                *any_changed = true;
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "Failed to relocate completed torrent to '{reloc_path}': {}",
+                                redact_urls_in_text(&err.to_string())
+                            );
+                            tracing::warn!(
+                                tracked_download_id = td.id,
+                                error = %msg,
+                                "CDH failed to relocate completed torrent"
+                            );
+                            if self.record_import_retry(td, cur_state, &msg).await? {
+                                summary.needs_manual += 1;
+                            }
+                            *any_changed = true;
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "CDH failed to build client adapter for relocation"
+                        );
+                    }
+                }
+                return Ok(());
+            }
         }
-        *any_changed = true;
 
         let mapped_path = live
             .mapped_output_path
             .as_deref()
             .or(live.remote_output_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let Some(output_path) = mapped_path else {
             tracing::warn!(
                 tracked_download_id = td.id,
                 release_title = %td.release_title,
                 client_name = %client_row.name,
-                "CDH moving download to NeedsManualImport: download completed without an output path"
+                "CDH download completed without an output path"
             );
-            self.mark_needs_manual(
-                td.id,
-                importing_state,
-                "Download completed without an output path",
-                summary,
-            )
-            .await?;
+            if self
+                .record_import_retry(td, cur_state, "Download completed without an output path")
+                .await?
+            {
+                summary.needs_manual += 1;
+            }
+            *any_changed = true;
             return Ok(());
         };
 
@@ -612,19 +826,47 @@ impl AcquisitionService {
                 release_title = %td.release_title,
                 "CDH moving download to NeedsManualImport: no version target attached"
             );
-            self.mark_needs_manual(
-                td.id,
-                importing_state,
-                "No version target attached to tracked download",
-                summary,
-            )
-            .await?;
+            if let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted)
+                && self
+                    .transition_simple(td.id, cur_state, importing_state, Some("Importing"), None)
+                    .await?
+            {
+                self.mark_needs_manual(
+                    td.id,
+                    importing_state,
+                    "No version target attached to tracked download",
+                    summary,
+                )
+                .await?;
+                *any_changed = true;
+            }
             return Ok(());
         };
 
+        // Guard against active unpacking / partial writes (.part / .!qB / _UNPACK_)
+        let unpack_check_path = output_path.clone();
+        let unpacking =
+            tokio::task::spawn_blocking(move || has_active_unpack_markers(&unpack_check_path))
+                .await
+                .unwrap_or(false);
+        if unpacking {
+            if self
+                .record_import_retry(
+                    td,
+                    cur_state,
+                    "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_)",
+                )
+                .await?
+            {
+                summary.needs_manual += 1;
+            }
+            *any_changed = true;
+            return Ok(());
+        }
+
         let disc = match discover_output_files(output_path.clone()).await {
             Ok(d) => d,
-            Err(e) => {
+            Err(e @ CoreError::NotFound(_)) => {
                 let reason = format!(
                     "Output path inaccessible: {}",
                     redact_urls_in_text(&e.to_string())
@@ -636,13 +878,55 @@ impl AcquisitionService {
                     remote_output_path = ?live.remote_output_path,
                     mapped_output_path = ?live.mapped_output_path,
                     error = %reason,
-                    "CDH moving download to NeedsManualImport: output path inaccessible (check PUID/PGID permissions and Remote Path Mappings)"
+                    "CDH output path temporarily inaccessible (check PUID/PGID permissions and Remote Path Mappings)"
                 );
-                self.mark_needs_manual(td.id, importing_state, &reason, summary)
-                    .await?;
+                if self.record_import_retry(td, cur_state, &reason).await? {
+                    summary.needs_manual += 1;
+                }
+                *any_changed = true;
+                return Ok(());
+            }
+            Err(e) => {
+                let reason = format!(
+                    "Output path inaccessible: {}",
+                    redact_urls_in_text(&e.to_string())
+                );
+                tracing::warn!(
+                    tracked_download_id = td.id,
+                    release_title = %td.release_title,
+                    output_path = %output_path.display(),
+                    error = %reason,
+                    "CDH moving download to NeedsManualImport: invalid output path"
+                );
+                if let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted)
+                    && self
+                        .transition_simple(
+                            td.id,
+                            cur_state,
+                            importing_state,
+                            Some("Importing"),
+                            None,
+                        )
+                        .await?
+                {
+                    self.mark_needs_manual(td.id, importing_state, &reason, summary)
+                        .await?;
+                    *any_changed = true;
+                }
                 return Ok(());
             }
         };
+
+        let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
+            return Ok(());
+        };
+        if !self
+            .transition_simple(td.id, cur_state, importing_state, Some("Importing"), None)
+            .await?
+        {
+            return Ok(());
+        }
+        *any_changed = true;
 
         let all_str: Vec<String> = disc
             .all_paths
@@ -687,6 +971,7 @@ impl AcquisitionService {
                 {
                     let _ = adapter.remove(ext_id, true).await;
                 }
+                self.try_trigger_fallback_search(td, td_eps).await;
                 return Ok(());
             }
         }
@@ -779,31 +1064,96 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let (event, msg) = if protocol == DownloadProtocol::Torrent && status == "seeding" {
+        let seeding_done = is_seeding_finished(live, td_eps, auto_cfg, indexer_opt);
+        let (event, msg, should_remove_now) = if protocol == DownloadProtocol::Torrent
+            && status == "seeding"
+            && client_row.remove_completed
+            && !seeding_done
+        {
             (
                 DownloadEvent::ImportSucceededSeeding,
                 "Imported; seeding in torrent client",
+                false,
+            )
+        } else if protocol == DownloadProtocol::Torrent
+            && client_row.remove_completed
+            && seeding_done
+        {
+            (
+                DownloadEvent::ImportSucceededFinal,
+                "Imported; seeding goal met",
+                true,
             )
         } else {
-            (DownloadEvent::ImportSucceededFinal, "Imported")
+            (
+                DownloadEvent::ImportSucceededFinal,
+                "Imported",
+                client_row.remove_completed && protocol != DownloadProtocol::Torrent,
+            )
         };
-        if let Ok(final_state) = importing_state.transition(event)
+
+        let mut final_event = event;
+        let mut final_msg = msg;
+        if should_remove_now
+            && let Ok(adapter) = self.build_client_adapter(client_row)
+            && let Err(err) = adapter.remove(ext_id, true).await
+        {
+            tracing::warn!(
+                tracked_download_id = td.id,
+                client_name = %client_row.name,
+                error = %redact_urls_in_text(&err.to_string()),
+                "CDH failed to remove completed download from client"
+            );
+            if protocol == DownloadProtocol::Torrent {
+                final_event = DownloadEvent::ImportSucceededSeeding;
+                final_msg = "Imported; client cleanup pending retry";
+            }
+        }
+
+        if let Ok(final_state) = importing_state.transition(final_event)
             && self
                 .transition_simple(
                     td.id,
                     importing_state,
                     final_state,
-                    Some(msg),
+                    Some(final_msg),
                     Some(Utc::now()),
                 )
                 .await?
         {
             summary.imported += 1;
-            if final_state == DownloadState::Imported
-                && client_row.remove_completed
-                && let Ok(adapter) = self.build_client_adapter(client_row)
+            if protocol == DownloadProtocol::Torrent
+                && auto_cfg
+                    .cross_seed_webhook_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|u| !u.is_empty())
             {
-                let _ = adapter.remove(ext_id, true).await;
+                let ext_clone = ext_id.to_string();
+                let path_str = output_path.to_string_lossy().to_string();
+                let td_id = td.id;
+                let _ = self
+                    .db
+                    .write_tx(|tx| {
+                        let ext_clone = ext_clone.clone();
+                        let path_str = path_str.clone();
+                        Box::pin(async move {
+                            OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
+                                    dedup_key: Some(format!("cross_seed:{td_id}:{ext_clone}")),
+                                    payload: json!({
+                                        "info_hash": ext_clone,
+                                        "path": path_str,
+                                    }),
+                                },
+                            )
+                            .await?;
+                            Ok::<_, CoreError>(())
+                        })
+                    })
+                    .await;
             }
         }
         Ok(())
@@ -973,5 +1323,202 @@ impl AcquisitionService {
             });
         }
         Ok(updated)
+    }
+
+    async fn record_import_retry(
+        &self,
+        td: &tracked_downloads::Model,
+        cur_state: DownloadState,
+        msg: &str,
+    ) -> Result<bool, CoreError> {
+        const MAX_IMPORT_RETRIES: i32 = 3;
+        let next_retry = td.retry_count.saturating_add(1);
+        let reached_max = next_retry >= MAX_IMPORT_RETRIES;
+        let now = Utc::now().fixed_offset();
+        let td_id = td.id;
+        let msg_owned = msg.to_string();
+
+        if reached_max {
+            let next_state = DownloadState::NeedsManualImport;
+            self.db
+                .write_tx(|tx| {
+                    let msg_owned = msg_owned.clone();
+                    Box::pin(async move {
+                        let res = tracked_downloads::Entity::update_many()
+                            .col_expr(
+                                tracked_downloads::Column::RetryCount,
+                                sea_orm::sea_query::Expr::value(next_retry),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::State,
+                                sea_orm::sea_query::Expr::value(next_state.as_str()),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::StatusMessage,
+                                sea_orm::sea_query::Expr::value(msg_owned),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::UpdatedAt,
+                                sea_orm::sea_query::Expr::value(now),
+                            )
+                            .filter(tracked_downloads::Column::Id.eq(td_id))
+                            .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(res.rows_affected > 0)
+                    })
+                })
+                .await
+        } else {
+            self.db
+                .write_tx(|tx| {
+                    let msg_owned = msg_owned.clone();
+                    Box::pin(async move {
+                        tracked_downloads::Entity::update_many()
+                            .col_expr(
+                                tracked_downloads::Column::RetryCount,
+                                sea_orm::sea_query::Expr::value(next_retry),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::StatusMessage,
+                                sea_orm::sea_query::Expr::value(msg_owned),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::UpdatedAt,
+                                sea_orm::sea_query::Expr::value(now),
+                            )
+                            .filter(tracked_downloads::Column::Id.eq(td_id))
+                            .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(())
+                    })
+                })
+                .await?;
+            Ok(false)
+        }
+    }
+
+    async fn set_stalled_since(
+        &self,
+        td_id: i64,
+        stalled_since: Option<chrono::DateTime<Utc>>,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+        let val = stalled_since.map(|dt| dt.fixed_offset());
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::StalledSince,
+                            sea_orm::sea_query::Expr::value(val),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+    }
+
+    async fn try_trigger_fallback_search(
+        &self,
+        td: &tracked_downloads::Model,
+        td_eps: &[EpisodeId],
+    ) {
+        if td.fallback_triggered {
+            return;
+        }
+        let Some(target_id) = td.version_target_id else {
+            return;
+        };
+        let td_id = td.id;
+        let now = Utc::now().fixed_offset();
+        let claimed = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let res = tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::FallbackTriggered,
+                            sea_orm::sea_query::Expr::value(true),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .filter(tracked_downloads::Column::FallbackTriggered.eq(false))
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(res.rows_affected == 1)
+                })
+            })
+            .await
+            .unwrap_or(false);
+        if !claimed {
+            return;
+        }
+
+        let (season, episode) = if td_eps.len() == 1 {
+            match episodes::Entity::find_by_id(td_eps[0].as_i64())
+                .one(self.db.read().conn())
+                .await
+            {
+                Ok(Some(ep)) => (Some(ep.season_number), Some(ep.episode_number)),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        match self
+            .auto_search_and_grab_detailed(VersionTargetId::new(target_id), season, episode)
+            .await
+        {
+            Ok(outcome) if outcome.grabbed > 0 => {
+                let mark_now = Utc::now().fixed_offset();
+                let _ = self
+                    .db
+                    .write_tx(|tx| {
+                        Box::pin(async move {
+                            tracked_downloads::Entity::update_many()
+                                .col_expr(
+                                    tracked_downloads::Column::FallbackTriggered,
+                                    sea_orm::sea_query::Expr::value(true),
+                                )
+                                .col_expr(
+                                    tracked_downloads::Column::UpdatedAt,
+                                    sea_orm::sea_query::Expr::value(mark_now),
+                                )
+                                .filter(tracked_downloads::Column::VersionTargetId.eq(target_id))
+                                .filter(tracked_downloads::Column::Id.gt(td_id))
+                                .filter(
+                                    tracked_downloads::Column::State
+                                        .is_not_in(["imported", "failed", "removed"]),
+                                )
+                                .exec(tx)
+                                .await?;
+                            Ok::<_, CoreError>(())
+                        })
+                    })
+                    .await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    tracked_download_id = td_id,
+                    target_id,
+                    error = %redact_urls_in_text(&err.to_string()),
+                    "CDH automatic fallback search failed"
+                );
+            }
+        }
     }
 }

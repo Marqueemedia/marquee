@@ -160,10 +160,40 @@ pub async fn add_download(
                 set_args["seedRatioMode"] = json!(1);
             }
             if let Err(err) = rpc_call(http, factory, conn, "torrent-set", set_args).await {
-                if ratio_opt.is_some() {
-                    return Err(err).context("Transmission failed applying seed ratio limits");
+                if !labels.is_empty()
+                    && let Some(ratio) = ratio_opt
+                {
+                    tracing::warn!(
+                        hash = %h,
+                        error = ?err,
+                        "Transmission torrent-set with labels+ratio failed (server may be <3.0); retrying ratio only"
+                    );
+                    if let Err(ratio_err) = rpc_call(
+                        http,
+                        factory,
+                        conn,
+                        "torrent-set",
+                        json!({
+                            "ids": [h],
+                            "seedRatioLimit": ratio,
+                            "seedRatioMode": 1
+                        }),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            hash = %h,
+                            error = ?ratio_err,
+                            "Transmission torrent-set seed ratio limit failed after torrent-add succeeded; CDH will enforce limits"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        hash = %h,
+                        error = ?err,
+                        "Transmission torrent-set post-add options failed after torrent-add succeeded"
+                    );
                 }
-                tracing::warn!(hash = %h, error = ?err, "Transmission torrent-set labels ignored (server may be <3.0)");
             }
         }
     }

@@ -1256,5 +1256,164 @@ async fn http_redirect_ssrf_and_notification_error_redaction() {
     assert!(ssrf_err
         .to_string()
         .contains("Blocked outbound request targeting restricted address"));
+}
 
+#[tokio::test]
+async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_add() {
+    let http = HttpClientFactory::new_default();
+
+    // 1. rTorrent remove(..., delete_files=true) calls d.erase and succeeds instead of bailing.
+    let rt_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("d.erase"))
+        .and(body_string_contains("AABBCCDD"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<methodResponse><params><param><value><i4>0</i4></value></param></params></methodResponse>",
+        ))
+        .expect(1)
+        .mount(&rt_srv)
+        .await;
+    let rt_client = build_download_client(
+        http.clone(),
+        "rt-erase",
+        "rTorrent",
+        ClientConnection {
+            client_type: DownloadClientType::Rtorrent,
+            base_url: rt_srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    rt_client
+        .remove("AABBCCDD", true)
+        .await
+        .expect("rTorrent d.erase should succeed even when delete_files=true");
+
+    // 2. Transmission add_download retries torrent-set without labels on <3.0 error, and still
+    //    returns Ok(hash) even if post-add torrent-set fails.
+    let tx_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(body_string_contains("torrent-add"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": { "torrent-added": { "hashString": "txhash1234" } }
+        })))
+        .mount(&tx_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(body_string_contains("torrent-set"))
+        .and(body_string_contains("labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "unrecognized argument: labels",
+            "arguments": {}
+        })))
+        .expect(1)
+        .mount(&tx_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(body_string_contains("torrent-set"))
+        .and(body_string_contains("seedRatioLimit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": {}
+        })))
+        .expect(1)
+        .mount(&tx_srv)
+        .await;
+
+    let tx_client = build_download_client(
+        http.clone(),
+        "tx-quirk",
+        "Transmission",
+        ClientConnection {
+            client_type: DownloadClientType::Transmission,
+            base_url: tx_srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    let tx_added = tx_client
+        .add(&AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            torrent_bytes: None,
+            title: "Test.Movie.2025".into(),
+            category: "movies".into(),
+            tags: vec!["4k".into()],
+            paused: false,
+            seed_ratio_limit: Some(1.5),
+            seed_time_limit_mins: Some(60),
+        })
+        .await
+        .expect("Transmission add should succeed even if labels torrent-set fails");
+    assert_eq!(tx_added.external_id.as_deref(), Some("txhash1234"));
+
+    // 3. Deluge add_download returns Ok(hash) even if core.set_torrent_options fails.
+    let deluge_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("auth.login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "_session_id=deluge-q; Path=/")
+                .set_body_json(json!({ "result": true, "error": null })),
+        )
+        .mount(&deluge_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("web.connected"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "result": true, "error": null })),
+        )
+        .mount(&deluge_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("core.add_torrent_magnet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "delugehash999",
+            "error": null
+        })))
+        .mount(&deluge_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("core.set_torrent_options"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null,
+            "error": { "message": "temporary options error", "code": 2 }
+        })))
+        .mount(&deluge_srv)
+        .await;
+
+    let deluge_client = build_download_client(
+        http,
+        "deluge-quirk",
+        "Deluge",
+        ClientConnection {
+            client_type: DownloadClientType::Deluge,
+            base_url: deluge_srv.uri(),
+            username: None,
+            secret: Some("pass".into()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    let del_added = deluge_client
+        .add(&AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            torrent_bytes: None,
+            title: "Test.Movie.2025".into(),
+            category: String::new(),
+            tags: vec![],
+            paused: false,
+            seed_ratio_limit: Some(2.0),
+            seed_time_limit_mins: None,
+        })
+        .await
+        .expect("Deluge add should succeed even if set_torrent_options fails");
+    assert_eq!(del_added.external_id.as_deref(), Some("delugehash999"));
 }
