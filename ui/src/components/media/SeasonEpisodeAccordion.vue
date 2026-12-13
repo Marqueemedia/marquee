@@ -53,17 +53,29 @@ const props = withDefaults(
     activeTarget: VersionTargetDetailResponse | null;
     canManage: boolean;
     canDelete?: boolean;
+    canGrab?: boolean;
     readOnlyMode?: boolean;
     recycleBinPath?: string | null;
     busyAction?: string | null;
   }>(),
   {
     canDelete: false,
+    canGrab: undefined,
     readOnlyMode: false,
     recycleBinPath: null,
     busyAction: null,
   },
 );
+
+const effectiveCanGrab = computed(() => props.canGrab ?? props.canManage);
+
+const autoSearchDisabledReason = computed(() => {
+  if (!effectiveCanGrab.value) return 'Requires queue.manage permission';
+  if (!props.activeTarget?.summary.quality_profile_id) {
+    return 'Assign a quality profile to use Auto Search';
+  }
+  return undefined;
+});
 
 const emit = defineEmits<{
   changed: [];
@@ -284,7 +296,7 @@ function toggleSeason(seasonNumber: number): void {
 }
 
 async function handlePresetChange(preset: MonitorPreset): Promise<void> {
-  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
+  if (!props.activeTarget || !props.canManage) return;
   busyKey.value = 'preset';
   monitorError.value = '';
   try {
@@ -299,7 +311,7 @@ async function handlePresetChange(preset: MonitorPreset): Promise<void> {
 }
 
 async function toggleSeasonMonitor(season: SeasonWithEpisodesResponse): Promise<void> {
-  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
+  if (!props.activeTarget || !props.canManage) return;
   const stats = seasonStats(season);
   const key = `season-${season.season_number}`;
   busyKey.value = key;
@@ -317,7 +329,7 @@ async function toggleSeasonMonitor(season: SeasonWithEpisodesResponse): Promise<
 }
 
 async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
-  if (!props.activeTarget || !props.canManage || props.readOnlyMode) return;
+  if (!props.activeTarget || !props.canManage) return;
   const activeId = String(props.activeTarget.summary.id);
   const current = episodeStateForTarget(activeId, String(ep.id));
   const key = `ep-${ep.id}`;
@@ -338,11 +350,13 @@ async function toggleEpisodeMonitor(ep: EpisodeResponse): Promise<void> {
 }
 
 function openMatchFile(file: MediaFileResponse): void {
-  if (!props.canManage || props.readOnlyMode) return;
+  if (!props.canManage) return;
   fileToMatch.value = file;
   matchEpisodeId.value = file.episode_ids[0] ? String(file.episode_ids[0]) : '';
   fileMatchError.value = '';
 }
+
+defineExpose({ openMatchFile });
 
 async function saveFileMatch(): Promise<void> {
   if (!fileToMatch.value) return;
@@ -412,7 +426,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
         <select
           v-if="canManage && activeTarget"
           :value="activeTarget.summary.monitor_preset || 'all'"
-          :disabled="readOnlyMode || busyKey === 'preset'"
+          :disabled="busyKey === 'preset'"
           class="field h-10 sm:h-8 w-auto max-w-full px-2.5 text-base sm:text-xs"
           title="Monitor preset"
           aria-label="Monitor preset"
@@ -480,7 +494,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
             v-if="canManage && activeTarget"
             type="button"
             class="inline-flex h-10 w-10 sm:h-7 sm:w-7 shrink-0 -ml-2 sm:-ml-1 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
-            :disabled="readOnlyMode || busyKey === `season-${season.season_number}`"
+            :disabled="busyKey === `season-${season.season_number}`"
             :title="seasonStats(season).allMonitored ? 'Unmonitor season' : 'Monitor season'"
             :aria-label="
               seasonStats(season).allMonitored
@@ -527,9 +541,9 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
           <button
             v-if="canManage && activeTarget"
             type="button"
-            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
-            :disabled="Boolean(busyAction)"
-            :title="`Auto search ${seasonLabel(season)}`"
+            class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            :disabled="Boolean(busyAction) || Boolean(autoSearchDisabledReason)"
+            :title="autoSearchDisabledReason ?? `Auto search ${seasonLabel(season)}`"
             :aria-label="`Auto search ${seasonLabel(season)}`"
             @click.stop="
               emit('autoSearchScope', {
@@ -596,7 +610,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                 v-if="canManage && activeTarget"
                 type="button"
                 class="-ml-1.5 inline-flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
-                :disabled="readOnlyMode || busyKey === `ep-${ep.id}`"
+                :disabled="busyKey === `ep-${ep.id}`"
                 :aria-label="
                   episodeMonitored(ep)
                     ? `Unmonitor S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`
@@ -677,7 +691,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                       class="flex shrink-0 items-center gap-1"
                     >
                       <button
-                        v-if="canManage && hasAnyEpisodes && !readOnlyMode"
+                        v-if="canManage && hasAnyEpisodes"
                         type="button"
                         class="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
                         aria-label="Reassign file to episode"
@@ -756,9 +770,9 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                 <button
                   v-if="canManage && activeTarget"
                   type="button"
-                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40"
-                  :disabled="Boolean(busyAction)"
-                  title="Auto search episode"
+                  class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  :disabled="Boolean(busyAction) || Boolean(autoSearchDisabledReason)"
+                  :title="autoSearchDisabledReason ?? 'Auto search episode'"
                   :aria-label="`Auto search S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`"
                   @click="
                     emit('autoSearchScope', {
@@ -789,7 +803,7 @@ function seasonYear(season: SeasonWithEpisodesResponse): string | null {
                   <Search class="h-3.5 w-3.5" />
                 </button>
                 <button
-                  v-if="filesForEpisode(ep.id).length === 1 && canManage && hasAnyEpisodes && !readOnlyMode"
+                  v-if="filesForEpisode(ep.id).length === 1 && canManage && hasAnyEpisodes"
                   type="button"
                   class="inline-flex h-10 w-10 sm:h-7 sm:w-7 items-center justify-center rounded-ui text-muted hover:bg-chip hover:text-fg transition-colors cursor-pointer"
                   aria-label="Reassign file to episode"

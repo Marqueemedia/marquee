@@ -13,7 +13,7 @@ import {
 import SignalChainCard from '@/components/primitives/SignalChainCard.vue';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import type { LifecycleTone } from '@/components/primitives/types';
-import { searchTarget } from '@/api/acquisition';
+import { automaticSearch } from '@/api/acquisition';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { getMedia, rescanMedia, type MediaItemDetailResponse } from '@/api/media';
 import { getTarget, updateTarget, type VersionTargetDetailResponse } from '@/api/targets';
@@ -46,7 +46,15 @@ const actionFeedback = ref('');
 const actionError = ref('');
 const busy = ref(false);
 
-const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canManage = computed(() => auth.hasPermission('library.manage'));
+const canGrab = computed(() => auth.hasPermission('queue.manage'));
+
+const searchDisabledReason = computed(() => {
+  if (!canGrab.value) return 'Requires queue.manage permission';
+  const profileId = target.value?.summary.quality_profile_id ?? props.card?.quality_profile_id;
+  if (!profileId) return 'Assign a quality profile to use Auto Search';
+  return undefined;
+});
 
 function targetTone(c: BrowseTargetCardResponse): LifecycleTone {
   if (!c.monitored) return 'muted';
@@ -131,15 +139,34 @@ async function triggerRescan(): Promise<void> {
 }
 
 async function triggerSearch(): Promise<void> {
-  if (!props.card || !canManage.value) return;
+  if (!props.card || !canManage.value || searchDisabledReason.value) return;
   busy.value = true;
   actionError.value = '';
   actionFeedback.value = '';
   try {
-    const res = await searchTarget(String(props.card.version_target_id));
-    actionFeedback.value = `Found ${res.releases.length} candidate release${res.releases.length === 1 ? '' : 's'}. Open Full Details to pick.`;
+    const res = await automaticSearch({
+      version_target_id: String(props.card.version_target_id),
+    });
+    const accepted = res.releases.filter((r) => r.accepted).length;
+    const grabbed = res.grabbed ?? 0;
+    const delayed = res.delayed ?? 0;
+    const grabErrors = res.grab_errors ?? [];
+
+    if (res.indexers_queried === 0) {
+      actionError.value = 'No eligible indexers were queried.';
+    } else if (grabErrors.length > 0 && grabbed === 0 && delayed === 0) {
+      actionError.value = `Grab failed: ${grabErrors.join('; ')}`;
+    } else {
+      const parts = [
+        `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable of ${res.releases.length}.`,
+      ];
+      if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
+      if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
+      if (grabErrors.length > 0) parts.push(`Warnings: ${grabErrors.join('; ')}.`);
+      actionFeedback.value = parts.join(' ');
+    }
   } catch (err) {
-    actionError.value = err instanceof ApiClientError ? err.message : 'Indexer search failed.';
+    actionError.value = err instanceof ApiClientError ? err.message : 'Automatic search failed.';
   } finally {
     busy.value = false;
   }
@@ -280,8 +307,9 @@ watch(
         </button>
         <button
           type="button"
-          :disabled="busy"
-          class="inline-flex h-9 items-center justify-center gap-1.5 border border-border bg-bg px-2 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
+          :disabled="busy || Boolean(searchDisabledReason)"
+          :title="searchDisabledReason"
+          class="inline-flex h-9 items-center justify-center gap-1.5 border border-border bg-bg px-2 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           @click="triggerSearch"
         >
           <Search class="h-3.5 w-3.5 text-muted" />

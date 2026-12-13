@@ -142,7 +142,10 @@ const showOverlayInspector = computed(() => {
   return !isDesktopViewport.value;
 });
 
-const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canManage = computed(() => auth.hasPermission('library.manage'));
+const canDelete = computed(() => auth.hasPermission('library.delete'));
+const canGrab = computed(() => auth.hasPermission('queue.manage'));
+const readOnlyMode = computed(() => auth.readOnlyMode);
 
 const currentLibrary = computed(() =>
   props.libraryId
@@ -1196,8 +1199,16 @@ onMounted(async () => {
           v-for="card in items"
           :key="String(card.version_target_id)"
           class="flex items-center justify-between gap-3 p-3 cursor-pointer"
+          :class="selectedIds.has(String(card.version_target_id)) ? 'bg-accent-soft' : ''"
           @click="selectMode ? toggleSelectCard(String(card.version_target_id)) : openCard(card)"
         >
+          <input
+            v-if="selectMode"
+            type="checkbox"
+            :checked="selectedIds.has(String(card.version_target_id))"
+            class="h-4 w-4 shrink-0 accent-accent cursor-pointer"
+            @click.stop="toggleSelectCard(String(card.version_target_id))"
+          />
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="truncate text-xs font-semibold text-fg">{{ card.title }}</div>
             <div class="font-mono text-[10px] text-muted tabular-nums">
@@ -1253,6 +1264,9 @@ onMounted(async () => {
     <MassEditModal
       :open="massEditOpen"
       :target-ids="Array.from(selectedIds)"
+      :can-delete="canDelete"
+      :can-grab="canGrab"
+      :read-only-mode="readOnlyMode"
       @close="massEditOpen = false"
       @saved="
         clearSelection();

@@ -3,8 +3,7 @@ import { reactive, ref, watch } from 'vue';
 import { Loader2, Plus, X } from 'lucide-vue-next';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import {
-  upsertMovie,
-  upsertSeries,
+  updateMediaItem,
   type MediaAliasDto,
   type MediaItemDetailResponse,
 } from '@/api/media';
@@ -84,54 +83,32 @@ async function handleSave(): Promise<void> {
   error.value = '';
   const m = props.media;
   const yearNum = form.year === '' ? null : Number(form.year);
-  const externalIds = m.external_ids.map((e) => ({
-    provider: e.provider,
-    external_id: e.external_id,
+  const aliases = form.aliases.map((a) => ({
+    alias: a.alias,
+    language: a.language ?? null,
+    source: a.source,
   }));
-  const genres = m.genres.map((g) => g.name);
 
   try {
-    if (m.media_type === 'movie') {
-      await upsertMovie({
-        title: form.title.trim(),
-        year: Number.isFinite(yearNum) ? yearNum : null,
-        status: form.status.trim() || null,
-        overview: form.overview.trim() || null,
-        poster_url: m.poster_url ?? null,
-        backdrop_url: m.backdrop_url ?? null,
-        runtime_mins: m.runtime_mins ?? null,
-        content_rating: m.content_rating ?? null,
-        original_language: m.original_language ?? null,
-        collection_id: m.collection_id ?? null,
-        in_cinemas_date: form.in_cinemas_date.trim() || null,
-        digital_release_date: form.digital_release_date.trim() || null,
-        physical_release_date: form.physical_release_date.trim() || null,
-        external_ids: externalIds,
-        genres,
-        aliases: form.aliases.map((a) => ({ alias: a.alias, language: a.language ?? null, source: a.source })),
-      });
-    } else {
-      await upsertSeries({
-        media_type: m.media_type,
-        title: form.title.trim(),
-        year: Number.isFinite(yearNum) ? yearNum : null,
-        status: form.status.trim() || null,
-        overview: form.overview.trim() || null,
-        poster_url: m.poster_url ?? null,
-        backdrop_url: m.backdrop_url ?? null,
-        runtime_mins: m.runtime_mins ?? null,
-        content_rating: m.content_rating ?? null,
-        original_language: m.original_language ?? null,
-        series_type: form.series_type,
-        episode_ordering: form.episode_ordering,
-        network_name: form.network_name.trim() || null,
-        broadcast_type: form.broadcast_type.trim() || null,
-        tmdb_episode_group_id: m.series_details?.tmdb_episode_group_id ?? null,
-        external_ids: externalIds,
-        genres,
-        aliases: form.aliases.map((a) => ({ alias: a.alias, language: a.language ?? null, source: a.source })),
-      });
-    }
+    await updateMediaItem(String(m.id), {
+      title: form.title.trim(),
+      year: yearNum !== null && Number.isFinite(yearNum) ? yearNum : null,
+      status: form.status.trim() || null,
+      overview: form.overview.trim() || null,
+      aliases,
+      ...(m.media_type === 'movie'
+        ? {
+            in_cinemas_date: form.in_cinemas_date.trim() || null,
+            digital_release_date: form.digital_release_date.trim() || null,
+            physical_release_date: form.physical_release_date.trim() || null,
+          }
+        : {
+            series_type: form.series_type,
+            episode_ordering: form.episode_ordering,
+            network_name: form.network_name.trim() || null,
+            broadcast_type: form.broadcast_type.trim() || null,
+          }),
+    });
     emit('saved');
     emit('close');
   } catch (err) {

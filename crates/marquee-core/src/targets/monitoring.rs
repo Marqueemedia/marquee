@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use marquee_domain::{EpisodeId, MediaItemId, MonitorPreset, QualityProfileId, VersionTargetId};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
 
 use marquee_db::entities::{episodes, version_target_episodes, version_targets};
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
@@ -57,67 +57,14 @@ impl TargetService {
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
-                    let ep_rows = episodes::Entity::find()
-                        .filter(episodes::Column::MediaItemId.eq(item_id))
-                        .all(tx)
-                        .await?;
-                    let ep_map: HashMap<i64, episodes::Model> =
-                        ep_rows.into_iter().map(|e| (e.id, e)).collect();
-                    let latest_season = ep_map
-                        .values()
-                        .map(|e| e.season_number)
-                        .filter(|&s| s > 0)
-                        .max();
-
-                    let vtes = version_target_episodes::Entity::find()
-                        .filter(
-                            version_target_episodes::Column::VersionTargetId
-                                .eq(target_id.as_i64()),
-                        )
-                        .all(tx)
-                        .await?;
-                    let mut to_monitor: Vec<i64> = Vec::new();
-                    let mut to_unmonitor: Vec<i64> = Vec::new();
-                    for vte in vtes {
-                        if let Some(ep) = ep_map.get(&vte.episode_id) {
-                            let new_mon = evaluate_monitor_preset(
-                                preset,
-                                ep.season_number,
-                                ep.episode_number,
-                                ep.air_date.as_deref(),
-                                ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
-                                vte.has_file,
-                                latest_season,
-                                now_utc,
-                            );
-                            if vte.monitored != new_mon {
-                                if new_mon {
-                                    to_monitor.push(vte.episode_id);
-                                } else {
-                                    to_unmonitor.push(vte.episode_id);
-                                }
-                            }
-                        }
-                    }
-
-                    for (mon_val, ep_ids) in [(true, to_monitor), (false, to_unmonitor)] {
-                        for chunk in ep_ids.chunks(MAX_BATCH_INPUT) {
-                            version_target_episodes::Entity::update_many()
-                                .col_expr(
-                                    version_target_episodes::Column::Monitored,
-                                    Expr::value(mon_val),
-                                )
-                                .filter(
-                                    version_target_episodes::Column::VersionTargetId
-                                        .eq(target_id.as_i64()),
-                                )
-                                .filter(
-                                    version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()),
-                                )
-                                .exec(tx)
-                                .await?;
-                        }
-                    }
+                    apply_monitor_preset_to_episodes_in_tx(
+                        tx,
+                        target_id.as_i64(),
+                        item_id,
+                        preset,
+                        now_utc,
+                    )
+                    .await?;
 
                     recompute_target_rollups(tx, target_id, profile.as_ref(), Some(ruleset.as_ref()))
                         .await?;
@@ -177,6 +124,42 @@ impl TargetService {
                         None => None,
                     };
                     if !raw_ep_ids.is_empty() {
+                        // Backfill any missing version_target_episodes rows as unmonitored so
+                        // newly synced episodes can always be toggled and promoting the parent
+                        // target never implicitly monitors unselected seasons/episodes.
+                        let existing_vte_ep_ids: BTreeSet<i64> =
+                            version_target_episodes::Entity::find()
+                                .filter(
+                                    version_target_episodes::Column::VersionTargetId
+                                        .eq(target_id.as_i64()),
+                                )
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .map(|v| v.episode_id)
+                                .collect();
+                        let all_ep_rows = episodes::Entity::find()
+                            .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
+                            .all(tx)
+                            .await?;
+                        let missing_models: Vec<version_target_episodes::ActiveModel> = all_ep_rows
+                            .into_iter()
+                            .filter(|ep| !existing_vte_ep_ids.contains(&ep.id))
+                            .map(|ep| version_target_episodes::ActiveModel {
+                                version_target_id: Set(target_id.as_i64()),
+                                episode_id: Set(ep.id),
+                                monitored: Set(false),
+                                has_file: Set(false),
+                                cutoff_met: Set(false),
+                            })
+                            .collect();
+                        for chunk in missing_models.chunks(MAX_BATCH_INPUT) {
+                            version_target_episodes::Entity::insert_many(chunk.to_vec())
+                                .on_conflict_do_nothing()
+                                .exec(tx)
+                                .await?;
+                        }
+
                         version_target_episodes::Entity::update_many()
                             .col_expr(
                                 version_target_episodes::Column::Monitored,
@@ -194,44 +177,6 @@ impl TargetService {
                             .await?;
 
                         if monitored && !target.monitored {
-                            // Backfill any missing sibling episode rows as unmonitored so promoting
-                            // the parent target never implicitly monitors unselected seasons/episodes.
-                            let existing_vte_ep_ids: BTreeSet<i64> =
-                                version_target_episodes::Entity::find()
-                                    .filter(
-                                        version_target_episodes::Column::VersionTargetId
-                                            .eq(target_id.as_i64()),
-                                    )
-                                    .all(tx)
-                                    .await?
-                                    .into_iter()
-                                    .map(|v| v.episode_id)
-                                    .collect();
-                            let newly_monitored_set: BTreeSet<i64> =
-                                raw_ep_ids.iter().copied().collect();
-                            let all_ep_rows = episodes::Entity::find()
-                                .filter(episodes::Column::MediaItemId.eq(target.media_item_id))
-                                .all(tx)
-                                .await?;
-                            let missing_models: Vec<version_target_episodes::ActiveModel> =
-                                all_ep_rows
-                                    .into_iter()
-                                    .filter(|ep| !existing_vte_ep_ids.contains(&ep.id))
-                                    .map(|ep| version_target_episodes::ActiveModel {
-                                        version_target_id: Set(target_id.as_i64()),
-                                        episode_id: Set(ep.id),
-                                        monitored: Set(newly_monitored_set.contains(&ep.id)),
-                                        has_file: Set(false),
-                                        cutoff_met: Set(false),
-                                    })
-                                    .collect();
-                            for chunk in missing_models.chunks(MAX_BATCH_INPUT) {
-                                version_target_episodes::Entity::insert_many(chunk.to_vec())
-                                    .on_conflict_do_nothing()
-                                    .exec(tx)
-                                    .await?;
-                            }
-
                             let mut active: version_targets::ActiveModel = target.clone().into();
                             active.monitored = Set(true);
                             active.updated_at = Set(Utc::now().fixed_offset());
@@ -280,5 +225,92 @@ impl TargetService {
         self.set_episode_monitoring(target_id, &ep_ids, monitored)
             .await
     }
-
 }
+
+pub(super) async fn apply_monitor_preset_to_episodes_in_tx(
+    tx: &DatabaseTransaction,
+    target_id: i64,
+    media_item_id: i64,
+    preset: MonitorPreset,
+    now_utc: DateTime<Utc>,
+) -> Result<(), CoreError> {
+    let ep_rows = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id))
+        .all(tx)
+        .await?;
+    if ep_rows.is_empty() {
+        return Ok(());
+    }
+    let ep_map: HashMap<i64, episodes::Model> = ep_rows.into_iter().map(|e| (e.id, e)).collect();
+    let latest_season = ep_map
+        .values()
+        .map(|e| e.season_number)
+        .filter(|&s| s > 0)
+        .max();
+
+    let vtes: HashMap<i64, version_target_episodes::Model> =
+        version_target_episodes::Entity::find()
+            .filter(version_target_episodes::Column::VersionTargetId.eq(target_id))
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|v| (v.episode_id, v))
+            .collect();
+    let mut to_monitor: Vec<i64> = Vec::new();
+    let mut to_unmonitor: Vec<i64> = Vec::new();
+    let mut missing_models: Vec<version_target_episodes::ActiveModel> = Vec::new();
+    for (ep_id, ep) in &ep_map {
+        let has_file = vtes.get(ep_id).map(|v| v.has_file).unwrap_or(false);
+        let new_mon = evaluate_monitor_preset(
+            preset,
+            ep.season_number,
+            ep.episode_number,
+            ep.air_date.as_deref(),
+            ep.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+            has_file,
+            latest_season,
+            now_utc,
+        );
+        if let Some(vte) = vtes.get(ep_id) {
+            if vte.monitored != new_mon {
+                if new_mon {
+                    to_monitor.push(*ep_id);
+                } else {
+                    to_unmonitor.push(*ep_id);
+                }
+            }
+        } else {
+            missing_models.push(version_target_episodes::ActiveModel {
+                version_target_id: Set(target_id),
+                episode_id: Set(*ep_id),
+                monitored: Set(new_mon),
+                has_file: Set(false),
+                cutoff_met: Set(false),
+            });
+        }
+    }
+
+    for chunk in missing_models.chunks(MAX_BATCH_INPUT) {
+        version_target_episodes::Entity::insert_many(chunk.to_vec())
+            .on_conflict_do_nothing()
+            .exec(tx)
+            .await?;
+    }
+
+    for (mon_val, ep_ids) in [(true, to_monitor), (false, to_unmonitor)] {
+        for chunk in ep_ids.chunks(MAX_BATCH_INPUT) {
+            version_target_episodes::Entity::update_many()
+                .col_expr(
+                    version_target_episodes::Column::Monitored,
+                    Expr::value(mon_val),
+                )
+                .filter(version_target_episodes::Column::VersionTargetId.eq(target_id))
+                .filter(version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
+                .exec(tx)
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+

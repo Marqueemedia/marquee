@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use marquee_db::entities::libraries;
+use marquee_db::entities::{libraries, version_targets};
 use marquee_domain::{LibraryId, VersionTargetId};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{Value, json};
@@ -78,6 +78,72 @@ impl JobHandler for LibraryScanJobHandler {
             return Ok(Some(json!({
                 "report": report,
                 "message": format!("Scanned target {tid}"),
+            })));
+        }
+
+        if let Some(mid) = ctx
+            .payload
+            .get("media_item_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+        {
+            let targets = {
+                let conn = ctx.runtime.db.read().conn();
+                version_targets::Entity::find()
+                    .filter(version_targets::Column::MediaItemId.eq(mid))
+                    .order_by_asc(version_targets::Column::Id)
+                    .all(conn)
+                    .await?
+            };
+            let total = i32::try_from(targets.len().max(1)).unwrap_or(i32::MAX);
+            let mut reports = Vec::with_capacity(targets.len());
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_pruned = 0usize;
+            for (idx, target) in targets.into_iter().enumerate() {
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Media rescan job cancelled");
+                }
+                let current = i32::try_from(idx).unwrap_or(i32::MAX);
+                ctx.report_progress(
+                    current,
+                    total,
+                    Some(format!("Rescanning '{}'", target.folder_path)),
+                )
+                .await?;
+                let report = ctx
+                    .runtime
+                    .scanner
+                    .scan_target(VersionTargetId::new(target.id), opts, ctx.cancel.clone())
+                    .await?;
+                total_added += report.files_added;
+                total_updated += report.files_updated;
+                total_pruned += report.files_pruned;
+                reports.push(report);
+            }
+            ctx.report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Rescanned {} target(s) ({} added, {} updated, {} pruned)",
+                    reports.len(),
+                    total_added,
+                    total_updated,
+                    total_pruned
+                )),
+            )
+            .await?;
+            return Ok(Some(json!({
+                "media_item_id": mid,
+                "targets_scanned": reports.len(),
+                "reports": reports,
+                "message": format!(
+                    "Rescanned {} target(s) for media item {} ({} added, {} updated, {} pruned)",
+                    reports.len(),
+                    mid,
+                    total_added,
+                    total_updated,
+                    total_pruned
+                ),
             })));
         }
 

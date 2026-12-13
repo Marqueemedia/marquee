@@ -130,6 +130,7 @@ pub struct TmdbTvDetails {
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
     pub original_language: Option<String>,
+    pub network_name: Option<String>,
     pub seasons: Vec<TmdbSeasonSummary>,
 }
 
@@ -368,6 +369,8 @@ struct TmdbTvDetailRaw {
     episode_run_time: Vec<i32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     genres: Vec<TmdbGenre>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    networks: Vec<TmdbGenre>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     external_ids: TmdbExternalIds,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -883,6 +886,10 @@ impl TmdbClient {
             content_rating,
             original_language: non_empty_trimmed(raw.original_language)
                 .map(|s| s.to_ascii_lowercase()),
+            network_name: raw
+                .networks
+                .into_iter()
+                .find_map(|n| non_empty_trimmed(Some(n.name))),
             seasons: raw
                 .seasons
                 .into_iter()

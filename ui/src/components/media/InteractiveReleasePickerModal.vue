@@ -29,11 +29,13 @@ const props = withDefaults(
     scopeLabel?: string | null;
     season?: number | null;
     episode?: number | null;
+    canGrab?: boolean;
   }>(),
   {
     scopeLabel: null,
     season: null,
     episode: null,
+    canGrab: true,
   },
 );
 
@@ -49,10 +51,14 @@ const response = ref<TargetSearchResponse | null>(null);
 const filterTab = ref<'all' | 'accepted' | 'rejected'>('all');
 const protocolFilter = ref<'all' | 'torrent' | 'usenet'>('all');
 const searchQuery = ref('');
-const sortBy = ref<'score' | 'quality' | 'size' | 'seeders' | 'age'>('score');
+const sortBy = ref<'recommended' | 'score' | 'quality' | 'size' | 'seeders' | 'age'>('recommended');
 
-const grabbingGuid = ref<string | null>(null);
+const grabbingKey = ref<string | null>(null);
 const grabStatus = ref<Record<string, { outcome: 'grabbed' | 'delayed' | 'error'; message: string }>>({});
+
+function releaseKey(rel: EvaluatedReleaseResponse): string {
+  return `${rel.indexer_id}:${rel.guid || rel.title}`;
+}
 
 let abortController: AbortController | null = null;
 
@@ -88,6 +94,7 @@ watch(
       filterTab.value = 'all';
       protocolFilter.value = 'all';
       searchQuery.value = '';
+      sortBy.value = 'recommended';
       void runSearch();
     } else if (abortController) {
       abortController.abort();
@@ -126,6 +133,10 @@ const filteredReleases = computed(() => {
     return true;
   });
 
+  if (sortBy.value === 'recommended') {
+    return list;
+  }
+
   return [...list].sort((a, b) => {
     switch (sortBy.value) {
       case 'quality':
@@ -154,6 +165,16 @@ const filteredReleases = computed(() => {
   });
 });
 
+const emptyStateMessage = computed(() => {
+  if (response.value && response.value.indexers_queried === 0) {
+    return 'No eligible indexers were queried (check enabled indexers, tags, or backoff).';
+  }
+  if (allReleases.value.length === 0) {
+    return 'No releases returned by the queried indexers.';
+  }
+  return 'No releases matched the current filters.';
+});
+
 function formatAge(hours: number | null | undefined): string {
   if (hours === null || hours === undefined || !Number.isFinite(hours)) return '—';
   if (hours < 24) return `${Math.max(1, Math.round(hours))}h`;
@@ -167,8 +188,9 @@ function formatCf(score: number): string {
 }
 
 async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): Promise<void> {
-  if (!props.targetId || grabbingGuid.value) return;
-  grabbingGuid.value = rel.guid;
+  if (!props.targetId || !props.canGrab || grabbingKey.value) return;
+  const key = releaseKey(rel);
+  grabbingKey.value = key;
   try {
     const res = await grabRelease({
       version_target_id: props.targetId,
@@ -186,18 +208,18 @@ async function handleGrab(rel: EvaluatedReleaseResponse, bypassDelay = false): P
       published_at: rel.published_at ?? null,
       bypass_delay: bypassDelay,
     });
-    grabStatus.value[rel.guid] = {
+    grabStatus.value[key] = {
       outcome: res.outcome,
       message: res.outcome === 'delayed' ? 'Queued (Delayed)' : 'Grabbed',
     };
     emit('grabbed');
   } catch (err) {
-    grabStatus.value[rel.guid] = {
+    grabStatus.value[key] = {
       outcome: 'error',
       message: err instanceof ApiClientError ? err.message : 'Grab failed',
     };
   } finally {
-    grabbingGuid.value = null;
+    grabbingKey.value = null;
   }
 }
 function safeExternalUrl(raw: string | null | undefined): string | null {
@@ -332,6 +354,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
           </select>
 
           <select v-model="sortBy" class="field w-auto text-base sm:text-sm" aria-label="Sort releases">
+            <option value="recommended">Sort: Recommended</option>
             <option value="score">Sort: CF Score</option>
             <option value="quality">Sort: Quality</option>
             <option value="size">Sort: Size</option>
@@ -353,7 +376,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
         v-else-if="filteredReleases.length === 0"
         class="border border-dashed border-border rounded-ui py-10 text-center text-sm text-muted"
       >
-        No releases matched the current filters.
+        {{ emptyStateMessage }}
       </div>
 
       <!-- Release Ledger (Desktop Table + Mobile Cards) -->
@@ -376,7 +399,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
             <tbody class="divide-y divide-border text-xs">
               <tr
                 v-for="rel in filteredReleases"
-                :key="rel.guid"
+                :key="releaseKey(rel)"
                 class="align-top hover:bg-obi/50 transition-colors"
                 :class="!rel.accepted ? 'opacity-80' : ''"
               >
@@ -426,7 +449,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
                     </span>
                     <span
                       v-for="mf in rel.matched_formats"
-                      :key="`${rel.guid}-${mf.name}`"
+                      :key="`${releaseKey(rel)}-${mf.name}`"
                       class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-chip text-fg rounded-chip tabular-nums"
                     >
                       {{ mf.name }} ({{ formatCf(mf.score) }})
@@ -475,34 +498,47 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
                   {{ hasQualityProfile ? formatCf(rel.custom_format_score) : '—' }}
                 </td>
                 <td class="px-3 py-2.5 text-right whitespace-nowrap">
-                  <div v-if="grabStatus[rel.guid]" class="inline-flex items-center gap-1 font-mono text-[11px]">
-                    <Check v-if="grabStatus[rel.guid].outcome === 'grabbed'" class="h-3.5 w-3.5 text-ok" />
-                    <Clock v-else-if="grabStatus[rel.guid].outcome === 'delayed'" class="h-3.5 w-3.5 text-warn" />
-                    <AlertTriangle v-else class="h-3.5 w-3.5 text-err" />
+                  <div
+                    v-if="grabStatus[releaseKey(rel)] && grabStatus[releaseKey(rel)].outcome !== 'error'"
+                    class="inline-flex items-center gap-1 font-mono text-[11px]"
+                  >
+                    <Check v-if="grabStatus[releaseKey(rel)].outcome === 'grabbed'" class="h-3.5 w-3.5 text-ok" />
+                    <Clock v-else class="h-3.5 w-3.5 text-warn" />
                     <span
-                      :class="
-                        grabStatus[rel.guid].outcome === 'grabbed'
-                          ? 'text-ok'
-                          : grabStatus[rel.guid].outcome === 'delayed'
-                            ? 'text-warn'
-                            : 'text-err'
-                      "
+                      :class="grabStatus[releaseKey(rel)].outcome === 'grabbed' ? 'text-ok' : 'text-warn'"
                     >
-                      {{ grabStatus[rel.guid].message }}
+                      {{ grabStatus[releaseKey(rel)].message }}
                     </span>
                   </div>
-                  <button
-                    v-else
-                    type="button"
-                    class="btn btn-sm"
-                    :class="rel.accepted ? 'btn-primary' : ''"
-                    :disabled="Boolean(grabbingGuid)"
-                    @click="handleGrab(rel, !rel.accepted)"
-                  >
-                    <Loader2 v-if="grabbingGuid === rel.guid" class="h-3.5 w-3.5 animate-spin" />
-                    <Download v-else class="h-3.5 w-3.5" />
-                    <span>{{ rel.accepted ? 'Grab' : 'Override' }}</span>
-                  </button>
+                  <div v-else class="inline-flex flex-col items-end gap-1">
+                    <div
+                      v-if="grabStatus[releaseKey(rel)]?.outcome === 'error'"
+                      class="inline-flex items-center gap-1 font-mono text-[11px] text-err max-w-[16rem] whitespace-normal text-right"
+                    >
+                      <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                      <span>{{ grabStatus[releaseKey(rel)].message }}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :class="rel.accepted ? 'btn-primary' : ''"
+                      :disabled="Boolean(grabbingKey) || !canGrab"
+                      :title="!canGrab ? 'Requires queue.manage permission' : undefined"
+                      @click="handleGrab(rel, !rel.accepted)"
+                    >
+                      <Loader2 v-if="grabbingKey === releaseKey(rel)" class="h-3.5 w-3.5 animate-spin" />
+                      <Download v-else class="h-3.5 w-3.5" />
+                      <span>
+                        {{
+                          grabStatus[releaseKey(rel)]?.outcome === 'error'
+                            ? 'Retry'
+                            : rel.accepted
+                              ? 'Grab'
+                              : 'Override'
+                        }}
+                      </span>
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -513,7 +549,7 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
         <div class="md:hidden space-y-2.5">
           <div
             v-for="rel in filteredReleases"
-            :key="rel.guid"
+            :key="releaseKey(rel)"
             class="border border-border bg-bg rounded-ui p-3 space-y-2 min-w-0"
           >
             <div class="font-mono text-xs text-fg break-all leading-snug">
@@ -540,25 +576,40 @@ function safeExternalUrl(raw: string | null | undefined): string | null {
               {{ rel.rejection_reasons.join(' · ') }}
             </div>
 
-            <div class="flex items-center justify-end pt-1">
+            <div class="flex items-center justify-end gap-2 pt-1">
               <span
-                v-if="grabStatus[rel.guid]"
+                v-if="grabStatus[releaseKey(rel)]"
                 class="font-mono text-xs"
-                :class="grabStatus[rel.guid].outcome === 'error' ? 'text-err' : 'text-ok'"
+                :class="
+                  grabStatus[releaseKey(rel)].outcome === 'error'
+                    ? 'text-err'
+                    : grabStatus[releaseKey(rel)].outcome === 'delayed'
+                      ? 'text-warn'
+                      : 'text-ok'
+                "
               >
-                {{ grabStatus[rel.guid].message }}
+                {{ grabStatus[releaseKey(rel)].message }}
               </span>
               <button
-                v-else
+                v-if="!grabStatus[releaseKey(rel)] || grabStatus[releaseKey(rel)].outcome === 'error'"
                 type="button"
                 class="btn btn-sm"
                 :class="rel.accepted ? 'btn-primary' : ''"
-                :disabled="Boolean(grabbingGuid)"
+                :disabled="Boolean(grabbingKey) || !canGrab"
+                :title="!canGrab ? 'Requires queue.manage permission' : undefined"
                 @click="handleGrab(rel, !rel.accepted)"
               >
-                <Loader2 v-if="grabbingGuid === rel.guid" class="h-3.5 w-3.5 animate-spin" />
+                <Loader2 v-if="grabbingKey === releaseKey(rel)" class="h-3.5 w-3.5 animate-spin" />
                 <Download v-else class="h-3.5 w-3.5" />
-                <span>{{ rel.accepted ? 'Grab' : 'Override' }}</span>
+                <span>
+                  {{
+                    grabStatus[releaseKey(rel)]?.outcome === 'error'
+                      ? 'Retry'
+                      : rel.accepted
+                        ? 'Grab'
+                        : 'Override'
+                  }}
+                </span>
               </button>
             </div>
           </div>

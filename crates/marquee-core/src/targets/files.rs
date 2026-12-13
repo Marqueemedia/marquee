@@ -14,7 +14,7 @@ use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_ro
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
-use crate::media_fs::{load_media_management_config, resolve_target_dir};
+use crate::media_fs::{load_media_management_config, resolve_target_base_dir};
 use super::{MAX_BATCH_INPUT, TargetService};
 use super::crud::{DiskFileDeletion, delete_disk_files};
 use super::types::{MediaFileView, UpsertMediaFileInput};
@@ -290,7 +290,7 @@ impl TargetService {
             {
                 let root_path = PathBuf::from(&rf.path);
                 if root_path.exists() {
-                    let target_dir = resolve_target_dir(&root_path, &target.folder_path)?;
+                    let (target_dir, _) = resolve_target_base_dir(&root_path, &target.folder_path)?;
                     let file_path = target_dir.join(&row.relative_path);
                     Some(DiskFileDeletion {
                         root_path,

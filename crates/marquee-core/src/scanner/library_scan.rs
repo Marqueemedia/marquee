@@ -99,7 +99,13 @@ impl ScannerService {
             warnings: Vec::new(),
         };
 
-        let owned_dirs = resolve_owned_target_dirs(&ctx.root_folders, &ctx.targets).await?;
+        let (all_root_folders, all_targets) = {
+            let conn = self.db.read().conn();
+            let rfs = root_folders::Entity::find().all(conn).await?;
+            let targets = version_targets::Entity::find().all(conn).await?;
+            (rfs, targets)
+        };
+        let owned_dirs = resolve_owned_target_dirs(&all_root_folders, &all_targets).await?;
         let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
         let discovered_candidates = discover_library_candidates(
             &ctx,
@@ -487,6 +493,26 @@ impl ScannerService {
         } else {
             // Keep unmatched files reported for visibility & Fix Match workflows.
             report.unmatched_files.extend(candidate.files.clone());
+        }
+
+        // Guard against duplicate target creation if another scan or concurrent request
+        // already registered this (root_folder_id, folder_path).
+        let existing_target = {
+            let conn = self.db.read().conn();
+            version_targets::Entity::find()
+                .filter(version_targets::Column::RootFolderId.eq(candidate.root_folder_id.as_i64()))
+                .filter(version_targets::Column::FolderPath.eq(&candidate.folder_rel))
+                .one(conn)
+                .await?
+        };
+        if let Some(existing) = existing_target {
+            if let Ok(target_report) = self
+                .scan_target(VersionTargetId::new(existing.id), opts, cancel.clone())
+                .await
+            {
+                merge_target_scan_report(report, target_report);
+            }
+            return Ok(());
         }
 
         let target_label = self

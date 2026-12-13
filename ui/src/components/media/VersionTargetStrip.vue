@@ -49,14 +49,21 @@ const props = withDefaults(
     profiles: QualityProfileResponse[];
     tags: TagResponse[];
     canManage: boolean;
+    canDelete?: boolean;
+    canGrab?: boolean;
     readOnlyMode?: boolean;
     busyAction?: string | null;
   }>(),
   {
+    canDelete: undefined,
+    canGrab: undefined,
     readOnlyMode: false,
     busyAction: null,
   },
 );
+
+const effectiveCanDelete = computed(() => props.canDelete ?? props.canManage);
+const effectiveCanGrab = computed(() => props.canGrab ?? props.canManage);
 
 const emit = defineEmits<{
   'update:activeTargetId': [id: string];
@@ -109,9 +116,23 @@ const compatibleLibraries = computed(() =>
   props.libraries.filter((l) => l.media_type === props.mediaType && l.enabled),
 );
 
+const canMoveTarget = computed(() => {
+  if (compatibleLibraries.value.length > 1) return true;
+  const totalRoots = compatibleLibraries.value.reduce((acc, l) => acc + l.root_folders.length, 0);
+  return totalRoots > 1;
+});
+
 const activeTarget = computed(
   () => props.targets.find((t) => String(t.summary.id) === props.activeTargetId) ?? props.targets[0] ?? null,
 );
+
+const activeSearchDisabledReason = computed(() => {
+  if (!effectiveCanGrab.value) return 'Requires queue.manage permission';
+  if (!activeTarget.value?.summary.quality_profile_id) {
+    return 'Assign a quality profile to use Auto Search';
+  }
+  return undefined;
+});
 
 function targetTone(t: VersionTargetDetailResponse): LifecycleTone {
   const s = t.summary;
@@ -496,7 +517,8 @@ async function toggleActiveMonitor(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-sm"
-                :disabled="Boolean(busyAction)"
+                :disabled="Boolean(busyAction) || Boolean(activeSearchDisabledReason)"
+                :title="activeSearchDisabledReason"
                 @click="emit('autoSearchTarget', String(activeTarget.summary.id))"
               >
                 <Zap class="h-3.5 w-3.5" />
@@ -532,11 +554,11 @@ async function toggleActiveMonitor(): Promise<void> {
               </button>
 
               <button
-                v-if="compatibleLibraries.length > 1"
+                v-if="canMoveTarget"
                 type="button"
                 class="btn btn-sm"
                 :disabled="readOnlyMode"
-                :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Move version to another library'"
+                :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : 'Move version to another library or root folder'"
                 @click="emit('moveTarget', String(activeTarget.summary.id))"
               >
                 <ArrowRightLeft class="h-3.5 w-3.5" />
@@ -544,7 +566,7 @@ async function toggleActiveMonitor(): Promise<void> {
               </button>
 
               <button
-                v-if="targets.length > 1"
+                v-if="targets.length > 1 && effectiveCanDelete"
                 type="button"
                 class="btn btn-sm text-err hover:bg-err-soft"
                 :disabled="readOnlyMode"

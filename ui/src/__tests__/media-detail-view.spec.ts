@@ -8,11 +8,17 @@ import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
 const getMediaMock = vi.fn();
+const updateMediaItemMock = vi.fn().mockResolvedValue({});
 const deleteMediaMock = vi.fn().mockResolvedValue(undefined);
+const lookupMediaMock = vi.fn();
+const rematchMediaItemMock = vi.fn();
 const listTargetsMock = vi.fn();
 const getTargetMock = vi.fn();
 const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
+const automaticSearchMock = vi.fn();
 const interactiveSearchMock = vi.fn();
+const grabReleaseMock = vi.fn();
+const listHistoryMock = vi.fn();
 const previewOrganizeMock = vi.fn();
 const applyOrganizeMock = vi.fn().mockResolvedValue({ job_id: '88' });
 const applyMonitorPresetMock = vi.fn().mockResolvedValue({});
@@ -21,14 +27,15 @@ const assignFileEpisodesMock = vi.fn().mockResolvedValue(undefined);
 vi.mock('@/api/media', () => ({
   getMedia: (...args: unknown[]) => getMediaMock(...args),
   deleteMedia: (...args: unknown[]) => deleteMediaMock(...args),
-  lookupMedia: vi.fn().mockResolvedValue([]),
+  lookupMedia: (...args: unknown[]) => lookupMediaMock(...args),
   refreshMediaMetadata: vi.fn().mockResolvedValue({}),
-  rematchMediaItem: vi.fn().mockResolvedValue({}),
+  rematchMediaItem: (...args: unknown[]) => rematchMediaItemMock(...args),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '77' }),
   deleteMediaFile: vi.fn().mockResolvedValue({}),
   assignFileEpisodes: (...args: unknown[]) => assignFileEpisodesMock(...args),
   upsertMovie: vi.fn().mockResolvedValue({}),
   upsertSeries: vi.fn().mockResolvedValue({}),
+  updateMediaItem: (...args: unknown[]) => updateMediaItemMock(...args),
 }));
 
 vi.mock('@/api/targets', () => ({
@@ -43,16 +50,10 @@ vi.mock('@/api/targets', () => ({
 }));
 
 vi.mock('@/api/acquisition', () => ({
-  automaticSearch: vi.fn().mockResolvedValue({
-    version_target_id: '100',
-    query_used: 'Dune 2021',
-    indexers_queried: 2,
-    indexer_errors: [],
-    releases: [],
-  }),
+  automaticSearch: (...args: unknown[]) => automaticSearchMock(...args),
   interactiveSearch: (...args: unknown[]) => interactiveSearchMock(...args),
-  grabRelease: vi.fn().mockResolvedValue({ outcome: 'grabbed' }),
-  listHistory: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 25, has_more: false }),
+  grabRelease: (...args: unknown[]) => grabReleaseMock(...args),
+  listHistory: (...args: unknown[]) => listHistoryMock(...args),
 }));
 
 vi.mock('@/api/mediaManagement', () => ({
@@ -159,6 +160,8 @@ describe('MediaDetailView', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     getMediaMock.mockReset().mockResolvedValue(sampleMovie);
+    lookupMediaMock.mockReset().mockResolvedValue([]);
+    rematchMediaItemMock.mockReset().mockResolvedValue(sampleMovie);
     listTargetsMock.mockReset().mockResolvedValue({
       items: [sampleTarget.summary],
       total: 1,
@@ -167,12 +170,34 @@ describe('MediaDetailView', () => {
       has_more: false,
     });
     getTargetMock.mockReset().mockResolvedValue(sampleTarget);
+    automaticSearchMock.mockReset().mockResolvedValue({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: true,
+      indexers_queried: 2,
+      indexer_errors: [],
+      releases: [],
+      grabbed: 0,
+      delayed: 0,
+      grab_errors: [],
+    });
+    grabReleaseMock.mockReset().mockResolvedValue({ outcome: 'grabbed' });
+    listHistoryMock.mockReset().mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 25,
+      has_more: false,
+    });
     interactiveSearchMock.mockReset().mockResolvedValue({
       version_target_id: '100',
       query_used: 'Dune 2021',
       has_quality_profile: true,
       indexers_queried: 1,
       indexer_errors: [],
+      grabbed: 0,
+      delayed: 0,
+      grab_errors: [],
       releases: [
         {
           guid: 'rel-1',
@@ -211,7 +236,7 @@ describe('MediaDetailView', () => {
     ]);
   });
 
-  async function mountDetail() {
+  async function mountDetail(permissions?: string[]) {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -230,7 +255,7 @@ describe('MediaDetailView', () => {
       username: 'admin',
       email: null,
       roles: ['Admin'],
-      permissions: ['library.view', 'library.manage', 'system.settings'],
+      permissions: permissions ?? ['library.view', 'library.manage', 'library.delete', 'queue.manage', 'system.settings'],
     };
 
     const shell = useShellStore();
@@ -586,7 +611,7 @@ describe('MediaDetailView', () => {
       username: 'admin',
       email: null,
       roles: ['Admin'],
-      permissions: ['library.view', 'library.manage', 'system.settings'],
+      permissions: ['library.view', 'library.manage', 'library.delete', 'queue.manage', 'system.settings'],
     };
 
     const shell = useShellStore();
@@ -795,6 +820,480 @@ describe('MediaDetailView', () => {
     await presetSelect.setValue('future');
     await flushPromises();
     expect(applyMonitorPresetMock).toHaveBeenCalledWith('200', { preset: 'future' });
+
+    wrapper.unmount();
+  });
+
+  it('auto search surfaces grabbed count, grab errors, and refreshes history when grabbed', async () => {
+    automaticSearchMock.mockResolvedValueOnce({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: true,
+      indexers_queried: 2,
+      indexer_errors: ['NZBGeek: timeout'],
+      grabbed: 1,
+      delayed: 0,
+      grab_errors: [],
+      releases: [{ accepted: true }],
+    });
+
+    const { wrapper } = await mountDetail();
+    const initialHistoryCalls = listHistoryMock.mock.calls.length;
+
+    const autoBtn = wrapper.findAll('button').find((b) => b.text().includes('Auto Search'));
+    expect(autoBtn).toBeDefined();
+    await autoBtn!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Grabbed 1.');
+    expect(wrapper.text()).toContain('1 indexer warning(s): NZBGeek: timeout.');
+    expect(listHistoryMock.mock.calls.length).toBeGreaterThan(initialHistoryCalls);
+
+    // Grab error with 0 grabbed shows error banner
+    automaticSearchMock.mockResolvedValueOnce({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: true,
+      indexers_queried: 1,
+      indexer_errors: [],
+      grabbed: 0,
+      delayed: 0,
+      grab_errors: ['Dune.2021.mkv: No enabled download client'],
+      releases: [{ accepted: true }],
+    });
+    await autoBtn!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Grab failed: Dune.2021.mkv: No enabled download client.');
+    expect(wrapper.find('[role="status"]').classes()).toContain('text-err');
+    wrapper.unmount();
+  });
+
+  it('disables hero Auto Search when active target has no quality profile', async () => {
+    const noProfileTarget = {
+      ...sampleTarget,
+      summary: { ...sampleTarget.summary, quality_profile_id: null },
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [noProfileTarget.summary],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(noProfileTarget);
+
+    const { wrapper } = await mountDetail();
+    const autoBtn = wrapper.findAll('button').find((b) => b.text().includes('Auto Search'));
+    expect(autoBtn?.attributes('disabled')).toBeDefined();
+    expect(autoBtn?.attributes('title')).toContain('Assign a quality profile');
+    wrapper.unmount();
+  });
+
+  it('interactive search preserves backend recommended order, allows retrying failed grabs, and explains zero indexers', async () => {
+    interactiveSearchMock.mockResolvedValueOnce({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: true,
+      indexers_queried: 2,
+      indexer_errors: [],
+      grabbed: 0,
+      delayed: 0,
+      grab_errors: [],
+      releases: [
+        {
+          guid: 'shared-guid',
+          indexer_id: '1',
+          indexer_name: 'BTN',
+          protocol: 'torrent',
+          title: 'Dune.2021.2160p.REMUX-FirstByProfile',
+          download_url_redacted: 'https://example.invalid/dl/1',
+          quality: 'Remux-2160p',
+          quality_rank: 0,
+          custom_format_score: 100,
+          matched_formats: [],
+          accepted: true,
+          rejection_reasons: [],
+          flags: [],
+          is_freeleech: false,
+          is_blocklisted: false,
+          is_season_pack: false,
+          is_upgrade: false,
+          matched_episode_ids: [],
+          size_bytes: 50_000_000_000,
+          seeders: 20,
+          leechers: 2,
+          peers: 22,
+          age_hours: 10,
+        },
+        {
+          guid: 'shared-guid',
+          indexer_id: '2',
+          indexer_name: 'PTP',
+          protocol: 'torrent',
+          title: 'Dune.2021.1080p.WEBDL-HigherCF',
+          download_url_redacted: 'https://example.invalid/dl/2',
+          quality: 'WEBDL-1080p',
+          quality_rank: 2,
+          custom_format_score: 5000,
+          matched_formats: [],
+          accepted: true,
+          rejection_reasons: [],
+          flags: [],
+          is_freeleech: false,
+          is_blocklisted: false,
+          is_season_pack: false,
+          is_upgrade: false,
+          matched_episode_ids: [],
+          size_bytes: 10_000_000_000,
+          seeders: 50,
+          leechers: 5,
+          peers: 55,
+          age_hours: 5,
+        },
+      ],
+    });
+    grabReleaseMock
+      .mockRejectedValueOnce(new Error('Client offline'))
+      .mockResolvedValueOnce({ outcome: 'grabbed' });
+
+    const { wrapper } = await mountDetail();
+    const interactiveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Interactive Search'));
+    await interactiveBtn!.trigger('click');
+    await flushPromises();
+
+    // Default "Recommended" sort keeps backend order (2160p Remux first despite lower CF score)
+    const rows = Array.from(document.body.querySelectorAll('tbody tr'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('Dune.2021.2160p.REMUX-FirstByProfile');
+    expect(rows[1].textContent).toContain('Dune.2021.1080p.WEBDL-HigherCF');
+
+    // Failed grab exposes Retry button, and retrying succeeds
+    const firstGrabBtn = Array.from(rows[0].querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Grab'),
+    );
+    expect(firstGrabBtn).toBeDefined();
+    firstGrabBtn!.click();
+    await flushPromises();
+
+    expect(rows[0].textContent).toContain('Grab failed');
+    const retryBtn = Array.from(rows[0].querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Retry'),
+    );
+    expect(retryBtn).toBeDefined();
+    retryBtn!.click();
+    await flushPromises();
+    expect(rows[0].textContent).toContain('Grabbed');
+
+    // Zero eligible indexers displays dedicated empty message
+    interactiveSearchMock.mockResolvedValueOnce({
+      version_target_id: '100',
+      query_used: 'Dune 2021',
+      has_quality_profile: true,
+      indexers_queried: 0,
+      indexer_errors: [],
+      grabbed: 0,
+      delayed: 0,
+      grab_errors: [],
+      releases: [],
+    });
+    const researchBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Re-search'),
+    );
+    researchBtn!.click();
+    await flushPromises();
+    expect(document.body.textContent).toContain('No eligible indexers were queried');
+
+    wrapper.unmount();
+  });
+
+  it('disables Refresh Metadata with tooltip when media item has no linked TMDB ID', async () => {
+    getMediaMock.mockResolvedValueOnce({
+      ...sampleMovie,
+      external_ids: [{ provider: 'imdb', external_id: 'tt1160419' }],
+    });
+
+    const { wrapper } = await mountDetail();
+    const refreshBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Refresh Metadata'));
+    expect(refreshBtn?.attributes('disabled')).toBeDefined();
+    expect(refreshBtn?.attributes('title')).toContain('No TMDB ID linked');
+    wrapper.unmount();
+  });
+
+  it('Fix Match shows Current/In Library badges and supports direct tmdb:ID / IMDb ID lookup', async () => {
+    lookupMediaMock
+      .mockResolvedValueOnce([
+        { tmdb_id: 438631, title: 'Dune', year: 2021, local_media_item_id: '42' },
+        { tmdb_id: 693134, title: 'Dune: Part Two', year: 2024, local_media_item_id: '99' },
+        { tmdb_id: 841, title: 'Dune', year: 1984, local_media_item_id: null },
+      ])
+      .mockResolvedValueOnce([
+        { tmdb_id: 841, title: 'Dune', year: 1984, local_media_item_id: null },
+      ])
+      .mockResolvedValueOnce([
+        { tmdb_id: 841, title: 'Dune', year: 1984, local_media_item_id: null },
+      ]);
+
+    const { wrapper } = await mountDetail();
+    const fixBtn = wrapper.findAll('button').find((b) => b.text().includes('Fix Match'));
+    expect(fixBtn).toBeDefined();
+    await fixBtn!.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('Current');
+    expect(dialog.textContent).toContain('In Library');
+    const matchButtons = Array.from(dialog.querySelectorAll('button')).filter(
+      (b) => b.textContent?.trim() === 'Match',
+    );
+    expect(matchButtons).toHaveLength(1);
+
+    // Direct tmdb:841 lookup routes to tmdb_id param
+    const searchInput = dialog.querySelector('input[type="search"]') as HTMLInputElement;
+    const form = dialog.querySelector('form')!;
+    searchInput.value = 'tmdb:841';
+    searchInput.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(lookupMediaMock).toHaveBeenLastCalledWith({ media_type: 'movie', tmdb_id: 841 });
+
+    // Direct IMDb ID lookup routes to imdb_id param
+    searchInput.value = 'tt0087182';
+    searchInput.dispatchEvent(new Event('input'));
+    form.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(lookupMediaMock).toHaveBeenLastCalledWith({ media_type: 'movie', imdb_id: 'tt0087182' });
+
+    wrapper.unmount();
+  });
+
+  it('Organize drawer disables Apply Rename once queued and refreshes preview on media.organized SSE', async () => {
+    const handlers: Array<(ev: Record<string, unknown>) => void> = [];
+    const { useShellStore } = await import('@/stores/shell');
+    const shell = useShellStore();
+    vi.spyOn(shell, 'onEvent').mockImplementation(((name: string, fn: (ev: Record<string, unknown>) => void) => {
+      if (name === 'media.updated') handlers.push(fn);
+      return () => {};
+    }) as never);
+
+    previewOrganizeMock
+      .mockResolvedValueOnce([
+        {
+          media_file_id: '500',
+          current_relative_path: 'Dune.2021.mkv',
+          proposed_relative_path: 'Dune (2021) [WEBDL-2160p].mkv',
+          changed: true,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          media_file_id: '500',
+          current_relative_path: 'Dune (2021) [WEBDL-2160p].mkv',
+          proposed_relative_path: 'Dune (2021) [WEBDL-2160p].mkv',
+          changed: false,
+        },
+      ]);
+
+    const { wrapper } = await mountDetail();
+    const orgBtn = wrapper.findAll('button').find((b) => b.text().includes('Organize / Rename'));
+    expect(orgBtn).toBeDefined();
+    await orgBtn!.trigger('click');
+    await flushPromises();
+
+    const applyBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Apply Rename'),
+    ) as HTMLButtonElement | undefined;
+    expect(applyBtn).toBeDefined();
+    expect(applyBtn!.disabled).toBe(false);
+
+    applyBtn!.click();
+    await flushPromises();
+    expect(applyOrganizeMock).toHaveBeenCalledWith('100');
+    expect(applyBtn!.disabled).toBe(true);
+    expect(applyBtn!.textContent).toContain('Rename Queued');
+
+    // Emit media.updated SSE with reason media.organized -> drawer refreshes preview to all compliant
+    for (const h of handlers) {
+      h({ media_item_id: '42', reason: 'media.organized' });
+    }
+    await flushPromises();
+
+    expect(previewOrganizeMock).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain('Rename complete. Preview updated.');
+    expect(document.body.textContent).toContain('already match the configured naming scheme');
+
+    wrapper.unmount();
+  });
+
+  it('Edit Media drawer calls PATCH updateMediaItem by ID and VersionTargetStrip enforces permissions and multi-root Move', async () => {
+    updateMediaItemMock.mockClear().mockResolvedValue({ ...sampleMovie, title: 'Dune Edited' });
+
+    // Multi-root single library + 2 targets, user lacks library.delete and queue.manage
+    const secondTarget = {
+      ...sampleTarget,
+      summary: { ...sampleTarget.summary, id: '101', label: '1080p', quality_profile_id: null },
+      files: [],
+    };
+    listTargetsMock.mockResolvedValueOnce({
+      items: [sampleTarget.summary, secondTarget.summary],
+      total: 2,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(sampleTarget).mockResolvedValueOnce(secondTarget);
+
+    const { wrapper, shell } = await mountDetail(['library.view', 'library.manage']);
+    shell.libraries = [
+      {
+        ...shell.libraries[0]!,
+        root_folders: [
+          { id: '1', library_id: '1', path: '/media/movies', free_space_bytes: null, total_space_bytes: null },
+          { id: '2', library_id: '1', path: '/media/movies-4k', free_space_bytes: null, total_space_bytes: null },
+        ],
+      },
+    ];
+    await flushPromises();
+
+    // Target strip Search button disabled because user lacks queue.manage
+    const stripSearchBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === 'Search');
+    expect(stripSearchBtn).toBeDefined();
+    expect(stripSearchBtn!.attributes('disabled')).toBeDefined();
+    expect(stripSearchBtn?.attributes('title')).toContain('queue.manage');
+
+    // Target strip Delete version button hidden because user lacks library.delete
+    expect(wrapper.find('button[aria-label="Delete version"]').exists()).toBe(false);
+
+    // Move… button visible even with 1 library because it has 2 root folders
+    const moveBtn = wrapper.findAll('button').find((b) => b.text().includes('Move…'));
+    expect(moveBtn).toBeDefined();
+
+    // Edit Media drawer calls updateMediaItem('42', ...) instead of upsertMovie
+    const editBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Edit');
+    expect(editBtn).toBeDefined();
+    await editBtn!.trigger('click');
+    await flushPromises();
+
+    const saveBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Save Changes'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveBtn).toBeDefined();
+    saveBtn!.click();
+    await flushPromises();
+
+    expect(updateMediaItemMock).toHaveBeenCalledWith(
+      '42',
+      expect.objectContaining({ title: 'Dune', year: 2021 }),
+    );
+
+    wrapper.unmount();
+  });
+
+  it('TV detail allows assigning unmatched files, gates season/episode Auto Search on queue.manage, and keeps DB monitoring enabled in Read-Only Safe Mode', async () => {
+    assignFileEpisodesMock.mockClear().mockResolvedValue(undefined);
+    const sampleSeries = {
+      ...sampleMovie,
+      media_type: 'series' as const,
+      title: 'Andor',
+      seasons: [
+        {
+          id: '10',
+          season_number: 1,
+          name: 'Season 1',
+          overview: null,
+          poster_url: null,
+          air_date: '2022-09-21',
+          episodes: [
+            {
+              id: '101',
+              season_number: 1,
+              episode_number: 1,
+              absolute_number: null,
+              title: 'Kassa',
+              overview: null,
+              air_date: '2022-09-21',
+              air_timestamp: null,
+              runtime_mins: 42,
+            },
+          ],
+        },
+      ],
+    };
+    const tvTarget = {
+      ...sampleTarget,
+      files: [
+        {
+          ...sampleTarget.files[0]!,
+          id: '701',
+          relative_path: 'Season 01/Unknown.Special.mkv',
+          episode_ids: [],
+        },
+      ],
+      episodes: [
+        {
+          episode_id: '101',
+          season_number: 1,
+          episode_number: 1,
+          monitored: true,
+          has_file: false,
+          cutoff_met: false,
+        },
+      ],
+    };
+    getMediaMock.mockResolvedValueOnce(sampleSeries);
+    listTargetsMock.mockResolvedValueOnce({
+      items: [tvTarget.summary],
+      total: 1,
+      page: 1,
+      page_size: 100,
+      has_more: false,
+    });
+    getTargetMock.mockResolvedValueOnce(tvTarget);
+
+    // User lacks queue.manage, Read-Only Safe Mode enabled
+    const { wrapper } = await mountDetail(['library.view', 'library.manage', 'library.delete']);
+    const auth = useAuthStore();
+    auth.readOnlyMode = true;
+    await flushPromises();
+
+    // Season & episode Auto Search buttons disabled due to missing queue.manage
+    const seasonAutoBtn = wrapper.find('button[aria-label="Auto search Season 1"]');
+    const epAutoBtn = wrapper.find('button[aria-label="Auto search S01E01"]');
+    expect(seasonAutoBtn.attributes('disabled')).toBeDefined();
+    expect(seasonAutoBtn.attributes('title')).toContain('queue.manage');
+    expect(epAutoBtn.attributes('disabled')).toBeDefined();
+    expect(epAutoBtn.attributes('title')).toContain('queue.manage');
+
+    // Monitor preset & episode monitor remain enabled in Read-Only Safe Mode (DB-only)
+    expect(wrapper.find('select[aria-label="Monitor preset"]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.find('button[aria-label="Unmonitor S01E01"]').attributes('disabled')).toBeUndefined();
+
+    // Unmatched file in OwnedFilesLedger has Assign button that opens Match File to Episode modal
+    const assignBtn = wrapper.find('button[aria-label="Assign file to episode"]');
+    expect(assignBtn.exists()).toBe(true);
+    await assignBtn.trigger('click');
+    await flushPromises();
+
+    const select = document.body.querySelector('#match-episode-select') as HTMLSelectElement | null;
+    expect(select).not.toBeNull();
+    select!.value = '101';
+    select!.dispatchEvent(new Event('change'));
+    await flushPromises();
+
+    const saveMatchBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Save Match'),
+    ) as HTMLButtonElement | undefined;
+    expect(saveMatchBtn).toBeDefined();
+    saveMatchBtn!.click();
+    await flushPromises();
+
+    expect(assignFileEpisodesMock).toHaveBeenCalledWith('701', { episode_ids: ['101'] });
 
     wrapper.unmount();
   });

@@ -13,6 +13,23 @@ const listLibrariesMock = vi.fn().mockResolvedValue([]);
 const upsertMovieMock = vi.fn().mockResolvedValue({ id: '99' });
 const createTargetMock = vi.fn().mockResolvedValue({ summary: { id: '200' } });
 const listTargetsMock = vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100, has_more: false });
+const bulkEditTargetsMock = vi.fn().mockResolvedValue([]);
+const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
+const automaticSearchMock = vi.fn().mockResolvedValue({
+  version_target_id: '100',
+  query_used: 'Arrival',
+  has_quality_profile: true,
+  indexers_queried: 1,
+  indexer_errors: [],
+  releases: [],
+  grabbed: 1,
+  delayed: 0,
+  grab_errors: [],
+});
+
+vi.mock('@/api/acquisition', () => ({
+  automaticSearch: (...args: unknown[]) => automaticSearchMock(...args),
+}));
 
 vi.mock('@/api/libraries', () => ({
   browseLibrary: (...args: unknown[]) => browseMock(...args),
@@ -50,7 +67,8 @@ vi.mock('@/api/targets', () => ({
     episodes: [],
   }),
   updateTarget: vi.fn(),
-  bulkEditTargets: vi.fn().mockResolvedValue([]),
+  bulkEditTargets: (...args: unknown[]) => bulkEditTargetsMock(...args),
+  deleteTarget: (...args: unknown[]) => deleteTargetMock(...args),
 }));
 
 const sampleBrowse = {
@@ -349,6 +367,121 @@ describe('LibraryView', () => {
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain('Open Full Details');
+    wrapper.unmount();
+  });
+
+  it('keeps non-destructive actions in Read-Only Safe Mode, enforces MassEdit permissions & partial errors, and runs Auto Search in Quick Inspector', async () => {
+    bulkEditTargetsMock.mockClear().mockResolvedValue([]);
+    deleteTargetMock.mockClear().mockResolvedValue(undefined);
+    automaticSearchMock.mockClear().mockResolvedValue({
+      version_target_id: '100',
+      query_used: 'Arrival',
+      has_quality_profile: true,
+      indexers_queried: 1,
+      indexer_errors: [],
+      releases: [{ accepted: true }],
+      grabbed: 1,
+      delayed: 0,
+      grab_errors: [],
+    });
+
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'manager',
+      email: 'mgr@test.local',
+      roles: ['Manager'],
+      permissions: ['library.view', 'library.manage', 'library.delete'],
+    });
+    auth.readOnlyMode = true;
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/library/:libraryId', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/library/1');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: '1', virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    // Non-destructive actions remain visible in Read-Only Safe Mode
+    const selectBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Select');
+    expect(selectBtn).toBeDefined();
+    expect(wrapper.findAll('button').some((b) => b.text().trim() === 'Scan')).toBe(true);
+
+    // Enter select mode, select loaded, open Mass Edit
+    await selectBtn!.trigger('click');
+    const selectLoadedBtn = wrapper.findAll('button').find((b) => b.text().includes('Select Loaded'));
+    await selectLoadedBtn!.trigger('click');
+    const massEditBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Mass Edit');
+    await massEditBtn!.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+
+    // Apply Changes disabled when no fields changed
+    const applyBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Apply Changes'),
+    ) as HTMLButtonElement;
+    expect(applyBtn.disabled).toBe(true);
+
+    // Auto-Search Selected disabled without queue.manage
+    const bulkSearchBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Auto-Search Selected'),
+    ) as HTMLButtonElement;
+    expect(bulkSearchBtn.disabled).toBe(true);
+    expect(bulkSearchBtn.getAttribute('title')).toContain('queue.manage');
+
+    // Remove Selected visible with library.delete, delete-files checkbox disabled in Read-Only mode
+    const removeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Remove Selected'),
+    ) as HTMLButtonElement;
+    removeBtn.click();
+    await flushPromises();
+    const deleteFilesCheckbox = dialog.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(deleteFilesCheckbox.disabled).toBe(true);
+
+    // Clear Quality Profile enables Apply Changes and submits quality_profile_id: null
+    const selects = Array.from(dialog.querySelectorAll('select')) as HTMLSelectElement[];
+    const profileSelect = selects[1]!;
+    profileSelect.value = '__clear__';
+    profileSelect.dispatchEvent(new Event('change'));
+    await flushPromises();
+    expect(applyBtn.disabled).toBe(false);
+    applyBtn.click();
+    await flushPromises();
+
+    expect(bulkEditTargetsMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_ids: ['100'],
+        quality_profile_id: null,
+      }),
+    );
+
+    // Grant queue.manage and verify Split Studio Quick Inspector Search calls automaticSearch
+    auth.principal!.permissions.push('queue.manage');
+    const splitBtn = wrapper.find('button[title="Split Studio"]');
+    await splitBtn.trigger('click');
+    await flushPromises();
+
+    const inspectorSearchBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === 'Search');
+    expect(inspectorSearchBtn).toBeDefined();
+    await inspectorSearchBtn!.trigger('click');
+    await flushPromises();
+
+    expect(automaticSearchMock).toHaveBeenCalledWith({ version_target_id: '100' });
+    expect(wrapper.text()).toContain('Grabbed 1.');
+
     wrapper.unmount();
   });
 });

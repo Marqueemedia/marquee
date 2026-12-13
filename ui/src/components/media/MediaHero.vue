@@ -29,17 +29,41 @@ const props = withDefaults(
     lifecycleTone: LifecycleTone;
     lifecycleLabel: string;
     canManage: boolean;
+    canDelete?: boolean;
+    canGrab?: boolean;
     readOnlyMode?: boolean;
     busyAction?: string | null;
     hasActiveTarget?: boolean;
+    hasQualityProfile?: boolean;
   }>(),
   {
     libraryId: null,
     libraryName: null,
+    canDelete: undefined,
+    canGrab: undefined,
     readOnlyMode: false,
     busyAction: null,
     hasActiveTarget: false,
+    hasQualityProfile: true,
   },
+);
+
+const effectiveCanDelete = computed(() => props.canDelete ?? props.canManage);
+const effectiveCanGrab = computed(() => props.canGrab ?? props.canManage);
+const autoSearchDisabledReason = computed(() => {
+  if (!props.hasActiveTarget) return 'Select a version target to search';
+  if (!effectiveCanGrab.value) return 'Requires queue.manage permission';
+  if (!props.hasQualityProfile) return 'Assign a quality profile to use Auto Search';
+  return undefined;
+});
+const hasTmdbId = computed(() => {
+  const provider = props.media.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
+  return props.media.external_ids.some(
+    (e) => e.provider === provider && Number(e.external_id) > 0,
+  );
+});
+const refreshMetadataDisabledReason = computed(() =>
+  hasTmdbId.value ? undefined : 'No TMDB ID linked — use Fix Match first',
 );
 
 const emit = defineEmits<{
@@ -228,7 +252,8 @@ const isBusy = computed(() => Boolean(props.busyAction));
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="isBusy || !hasActiveTarget"
+            :disabled="isBusy || Boolean(autoSearchDisabledReason)"
+            :title="autoSearchDisabledReason"
             @click="emit('autoSearch')"
           >
             <Loader2 v-if="busyAction === 'autoSearch'" class="h-3.5 w-3.5 animate-spin" />
@@ -260,7 +285,8 @@ const isBusy = computed(() => Boolean(props.busyAction));
           <button
             type="button"
             class="btn"
-            :disabled="isBusy"
+            :disabled="isBusy || Boolean(refreshMetadataDisabledReason)"
+            :title="refreshMetadataDisabledReason"
             @click="emit('refreshMetadata')"
           >
             <Loader2 v-if="busyAction === 'refreshMetadata'" class="h-3.5 w-3.5 animate-spin" />
@@ -302,6 +328,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
         </div>
 
         <button
+          v-if="effectiveCanDelete"
           type="button"
           class="btn text-err hover:bg-err-soft hover:border-err/40"
           :disabled="isBusy || readOnlyMode"

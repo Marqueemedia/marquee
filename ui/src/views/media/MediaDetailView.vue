@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { AlertCircle, CheckCircle2, History, Loader2, Search, Sparkles } from 'lucide-vue-next';
+import { AlertCircle, AlertTriangle, CheckCircle2, History, Loader2, Search, Sparkles } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import EditMediaDrawer from '@/components/media/EditMediaDrawer.vue';
@@ -66,7 +66,7 @@ const readOnlyMode = ref(false);
 const recycleBinPath = ref<string | null>(null);
 
 const busyAction = ref<string | null>(null);
-const banner = ref<{ tone: 'ok' | 'err'; text: string } | null>(null);
+const banner = ref<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
 // Drawers & Modals
 const releasePickerOpen = ref(false);
@@ -80,6 +80,7 @@ const releasePickerScope = ref<{
 const organizeOpen = ref(false);
 const organizeTargetIds = ref<string[]>([]);
 const editDrawerOpen = ref(false);
+const seasonAccordionRef = ref<InstanceType<typeof SeasonEpisodeAccordion> | null>(null);
 
 // Fix Match (Re-identify) modal
 const fixMatchOpen = ref(false);
@@ -108,6 +109,7 @@ const removeError = ref<string | null>(null);
 
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canDelete = computed(() => auth.hasPermission('library.delete'));
+const canGrab = computed(() => auth.hasPermission('queue.manage'));
 const effectiveReadOnly = computed(() => auth.readOnlyMode || readOnlyMode.value);
 
 // Move Target modal & non-blocking routing suggestion banner
@@ -284,6 +286,7 @@ onUnmounted(() => {
 
 // Live SSE refresh for this item
 useSseEvent('media.updated', (ev) => {
+  if (deletingMedia.value || ev.reason === 'media.deleted') return;
   if (!ev.media_item_id || String(ev.media_item_id) === String(props.id)) {
     void loadAll();
   }
@@ -296,7 +299,15 @@ useSseEvent('download.imported', () => {
 
 async function handleAutoSearch(scope?: { targetId: string; season?: number; episode?: number }): Promise<void> {
   const targetId = scope?.targetId ?? activeTargetId.value;
-  if (!targetId || !canManage.value) return;
+  if (!targetId || !canManage.value || !canGrab.value) return;
+  const targetObj = targets.value.find((t) => String(t.summary.id) === targetId);
+  if (targetObj && !targetObj.summary.quality_profile_id) {
+    banner.value = {
+      tone: 'warn',
+      text: 'Assign a quality profile to this version before running Auto Search.',
+    };
+    return;
+  }
   busyAction.value = 'autoSearch';
   banner.value = null;
   try {
@@ -306,10 +317,41 @@ async function handleAutoSearch(scope?: { targetId: string; season?: number; epi
       episode: scope?.episode ?? undefined,
     });
     const accepted = res.releases.filter((r) => r.accepted).length;
-    banner.value = {
-      tone: 'ok',
-      text: `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable of ${res.releases.length} release(s).`,
-    };
+    const grabbed = res.grabbed ?? 0;
+    const delayed = res.delayed ?? 0;
+    const grabErrors = res.grab_errors ?? [];
+    const indexerErrors = res.indexer_errors ?? [];
+
+    if (res.indexers_queried === 0) {
+      banner.value = {
+        tone: 'warn',
+        text: 'No eligible indexers were queried (check enabled indexers, tags, or backoff).',
+      };
+    } else {
+      const parts = [
+        `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable of ${res.releases.length} release(s).`,
+      ];
+      if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
+      if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
+      if (grabErrors.length > 0) {
+        parts.push(`Grab failed: ${grabErrors.join('; ')}.`);
+      }
+      if (indexerErrors.length > 0) {
+        parts.push(`${indexerErrors.length} indexer warning(s): ${indexerErrors.join('; ')}.`);
+      }
+
+      const tone: 'ok' | 'warn' | 'err' =
+        grabErrors.length > 0 && grabbed === 0 && delayed === 0
+          ? 'err'
+          : grabErrors.length > 0 || indexerErrors.length > 0
+            ? 'warn'
+            : 'ok';
+      banner.value = { tone, text: parts.join(' ') };
+    }
+
+    if (grabbed > 0 || delayed > 0) {
+      void loadAuxiliary();
+    }
   } catch (err) {
     banner.value = {
       tone: 'err',
@@ -377,6 +419,26 @@ async function handleRefreshMetadata(): Promise<void> {
   }
 }
 
+const currentTmdbId = computed<number | null>(() => {
+  if (!media.value) return null;
+  const provider = media.value.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
+  const raw = media.value.external_ids.find((e) => e.provider === provider)?.external_id;
+  const n = raw ? Number(raw) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : null;
+});
+
+function isCurrentMatch(hit: MediaLookupResult): boolean {
+  return Boolean(hit.tmdb_id && currentTmdbId.value && hit.tmdb_id === currentTmdbId.value);
+}
+
+function isOtherLibraryItem(hit: MediaLookupResult): boolean {
+  return Boolean(
+    hit.local_media_item_id &&
+      media.value &&
+      String(hit.local_media_item_id) !== String(media.value.id),
+  );
+}
+
 function openFixMatch(): void {
   if (!media.value) return;
   fixMatchQuery.value = media.value.title;
@@ -387,14 +449,27 @@ function openFixMatch(): void {
 }
 
 async function runFixMatchSearch(): Promise<void> {
-  if (!media.value || !fixMatchQuery.value.trim()) return;
+  const raw = fixMatchQuery.value.trim();
+  if (!media.value || !raw) return;
   fixMatchSearching.value = true;
   fixMatchError.value = '';
   try {
-    fixMatchResults.value = await lookupMedia({
-      term: fixMatchQuery.value.trim(),
-      media_type: media.value.media_type,
-    });
+    const tmdbMatch = /^(?:tmdb:)?(\d+)$/i.exec(raw);
+    const imdbMatch = /^(tt\d{5,})$/i.exec(raw);
+    const query: {
+      media_type: MediaItemDetailResponse['media_type'];
+      term?: string;
+      tmdb_id?: number;
+      imdb_id?: string;
+    } = { media_type: media.value.media_type };
+    if (tmdbMatch) {
+      query.tmdb_id = Number(tmdbMatch[1]);
+    } else if (imdbMatch && media.value.media_type === 'movie') {
+      query.imdb_id = imdbMatch[1].toLowerCase();
+    } else {
+      query.term = raw;
+    }
+    fixMatchResults.value = await lookupMedia(query);
   } catch (err) {
     fixMatchError.value = err instanceof ApiClientError ? err.message : 'TMDB lookup failed.';
   } finally {
@@ -403,7 +478,9 @@ async function runFixMatchSearch(): Promise<void> {
 }
 
 async function applyFixMatch(hit: MediaLookupResult): Promise<void> {
-  if (!hit.tmdb_id) return;
+  if (!hit.tmdb_id || fixMatchApplying.value !== null || isCurrentMatch(hit) || isOtherLibraryItem(hit)) {
+    return;
+  }
   fixMatchApplying.value = hit.tmdb_id;
   fixMatchError.value = '';
   try {
@@ -563,12 +640,15 @@ const organizeSubtitle = computed(() => {
         :class="
           banner.tone === 'ok'
             ? 'border-ok/40 bg-ok-soft text-ok'
-            : 'border-err/40 bg-err-soft text-err'
+            : banner.tone === 'warn'
+              ? 'border-warn/40 bg-warn-soft text-warn'
+              : 'border-err/40 bg-err-soft text-err'
         "
         role="status"
       >
         <div class="flex items-center gap-2 min-w-0">
           <CheckCircle2 v-if="banner.tone === 'ok'" class="h-4 w-4 shrink-0" />
+          <AlertTriangle v-else-if="banner.tone === 'warn'" class="h-4 w-4 shrink-0" />
           <AlertCircle v-else class="h-4 w-4 shrink-0" />
           <span class="break-words">{{ banner.text }}</span>
         </div>
@@ -596,19 +676,30 @@ const organizeSubtitle = computed(() => {
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button
+            v-if="canManage"
             type="button"
             class="btn btn-sm btn-primary"
+            :disabled="effectiveReadOnly"
+            :title="effectiveReadOnly ? 'Disabled in Read-Only Safe Mode' : undefined"
             @click="openMoveModal(pendingSuggestion.targetId, pendingSuggestion.suggestion)"
           >
             Move now
           </button>
           <button
+            v-if="canManage"
             type="button"
             class="btn btn-sm"
             :disabled="pinningSuggestion"
             @click="dismissAndPinSuggestion"
           >
             Dismiss &amp; Pin
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            @click="pendingSuggestion = null"
+          >
+            Dismiss
           </button>
         </div>
       </div>
@@ -621,9 +712,12 @@ const organizeSubtitle = computed(() => {
         :lifecycle-tone="lifecycleSummary.tone"
         :lifecycle-label="lifecycleSummary.label"
         :can-manage="canManage"
+        :can-delete="canDelete"
+        :can-grab="canGrab"
         :read-only-mode="effectiveReadOnly"
         :busy-action="busyAction"
         :has-active-target="Boolean(activeTarget)"
+        :has-quality-profile="Boolean(activeTarget?.summary.quality_profile_id)"
         @auto-search="handleAutoSearch()"
         @interactive-search="openInteractiveSearch()"
         @rescan="handleRescan()"
@@ -648,6 +742,8 @@ const organizeSubtitle = computed(() => {
             :profiles="profiles"
             :tags="tags"
             :can-manage="canManage"
+            :can-delete="canDelete"
+            :can-grab="canGrab"
             :read-only-mode="effectiveReadOnly"
             :busy-action="busyAction"
             @update:active-target-id="(id) => (activeTargetId = id)"
@@ -664,6 +760,7 @@ const organizeSubtitle = computed(() => {
                 v-if="media.media_type === 'movie'"
                 :files="target.files"
                 :can-manage="canManage"
+                :can-delete="canDelete"
                 :read-only-mode="effectiveReadOnly"
                 :recycle-bin-path="recycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
@@ -673,9 +770,12 @@ const organizeSubtitle = computed(() => {
                 :files="target.files.filter((f) => f.episode_ids.length === 0)"
                 heading="UNMATCHED FILES"
                 :can-manage="canManage"
+                :can-delete="canDelete"
+                :can-assign="canManage && media.seasons.some((s) => s.episodes.length > 0)"
                 :read-only-mode="effectiveReadOnly"
                 :recycle-bin-path="recycleBinPath"
                 @deleted="loadAll(String(target.summary.id))"
+                @assign="(file) => seasonAccordionRef?.openMatchFile(file)"
               />
             </template>
           </VersionTargetStrip>
@@ -683,12 +783,14 @@ const organizeSubtitle = computed(() => {
           <!-- Collapsible Seasons & Episodes (TV / Anime) -->
           <SeasonEpisodeAccordion
             v-if="media.media_type !== 'movie'"
+            ref="seasonAccordionRef"
             :media-type="media.media_type"
             :seasons="media.seasons"
             :targets="targets"
             :active-target="activeTarget"
             :can-manage="canManage"
             :can-delete="canDelete"
+            :can-grab="canGrab"
             :read-only-mode="effectiveReadOnly"
             :recycle-bin-path="recycleBinPath"
             :busy-action="busyAction"
@@ -752,6 +854,7 @@ const organizeSubtitle = computed(() => {
         :scope-label="releasePickerScope.label"
         :season="releasePickerScope.season"
         :episode="releasePickerScope.episode"
+        :can-grab="canGrab"
         @close="releasePickerOpen = false"
         @grabbed="loadAll()"
       />
@@ -760,6 +863,7 @@ const organizeSubtitle = computed(() => {
       <OrganizeRenameDrawer
         :open="organizeOpen"
         :targets="organizeTargets"
+        :media-item-id="String(media.id)"
         :subtitle="organizeSubtitle"
         :read-only-mode="effectiveReadOnly"
         @close="organizeOpen = false"
@@ -802,7 +906,7 @@ const organizeSubtitle = computed(() => {
               v-model="fixMatchQuery"
               type="search"
               class="field text-base sm:text-sm flex-1"
-              placeholder="Search TMDB title…"
+              placeholder="Search TMDB title or paste tmdb:12345 / tt1234567…"
             />
             <button type="submit" class="btn btn-primary shrink-0" :disabled="fixMatchSearching">
               <Loader2 v-if="fixMatchSearching" class="h-3.5 w-3.5 animate-spin" />
@@ -840,10 +944,24 @@ const organizeSubtitle = computed(() => {
                   <div v-if="hit.overview" class="text-[11px] text-muted line-clamp-2">{{ hit.overview }}</div>
                 </div>
               </div>
+              <span
+                v-if="isCurrentMatch(hit)"
+                class="px-2 py-1 font-mono text-[10px] uppercase border border-ok/40 bg-ok-soft text-ok rounded-chip shrink-0"
+              >
+                Current
+              </span>
+              <span
+                v-else-if="isOtherLibraryItem(hit)"
+                class="px-2 py-1 font-mono text-[10px] uppercase border border-border bg-obi text-muted rounded-chip shrink-0"
+                title="Another media item in your library already uses this TMDB ID"
+              >
+                In Library
+              </span>
               <button
+                v-else
                 type="button"
                 class="btn btn-sm btn-primary shrink-0"
-                :disabled="!hit.tmdb_id || fixMatchApplying === hit.tmdb_id"
+                :disabled="!hit.tmdb_id || fixMatchApplying !== null"
                 @click="applyFixMatch(hit)"
               >
                 <Loader2 v-if="fixMatchApplying === hit.tmdb_id" class="h-3.5 w-3.5 animate-spin" />

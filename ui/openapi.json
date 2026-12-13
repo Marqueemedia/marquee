@@ -6450,6 +6450,66 @@
             "ApiKeyAuth": []
           }
         ]
+      },
+      "patch": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "update_media_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media item ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MediaItemId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMediaItemBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Media item updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaItemDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
       }
     },
     "/api/v1/media/{id}/episodes/sync": {
@@ -22049,9 +22109,26 @@
           "has_quality_profile",
           "indexers_queried",
           "indexer_errors",
-          "releases"
+          "releases",
+          "grabbed",
+          "delayed",
+          "grab_errors"
         ],
         "properties": {
+          "delayed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "grab_errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grabbed": {
+            "type": "integer",
+            "minimum": 0
+          },
           "has_quality_profile": {
             "type": "boolean"
           },
@@ -22926,6 +23003,95 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "UpdateMediaItemBody": {
+        "type": "object",
+        "properties": {
+          "aliases": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MediaAliasDto"
+            }
+          },
+          "broadcast_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digital_release_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episode_ordering": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EpisodeOrdering"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "in_cinemas_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "physical_release_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "series_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SeriesType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

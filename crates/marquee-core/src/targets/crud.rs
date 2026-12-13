@@ -31,7 +31,7 @@ use crate::events::DomainEvent;
 use crate::jobs::EnqueueJobRequest;
 use crate::media_fs::{
     create_dir_all_with_perms, ensure_within_root, load_media_management_config,
-    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_dir,
+    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_base_dir,
 };
 use crate::routing::{EvaluateRoutingInput, RoutingSuggestion};
 use super::{CUTOFF_RECOMPUTE_CHUNK_SIZE, JOB_TARGET_MOVE, MAX_BATCH_INPUT, TargetService};
@@ -405,7 +405,8 @@ impl TargetService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
-        let now = Utc::now().fixed_offset();
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
 
         let media_item_id = self
             .db
@@ -427,6 +428,7 @@ impl TargetService {
                     };
                     let lib_id = existing.library_id;
                     let item_id = existing.media_item_id;
+                    let prev_monitor_preset = existing.monitor_preset.clone();
                     let eff_rf_id = input
                         .root_folder_id
                         .map(RootFolderId::as_i64)
@@ -536,6 +538,19 @@ impl TargetService {
                                 .exec(tx)
                                 .await?;
                         }
+                    }
+
+                    if let Some(preset) = input.monitor_preset
+                        && preset.as_str() != prev_monitor_preset
+                    {
+                        super::monitoring::apply_monitor_preset_to_episodes_in_tx(
+                            tx,
+                            id.as_i64(),
+                            item_id,
+                            preset,
+                            now_utc,
+                        )
+                        .await?;
                     }
 
                     recompute_target_rollups_with_options(
@@ -723,6 +738,10 @@ impl TargetService {
             None
         };
 
+        if let Some((mm_cfg, deletions)) = disk_plan {
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
+
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
@@ -745,10 +764,6 @@ impl TargetService {
                 })
             })
             .await?;
-
-        if let Some((mm_cfg, deletions)) = disk_plan {
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id: id,
@@ -778,6 +793,10 @@ impl TargetService {
         } else {
             None
         };
+
+        if let Some((mm_cfg, deletions)) = disk_plan {
+            delete_disk_files(&mm_cfg, deletions).await?;
+        }
 
         let media_item_id = self
             .db
@@ -816,10 +835,6 @@ impl TargetService {
                 })
             })
             .await?;
-
-        if let Some((mm_cfg, deletions)) = disk_plan {
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
 
         self.events.publish(DomainEvent::MediaUpdated {
             media_item_id,
@@ -1227,7 +1242,7 @@ async fn collect_disk_deletions_for_targets(
         if !root_path.exists() {
             continue;
         }
-        let target_dir = resolve_target_dir(&root_path, &t.folder_path)?;
+        let (target_dir, _) = resolve_target_base_dir(&root_path, &t.folder_path)?;
         for rel in files_by_target.remove(&t.id).unwrap_or_default() {
             let file_path = target_dir.join(&rel);
             out.push(DiskFileDeletion {

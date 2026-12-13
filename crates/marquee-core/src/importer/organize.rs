@@ -71,6 +71,17 @@ impl ImportService {
                 .collect();
             matched_eps.sort_by_key(|e| (e.season_number, e.episode_number, e.id));
 
+            if ctx.media_item.media_type != "movie" && matched_eps.is_empty() {
+                used_proposals.insert(file.relative_path.clone());
+                items.push(OrganizePreviewItem {
+                    media_file_id: MediaFileId::new(file.id),
+                    current_relative_path: file.relative_path.clone(),
+                    proposed_relative_path: file.relative_path.clone(),
+                    changed: false,
+                });
+                continue;
+            }
+
             let probed: Option<ProbedMediaInfo> = file
                 .media_info_json
                 .as_deref()
@@ -168,18 +179,25 @@ impl ImportService {
             }
 
             renamed_count = planned_moves.len();
-            if cfg.delete_empty_folders {
-                let prune_moves = planned_moves;
-                let root_buf = root_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    for mv in prune_moves {
+            let post_moves = planned_moves;
+            let root_buf = root_path.clone();
+            let post_cfg = cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let perms = post_cfg
+                    .set_permissions
+                    .then_some((post_cfg.chmod_folder.as_str(), post_cfg.chmod_file.as_str()));
+                for mv in &post_moves {
+                    relocate_matching_sidecars(&root_buf, &mv.src_abs, &mv.dest_abs, &post_cfg, perms);
+                }
+                if post_cfg.delete_empty_folders {
+                    for mv in &post_moves {
                         if let Some(old_parent) = mv.src_abs.parent() {
                             prune_empty_dirs_up_to(old_parent, &root_buf);
                         }
                     }
-                })
-                .await;
-            }
+                }
+            })
+            .await;
         }
 
         if renamed_count > 0 {
@@ -523,3 +541,113 @@ fn ensure_unique_relative_in_set(base_rel: &str, used: &mut HashSet<String>) -> 
     }
     base_rel.to_string()
 }
+
+const SIDECAR_EXTENSIONS: &[&str] = &[
+    "srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "nfo", "jpg", "jpeg", "png", "webp",
+];
+
+fn relocate_matching_sidecars(
+    root_path: &Path,
+    src_abs: &Path,
+    dest_abs: &Path,
+    cfg: &marquee_domain::naming::MediaManagementConfig,
+    perms: Option<(&str, &str)>,
+) {
+    let (Some(src_parent), Some(dest_parent)) = (src_abs.parent(), dest_abs.parent()) else {
+        return;
+    };
+    let (Some(old_stem), Some(new_stem)) = (
+        src_abs.file_stem().and_then(|s| s.to_str()),
+        dest_abs.file_stem().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    if old_stem.is_empty() || new_stem.is_empty() {
+        return;
+    }
+
+    let mut allowed_exts: HashSet<String> = SIDECAR_EXTENSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for raw in &cfg.extra_file_extensions {
+        let cleaned = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            allowed_exts.insert(cleaned);
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(src_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let sidecar_src = entry.path();
+        if sidecar_src == src_abs || sidecar_src == dest_abs {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&sidecar_src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(ext) = sidecar_src.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !allowed_exts.contains(&ext.to_ascii_lowercase()) {
+            continue;
+        }
+        let Some(fname) = sidecar_src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.len() <= old_stem.len()
+            || !fname.is_char_boundary(old_stem.len())
+            || !fname[..old_stem.len()].eq_ignore_ascii_case(old_stem)
+        {
+            continue;
+        }
+        let suffix = &fname[old_stem.len()..];
+        if !suffix.starts_with('.') {
+            continue;
+        }
+
+        let sidecar_dest = dest_parent.join(format!("{new_stem}{suffix}"));
+        if sidecar_dest == sidecar_src {
+            continue;
+        }
+        let Ok(src_canon) = ensure_within_root(root_path, &sidecar_src) else {
+            continue;
+        };
+        if ensure_within_root(root_path, &sidecar_dest).is_err() {
+            continue;
+        }
+
+        let mut is_case_only_same = false;
+        if std::fs::symlink_metadata(&sidecar_dest).is_ok() {
+            is_case_only_same = std::fs::canonicalize(&sidecar_dest)
+                .ok()
+                .is_some_and(|dc| dc == src_canon);
+            if !is_case_only_same {
+                continue;
+            }
+        }
+
+        let move_res = if is_case_only_same {
+            let tmp = dest_parent.join(format!(".marquee-sc-{}", Uuid::new_v4().simple()));
+            atomic_transfer_file(&sidecar_src, &tmp, TransferMode::Move, perms).and_then(|_| {
+                atomic_transfer_file(&tmp, &sidecar_dest, TransferMode::Move, perms)
+            })
+        } else {
+            atomic_transfer_file(&sidecar_src, &sidecar_dest, TransferMode::Move, perms)
+        };
+        if let Err(err) = move_res {
+            tracing::warn!(
+                src = %sidecar_src.display(),
+                dest = %sidecar_dest.display(),
+                error = %err,
+                "Failed to relocate matching sidecar during organize"
+            );
+        }
+    }
+}
+

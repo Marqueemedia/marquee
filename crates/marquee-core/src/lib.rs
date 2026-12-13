@@ -49,9 +49,9 @@ pub use catalog::{
     JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH, MediaAliasView, MediaCatalogFilter,
     MediaItemDetail, MediaItemSummary, MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedFileView, UnmatchedItemView,
-    UnmatchedSummaryView, UpdateCollectionInput, UpsertAliasInput, UpsertCollectionInput,
-    UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,
-    UpsertSeriesInput,
+    UnmatchedSummaryView, UpdateCollectionInput, UpdateMediaItemInput, UpsertAliasInput,
+    UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
+    UpsertSeasonInput, UpsertSeriesInput,
 };
 pub use config_store::ConfigStore;
 pub use crypto::{SecretKey, SecretKeySource};

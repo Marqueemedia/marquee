@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import { FileVideo, Trash2 } from 'lucide-vue-next';
+import { computed, ref } from 'vue';
+import { FileVideo, Link2, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import { deleteMediaFile, type MediaFileResponse } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
@@ -10,19 +10,26 @@ const props = withDefaults(
   defineProps<{
     files: MediaFileResponse[];
     canManage: boolean;
+    canDelete?: boolean;
+    canAssign?: boolean;
     readOnlyMode?: boolean;
     recycleBinPath?: string | null;
     heading?: string;
   }>(),
   {
+    canDelete: undefined,
+    canAssign: false,
     readOnlyMode: false,
     recycleBinPath: null,
     heading: 'OWNED FILES',
   },
 );
 
+const effectiveCanDelete = computed(() => props.canDelete ?? props.canManage);
+
 const emit = defineEmits<{
   deleted: [];
+  assign: [file: MediaFileResponse];
 }>();
 
 const fileToDelete = ref<MediaFileResponse | null>(null);
@@ -52,7 +59,7 @@ function formatScore(score: number | null | undefined): string | null {
 }
 
 function requestDelete(file: MediaFileResponse): void {
-  if (!props.canManage || props.readOnlyMode) return;
+  if (!effectiveCanDelete.value || props.readOnlyMode) return;
   deleteError.value = null;
   fileToDelete.value = file;
 }
@@ -125,7 +132,18 @@ async function confirmDelete(): Promise<void> {
             </span>
 
             <button
-              v-if="canManage"
+              v-if="canAssign"
+              type="button"
+              class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-chip rounded-ui transition-colors cursor-pointer"
+              title="Assign file to episode"
+              aria-label="Assign file to episode"
+              @click="emit('assign', file)"
+            >
+              <Link2 class="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              v-if="effectiveCanDelete"
               type="button"
               class="flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center border border-border bg-bg text-muted hover:text-err hover:border-err/40 hover:bg-err-soft rounded-ui transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               :disabled="readOnlyMode"

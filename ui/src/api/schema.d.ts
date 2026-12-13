@@ -1617,7 +1617,7 @@ export interface paths {
         delete: operations["delete_media_item"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_media_item"];
         trace?: never;
     };
     "/api/v1/media/{id}/episodes/sync": {
@@ -5611,6 +5611,9 @@ export interface components {
             season_number: number;
         };
         TargetSearchResponse: {
+            delayed: number;
+            grab_errors: string[];
+            grabbed: number;
             has_quality_profile: boolean;
             indexer_errors: string[];
             indexers_queried: number;
@@ -5810,6 +5813,21 @@ export interface components {
             name?: string | null;
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
+        };
+        UpdateMediaItemBody: {
+            aliases?: components["schemas"]["MediaAliasDto"][] | null;
+            broadcast_type?: string | null;
+            digital_release_date?: string | null;
+            episode_ordering?: components["schemas"]["EpisodeOrdering"] | null;
+            in_cinemas_date?: string | null;
+            network_name?: string | null;
+            overview?: string | null;
+            physical_release_date?: string | null;
+            series_type?: components["schemas"]["SeriesType"] | null;
+            status?: string | null;
+            title?: string | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         UpdateMetadataSettingsBody: {
             anime_mapping_sync_enabled: boolean;
@@ -9746,6 +9764,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_media_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media item ID */
+                id: components["schemas"]["MediaItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMediaItemBody"];
+            };
+        };
+        responses: {
+            /** @description Media item updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaItemDetailResponse"];
+                };
             };
             /** @description Not found */
             404: {

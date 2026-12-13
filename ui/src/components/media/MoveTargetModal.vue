@@ -90,11 +90,15 @@ function hydrate(): void {
       compatibleLibraries.value.find((l) => String(l.id) !== String(t.summary.library_id)) ??
       compatibleLibraries.value[0] ??
       null;
+    const stayingInSameLib = otherLib !== null && String(otherLib.id) === String(t.summary.library_id);
     form.dest_library_id = otherLib ? String(otherLib.id) : String(t.summary.library_id);
-    const rf = otherLib?.root_folders.find((f) => f.is_default) ?? otherLib?.root_folders[0];
+    const rf = stayingInSameLib
+      ? (otherLib?.root_folders.find((f) => String(f.id) !== String(t.summary.root_folder_id)) ??
+          otherLib?.root_folders[0])
+      : (otherLib?.root_folders.find((f) => f.is_default) ?? otherLib?.root_folders[0]);
     form.dest_root_folder_id = rf ? String(rf.id) : String(t.summary.root_folder_id);
     form.dest_folder_path = t.summary.folder_path;
-    form.new_label = otherLib ? otherLib.name : t.summary.label;
+    form.new_label = stayingInSameLib ? t.summary.label : otherLib ? otherLib.name : t.summary.label;
     form.routing_mode = 'pinned';
   }
 

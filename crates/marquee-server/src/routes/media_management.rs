@@ -349,6 +349,17 @@ async fn organize_apply(
     Path(target_id): Path<i64>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    let cfg = state
+        .runtime
+        .importer
+        .get_media_management_config()
+        .await?;
+    if cfg.read_only_mode {
+        return Err(marquee_core::CoreError::Forbidden(
+            "Read-Only Safe Mode is enabled; organize renames are blocked".to_string(),
+        )
+        .into());
+    }
     let enqueued = state
         .runtime
         .jobs

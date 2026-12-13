@@ -13,12 +13,12 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
-    DownloadClientView, EnqueueJobRequest, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest,
-    IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_RSS_SYNC,
-    PendingDelayedGrabView, ProwlarrConfigView, ProwlarrTestResult,
-    QueueEntryView, RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput,
-    SaveProwlarrConfigInput, SaveRemotePathMappingInput, TargetSearchResult, TrackedDownloadView,
+    ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, AutoSearchOutcome,
+    BlocklistEntryView, DownloadClientView, EnqueueJobRequest, EvaluatedReleaseView, GrabOutcome,
+    GrabReleaseRequest, IndexerView, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
+    JOB_RSS_SYNC, PendingDelayedGrabView, ProwlarrConfigView, ProwlarrTestResult, QueueEntryView,
+    RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
+    SaveRemotePathMappingInput, TargetSearchResult, TrackedDownloadView,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::quality::MatchedFormat;
@@ -425,6 +425,9 @@ pub struct TargetSearchResponse {
     pub indexers_queried: usize,
     pub indexer_errors: Vec<String>,
     pub releases: Vec<EvaluatedReleaseResponse>,
+    pub grabbed: usize,
+    pub delayed: usize,
+    pub grab_errors: Vec<String>,
 }
 
 impl From<TargetSearchResult> for TargetSearchResponse {
@@ -436,7 +439,20 @@ impl From<TargetSearchResult> for TargetSearchResponse {
             indexers_queried: v.indexers_queried,
             indexer_errors: v.indexer_errors,
             releases: v.releases.into_iter().map(Into::into).collect(),
+            grabbed: 0,
+            delayed: 0,
+            grab_errors: Vec::new(),
         }
+    }
+}
+
+impl From<AutoSearchOutcome> for TargetSearchResponse {
+    fn from(v: AutoSearchOutcome) -> Self {
+        let mut resp: TargetSearchResponse = v.search.into();
+        resp.grabbed = v.grabbed;
+        resp.delayed = v.delayed;
+        resp.grab_errors = v.grab_errors;
+        resp
     }
 }
 
@@ -903,7 +919,7 @@ async fn search_indexers(
     Json(body): Json<SearchTargetBody>,
 ) -> Result<Json<TargetSearchResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let res = if body.interactive {
+    let resp: TargetSearchResponse = if body.interactive {
         state
             .runtime
             .acquisition
@@ -914,14 +930,17 @@ async fn search_indexers(
                 true,
             )
             .await?
+            .into()
     } else {
+        principal.require_permission("queue.manage")?;
         state
             .runtime
             .acquisition
-            .auto_search_and_grab(body.version_target_id, body.season, body.episode)
+            .auto_search_and_grab_detailed(body.version_target_id, body.season, body.episode)
             .await?
+            .into()
     };
-    Ok(Json(res.into()))
+    Ok(Json(resp))
 }
 
 #[utoipa::path(

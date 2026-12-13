@@ -2147,3 +2147,685 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
     assert_eq!(cal.len(), 1);
     assert_eq!(cal[0].season_number, Some(2));
 }
+
+#[tokio::test]
+async fn refresh_metadata_sets_last_sync_populates_network_preserves_anime_correlation_and_propagates_errors() {
+    use marquee_integrations::http::HttpClientFactory;
+    use marquee_integrations::metadata::{TmdbClient, TmdbPreferences};
+    use secrecy::SecretString;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime().await;
+    let server = MockServer::start().await;
+
+    let anime = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Anime,
+            title: "Frieren".to_string(),
+            year: Some(2023),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            series_type: SeriesType::Anime,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::Absolute,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "209867".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert!(anime.last_metadata_sync_at.is_none());
+
+    let air_ts = Utc::now();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            anime.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2023-09-29".to_string()),
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: Some(1),
+                    scene_season_number: Some(1),
+                    scene_episode_number: Some(1),
+                    scene_absolute_number: Some(1),
+                    title: Some("Old Title".to_string()),
+                    overview: None,
+                    air_date: Some("2023-09-29".to_string()),
+                    air_timestamp: Some(air_ts),
+                    runtime_mins: Some(24),
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/tv/209867"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 209867,
+            "name": "Frieren: Beyond Journey's End",
+            "first_air_date": "2023-09-29",
+            "overview": "After a ten-year quest...",
+            "status": "Returning Series",
+            "original_language": "ja",
+            "episode_run_time": [24],
+            "genres": [{"name": "Animation"}],
+            "networks": [{"name": "Nippon TV"}],
+            "external_ids": {"tvdb_id": 424536, "imdb_id": "tt22248376"},
+            "content_ratings": {"results": []},
+            "seasons": [{"season_number": 1, "name": "Season 1", "air_date": "2023-09-29"}]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/209867/season/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "episodes": [{
+                "season_number": 1,
+                "episode_number": 1,
+                "name": "The Journey's End",
+                "overview": "Updated overview",
+                "air_date": "2023-09-29",
+                "runtime": 25
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        &server.uri(),
+        SecretString::from("test-key".to_string()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+
+    let refreshed = rt
+        .catalog
+        .refresh_metadata_with_tmdb(anime.id, &tmdb, None)
+        .await
+        .unwrap();
+
+    assert!(refreshed.last_metadata_sync_at.is_some());
+    assert_eq!(
+        refreshed.series_details.as_ref().and_then(|s| s.network_name.as_deref()),
+        Some("Nippon TV")
+    );
+    assert_eq!(
+        refreshed.series_details.as_ref().map(|s| s.episode_ordering),
+        Some(EpisodeOrdering::Absolute),
+        "refresh must preserve existing episode_ordering"
+    );
+    let ep1 = &refreshed.seasons[0].episodes[0];
+    assert_eq!(ep1.title.as_deref(), Some("The Journey's End"));
+    assert_eq!(ep1.absolute_number, Some(1), "absolute_number must be preserved");
+    assert_eq!(ep1.scene_season_number, Some(1), "scene_season_number must be preserved");
+    assert_eq!(ep1.scene_episode_number, Some(1), "scene_episode_number must be preserved");
+    assert_eq!(ep1.scene_absolute_number, Some(1), "scene_absolute_number must be preserved");
+    assert!(ep1.air_timestamp.is_some(), "air_timestamp must be preserved");
+
+    // Season fetch error must propagate instead of silently returning 0 episodes
+    let failing_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/209867"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 209867,
+            "name": "Frieren",
+            "seasons": [{"season_number": 1, "name": "Season 1"}]
+        })))
+        .mount(&failing_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/209867/season/1"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing_server)
+        .await;
+
+    let failing_tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        &failing_server.uri(),
+        SecretString::from("test-key".to_string()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+
+    let err = rt
+        .catalog
+        .refresh_metadata_with_tmdb(anime.id, &failing_tmdb, None)
+        .await
+        .expect_err("season fetch failure should propagate as error");
+    assert!(matches!(err, CoreError::External(_)));
+}
+
+#[tokio::test]
+async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection() {
+    use marquee_integrations::http::HttpClientFactory;
+    use marquee_integrations::metadata::{TmdbClient, TmdbPreferences};
+    use secrecy::SecretString;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime().await;
+    let server = MockServer::start().await;
+
+    // 1. Series with 2 seasons and stale AniList/TVDB/IMDb external IDs
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Anime,
+            title: "Wrong Show".to_string(),
+            year: Some(2010),
+            overview: None,
+            status: Some("ended".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(24),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            series_type: SeriesType::Anime,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![
+                (ExternalIdProvider::TmdbTv, "1001".to_string()),
+                (ExternalIdProvider::Anilist, "99999".to_string()),
+                (ExternalIdProvider::Imdb, "tt0001001".to_string()),
+            ],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Old S1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: Some(1),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Old E1".to_string()),
+                            overview: None,
+                            air_date: None,
+                            air_timestamp: None,
+                            runtime_mins: None,
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: Some(2),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Old E2".to_string()),
+                            overview: None,
+                            air_date: None,
+                            air_timestamp: None,
+                            runtime_mins: None,
+                        },
+                    ],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Old S2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(3),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Old S2E1".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: None,
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/tv/2002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 2002,
+            "name": "Right Show",
+            "first_air_date": "2024-01-01",
+            "status": "Returning Series",
+            "external_ids": {},
+            "content_ratings": {"results": []},
+            "seasons": [{"season_number": 1, "name": "Season 1"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/2002/season/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "episodes": [{
+                "season_number": 1,
+                "episode_number": 1,
+                "name": "New Pilot"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        HttpClientFactory::new_default(),
+        &server.uri(),
+        SecretString::from("test-key".to_string()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+
+    let rematched_show = rt
+        .catalog
+        .refresh_metadata_with_tmdb(show.id, &tmdb, Some(2002))
+        .await
+        .unwrap();
+
+    assert_eq!(rematched_show.title, "Right Show");
+    assert_eq!(rematched_show.seasons.len(), 1, "stale Season 2 must be removed");
+    assert_eq!(
+        rematched_show.seasons[0].episodes.len(),
+        1,
+        "stale S1E2 must be removed"
+    );
+    assert_eq!(
+        rematched_show.seasons[0].episodes[0].title.as_deref(),
+        Some("New Pilot")
+    );
+    assert_eq!(
+        rematched_show.seasons[0].episodes[0].absolute_number, None,
+        "old show absolute_number must not leak into rematched show"
+    );
+    assert_eq!(rematched_show.external_ids.len(), 1);
+    assert_eq!(rematched_show.external_ids[0].provider, ExternalIdProvider::TmdbTv);
+    assert_eq!(rematched_show.external_ids[0].external_id, "2002");
+
+    // 2. Movie rematch clears stale collection_id and stale IMDb ID
+    let col = rt
+        .catalog
+        .upsert_collection(UpsertCollectionInput {
+            tmdb_id: 55501,
+            title: "Old Franchise".to_string(),
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            parts: vec![],
+        })
+        .await
+        .unwrap();
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Wrong Movie".to_string(),
+            year: Some(2005),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(100),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: Some(col.summary.id),
+            external_ids: vec![
+                (ExternalIdProvider::TmdbMovie, "3001".to_string()),
+                (ExternalIdProvider::Imdb, "tt0003001".to_string()),
+            ],
+            aliases: vec![],
+            genres: vec![],
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(movie.collection_id, Some(col.summary.id));
+
+    Mock::given(method("GET"))
+        .and(path("/movie/4002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 4002,
+            "title": "Standalone Right Movie",
+            "release_date": "2024-06-01",
+            "status": "Released",
+            "external_ids": {},
+            "release_dates": {"results": []},
+            "genres": []
+        })))
+        .mount(&server)
+        .await;
+
+    let rematched_movie = rt
+        .catalog
+        .refresh_metadata_with_tmdb(movie.id, &tmdb, Some(4002))
+        .await
+        .unwrap();
+
+    assert_eq!(rematched_movie.title, "Standalone Right Movie");
+    assert_eq!(
+        rematched_movie.collection_id, None,
+        "stale collection_id must be cleared on movie rematch"
+    );
+    assert_eq!(rematched_movie.external_ids.len(), 1);
+    assert_eq!(rematched_movie.external_ids[0].provider, ExternalIdProvider::TmdbMovie);
+    assert_eq!(rematched_movie.external_ids[0].external_id, "4002");
+}
+
+#[tokio::test]
+async fn update_media_item_edits_unmatched_item_in_place_and_update_target_applies_monitor_preset() {
+    let (_dir, rt) = test_runtime().await;
+
+    // 1. Unmatched movie (no external IDs, last_metadata_sync_at = None)
+    let unmatched = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Unmatched Film".to_string(),
+            year: Some(2020),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    assert!(unmatched.last_metadata_sync_at.is_none());
+
+    let edited = rt
+        .catalog
+        .update_media_item(
+            unmatched.id,
+            marquee_core::UpdateMediaItemInput {
+                title: Some("Edited Unmatched Film".to_string()),
+                year: Some(Some(2021)),
+                overview: Some(Some("Manual edit".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.id, unmatched.id);
+    assert_eq!(edited.title, "Edited Unmatched Film");
+    assert_eq!(edited.year, Some(2021));
+    assert!(
+        edited.last_metadata_sync_at.is_none(),
+        "manual edit must not overwrite last_metadata_sync_at"
+    );
+    let listed = rt
+        .catalog
+        .list_items(MediaCatalogFilter::default(), PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.total, 1, "editing unmatched item must not create duplicate");
+
+    // 2. Changing monitor_preset in update_target applies preset to version_target_episodes
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Preset Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "556677".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: Some("2024-01-01".to_string()),
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Pilot".to_string()),
+                        overview: None,
+                        air_date: Some("2024-01-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Second".to_string()),
+                        overview: None,
+                        air_date: Some("2024-01-08".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Preset Show (2024)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    assert!(vt.episodes.iter().all(|e| e.monitored));
+
+    let updated = rt
+        .targets
+        .update_target(
+            vt.summary.id,
+            UpdateVersionTargetInput {
+                monitor_preset: Some(MonitorPreset::Pilot),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ep1 = updated.episodes.iter().find(|e| e.episode_number == 1).unwrap();
+    let ep2 = updated.episodes.iter().find(|e| e.episode_number == 2).unwrap();
+    assert!(ep1.monitored, "Pilot episode should remain monitored");
+    assert!(!ep2.monitored, "Non-pilot episode should be unmonitored after update_target");
+
+    // 3. assign_file_episodes allows unlinking with empty episode_ids and updates rollups
+    let f = rt
+        .targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: vt.summary.id,
+            relative_path: "Season 01/Preset Show - S01E01.mkv".to_string(),
+            size_bytes: 500_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![ep1.episode_id],
+        })
+        .await
+        .unwrap();
+    let with_ep = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert!(with_ep.episodes.iter().find(|e| e.episode_id == ep1.episode_id).unwrap().has_file);
+
+    rt.catalog.assign_file_episodes(f.id, vec![]).await.unwrap();
+    let unlinked = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert!(
+        !unlinked.episodes.iter().find(|e| e.episode_id == ep1.episode_id).unwrap().has_file,
+        "unlinking file via empty episode_ids must clear episode has_file rollup"
+    );
+    assert!(unlinked.files[0].episode_ids.is_empty());
+
+    // 4. set_episode_monitoring and apply_monitor_preset backfill missing version_target_episodes rows
+    use marquee_db::entities::version_target_episodes;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    rt.db
+        .write_tx(|tx| {
+            let tid = vt.summary.id.as_i64();
+            let ep2_id = ep2.episode_id.as_i64();
+            Box::pin(async move {
+                version_target_episodes::Entity::delete_many()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(tid))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(ep2_id))
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let after_toggle = rt
+        .targets
+        .set_episode_monitoring(vt.summary.id, &[ep2.episode_id], true)
+        .await
+        .unwrap();
+    assert!(
+        after_toggle
+            .episodes
+            .iter()
+            .find(|e| e.episode_id == ep2.episode_id)
+            .is_some_and(|e| e.monitored),
+        "set_episode_monitoring must backfill missing version_target_episodes row on an already-monitored target"
+    );
+
+    rt.db
+        .write_tx(|tx| {
+            let tid = vt.summary.id.as_i64();
+            let ep2_id = ep2.episode_id.as_i64();
+            Box::pin(async move {
+                version_target_episodes::Entity::delete_many()
+                    .filter(version_target_episodes::Column::VersionTargetId.eq(tid))
+                    .filter(version_target_episodes::Column::EpisodeId.eq(ep2_id))
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let after_preset = rt
+        .targets
+        .apply_monitor_preset(vt.summary.id, MonitorPreset::All)
+        .await
+        .unwrap();
+    assert!(
+        after_preset
+            .episodes
+            .iter()
+            .find(|e| e.episode_id == ep2.episode_id)
+            .is_some_and(|e| e.monitored),
+        "apply_monitor_preset must backfill missing version_target_episodes row"
+    );
+}
+

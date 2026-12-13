@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { Loader2, Trash2, Zap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { automaticSearch } from '@/api/acquisition';
@@ -9,10 +9,20 @@ import { bulkEditTargets, deleteTarget, type MinimumAvailability } from '@/api/t
 import { ApiClientError } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
 
-const props = defineProps<{
-  open: boolean;
-  targetIds: string[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    targetIds: string[];
+    canDelete?: boolean;
+    canGrab?: boolean;
+    readOnlyMode?: boolean;
+  }>(),
+  {
+    canDelete: true,
+    canGrab: true,
+    readOnlyMode: false,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -31,9 +41,19 @@ const saving = ref(false);
 const searchingBulk = ref(false);
 const deletingBulk = ref(false);
 const confirmBulkDelete = ref(false);
+const deleteFilesOnRemove = ref(false);
 const addExclusionsOnDelete = ref(false);
 const errorMsg = ref('');
 const statusMsg = ref('');
+
+const hasChanges = computed(
+  () =>
+    monitoredChoice.value !== 'unchanged' ||
+    profileId.value !== '' ||
+    minAvailability.value !== '' ||
+    addTagId.value !== '' ||
+    removeTagId.value !== '',
+);
 
 async function loadOptions(): Promise<void> {
   try {
@@ -46,15 +66,21 @@ async function loadOptions(): Promise<void> {
 }
 
 async function applyBulk(): Promise<void> {
-  if (props.targetIds.length === 0) return;
+  if (props.targetIds.length === 0 || !hasChanges.value) return;
   saving.value = true;
   errorMsg.value = '';
   try {
+    const qualityProfilePatch =
+      profileId.value === ''
+        ? undefined
+        : profileId.value === '__clear__'
+          ? null
+          : profileId.value;
     await bulkEditTargets({
       target_ids: props.targetIds,
       monitored:
         monitoredChoice.value === 'unchanged' ? undefined : monitoredChoice.value === 'true',
-      quality_profile_id: profileId.value || undefined,
+      quality_profile_id: qualityProfilePatch,
       minimum_availability: minAvailability.value || undefined,
       add_tag_ids: addTagId.value ? [addTagId.value] : undefined,
       remove_tag_ids: removeTagId.value ? [removeTagId.value] : undefined,
@@ -69,37 +95,73 @@ async function applyBulk(): Promise<void> {
 }
 
 async function runBulkSearch(): Promise<void> {
-  if (props.targetIds.length === 0) return;
+  if (props.targetIds.length === 0 || !props.canGrab) return;
   searchingBulk.value = true;
   errorMsg.value = '';
   statusMsg.value = '';
-  let ok = 0;
+  let searched = 0;
+  let grabbed = 0;
+  let delayed = 0;
+  const failures: string[] = [];
   try {
     for (const tid of props.targetIds) {
-      await automaticSearch({ version_target_id: tid });
-      ok += 1;
+      try {
+        const res = await automaticSearch({ version_target_id: tid });
+        searched += 1;
+        grabbed += res.grabbed ?? 0;
+        delayed += res.delayed ?? 0;
+        if (res.grab_errors?.length) {
+          failures.push(...res.grab_errors);
+        }
+      } catch (err) {
+        failures.push(err instanceof ApiClientError ? err.message : 'Search failed');
+      }
     }
-    statusMsg.value = `Triggered automatic search for ${ok} target(s).`;
-  } catch (err) {
-    errorMsg.value = err instanceof ApiClientError ? err.message : 'Bulk search failed.';
+    if (searched > 0) {
+      const parts = [`Searched ${searched} of ${props.targetIds.length} target(s).`];
+      if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
+      if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
+      statusMsg.value = parts.join(' ');
+    }
+    if (failures.length > 0) {
+      const unique = Array.from(new Set(failures));
+      errorMsg.value = `${failures.length} error(s): ${unique.slice(0, 3).join('; ')}`;
+    }
   } finally {
     searchingBulk.value = false;
   }
 }
 
 async function runBulkDelete(): Promise<void> {
-  if (props.targetIds.length === 0) return;
+  if (props.targetIds.length === 0 || !props.canDelete) return;
   deletingBulk.value = true;
   errorMsg.value = '';
+  statusMsg.value = '';
+  let removed = 0;
+  const failures: string[] = [];
+  const shouldDeleteFiles = deleteFilesOnRemove.value && !props.readOnlyMode;
   try {
     for (const tid of props.targetIds) {
-      await deleteTarget(tid, addExclusionsOnDelete.value);
+      try {
+        await deleteTarget(tid, {
+          deleteFiles: shouldDeleteFiles,
+          addImportExclusion: addExclusionsOnDelete.value,
+        });
+        removed += 1;
+      } catch (err) {
+        failures.push(err instanceof ApiClientError ? err.message : 'Remove failed');
+      }
     }
     confirmBulkDelete.value = false;
-    emit('saved');
-    emit('close');
-  } catch (err) {
-    errorMsg.value = err instanceof ApiClientError ? err.message : 'Bulk remove failed.';
+    if (removed > 0) {
+      emit('saved');
+    }
+    if (failures.length === 0) {
+      emit('close');
+    } else {
+      const unique = Array.from(new Set(failures));
+      errorMsg.value = `Removed ${removed} of ${props.targetIds.length}; ${failures.length} failed: ${unique.slice(0, 3).join('; ')}`;
+    }
   } finally {
     deletingBulk.value = false;
   }
@@ -112,6 +174,7 @@ watch(
     errorMsg.value = '';
     statusMsg.value = '';
     confirmBulkDelete.value = false;
+    deleteFilesOnRemove.value = false;
     addExclusionsOnDelete.value = false;
     monitoredChoice.value = 'unchanged';
     profileId.value = '';
@@ -171,6 +234,7 @@ watch(
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui"
           >
             <option value="">No Change</option>
+            <option value="__clear__">Clear (No Profile)</option>
             <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
               {{ qualityProfileOptionLabel(p) }}
             </option>
@@ -224,7 +288,8 @@ watch(
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="searchingBulk || saving || deletingBulk || targetIds.length === 0"
+            :disabled="!canGrab || searchingBulk || saving || deletingBulk || targetIds.length === 0"
+            :title="!canGrab ? 'Requires queue.manage permission' : undefined"
             @click="runBulkSearch"
           >
             <Loader2 v-if="searchingBulk" class="h-3.5 w-3.5 animate-spin" />
@@ -232,6 +297,7 @@ watch(
             <span>Auto-Search Selected ({{ targetIds.length }})</span>
           </button>
           <button
+            v-if="canDelete"
             type="button"
             class="btn btn-sm text-err"
             :disabled="deletingBulk || saving || targetIds.length === 0"
@@ -243,16 +309,35 @@ watch(
         </div>
 
         <div
-          v-if="confirmBulkDelete"
+          v-if="confirmBulkDelete && canDelete"
           class="border border-err/40 bg-err-soft rounded-ui p-3 space-y-2.5 text-xs"
         >
           <p class="text-err font-medium">
-            Remove {{ targetIds.length }} target(s) from Marquee? Files on disk will be preserved.
+            {{
+              deleteFilesOnRemove && !readOnlyMode
+                ? `Remove ${targetIds.length} target(s) from Marquee and delete their media files from disk?`
+                : `Remove ${targetIds.length} target(s) from Marquee? Files on disk will be preserved.`
+            }}
           </p>
-          <label class="inline-flex items-center gap-2 text-fg cursor-pointer">
-            <input v-model="addExclusionsOnDelete" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Add removed items to import exclusion list</span>
-          </label>
+          <div class="flex flex-col gap-1.5">
+            <label
+              class="inline-flex items-center gap-2 text-fg"
+              :class="readOnlyMode ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+              :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
+            >
+              <input
+                v-model="deleteFilesOnRemove"
+                type="checkbox"
+                :disabled="readOnlyMode"
+                class="accent-[var(--accent)]"
+              />
+              <span>Also delete media files from disk</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-fg cursor-pointer">
+              <input v-model="addExclusionsOnDelete" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Add removed items to import exclusion list</span>
+            </label>
+          </div>
           <div class="flex gap-2">
             <button
               type="button"
@@ -280,7 +365,7 @@ watch(
         </button>
         <button
           type="button"
-          :disabled="saving || targetIds.length === 0"
+          :disabled="saving || targetIds.length === 0 || !hasChanges"
           class="inline-flex h-9 items-center gap-1.5 bg-accent px-4 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
           @click="applyBulk"
         >

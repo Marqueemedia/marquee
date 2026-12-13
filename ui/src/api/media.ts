@@ -22,6 +22,7 @@ export type RematchMediaBody = Schema<'RematchMediaBody'>;
 export type AssignFileEpisodesBody = Schema<'AssignFileEpisodesBody'>;
 export type UpsertMovieBody = Schema<'UpsertMovieBody'>;
 export type UpsertSeriesBody = Schema<'UpsertSeriesBody'>;
+export type UpdateMediaItemBody = Schema<'UpdateMediaItemBody'>;
 export type UpsertSeasonBody = Schema<'UpsertSeasonBody'>;
 export type UpsertEpisodeBody = Schema<'UpsertEpisodeBody'>;
 export type GenreResponse = Schema<'GenreResponse'>;
@@ -79,6 +80,14 @@ export function upsertMovie(body: UpsertMovieBody): Promise<MediaItemDetailRespo
 /** Adds (or updates) a series/anime in the catalog. */
 export function upsertSeries(body: UpsertSeriesBody): Promise<MediaItemDetailResponse> {
   return api.post('/api/v1/media/series', { body });
+}
+
+/** Updates an existing media item in-place by ID without altering metadata sync timestamps. */
+export function updateMediaItem(
+  id: string,
+  body: UpdateMediaItemBody,
+): Promise<MediaItemDetailResponse> {
+  return api.patch('/api/v1/media/{id}', { path: { id }, body });
 }
 
 export function listGenres(): Promise<GenreResponse[]> {

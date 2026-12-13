@@ -8,6 +8,7 @@ import {
   type OrganizePreviewItemResponse,
 } from '@/api/mediaManagement';
 import { ApiClientError } from '@/lib/api';
+import { useSseEvent } from '@/composables/useSseEvent';
 
 export interface OrganizeTargetScope {
   id: string;
@@ -23,10 +24,12 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     targets: OrganizeTargetScope[];
+    mediaItemId?: string | null;
     subtitle?: string | null;
     readOnlyMode?: boolean;
   }>(),
   {
+    mediaItemId: null,
     subtitle: null,
     readOnlyMode: false,
   },
@@ -39,6 +42,7 @@ const emit = defineEmits<{
 
 const loading = ref(false);
 const applying = ref(false);
+const queued = ref(false);
 const error = ref('');
 const feedback = ref('');
 const items = ref<ScopedPreviewItem[]>([]);
@@ -54,11 +58,12 @@ const resolvedSubtitle = computed(() => {
   return props.targets[0]?.label || 'Version Target';
 });
 
-async function loadPreview(): Promise<void> {
+async function loadPreview(postCompleteMessage?: string): Promise<void> {
   if (!props.open || props.targets.length === 0) return;
   loading.value = true;
   error.value = '';
-  feedback.value = '';
+  queued.value = false;
+  feedback.value = postCompleteMessage ?? '';
   try {
     const groups = await Promise.all(
       props.targets.map(async (target) => {
@@ -79,20 +84,34 @@ async function loadPreview(): Promise<void> {
 }
 
 watch(
-  () => [props.open, props.targets.map((t) => t.id).join(',')] as const,
-  ([isOpen]) => {
-    if (isOpen) void loadPreview();
+  () => (props.open ? props.targets.map((t) => t.id).join(',') : ''),
+  (openKey) => {
+    if (openKey) {
+      void loadPreview();
+    } else {
+      queued.value = false;
+      feedback.value = '';
+    }
   },
   { immediate: true },
 );
 
+useSseEvent('media.updated', (ev) => {
+  if (!props.open || ev.reason !== 'media.organized') return;
+  if (props.mediaItemId && ev.media_item_id && String(ev.media_item_id) !== String(props.mediaItemId)) {
+    return;
+  }
+  void loadPreview('Rename complete. Preview updated.');
+});
+
 async function handleApply(): Promise<void> {
-  if (props.readOnlyMode || changedTargetIds.value.length === 0) return;
+  if (props.readOnlyMode || queued.value || changedTargetIds.value.length === 0) return;
   applying.value = true;
   error.value = '';
   feedback.value = '';
   try {
     const results = await Promise.all(changedTargetIds.value.map((id) => applyOrganize(id)));
+    queued.value = true;
     if (results.length === 1) {
       feedback.value = `Rename job queued (#${results[0].job_id}). Files will update automatically on completion.`;
     } else {
@@ -194,12 +213,12 @@ async function handleApply(): Promise<void> {
         <button
           type="button"
           class="btn btn-primary"
-          :disabled="applying || loading || readOnlyMode || changedItems.length === 0"
+          :disabled="applying || loading || queued || readOnlyMode || changedItems.length === 0"
           @click="handleApply"
         >
-          <Loader2 v-if="applying" class="h-3.5 w-3.5 animate-spin" />
+          <Loader2 v-if="applying || queued" class="h-3.5 w-3.5 animate-spin" />
           <FolderSync v-else class="h-3.5 w-3.5" />
-          <span>Apply Rename ({{ changedItems.length }})</span>
+          <span>{{ queued ? 'Rename Queued…' : `Apply Rename (${changedItems.length})` }}</span>
         </button>
       </div>
     </template>

@@ -19,9 +19,9 @@ use marquee_core::{
     MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary, MoveTargetRequest,
     MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView, TargetEpisodeView,
     TargetListFilter, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
-    UpdateCollectionInput, UpdateVersionTargetInput, UpsertAliasInput, UpsertCollectionInput,
-    UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,
-    UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
+    UpdateCollectionInput, UpdateMediaItemInput, UpdateVersionTargetInput, UpsertAliasInput,
+    UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
+    UpsertSeasonInput, UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
@@ -344,6 +344,38 @@ fn default_series_type() -> SeriesType {
 
 fn default_episode_ordering() -> EpisodeOrdering {
     EpisodeOrdering::TmdbAired
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateMediaItemBody {
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<i32>)]
+    pub year: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub overview: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub status: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub in_cinemas_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub digital_release_date: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub physical_release_date: Option<Option<String>>,
+    pub series_type: Option<SeriesType>,
+    pub episode_ordering: Option<EpisodeOrdering>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub network_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub broadcast_type: Option<Option<String>>,
+    pub aliases: Option<Vec<MediaAliasDto>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1202,6 +1234,57 @@ async fn get_media_item(
 }
 
 #[utoipa::path(
+    patch,
+    path = "/media/{id}",
+    tag = "Media",
+    params(("id" = MediaItemId, Path, description = "Media item ID")),
+    request_body = UpdateMediaItemBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Media item updated", body = MediaItemDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_media_item(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateMediaItemBody>,
+) -> Result<Json<MediaItemDetailResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .catalog
+        .update_media_item(
+            MediaItemId::new(id),
+            UpdateMediaItemInput {
+                title: body.title,
+                year: body.year,
+                overview: body.overview,
+                status: body.status,
+                in_cinemas_date: body.in_cinemas_date,
+                digital_release_date: body.digital_release_date,
+                physical_release_date: body.physical_release_date,
+                series_type: body.series_type,
+                episode_ordering: body.episode_ordering,
+                network_name: body.network_name,
+                broadcast_type: body.broadcast_type,
+                aliases: body.aliases.map(|list| {
+                    list.into_iter()
+                        .map(|a| UpsertAliasInput {
+                            alias: a.alias,
+                            language: a.language,
+                            source: a.source,
+                        })
+                        .collect()
+                }),
+            },
+        )
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
     delete,
     path = "/media/{id}",
     tag = "Media",
@@ -1560,7 +1643,33 @@ async fn move_target(
 
     let target_id = VersionTargetId::new(id);
     // Ensure the target exists before enqueueing background work.
-    let _ = state.runtime.targets.get_target(target_id).await?;
+    let target = state.runtime.targets.get_target(target_id).await?;
+
+    let cfg = state
+        .runtime
+        .importer
+        .get_media_management_config()
+        .await?;
+    if cfg.read_only_mode {
+        if body.move_files && !target.files.is_empty() {
+            return Err(marquee_core::CoreError::Forbidden(
+                "Cannot move files on disk while read_only_mode is enabled".to_string(),
+            )
+            .into());
+        }
+        if let MoveCollisionActionBody::ReplaceExisting { replace_target_id } =
+            &body.collision_action
+        {
+            let rep = state.runtime.targets.get_target(*replace_target_id).await?;
+            if !rep.files.is_empty() {
+                return Err(marquee_core::CoreError::Forbidden(
+                    "Cannot replace existing target files while read_only_mode is enabled"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+    }
 
     let move_req = MoveTargetRequest {
         version_target_id: target_id,
@@ -2199,7 +2308,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_genres))
         .routes(routes!(lookup_media))
         .routes(routes!(lookup_anime_mappings))
-        .routes(routes!(get_media_item, delete_media_item))
+        .routes(routes!(get_media_item, update_media_item, delete_media_item))
         .routes(routes!(refresh_media_metadata))
         .routes(routes!(rematch_media_item))
         .routes(routes!(sync_media_episodes))

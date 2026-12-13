@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use futures::future::join_all;
 use marquee_db::entities::{
     download_blocklist, episodes, indexer_tags, indexers, media_external_ids, media_file_episodes,
     media_files, media_items, version_target_episodes, version_target_tags, version_targets,
@@ -274,52 +275,69 @@ impl AcquisitionService {
         eligible_indexers: &'a [indexers::Model],
         query_params: &SearchQueryParams,
     ) -> (Vec<(&'a indexers::Model, RawRelease)>, Vec<String>) {
-        let mut raw_hits: Vec<(&'a indexers::Model, RawRelease)> = Vec::new();
-        let mut indexer_errors = Vec::new();
+        const MAX_CONCURRENT_INDEXER_QUERIES: usize = 6;
+        let semaphore = tokio::sync::Semaphore::new(MAX_CONCURRENT_INDEXER_QUERIES);
 
-        for idx_row in eligible_indexers {
-            let client = match self.build_indexer_adapter(idx_row) {
-                Ok(c) => c,
-                Err(err) => {
-                    let msg = redact_urls_in_text(&err.to_string());
-                    self.record_indexer_outcome(
-                        idx_row.id,
-                        false,
-                        0,
-                        Some(msg.clone()),
-                        None,
-                        true,
-                    )
-                    .await;
-                    indexer_errors.push(format!("{}: {}", idx_row.name, msg));
-                    continue;
-                }
-            };
-            let started = Instant::now();
-            match client.search(query_params).await {
-                Ok(releases) => {
-                    let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
+        let outcomes = join_all(eligible_indexers.iter().map(|idx_row| {
+            let sem = &semaphore;
+            async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .expect("indexer query semaphore should never be closed");
+                let client = match self.build_indexer_adapter(idx_row) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let msg = redact_urls_in_text(&err.to_string());
+                        self.record_indexer_outcome(
+                            idx_row.id,
+                            false,
+                            0,
+                            Some(msg.clone()),
+                            None,
+                            true,
+                        )
                         .await;
-                    for rel in releases {
-                        raw_hits.push((idx_row, rel));
+                        return (Vec::new(), Some(format!("{}: {}", idx_row.name, msg)));
+                    }
+                };
+                let started = Instant::now();
+                match client.search(query_params).await {
+                    Ok(releases) => {
+                        let latency =
+                            i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        self.record_indexer_outcome(idx_row.id, true, latency, None, None, false)
+                            .await;
+                        let hits = releases.into_iter().map(|rel| (idx_row, rel)).collect();
+                        (hits, None)
+                    }
+                    Err(err) => {
+                        let latency =
+                            i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        let (retry_after, is_local) = classify_indexer_error(&err);
+                        let msg = redact_urls_in_text(&err.to_string());
+                        self.record_indexer_outcome(
+                            idx_row.id,
+                            false,
+                            latency,
+                            Some(msg.clone()),
+                            retry_after,
+                            is_local,
+                        )
+                        .await;
+                        (Vec::new(), Some(format!("{}: {}", idx_row.name, msg)))
                     }
                 }
-                Err(err) => {
-                    let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                    let (retry_after, is_local) = classify_indexer_error(&err);
-                    let msg = redact_urls_in_text(&err.to_string());
-                    self.record_indexer_outcome(
-                        idx_row.id,
-                        false,
-                        latency,
-                        Some(msg.clone()),
-                        retry_after,
-                        is_local,
-                    )
-                    .await;
-                    indexer_errors.push(format!("{}: {}", idx_row.name, msg));
-                }
+            }
+        }))
+        .await;
+
+        let mut raw_hits: Vec<(&'a indexers::Model, RawRelease)> = Vec::new();
+        let mut indexer_errors = Vec::new();
+        for (hits, err_opt) in outcomes {
+            raw_hits.extend(hits);
+            if let Some(err) = err_opt {
+                indexer_errors.push(err);
             }
         }
 
