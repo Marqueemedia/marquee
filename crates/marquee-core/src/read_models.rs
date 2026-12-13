@@ -3,8 +3,9 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, Statement, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    sea_query::{Alias, Expr, OnConflict},
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,8 @@ pub struct LibraryBrowseQuery {
     pub monitored: Option<bool>,
     pub has_file: Option<bool>,
     pub cutoff_met: Option<bool>,
+    pub wanted_missing: Option<bool>,
+    pub wanted_cutoff: Option<bool>,
     pub status: Option<String>,
     pub genre_id: Option<GenreId>,
     pub tag_id: Option<TagId>,
@@ -217,6 +220,8 @@ pub struct ScrubberBucket {
 pub struct LibraryBrowseResponse {
     pub items: Vec<BrowseTargetCard>,
     pub total: u64,
+    pub total_size_bytes: i64,
+    pub missing_count: u64,
     pub page: u64,
     pub page_size: u64,
     pub has_more: bool,
@@ -722,36 +727,38 @@ impl ReadModelService {
             }
         }
 
-        // Push target-column boolean/count predicates into SQL before loading rows.
-        let sql_monitored = match (query.monitored, vl.as_ref().and_then(|v| v.rules.monitored)) {
-            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
-            (Some(a), _) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        if let Some(mon) = sql_monitored {
-            target_q = target_q.filter(version_targets::Column::Monitored.eq(mon));
-        }
-
-        let sql_cutoff = match (query.cutoff_met, vl.as_ref().and_then(|v| v.rules.cutoff_met)) {
-            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
-            (Some(a), _) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        if let Some(cm) = sql_cutoff {
-            target_q = target_q.filter(version_targets::Column::CutoffMet.eq(cm));
-        }
-
-        let sql_has_file = match (query.has_file, vl.as_ref().and_then(|v| v.rules.has_file)) {
-            (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
-            (Some(a), _) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        if let Some(hf) = sql_has_file {
-            if hf {
-                target_q = target_q.filter(version_targets::Column::FileCount.gt(0));
-            } else {
-                target_q = target_q.filter(version_targets::Column::FileCount.eq(0));
+        if query.wanted_missing == Some(true) {
+            if effective_monitored == Some(false) {
+                return Ok(empty_browse_response(&query));
             }
+            target_q = target_q.filter(
+                Condition::all()
+                    .add(version_targets::Column::Monitored.eq(true))
+                    .add(
+                        Condition::any()
+                            .add(version_targets::Column::MissingMonitoredCount.gt(0))
+                            .add(
+                                Condition::all()
+                                    .add(version_targets::Column::FileCount.eq(0))
+                                    .add(version_targets::Column::MonitoredEpisodeCount.eq(0)),
+                            ),
+                    ),
+            );
+        }
+        if query.wanted_cutoff == Some(true) {
+            if effective_monitored == Some(false)
+                || effective_has_file == Some(false)
+                || effective_cutoff == Some(true)
+            {
+                return Ok(empty_browse_response(&query));
+            }
+            target_q = target_q.filter(
+                Condition::all()
+                    .add(version_targets::Column::Monitored.eq(true))
+                    .add(version_targets::Column::FileCount.gt(0))
+                    .add(version_targets::Column::CutoffMet.eq(false))
+                    .add(version_targets::Column::MissingMonitoredCount.eq(0)),
+            );
         }
 
         // Fast SQL-paginated path when no facets/scrubber, no item-level/tag filters,
@@ -772,6 +779,7 @@ impl ReadModelService {
             || query.status.as_deref().is_some_and(|s| !s.trim().is_empty())
             || query.resolution.as_deref().is_some_and(|s| !s.trim().is_empty())
             || query.hdr.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.starts_with.as_deref().is_some_and(|s| !s.trim().is_empty())
             || query.year_min.is_some()
             || query.year_max.is_some();
 
@@ -786,6 +794,40 @@ impl ReadModelService {
             if total == 0 {
                 return Ok(empty_browse_response(&query));
             }
+            let total_size_bytes: i64 = {
+                use sea_orm::sea_query::ExprTrait as _;
+                target_q
+                    .clone()
+                    .select_only()
+                    .column_as(
+                        Expr::col(version_targets::Column::TotalSizeBytes)
+                            .sum()
+                            .cast_as(Alias::new("BIGINT")),
+                        "total_size",
+                    )
+                    .into_tuple::<Option<i64>>()
+                    .one(conn)
+                    .await?
+                    .flatten()
+                    .unwrap_or(0)
+            };
+            let missing_count = target_q
+                .clone()
+                .filter(
+                    Condition::all()
+                        .add(version_targets::Column::Monitored.eq(true))
+                        .add(
+                            Condition::any()
+                                .add(version_targets::Column::MissingMonitoredCount.gt(0))
+                                .add(
+                                    Condition::all()
+                                        .add(version_targets::Column::FileCount.eq(0))
+                                        .add(version_targets::Column::MonitoredEpisodeCount.eq(0)),
+                                ),
+                        ),
+                )
+                .count(conn)
+                .await?;
             let page = query.page.unwrap_or(1).max(1);
             let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
             let offset = (page - 1).saturating_mul(page_size);
@@ -849,6 +891,8 @@ impl ReadModelService {
             return Ok(LibraryBrowseResponse {
                 items,
                 total,
+                total_size_bytes,
+                missing_count,
                 page,
                 page_size,
                 has_more,
@@ -931,7 +975,7 @@ impl ReadModelService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
-        let status_filter = match (query_status, vl_status) {
+        let status_filter = match (query_status, vl_status.clone()) {
             (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -986,6 +1030,12 @@ impl ReadModelService {
             .map(|s| s.to_ascii_uppercase());
 
         let mut cards: Vec<BrowseTargetCard> = Vec::new();
+        // Disjunctive facet tallies so selecting one resolution/HDR/status/media_type
+        // does not collapse the dropdown to a single option.
+        let mut facet_resolutions: BTreeMap<String, u64> = BTreeMap::new();
+        let mut facet_hdr_formats: BTreeMap<String, u64> = BTreeMap::new();
+        let mut facet_statuses: BTreeMap<String, u64> = BTreeMap::new();
+        let mut facet_media_types: BTreeMap<String, u64> = BTreeMap::new();
         for t in target_rows {
             let Some(item) = item_map.get(&t.media_item_id) else {
                 continue;
@@ -996,8 +1046,8 @@ impl ReadModelService {
                 continue;
             }
             let item_mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
-            if let Some(mt) = effective_media_type
-                && item_mt != mt
+            if let Some(vmt) = vl_media_type
+                && item_mt != vmt
             {
                 continue;
             }
@@ -1013,18 +1063,6 @@ impl ReadModelService {
             {
                 continue;
             }
-            if let Some(ref st) = status_filter
-                && item.status.to_lowercase() != *st
-            {
-                continue;
-            }
-            if let Some(ref rf) = res_filter
-                && t.best_resolution
-                    .as_deref()
-                    .is_none_or(|r| r.to_lowercase() != *rf)
-            {
-                continue;
-            }
             if !vl_resolutions.is_empty()
                 && t.best_resolution
                     .as_deref()
@@ -1032,17 +1070,15 @@ impl ReadModelService {
             {
                 continue;
             }
-            if let Some(ref hf) = hdr_filter
-                && t.best_hdr
-                    .as_deref()
-                    .is_none_or(|h| h.to_lowercase() != *hf)
-            {
-                continue;
-            }
             if !vl_hdrs.is_empty()
                 && t.best_hdr
                     .as_deref()
                     .is_none_or(|h| !vl_hdrs.contains(&h.to_lowercase()))
+            {
+                continue;
+            }
+            if let Some(ref vst) = vl_status
+                && item.status.to_lowercase() != *vst
             {
                 continue;
             }
@@ -1054,6 +1090,42 @@ impl ReadModelService {
             if let Some(ymax) = year_max
                 && item.year.is_none_or(|y| y > ymax)
             {
+                continue;
+            }
+
+            let mt_ok = effective_media_type.is_none_or(|mt| item_mt == mt);
+            let status_ok = status_filter
+                .as_ref()
+                .is_none_or(|st| item.status.to_lowercase() == *st);
+            let res_ok = res_filter
+                .as_ref()
+                .is_none_or(|rf| t.best_resolution.as_deref().is_some_and(|r| r.to_lowercase() == *rf));
+            let hdr_ok = hdr_filter
+                .as_ref()
+                .is_none_or(|hf| t.best_hdr.as_deref().is_some_and(|h| h.to_lowercase() == *hf));
+
+            if query.include_facets {
+                if status_ok && res_ok && hdr_ok {
+                    *facet_media_types
+                        .entry(item_mt.as_str().to_string())
+                        .or_insert(0) += 1;
+                }
+                if mt_ok && res_ok && hdr_ok {
+                    *facet_statuses.entry(item.status.clone()).or_insert(0) += 1;
+                }
+                if mt_ok && status_ok && hdr_ok
+                    && let Some(ref r) = t.best_resolution
+                {
+                    *facet_resolutions.entry(r.clone()).or_insert(0) += 1;
+                }
+                if mt_ok && status_ok && res_ok
+                    && let Some(ref h) = t.best_hdr
+                {
+                    *facet_hdr_formats.entry(h.clone()).or_insert(0) += 1;
+                }
+            }
+
+            if !mt_ok || !status_ok || !res_ok || !hdr_ok {
                 continue;
             }
 
@@ -1110,7 +1182,17 @@ impl ReadModelService {
         });
 
         let facets = if query.include_facets {
-            Some(compute_facets(&cards))
+            let mut base = compute_facets(&cards);
+            let to_vec = |m: BTreeMap<String, u64>| -> Vec<FacetBucket> {
+                m.into_iter()
+                    .map(|(value, count)| FacetBucket { value, count })
+                    .collect()
+            };
+            base.media_types = to_vec(facet_media_types);
+            base.resolutions = to_vec(facet_resolutions);
+            base.hdr_formats = to_vec(facet_hdr_formats);
+            base.statuses = to_vec(facet_statuses);
+            Some(base)
         } else {
             None
         };
@@ -1126,6 +1208,17 @@ impl ReadModelService {
         }
 
         let total = cards.len() as u64;
+        let total_size_bytes: i64 = cards
+            .iter()
+            .fold(0i64, |acc, c| acc.saturating_add(c.total_size_bytes.max(0)));
+        let missing_count: u64 = cards
+            .iter()
+            .filter(|c| {
+                c.monitored
+                    && (c.missing_monitored_count > 0
+                        || (c.file_count == 0 && c.monitored_episode_count == 0))
+            })
+            .count() as u64;
         let page = query.page.unwrap_or(1).max(1);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
         let offset_u64 = (page - 1).saturating_mul(page_size);
@@ -1140,6 +1233,8 @@ impl ReadModelService {
         Ok(LibraryBrowseResponse {
             items: page_items,
             total,
+            total_size_bytes,
+            missing_count,
             page,
             page_size,
             has_more,
@@ -2087,6 +2182,8 @@ fn empty_browse_response(query: &LibraryBrowseQuery) -> LibraryBrowseResponse {
     LibraryBrowseResponse {
         items: Vec::new(),
         total: 0,
+        total_size_bytes: 0,
+        missing_count: 0,
         page,
         page_size,
         has_more: false,

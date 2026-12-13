@@ -5,12 +5,21 @@ import { createRouter, createMemoryHistory } from 'vue-router';
 import { i18n } from '@/i18n';
 import LibraryView from '@/views/library/LibraryView.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vue';
+import MassEditModal from '@/components/library/MassEditModal.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
 const browseMock = vi.fn();
 const listLibrariesMock = vi.fn().mockResolvedValue([]);
 const upsertMovieMock = vi.fn().mockResolvedValue({ id: '99' });
+const refreshMediaMetadataMock = vi.fn().mockResolvedValue({ id: '99' });
+const getMediaMock = vi.fn().mockResolvedValue({ id: '10', title: 'Arrival', overview: 'First contact.' });
+const getTargetMock = vi.fn().mockResolvedValue({
+  summary: { id: '100', monitored: true, quality_profile_id: '1' },
+  files: [],
+  episodes: [],
+});
 const createTargetMock = vi.fn().mockResolvedValue({ summary: { id: '200' } });
 const listTargetsMock = vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100, has_more: false });
 const bulkEditTargetsMock = vi.fn().mockResolvedValue([]);
@@ -40,9 +49,10 @@ vi.mock('@/api/libraries', () => ({
 
 vi.mock('@/api/media', () => ({
   listGenres: vi.fn().mockResolvedValue([{ id: '1', name: 'Sci-Fi' }]),
-  getMedia: vi.fn().mockResolvedValue({ id: '10', title: 'Arrival', overview: 'First contact.' }),
+  getMedia: (...args: unknown[]) => getMediaMock(...args),
   rescanMedia: vi.fn().mockResolvedValue({ job_id: '2' }),
   lookupMedia: vi.fn().mockResolvedValue([]),
+  refreshMediaMetadata: (...args: unknown[]) => refreshMediaMetadataMock(...args),
   upsertMovie: (...args: unknown[]) => upsertMovieMock(...args),
   upsertSeries: vi.fn().mockResolvedValue({ id: '100' }),
 }));
@@ -61,11 +71,7 @@ vi.mock('@/api/tags', () => ({
 vi.mock('@/api/targets', () => ({
   listTargets: (...args: unknown[]) => listTargetsMock(...args),
   createTarget: (...args: unknown[]) => createTargetMock(...args),
-  getTarget: vi.fn().mockResolvedValue({
-    summary: { id: '100', monitored: true },
-    files: [],
-    episodes: [],
-  }),
+  getTarget: (...args: unknown[]) => getTargetMock(...args),
   updateTarget: vi.fn(),
   bulkEditTargets: (...args: unknown[]) => bulkEditTargetsMock(...args),
   deleteTarget: (...args: unknown[]) => deleteTargetMock(...args),
@@ -101,6 +107,8 @@ const sampleBrowse = {
   page: 1,
   page_size: 60,
   has_more: false,
+  total_size_bytes: 24_000_000_000,
+  missing_count: 0,
   facets: {
     media_types: [{ value: 'movie', count: 1 }],
     resolutions: [{ value: '2160p', count: 1 }],
@@ -186,8 +194,7 @@ describe('LibraryView', () => {
     const lastQuery = browseMock.mock.calls.at(-1)?.[0];
     expect(lastQuery).toMatchObject({
       library_id: 1,
-      monitored: true,
-      has_file: false,
+      wanted_missing: true,
     });
   });
 
@@ -481,6 +488,290 @@ describe('LibraryView', () => {
 
     expect(automaticSearchMock).toHaveBeenCalledWith({ version_target_id: '100' });
     expect(wrapper.text()).toContain('Grabbed 1.');
+
+    wrapper.unmount();
+  });
+
+  it('uses server-computed totals/missing counts, semantic ObiVersionChip status, and TV partial Missing (N) status', async () => {
+    browseMock.mockResolvedValueOnce({
+      ...sampleBrowse,
+      items: [
+        {
+          ...sampleBrowse.items[0],
+          version_target_id: '201',
+          media_item_id: '21',
+          media_type: 'series',
+          title: 'Andor',
+          sort_title: 'andor',
+          file_count: 10,
+          total_size_bytes: 40_000_000_000,
+          monitored_episode_count: 12,
+          available_episode_count: 10,
+          missing_monitored_count: 2,
+          cutoff_met: false,
+          best_resolution: '1080p',
+          best_hdr: null,
+        },
+      ],
+      total: 120,
+      total_size_bytes: 9_500_000_000_000,
+      missing_count: 17,
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/library/:libraryId', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/library/1');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: '1', virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    // Server aggregates displayed in command bar metrics rather than page-1 sums
+    expect(wrapper.text()).toContain('120');
+    expect(wrapper.text()).toContain('17');
+    // ObiVersionChip status dot gets semantic err color (not muted)
+    const dot = wrapper.find('article span[style*="var(--err)"]');
+    expect(dot.exists()).toBe(true);
+
+    // Switch to Ledger view to confirm TV partial-missing label is "Missing (2)"
+    await wrapper.find('button[title="Ledger Table"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Missing (2)');
+
+    wrapper.unmount();
+  });
+
+  it('hydrates TMDB metadata before creating targets, filters disabled libraries, and gates searchOnAdd on queue.manage in AddMediaModal', async () => {
+    const callOrder: string[] = [];
+    upsertMovieMock.mockReset().mockImplementation(async () => {
+      callOrder.push('upsertMovie');
+      return { id: '333' };
+    });
+    refreshMediaMetadataMock.mockReset().mockImplementation(async () => {
+      callOrder.push('refreshMediaMetadata');
+      return { id: '333' };
+    });
+    createTargetMock.mockReset().mockImplementation(async () => {
+      callOrder.push('createTarget');
+      return { summary: { id: '444' } };
+    });
+    listLibrariesMock.mockResolvedValueOnce([
+      {
+        id: '1',
+        name: 'Active Movies',
+        media_type: 'movie',
+        enabled: true,
+        default_quality_profile_id: '1',
+        root_folders: [{ id: '10', library_id: '1', path: '/mnt/movies', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+      },
+      {
+        id: '2',
+        name: 'Disabled Movies',
+        media_type: 'movie',
+        enabled: false,
+        default_quality_profile_id: '1',
+        root_folders: [{ id: '20', library_id: '2', path: '/mnt/disabled', is_default: true }],
+        default_monitor_preset: 'all',
+        default_minimum_availability: 'released',
+      },
+    ]);
+
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000002',
+      username: 'curator',
+      email: null,
+      roles: ['Manager'],
+      permissions: ['library.view', 'library.manage'], // intentionally no queue.manage
+    });
+
+    const wrapper = mount(AddMediaModal, {
+      attachTo: document.body,
+      props: {
+        open: false,
+        mediaType: 'movie',
+        initialSelection: {
+          media_type: 'movie',
+          title: 'Interstellar',
+          year: 2014,
+          tmdb_id: 157336,
+          tvdb_id: null,
+          imdb_id: null,
+          poster_url: null,
+          overview: 'Beyond the wormhole.',
+          local_media_item_id: null,
+        },
+      },
+      global: { plugins: [i18n] },
+    });
+
+    try {
+      await wrapper.setProps({ open: true });
+      await flushPromises();
+
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain('Active Movies');
+      expect(dialog.textContent).not.toContain('Disabled Movies');
+
+      const searchCheckbox = Array.from(dialog.querySelectorAll('input[type="checkbox"]')).at(-1) as HTMLInputElement;
+      expect(searchCheckbox.disabled).toBe(true);
+      expect(searchCheckbox.checked).toBe(false);
+
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Add to Library'),
+      ) as HTMLButtonElement;
+      submitBtn.click();
+      await flushPromises();
+
+      expect(callOrder).toEqual(['upsertMovie', 'refreshMediaMetadata', 'createTarget']);
+      expect(refreshMediaMetadataMock).toHaveBeenCalledWith('333');
+      expect(createTargetMock).toHaveBeenCalledWith(
+        '333',
+        expect.objectContaining({
+          library_id: '1',
+          search_on_add: false,
+        }),
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('MassEditModal emits removed only for succeeded IDs on partial delete failure and blocks same-tag conflict', async () => {
+    deleteTargetMock
+      .mockReset()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Disk busy'));
+
+    const wrapper = mount(MassEditModal, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        targetIds: ['100', '200'],
+        profiles: [{ id: '1', name: '1080p HD' } as never],
+        tags: [{ id: '1', name: '4k' } as never],
+        recycleBinPath: '/mnt/recycle',
+        canDelete: true,
+        canGrab: true,
+        readOnlyMode: false,
+      },
+      global: { plugins: [i18n] },
+    });
+
+    try {
+      await flushPromises();
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+
+      // Selecting same tag for Add and Remove triggers conflict warning and disables Apply
+      const selects = Array.from(dialog.querySelectorAll('select')) as HTMLSelectElement[];
+      const addTagSelect = selects[3]!;
+      const removeTagSelect = selects[4]!;
+      addTagSelect.value = '1';
+      addTagSelect.dispatchEvent(new Event('change'));
+      removeTagSelect.value = '1';
+      removeTagSelect.dispatchEvent(new Event('change'));
+      await flushPromises();
+      expect(dialog.textContent).toContain('cannot be the same tag');
+      const applyBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Apply Changes'),
+      ) as HTMLButtonElement;
+      expect(applyBtn.disabled).toBe(true);
+
+      // Open remove confirm, check delete-files to see Recycle Bin hint, confirm partial failure
+      const removeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Remove Selected'),
+      ) as HTMLButtonElement;
+      removeBtn.click();
+      await flushPromises();
+
+      const deleteFilesCb = dialog.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      deleteFilesCb.click();
+      await flushPromises();
+      expect(dialog.textContent).toContain('/mnt/recycle');
+
+      const confirmBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Confirm Remove'),
+      ) as HTMLButtonElement;
+      confirmBtn.click();
+      await flushPromises();
+
+      expect(wrapper.emitted('removed')).toEqual([[['100']]]);
+      expect(wrapper.emitted('close')).toBeUndefined();
+      expect(dialog.textContent).toContain('Removed 1 of 2; 1 failed');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('LibraryQuickInspector discards stale responses when switching cards rapidly', async () => {
+    let resolveFirstMedia!: (v: unknown) => void;
+    let resolveFirstTarget!: (v: unknown) => void;
+    getMediaMock
+      .mockReset()
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirstMedia = r; }))
+      .mockResolvedValueOnce({ id: '20', title: 'Dune', overview: 'Fresh overview for Dune.' });
+    getTargetMock
+      .mockReset()
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirstTarget = r; }))
+      .mockResolvedValueOnce({
+        summary: {
+          id: '200',
+          label: 'Default',
+          monitored: true,
+          cutoff_met: true,
+          file_count: 1,
+          total_size_bytes: 10_000_000_000,
+          missing_monitored_count: 0,
+          monitored_episode_count: 0,
+          available_episode_count: 0,
+          quality_profile_id: '1',
+          best_resolution: '2160p',
+          best_hdr: 'DV',
+        },
+        files: [],
+        episodes: [],
+      });
+
+    const cardA = { ...sampleBrowse.items[0], version_target_id: '100', media_item_id: '10', title: 'Arrival' };
+    const cardB = { ...sampleBrowse.items[0], version_target_id: '200', media_item_id: '20', title: 'Dune' };
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/');
+    await router.isReady();
+
+    const wrapper = mount(LibraryQuickInspector, {
+      props: { open: true, card: cardA as never, mode: 'docked' },
+      global: { plugins: [i18n, router] },
+    });
+
+    // Switch immediately to cardB before cardA's promises settle
+    await wrapper.setProps({ card: cardB as never });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Fresh overview for Dune.');
+
+    // Now resolve cardA's stale response late — it must NOT overwrite cardB
+    resolveFirstMedia({ id: '10', title: 'Arrival', overview: 'STALE overview for Arrival.' });
+    resolveFirstTarget({ summary: { id: '100', monitored: false }, files: [], episodes: [] });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Fresh overview for Dune.');
+    expect(wrapper.text()).not.toContain('STALE overview for Arrival.');
 
     wrapper.unmount();
   });

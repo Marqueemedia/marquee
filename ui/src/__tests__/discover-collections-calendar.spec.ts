@@ -152,6 +152,7 @@ vi.mock('@/api/media', () => ({
   syncCollection: vi.fn(),
   updateCollection: vi.fn(),
   lookupMedia: vi.fn().mockResolvedValue([]),
+  refreshMediaMetadata: vi.fn().mockResolvedValue({ id: '777' }),
   upsertMovie: vi.fn(),
   upsertSeries: vi.fn(),
 }));
@@ -210,7 +211,7 @@ function seedAdmin() {
     username: 'admin',
     email: null,
     roles: ['Admin'],
-    permissions: ['library.view', 'library.manage', 'calendar.view', 'system.settings'],
+    permissions: ['library.view', 'library.manage', 'queue.manage', 'calendar.view', 'system.settings'],
   };
 }
 
@@ -282,6 +283,7 @@ describe('Discover, Collections & Calendar views', () => {
   });
 
   it('AddMediaModal sanitizes colons in folder_path and passes search_on_add to createTarget', async () => {
+    seedAdmin();
     const mediaApi = await import('@/api/media');
     vi.mocked(mediaApi.upsertMovie).mockResolvedValueOnce({ id: '777' } as never);
     createTargetMock.mockClear();

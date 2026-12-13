@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowUpRight,
@@ -16,10 +16,12 @@ import type { LifecycleTone } from '@/components/primitives/types';
 import { automaticSearch } from '@/api/acquisition';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { getMedia, rescanMedia, type MediaItemDetailResponse } from '@/api/media';
+import type { QualityProfileResponse } from '@/api/quality';
 import { getTarget, updateTarget, type VersionTargetDetailResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
 const props = withDefaults(
@@ -28,8 +30,9 @@ const props = withDefaults(
     card: BrowseTargetCardResponse | null;
     mode?: 'docked' | 'overlay';
     profileNames?: Record<string, string>;
+    profiles?: QualityProfileResponse[];
   }>(),
-  { mode: 'docked', profileNames: () => ({}) },
+  { mode: 'docked', profileNames: () => ({}), profiles: () => [] },
 );
 
 const emit = defineEmits<{
@@ -38,109 +41,204 @@ const emit = defineEmits<{
 }>();
 
 const auth = useAuthStore();
+const jobsStore = useJobsStore();
 const shell = useShellStore();
 const loading = ref(false);
 const media = ref<MediaItemDetailResponse | null>(null);
 const target = ref<VersionTargetDetailResponse | null>(null);
 const actionFeedback = ref('');
 const actionError = ref('');
-const busy = ref(false);
+const busyAction = ref<'monitor' | 'search' | 'rescan' | null>(null);
+const busy = computed(() => busyAction.value !== null);
+
+let loadSeq = 0;
+let activeAbort: AbortController | null = null;
+
+function cancelInFlight(): void {
+  if (activeAbort) {
+    activeAbort.abort();
+    activeAbort = null;
+  }
+}
 
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canGrab = computed(() => auth.hasPermission('queue.manage'));
 
+const matchedTargetSummary = computed(() => {
+  if (!props.card || !target.value) return null;
+  return String(target.value.summary.id) === String(props.card.version_target_id)
+    ? target.value.summary
+    : null;
+});
+
+const liveStats = computed(() => {
+  const c = props.card;
+  if (!c) return null;
+  const s = matchedTargetSummary.value;
+  return {
+    label: s?.label ?? c.label,
+    quality_profile_id:
+      s && 'quality_profile_id' in s ? s.quality_profile_id : c.quality_profile_id,
+    monitored: s?.monitored ?? c.monitored,
+    cutoff_met: s?.cutoff_met ?? c.cutoff_met,
+    file_count: s?.file_count ?? c.file_count,
+    total_size_bytes: s?.total_size_bytes ?? c.total_size_bytes,
+    best_resolution: s && 'best_resolution' in s ? s.best_resolution : c.best_resolution,
+    best_hdr: s && 'best_hdr' in s ? s.best_hdr : c.best_hdr,
+    monitored_episode_count: s?.monitored_episode_count ?? c.monitored_episode_count,
+    available_episode_count: s?.available_episode_count ?? c.available_episode_count,
+    missing_monitored_count: s?.missing_monitored_count ?? c.missing_monitored_count,
+  };
+});
+
+const isMovie = computed(() => props.card?.media_type === 'movie');
+
 const searchDisabledReason = computed(() => {
   if (!canGrab.value) return 'Requires queue.manage permission';
-  const profileId = target.value?.summary.quality_profile_id ?? props.card?.quality_profile_id;
+  const profileId = liveStats.value?.quality_profile_id;
   if (!profileId) return 'Assign a quality profile to use Auto Search';
   return undefined;
 });
 
-function targetTone(c: BrowseTargetCardResponse): LifecycleTone {
-  if (!c.monitored) return 'muted';
-  if (c.cutoff_met) return 'ok';
-  if (c.file_count > 0) return 'warn';
+const cardTone = computed<LifecycleTone>(() => {
+  const s = liveStats.value;
+  if (!s || !s.monitored) return 'muted';
+  if (s.missing_monitored_count > 0 || (s.file_count === 0 && s.monitored_episode_count === 0)) {
+    return 'err';
+  }
+  if (s.cutoff_met) return 'ok';
+  if (s.file_count > 0) return 'warn';
   return 'err';
-}
+});
 
-function targetStatusLabel(c: BrowseTargetCardResponse): string {
-  if (!c.monitored) return 'Unmonitored';
-  if (c.cutoff_met) return 'Cutoff Met';
-  if (c.file_count > 0) return 'Upgrade Wanted';
+const cardStatusLabel = computed(() => {
+  const s = liveStats.value;
+  if (!s || !s.monitored) return 'Unmonitored';
+  if (s.missing_monitored_count > 0) {
+    return isMovie.value ? 'Missing' : `Missing (${s.missing_monitored_count})`;
+  }
+  if (s.file_count === 0 && s.monitored_episode_count === 0) return 'Missing';
+  if (s.cutoff_met) return 'Cutoff Met';
+  if (s.file_count > 0) return 'Upgrade Wanted';
   return 'Missing';
-}
+});
+
+const cfCutoff = computed<number | null>(() => {
+  const pid = liveStats.value?.quality_profile_id;
+  if (!pid) return null;
+  const profile = props.profiles.find((p) => String(p.id) === String(pid));
+  return profile && profile.cutoff_format_score > 0 ? profile.cutoff_format_score : null;
+});
 
 const cardLibraryName = computed(() => {
   if (!props.card) return null;
   return shell.libraries.find((l) => String(l.id) === String(props.card?.library_id))?.name ?? null;
 });
 
-const primaryFile = computed(() => target.value?.files?.[0] ?? null);
+const primaryFile = computed(() => {
+  if (!matchedTargetSummary.value) return null;
+  return target.value?.files?.[0] ?? null;
+});
 
 const specsLine = computed(() => {
-  const f = primaryFile.value;
-  if (!f) return null;
-  const parts = [f.resolution, f.hdr_format, f.video_codec, f.audio_codec, f.audio_channels].filter(
-    (p): p is string => Boolean(p),
-  );
-  return parts.length ? parts.join(' · ') : null;
+  const s = liveStats.value;
+  if (isMovie.value) {
+    const f = primaryFile.value;
+    if (f) {
+      const parts = [f.resolution, f.hdr_format, f.video_codec, f.audio_codec, f.audio_channels].filter(
+        (p): p is string => Boolean(p),
+      );
+      if (parts.length) return parts.join(' · ');
+    }
+  }
+  if (!s?.best_resolution && !s?.best_hdr) return null;
+  return [s.best_resolution, s.best_hdr].filter(Boolean).join(' · ') || null;
+});
+
+const cardReleaseGroup = computed(() =>
+  isMovie.value ? (primaryFile.value?.release_group ?? null) : null,
+);
+
+const cardCfScore = computed<number | null>(() => {
+  if (!matchedTargetSummary.value || !target.value) return null;
+  if (isMovie.value) return primaryFile.value?.custom_format_score ?? null;
+  if (target.value.files.length === 0) return null;
+  return Math.max(...target.value.files.map((f) => f.custom_format_score));
 });
 
 async function loadDetails(): Promise<void> {
   if (!props.card || !props.open) return;
+  const seq = ++loadSeq;
+  cancelInFlight();
+  const controller = new AbortController();
+  activeAbort = controller;
+
+  const targetId = String(props.card.version_target_id);
+  if (target.value && String(target.value.summary.id) !== targetId) {
+    media.value = null;
+    target.value = null;
+  }
+
   loading.value = true;
   actionFeedback.value = '';
   actionError.value = '';
   try {
     const [m, t] = await Promise.all([
-      getMedia(String(props.card.media_item_id)),
-      getTarget(String(props.card.version_target_id)),
+      getMedia(String(props.card.media_item_id), controller.signal),
+      getTarget(targetId, controller.signal),
     ]);
+    if (seq !== loadSeq || controller.signal.aborted) return;
     media.value = m;
     target.value = t;
   } catch (err) {
+    if (seq !== loadSeq || controller.signal.aborted) return;
+    if (err instanceof DOMException && err.name === 'AbortError') return;
     actionError.value =
       err instanceof ApiClientError ? err.message : 'Unable to load title details.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      if (activeAbort === controller) activeAbort = null;
+    }
   }
 }
 
 async function toggleMonitor(): Promise<void> {
-  if (!props.card || !canManage.value) return;
-  busy.value = true;
+  if (!props.card || !canManage.value || busy.value) return;
+  busyAction.value = 'monitor';
   actionError.value = '';
   actionFeedback.value = '';
   try {
-    const next = !(target.value?.summary.monitored ?? props.card.monitored);
+    const next = !(liveStats.value?.monitored ?? props.card.monitored);
     target.value = await updateTarget(String(props.card.version_target_id), { monitored: next });
     actionFeedback.value = next ? 'Monitoring enabled.' : 'Monitoring disabled.';
     emit('updated');
   } catch (err) {
     actionError.value = err instanceof ApiClientError ? err.message : 'Failed to update monitoring.';
   } finally {
-    busy.value = false;
+    busyAction.value = null;
   }
 }
 
 async function triggerRescan(): Promise<void> {
-  if (!props.card || !canManage.value) return;
-  busy.value = true;
+  if (!props.card || !canManage.value || busy.value) return;
+  busyAction.value = 'rescan';
   actionError.value = '';
   actionFeedback.value = '';
   try {
-    await rescanMedia(String(props.card.media_item_id));
+    const res = await rescanMedia(String(props.card.media_item_id));
+    jobsStore.track(res.job_id, 'media.rescan', String(props.card.library_id));
     actionFeedback.value = 'Disk rescan job queued.';
   } catch (err) {
     actionError.value = err instanceof ApiClientError ? err.message : 'Failed to queue rescan.';
   } finally {
-    busy.value = false;
+    busyAction.value = null;
   }
 }
 
 async function triggerSearch(): Promise<void> {
-  if (!props.card || !canManage.value || searchDisabledReason.value) return;
-  busy.value = true;
+  if (!props.card || !canManage.value || searchDisabledReason.value || busy.value) return;
+  busyAction.value = 'search';
   actionError.value = '';
   actionFeedback.value = '';
   try {
@@ -151,9 +249,13 @@ async function triggerSearch(): Promise<void> {
     const grabbed = res.grabbed ?? 0;
     const delayed = res.delayed ?? 0;
     const grabErrors = res.grab_errors ?? [];
+    const indexerErrors = res.indexer_errors ?? [];
 
     if (res.indexers_queried === 0) {
-      actionError.value = 'No eligible indexers were queried.';
+      actionError.value =
+        indexerErrors.length > 0
+          ? `Indexer errors: ${indexerErrors.join('; ')}`
+          : 'No eligible indexers were queried.';
     } else if (grabErrors.length > 0 && grabbed === 0 && delayed === 0) {
       actionError.value = `Grab failed: ${grabErrors.join('; ')}`;
     } else {
@@ -163,12 +265,13 @@ async function triggerSearch(): Promise<void> {
       if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
       if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
       if (grabErrors.length > 0) parts.push(`Warnings: ${grabErrors.join('; ')}.`);
+      if (indexerErrors.length > 0) parts.push(`Indexer warnings: ${indexerErrors.join('; ')}.`);
       actionFeedback.value = parts.join(' ');
     }
   } catch (err) {
     actionError.value = err instanceof ApiClientError ? err.message : 'Automatic search failed.';
   } finally {
-    busy.value = false;
+    busyAction.value = null;
   }
 }
 
@@ -178,12 +281,20 @@ watch(
     if (props.open && props.card) {
       void loadDetails();
     } else {
+      loadSeq += 1;
+      cancelInFlight();
+      loading.value = false;
       media.value = null;
       target.value = null;
     }
   },
   { immediate: true },
 );
+
+onUnmounted(() => {
+  loadSeq += 1;
+  cancelInFlight();
+});
 </script>
 
 <template>
@@ -194,7 +305,7 @@ watch(
     :mode="mode"
     @close="emit('close')"
   >
-    <div v-if="card" class="space-y-4">
+    <div v-if="card && liveStats" class="space-y-4">
       <!-- Header Summary -->
       <div class="flex items-start gap-3">
         <img
@@ -231,16 +342,17 @@ watch(
       <div class="space-y-1.5">
         <div class="micro-label">Version Target</div>
         <SignalChainCard
-          :label="card.label || 'Default'"
+          :label="liveStats.label || 'Default'"
           :library-name="cardLibraryName"
-          :profile-name="card.quality_profile_id ? profileNames[String(card.quality_profile_id)] : null"
-          :status="targetTone(card)"
-          :status-label="targetStatusLabel(card)"
-          :size-label="card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : null"
-          :specs="specsLine ?? (card.best_resolution ? [card.best_resolution, card.best_hdr].filter(Boolean).join(' · ') : null)"
-          :release-group="primaryFile?.release_group ?? null"
-          :cf-score="primaryFile?.custom_format_score ?? null"
-          :monitored="target?.summary.monitored ?? card.monitored"
+          :profile-name="liveStats.quality_profile_id ? profileNames[String(liveStats.quality_profile_id)] : null"
+          :status="cardTone"
+          :status-label="cardStatusLabel"
+          :size-label="liveStats.total_size_bytes > 0 ? formatBytes(liveStats.total_size_bytes) : null"
+          :specs="specsLine"
+          :release-group="cardReleaseGroup"
+          :cf-score="cardCfScore"
+          :cf-cutoff="cfCutoff"
+          :monitored="liveStats.monitored"
           size="sm"
         />
       </div>
@@ -252,9 +364,9 @@ watch(
       >
         <span class="text-muted">Episodes</span>
         <span class="font-mono font-medium text-fg tabular-nums">
-          {{ card.available_episode_count }} / {{ card.monitored_episode_count }} available
-          <span v-if="card.missing_monitored_count > 0" class="text-err">
-            ({{ card.missing_monitored_count }} missing)
+          {{ liveStats.available_episode_count }} / {{ liveStats.monitored_episode_count }} available
+          <span v-if="liveStats.missing_monitored_count > 0" class="text-err">
+            ({{ liveStats.missing_monitored_count }} missing)
           </span>
         </span>
       </div>
@@ -262,11 +374,11 @@ watch(
       <!-- Files on Disk -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between">
-          <span class="micro-label">Files ({{ target?.files.length ?? card.file_count }})</span>
+          <span class="micro-label">Files ({{ matchedTargetSummary && target ? target.files.length : liveStats.file_count }})</span>
           <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin text-muted" />
         </div>
         <div
-          v-if="target && target.files.length > 0"
+          v-if="matchedTargetSummary && target && target.files.length > 0"
           class="divide-y divide-border border border-border bg-bg rounded-ui"
         >
           <div v-for="f in target.files.slice(0, 5)" :key="String(f.id)" class="p-2.5 space-y-1">
@@ -301,9 +413,10 @@ watch(
           class="inline-flex h-9 items-center justify-center gap-1.5 border border-border bg-bg px-2 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
           @click="toggleMonitor"
         >
-          <EyeOff v-if="target?.summary.monitored ?? card.monitored" class="h-3.5 w-3.5 text-muted" />
+          <Loader2 v-if="busyAction === 'monitor'" class="h-3.5 w-3.5 animate-spin text-muted" />
+          <EyeOff v-else-if="liveStats.monitored" class="h-3.5 w-3.5 text-muted" />
           <Eye v-else class="h-3.5 w-3.5 text-muted" />
-          {{ (target?.summary.monitored ?? card.monitored) ? 'Pause' : 'Monitor' }}
+          {{ liveStats.monitored ? 'Pause' : 'Monitor' }}
         </button>
         <button
           type="button"
@@ -312,7 +425,8 @@ watch(
           class="inline-flex h-9 items-center justify-center gap-1.5 border border-border bg-bg px-2 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           @click="triggerSearch"
         >
-          <Search class="h-3.5 w-3.5 text-muted" />
+          <Loader2 v-if="busyAction === 'search'" class="h-3.5 w-3.5 animate-spin text-muted" />
+          <Search v-else class="h-3.5 w-3.5 text-muted" />
           Search
         </button>
         <button
@@ -321,7 +435,8 @@ watch(
           class="inline-flex h-9 items-center justify-center gap-1.5 border border-border bg-bg px-2 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
           @click="triggerRescan"
         >
-          <RefreshCw class="h-3.5 w-3.5 text-muted" />
+          <Loader2 v-if="busyAction === 'rescan'" class="h-3.5 w-3.5 animate-spin text-muted" />
+          <RefreshCw v-else class="h-3.5 w-3.5 text-muted" />
           Rescan
         </button>
       </div>

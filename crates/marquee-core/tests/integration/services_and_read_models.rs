@@ -658,6 +658,75 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     assert_eq!(browse.items[0].version_target_id, target_a.summary.id);
     assert!(browse.facets.is_some());
     assert_eq!(browse.scrubber.as_ref().unwrap().len(), 3); // A, B, S
+    assert!(browse.total_size_bytes > 0);
+    assert_eq!(browse.missing_count, 2); // Arrival (missing movie) + Severance (missing aired S01E01)
+
+    // 2b. Server aggregates stay full-query even when paginated (page_size = 1)
+    let paged_browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            sort_by: BrowseSortField::Added,
+            sort_dir: SortDirection::Desc,
+            page: Some(1),
+            page_size: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("paged browse");
+    assert_eq!(paged_browse.items.len(), 1);
+    assert_eq!(paged_browse.total, 3);
+    assert_eq!(paged_browse.total_size_bytes, browse.total_size_bytes);
+    assert_eq!(paged_browse.missing_count, 2);
+
+    // 2c. starts_with must be honored on non-SortTitle sorts (SQL fast-path guard)
+    let starts_s = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            sort_by: BrowseSortField::Added,
+            sort_dir: SortDirection::Desc,
+            starts_with: Some("S".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("browse starts_with S");
+    assert_eq!(starts_s.total, 1);
+    assert_eq!(starts_s.items[0].title, "Severance");
+
+    // 2d. wanted_missing & wanted_cutoff filters
+    let browse_missing = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            wanted_missing: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("browse wanted_missing");
+    assert_eq!(browse_missing.total, 2);
+
+    let browse_cutoff = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            wanted_cutoff: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("browse wanted_cutoff");
+    assert_eq!(browse_cutoff.total, 1);
+
+    // 2e. Disjunctive facets keep sibling media_types visible when filtering by one media_type
+    let movie_filtered = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            media_type: Some(MediaType::Movie),
+            include_facets: true,
+            ..Default::default()
+        })
+        .await
+        .expect("browse movie disjunctive facets");
+    assert_eq!(movie_filtered.total, 2);
+    let mt_facets = &movie_filtered.facets.as_ref().unwrap().media_types;
+    assert!(mt_facets.iter().any(|b| b.value == "movie" && b.count == 2));
+    assert!(mt_facets.iter().any(|b| b.value == "series" && b.count == 1));
 
     // 3. Virtual library CRUD & evaluation
     let vl = runtime

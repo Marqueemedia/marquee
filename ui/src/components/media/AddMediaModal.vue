@@ -5,6 +5,7 @@ import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import {
   lookupMedia,
+  refreshMediaMetadata,
   upsertMovie,
   upsertSeries,
   type MediaLookupResult,
@@ -21,6 +22,7 @@ import {
 import { ApiClientError } from '@/lib/api';
 import { sanitizeFolderName } from '@/lib/format';
 import { qualityProfileOptionLabel } from '@/lib/quality';
+import { useAuthStore } from '@/stores/auth';
 
 const props = withDefaults(
   defineProps<{
@@ -64,9 +66,12 @@ const chosenRootFolderId = ref<string>('');
 const chosenProfileId = ref<string>('');
 const librarySelections = ref<Record<string, LibraryAddSelection>>({});
 const existingLibraryIds = ref<string[]>([]);
+const auth = useAuthStore();
+const canGrab = computed(() => auth.hasPermission('queue.manage'));
+
 const folderName = ref('');
 const monitored = ref(true);
-const searchOnAdd = ref(true);
+const searchOnAdd = ref(canGrab.value);
 const monitorPreset = ref<MonitorPreset>('all');
 const minimumAvailability = ref<MinimumAvailability>('released');
 const submitting = ref(false);
@@ -119,7 +124,7 @@ async function runAddRoutingEval(): Promise<void> {
 }
 
 const matchingLibraries = computed(() =>
-  libraries.value.filter((l) => l.media_type === activeType.value),
+  libraries.value.filter((l) => l.media_type === activeType.value && l.enabled),
 );
 
 const isMultiLibrary = computed(() => matchingLibraries.value.length > 1);
@@ -330,6 +335,7 @@ async function submitAdd(): Promise<void> {
     }
 
     let mediaItemId = hit.local_media_item_id ? String(hit.local_media_item_id) : '';
+    const isNewCatalogItem = !mediaItemId;
     if (!mediaItemId) {
       if (activeType.value === 'movie') {
         const created = await upsertMovie({
@@ -361,6 +367,12 @@ async function submitAdd(): Promise<void> {
       }
     }
 
+    // Hydrate TMDB metadata (and TV/anime seasons + episodes) before creating targets
+    // so monitor_preset seeding and search_on_add have full episode/release metadata.
+    if (isNewCatalogItem && hit.tmdb_id) {
+      await refreshMediaMetadata(mediaItemId).catch(() => undefined);
+    }
+
     const useLibraryNameLabel = entries.length > 1 || existingLibraryIds.value.length > 0;
     const targetFolderPath = folderName.value.trim() || sanitizeFolderName(hit.title, hit.year);
 
@@ -389,7 +401,7 @@ async function submitAdd(): Promise<void> {
         source_kind: 'manual',
         tag_ids: [],
         inherit_library_defaults: !entry.profileId,
-        search_on_add: searchOnAdd.value && monitored.value,
+        search_on_add: canGrab.value && searchOnAdd.value && monitored.value,
         routing_mode: routingOverridden.value ? 'pinned' : 'auto',
         routed_by_rule_id: matchedRuleForEntry
           ? String(routingEval.value!.evaluation.matched_rule_id)
@@ -425,6 +437,7 @@ watch(
     }
     errorMsg.value = '';
     results.value = [];
+    searchOnAdd.value = canGrab.value;
     if (props.initialSelection) {
       activeType.value = props.mediaType ?? props.initialSelection.media_type;
       searchTerm.value = props.initialSelection.title;
@@ -498,7 +511,7 @@ watch(chosenLibraryId, () => {
 </script>
 
 <template>
-  <ArchitecturalModal :open="open" title="Add Title" size="lg" @close="emit('close')">
+  <ArchitecturalModal :open="open" :busy="submitting" title="Add Title" size="lg" @close="emit('close')">
     <div class="space-y-4">
       <!-- Media Type Switcher (hidden for pre-selected movies; Series/Anime toggle shown for TV) -->
       <div v-if="!selected || selected.media_type !== 'movie'" class="flex flex-wrap items-center gap-1.5">
@@ -809,8 +822,17 @@ watch(chosenLibraryId, () => {
               <input v-model="monitored" type="checkbox" class="h-4 w-4 accent-accent" />
               Monitor for automatic downloads
             </label>
-            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-              <input v-model="searchOnAdd" type="checkbox" class="h-4 w-4 accent-accent" :disabled="!monitored" />
+            <label
+              class="flex items-center gap-2 text-xs text-fg"
+              :class="!monitored || !canGrab ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+              :title="!canGrab ? 'Requires queue.manage permission' : undefined"
+            >
+              <input
+                v-model="searchOnAdd"
+                type="checkbox"
+                class="h-4 w-4 accent-accent"
+                :disabled="!monitored || !canGrab"
+              />
               Search for missing media immediately after adding
             </label>
           </div>
@@ -868,7 +890,8 @@ watch(chosenLibraryId, () => {
       <div class="flex items-center justify-end gap-2">
         <button
           type="button"
-          class="h-9 border border-border bg-bg px-3.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer"
+          :disabled="submitting"
+          class="h-9 border border-border bg-bg px-3.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           @click="emit('close')"
         >
           Cancel

@@ -1396,6 +1396,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media-management/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_runtime_flags"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media-servers": {
         parameters: {
             query?: never;
@@ -4060,12 +4076,16 @@ export interface components {
             has_more: boolean;
             items: components["schemas"]["BrowseTargetCardResponse"][];
             /** Format: int64 */
+            missing_count: number;
+            /** Format: int64 */
             page: number;
             /** Format: int64 */
             page_size: number;
             scrubber?: components["schemas"]["ScrubberBucketResponse"][] | null;
             /** Format: int64 */
             total: number;
+            /** Format: int64 */
+            total_size_bytes: number;
         };
         /** @example 1 */
         LibraryId: string;
@@ -4295,6 +4315,12 @@ export interface components {
             use_ffprobe: boolean;
             /** @default true */
             use_hardlinks: boolean;
+        };
+        MediaManagementRuntimeResponse: {
+            read_only_env_locked: boolean;
+            read_only_mode: boolean;
+            recycle_bin_enabled: boolean;
+            recycle_bin_path?: string | null;
         };
         /** @enum {string} */
         MediaServerEvent: "import" | "upgrade" | "rename" | "delete";
@@ -8512,6 +8538,8 @@ export interface operations {
                 monitored?: boolean | null;
                 has_file?: boolean | null;
                 cutoff_met?: boolean | null;
+                wanted_missing?: boolean | null;
+                wanted_cutoff?: boolean | null;
                 status?: string | null;
                 genre_id?: number | null;
                 tag_id?: number | null;
@@ -9342,6 +9370,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    get_runtime_flags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only safe mode and recycle bin runtime flags */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaManagementRuntimeResponse"];
                 };
             };
         };

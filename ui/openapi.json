@@ -3947,6 +3947,28 @@
             }
           },
           {
+            "name": "wanted_missing",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "wanted_cutoff",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "status",
             "in": "query",
             "required": false,
@@ -5547,6 +5569,37 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media-management/runtime": {
+      "get": {
+        "tags": [
+          "MediaManagement"
+        ],
+        "operationId": "get_runtime_flags",
+        "responses": {
+          "200": {
+            "description": "Read-only safe mode and recycle bin runtime flags",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaManagementRuntimeResponse"
                 }
               }
             }
@@ -16169,6 +16222,8 @@
         "required": [
           "items",
           "total",
+          "total_size_bytes",
+          "missing_count",
           "page",
           "page_size",
           "has_more"
@@ -16193,6 +16248,11 @@
               "$ref": "#/components/schemas/BrowseTargetCardResponse"
             }
           },
+          "missing_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "page": {
             "type": "integer",
             "format": "int64",
@@ -16216,6 +16276,10 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "total_size_bytes": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -17025,6 +17089,31 @@
           "use_hardlinks": {
             "type": "boolean",
             "default": true
+          }
+        }
+      },
+      "MediaManagementRuntimeResponse": {
+        "type": "object",
+        "required": [
+          "read_only_mode",
+          "read_only_env_locked",
+          "recycle_bin_enabled"
+        ],
+        "properties": {
+          "read_only_env_locked": {
+            "type": "boolean"
+          },
+          "read_only_mode": {
+            "type": "boolean"
+          },
+          "recycle_bin_enabled": {
+            "type": "boolean"
+          },
+          "recycle_bin_path": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

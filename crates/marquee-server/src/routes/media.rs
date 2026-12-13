@@ -1482,7 +1482,7 @@ async fn create_target(
         )
         .await?;
 
-    if body.search_on_add && target.summary.monitored {
+    if body.search_on_add && target.summary.monitored && principal.has_permission("queue.manage") {
         let target_id = target.summary.id;
         if let Err(err) = state
             .runtime

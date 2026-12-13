@@ -5,6 +5,7 @@
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
 export type MediaManagementConfig = Schema<'MediaManagementConfig'>;
+export type MediaManagementRuntimeResponse = Schema<'MediaManagementRuntimeResponse'>;
 export type ColonReplacement = Schema<'ColonReplacement'>;
 export type MultiEpisodeStyle = Schema<'MultiEpisodeStyle'>;
 export type ImportModeDto = Schema<'ImportModeDto'>;
@@ -22,6 +23,10 @@ export type ImportExclusionPage = Schema<'Paginated_ImportExclusionResponse'>;
 export type AddImportExclusionBody = Schema<'AddImportExclusionBody'>;
 
 export type ExclusionListQuery = NonNullable<QueryParams<Operation<'/api/v1/media-management/exclusions', 'get'>>>;
+
+export function getMediaManagementRuntime(): Promise<MediaManagementRuntimeResponse> {
+  return api.get('/api/v1/media-management/runtime');
+}
 
 export function getMediaManagementConfig(): Promise<MediaManagementConfig> {
   return api.get('/api/v1/media-management/config');

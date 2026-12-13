@@ -81,6 +81,7 @@ async fn openapi_spec_covers_all_v1_route_groups() {
         "/api/v1/downloads/history",
         "/api/v1/downloads/blocklist",
         "/api/v1/media-management/config",
+        "/api/v1/media-management/runtime",
         "/api/v1/media-management/hygiene",
         "/api/v1/media-management/naming/reference",
         "/api/v1/media-management/naming/preview",
@@ -219,10 +220,15 @@ async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
         "/api/v1/dashboard",
         "/api/v1/calendar",
         "/api/v1/libraries/browse",
+        "/api/v1/media-management/runtime",
         "/api/v1/system/status",
     ] {
-        let (st, _, _, _) = send(&app, Method::GET, allowed, &viewer_hdrs, None).await;
+        let (st, _, _, body) = send(&app, Method::GET, allowed, &viewer_hdrs, None).await;
         assert_eq!(st, StatusCode::OK, "Viewer should be allowed GET {allowed}");
+        if allowed == "/api/v1/media-management/runtime" {
+            assert!(body["read_only_mode"].is_boolean());
+            assert!(body["recycle_bin_path"].is_null());
+        }
     }
 
     // Viewer CANNOT read/modify settings, IAM, audit logs, indexers
@@ -395,6 +401,8 @@ async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(browse_json["total"], 1);
+    assert!(browse_json["total_size_bytes"].is_number());
+    assert_eq!(browse_json["missing_count"], 1);
     assert!(browse_json["facets"].is_object());
     assert!(browse_json["scrubber"].is_array());
 

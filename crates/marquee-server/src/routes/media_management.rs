@@ -182,6 +182,44 @@ pub struct AddImportExclusionBody {
     pub year: Option<i32>,
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MediaManagementRuntimeResponse {
+    pub read_only_mode: bool,
+    pub read_only_env_locked: bool,
+    pub recycle_bin_enabled: bool,
+    pub recycle_bin_path: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/media-management/runtime",
+    tag = "MediaManagement",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Read-only safe mode and recycle bin runtime flags", body = MediaManagementRuntimeResponse))
+)]
+async fn get_runtime_flags(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<MediaManagementRuntimeResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let cfg = state.runtime.importer.get_media_management_config().await?;
+    let read_only_env_locked = marquee_core::is_read_only_env_locked();
+    let rb = cfg
+        .recycle_bin_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let can_see_path = principal.has_permission("library.delete")
+        || principal.has_permission("system.settings");
+    Ok(Json(MediaManagementRuntimeResponse {
+        read_only_mode: read_only_env_locked || cfg.read_only_mode,
+        read_only_env_locked,
+        recycle_bin_enabled: rb.is_some(),
+        recycle_bin_path: if can_see_path { rb } else { None },
+    }))
+}
+
 #[utoipa::path(
     get,
     path = "/media-management/config",
@@ -518,6 +556,7 @@ async fn delete_exclusion(
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
+        .routes(routes!(get_runtime_flags))
         .routes(routes!(get_config, update_config))
         .routes(routes!(get_hygiene, update_hygiene))
         .routes(routes!(naming_reference))

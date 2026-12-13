@@ -47,12 +47,14 @@ export const useAuthStore = defineStore('auth', () => {
   const demoPreview = ref<boolean>(false);
   const readOnlyMode = ref<boolean>(false);
   const readOnlyEnvLocked = ref<boolean>(false);
+  const recycleBinEnabled = ref<boolean>(false);
   const recycleBinPath = ref<string | null>(null);
   const providers = ref<AuthProvidersResponse | null>(null);
 
   function applyPrincipalRuntimeFlags(user: PrincipalResponse | null): void {
     if (!user) {
       readOnlyMode.value = false;
+      recycleBinEnabled.value = false;
       recycleBinPath.value = null;
       return;
     }
@@ -60,7 +62,9 @@ export const useAuthStore = defineStore('auth', () => {
       readOnlyMode.value = user.read_only_mode;
     }
     if ('recycle_bin_path' in user) {
-      recycleBinPath.value = user.recycle_bin_path ?? null;
+      const normalized = user.recycle_bin_path?.trim() || null;
+      recycleBinPath.value = normalized;
+      recycleBinEnabled.value = Boolean(normalized);
     }
   }
 
@@ -92,21 +96,35 @@ export const useAuthStore = defineStore('auth', () => {
     return providers.value;
   }
 
-  /** Reads app-level Read-Only Safe Mode (non-admins receive flags from `/api/v1/auth/me`). */
+  /** Reads app-level Read-Only Safe Mode & recycle-bin flags for any authenticated user. */
   async function refreshReadOnlyMode(): Promise<void> {
-    if (!hasPermission('system.settings')) return;
+    if (!hasPermission('library.view')) return;
     try {
-      const [cfg, refInfo] = await Promise.all([
-        apiFetch<{ read_only_mode?: boolean; recycle_bin_path?: string | null }>('/api/v1/media-management/config'),
-        apiFetch<{ read_only_env_locked?: boolean }>('/api/v1/media-management/naming/reference').catch(() => null),
-      ]);
-      readOnlyEnvLocked.value = Boolean(refInfo?.read_only_env_locked);
-      readOnlyMode.value = Boolean(refInfo?.read_only_env_locked || cfg.read_only_mode);
-      if ('recycle_bin_path' in cfg) {
-        recycleBinPath.value = cfg.recycle_bin_path ?? null;
-      }
+      const rt = await apiFetch<{
+        read_only_mode?: boolean;
+        read_only_env_locked?: boolean;
+        recycle_bin_enabled?: boolean;
+        recycle_bin_path?: string | null;
+      }>('/api/v1/media-management/runtime');
+      readOnlyEnvLocked.value = Boolean(rt.read_only_env_locked);
+      readOnlyMode.value = Boolean(rt.read_only_env_locked || rt.read_only_mode);
+      recycleBinEnabled.value = Boolean(rt.recycle_bin_enabled);
+      recycleBinPath.value = rt.recycle_bin_path ?? null;
     } catch {
-      // keep previous value
+      // Fallback for older servers where only system.settings endpoints exist
+      if (!hasPermission('system.settings')) return;
+      try {
+        const [cfg, refInfo] = await Promise.all([
+          apiFetch<{ read_only_mode?: boolean; recycle_bin_path?: string | null }>('/api/v1/media-management/config'),
+          apiFetch<{ read_only_env_locked?: boolean }>('/api/v1/media-management/naming/reference').catch(() => null),
+        ]);
+        readOnlyEnvLocked.value = Boolean(refInfo?.read_only_env_locked);
+        readOnlyMode.value = Boolean(refInfo?.read_only_env_locked || cfg.read_only_mode);
+        recycleBinPath.value = cfg.recycle_bin_path?.trim() || null;
+        recycleBinEnabled.value = Boolean(recycleBinPath.value);
+      } catch {
+        // keep previous value
+      }
     }
   }
 
@@ -196,6 +214,8 @@ export const useAuthStore = defineStore('auth', () => {
     principal.value = null;
     demoPreview.value = false;
     readOnlyMode.value = false;
+    readOnlyEnvLocked.value = false;
+    recycleBinEnabled.value = false;
     recycleBinPath.value = null;
     usePreferencesStore().reset();
     useJobsStore().reset();
@@ -222,6 +242,7 @@ export const useAuthStore = defineStore('auth', () => {
     demoPreview,
     readOnlyMode,
     readOnlyEnvLocked,
+    recycleBinEnabled,
     recycleBinPath,
     providers,
     canWrite,
