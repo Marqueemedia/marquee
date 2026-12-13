@@ -147,16 +147,25 @@ impl ImportService {
                 Ok(None)
             }
             ImportConflictPolicy::KeepBothDisambiguate => {
-                let new_label = eval_out
-                    .collision
-                    .as_ref()
-                    .and_then(|c| c.suggested_label.clone())
-                    .or(eval_out.resolved_label)
-                    .unwrap_or_else(|| ctx.target.label.clone());
-                let new_folder_path = eval_out
-                    .collision
-                    .as_ref()
-                    .and_then(|c| c.suggested_folder_path.clone())
+                let base_label = eval_out
+                    .resolved_label
+                    .as_deref()
+                    .unwrap_or(&ctx.target.label);
+                let effective_edition = meta.edition.as_deref().or(ctx.target.edition.as_deref());
+                let reassessment = marquee_domain::assess_target_collision(
+                    &eval_out.existing_siblings,
+                    Some(VersionTargetId::new(ctx.target.id)),
+                    dest_rf_id,
+                    &remapped_folder,
+                    base_label,
+                    effective_edition,
+                    eval_out.folder_layout,
+                );
+                let new_label = reassessment
+                    .suggested_label
+                    .unwrap_or_else(|| base_label.to_string());
+                let new_folder_path = reassessment
+                    .suggested_folder_path
                     .unwrap_or(remapped_folder);
                 Ok(Some(ImportRelocationPlan {
                     new_library_id: dest_lib_id.as_i64(),
