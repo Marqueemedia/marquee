@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -8,8 +8,8 @@ use marquee_domain::quality::{
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, Set, Statement, sea_query::OnConflict,
 };
 
 use crate::entities::{
@@ -133,10 +133,25 @@ const DEFAULT_SCHEDULES: &[(&str, i32)] = &[
     ("collection_sync", 86_400),
 ];
 
+/// Fixed 64-bit PostgreSQL transaction-scoped advisory lock key for seeding (`"MRQSEED1"`).
+const PG_SEED_ADVISORY_LOCK_KEY: i64 = 5_571_546_050_697_250_865;
+
+async fn acquire_postgres_seed_lock(tx: &DatabaseTransaction) -> Result<()> {
+    if tx.get_database_backend() == DatabaseBackend::Postgres {
+        tx.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT pg_advisory_xact_lock({PG_SEED_ADVISORY_LOCK_KEY})"),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
     pools
         .write_tx(|tx| {
             Box::pin(async move {
+                acquire_postgres_seed_lock(tx).await?;
                 seed_roles_tx(tx).await?;
                 seed_delay_profile_tx(tx).await?;
                 seed_quality_definitions_tx(tx).await?;
@@ -226,28 +241,36 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
 
     let mut cf_ids: BTreeMap<&'static str, i64> = BTreeMap::new();
     for (name, desc, conditions) in cf_specs {
-        let existing = custom_formats::Entity::find()
+        let slug = name.to_ascii_lowercase().replace(' ', "-");
+        let inserted = custom_formats::Entity::insert(custom_formats::ActiveModel {
+            name: Set((*name).to_string()),
+            description: Set(Some((*desc).to_string())),
+            include_when_renaming: Set(false),
+            conditions_json: Set(serde_json::to_string(conditions)?),
+            source: Set("builtin".to_string()),
+            external_id: Set(Some(format!("builtin:{slug}"))),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::column(custom_formats::Column::Name)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_with_returning_keys(tx)
+        .await?;
+
+        let cf_id = if let Some(id) = inserted.into_iter().next() {
+            id
+        } else if let Some(row) = custom_formats::Entity::find()
             .filter(custom_formats::Column::Name.eq(*name))
             .one(tx)
-            .await?;
-        let cf_id = if let Some(row) = existing {
+            .await?
+        {
             row.id
         } else {
-            let slug = name.to_ascii_lowercase().replace(' ', "-");
-            let inserted = custom_formats::ActiveModel {
-                name: Set((*name).to_string()),
-                description: Set(Some((*desc).to_string())),
-                include_when_renaming: Set(false),
-                conditions_json: Set(serde_json::to_string(conditions)?),
-                source: Set("builtin".to_string()),
-                external_id: Set(Some(format!("builtin:{slug}"))),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            }
-            .insert(tx)
-            .await?;
-            inserted.id
+            continue;
         };
         cf_ids.insert(*name, cf_id);
     }
@@ -338,7 +361,7 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
             "1080p Movies",
             "movie",
             "Bluray-1080p",
-            &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
+            &["Remux-1080p", "Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p"],
         ),
         (
             "4K Movies",
@@ -416,6 +439,7 @@ pub async fn seed_anime_profiles_if_needed(pools: &DbPools) -> Result<()> {
     pools
         .write_tx(|tx| {
             Box::pin(async move {
+                acquire_postgres_seed_lock(tx).await?;
                 if settings::Entity::find_by_id(KEY_ANIME_QUALITY_SEEDED)
                     .one(tx)
                     .await?
@@ -481,16 +505,7 @@ async fn insert_seeded_profile_tx(
     external_id: &str,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<()> {
-    if quality_profiles::Entity::find()
-        .filter(quality_profiles::Column::Name.eq(name))
-        .one(tx)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-
-    let inserted = quality_profiles::ActiveModel {
+    let inserted = quality_profiles::Entity::insert(quality_profiles::ActiveModel {
         name: Set(name.to_string()),
         media_type: Set(media_type.to_string()),
         mode: Set(mode.to_string()),
@@ -505,11 +520,30 @@ async fn insert_seeded_profile_tx(
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
-    }
-    .insert(tx)
+    })
+    .on_conflict(
+        OnConflict::column(quality_profiles::Column::Name)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_with_returning_keys(tx)
     .await?;
 
+    let Some(profile_id) = inserted.into_iter().next() else {
+        return Ok(());
+    };
+
     let is_simple = mode.eq_ignore_ascii_case("simple");
+    let allowed_simple_groups: HashSet<String> = if is_simple {
+        allowed_tiers
+            .iter()
+            .filter_map(|&qname| simple_stage_group_for_tier(media_type, qname))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let items: Vec<quality_profile_items::ActiveModel> = CANONICAL_QUALITIES
         .iter()
         .enumerate()
@@ -519,12 +553,16 @@ async fn insert_seeded_profile_tx(
             } else {
                 None
             };
+            let allowed = allowed_tiers.contains(&qname)
+                || group_name
+                    .as_deref()
+                    .is_some_and(|g| allowed_simple_groups.contains(&g.to_ascii_lowercase()));
             quality_profile_items::ActiveModel {
-                quality_profile_id: Set(inserted.id),
+                quality_profile_id: Set(profile_id),
                 position: Set(pos as i32),
                 quality_name: Set(qname.to_string()),
                 group_name: Set(group_name),
-                allowed: Set(allowed_tiers.contains(&qname)),
+                allowed: Set(allowed),
                 min_mb_per_min: Set(None),
                 max_mb_per_min: Set(None),
                 ..Default::default()
@@ -540,7 +578,7 @@ async fn insert_seeded_profile_tx(
     let scores: Vec<quality_profile_format_scores::ActiveModel> = format_scores
         .iter()
         .map(|&(cf_id, score)| quality_profile_format_scores::ActiveModel {
-            quality_profile_id: Set(inserted.id),
+            quality_profile_id: Set(profile_id),
             custom_format_id: Set(cf_id),
             score: Set(score),
         })
@@ -638,44 +676,68 @@ async fn backfill_simple_profile_groups_tx(tx: &DatabaseTransaction) -> Result<(
 
 async fn seed_roles_tx(tx: &DatabaseTransaction) -> Result<()> {
     let now = Utc::now().fixed_offset();
-    for spec in ROLE_SPECS {
-        let inserted = roles::Entity::insert(roles::ActiveModel {
-            name: Set(spec.name.to_string()),
-            description: Set(spec.description.to_string()),
-            is_system: Set(spec.is_system),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::column(roles::Column::Name)
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_with_returning_keys(tx)
-        .await?;
+    let existing_roles: HashMap<String, i64> = roles::Entity::find()
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|r| (r.name, r.id))
+        .collect();
 
-        let newly_created = !inserted.is_empty();
+    for spec in ROLE_SPECS {
+        let (role_id, newly_created) = if let Some(&id) = existing_roles.get(spec.name) {
+            (id, false)
+        } else {
+            let inserted = roles::Entity::insert(roles::ActiveModel {
+                name: Set(spec.name.to_string()),
+                description: Set(spec.description.to_string()),
+                is_system: Set(spec.is_system),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            })
+            .on_conflict(
+                OnConflict::column(roles::Column::Name)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_with_returning_keys(tx)
+            .await?;
+
+            if let Some(id) = inserted.into_iter().next() {
+                (id, true)
+            } else if let Some(existing) = roles::Entity::find()
+                .filter(roles::Column::Name.eq(spec.name))
+                .one(tx)
+                .await?
+            {
+                (existing.id, false)
+            } else {
+                continue;
+            }
+        };
+
         // Only seed permissions for newly created roles OR the immutable `is_system` role (`Admin`),
         // so admin permission revocations on non-system roles persist across restarts.
         if !newly_created && !spec.is_system {
             continue;
         }
 
-        let role_id = if let Some(id) = inserted.into_iter().next() {
-            id
+        let existing_perms: HashSet<String> = if newly_created {
+            HashSet::new()
         } else {
-            let Some(existing) = roles::Entity::find()
-                .filter(roles::Column::Name.eq(spec.name))
-                .one(tx)
+            role_permissions::Entity::find()
+                .filter(role_permissions::Column::RoleId.eq(role_id))
+                .all(tx)
                 .await?
-            else {
-                continue;
-            };
-            existing.id
+                .into_iter()
+                .map(|p| p.permission)
+                .collect()
         };
 
         for perm in spec.permissions {
+            if existing_perms.contains(*perm) {
+                continue;
+            }
             let model = role_permissions::ActiveModel {
                 role_id: Set(role_id),
                 permission: Set((*perm).to_string()),
@@ -710,15 +772,27 @@ async fn seed_delay_profile_tx(tx: &DatabaseTransaction) -> Result<()> {
         updated_at: Set(now),
         ..Default::default()
     };
+    // Bare `ON CONFLICT DO NOTHING` (no target column) also catches conflicts on the
+    // partial unique index `uq_delay_profiles_single_default`.
     delay_profiles::Entity::insert(model)
-        .on_conflict_do_nothing()
-        .exec(tx)
+        .on_conflict(OnConflict::new().do_nothing().to_owned())
+        .exec_without_returning(tx)
         .await?;
     Ok(())
 }
 
 async fn seed_quality_definitions_tx(tx: &DatabaseTransaction) -> Result<()> {
+    let existing: HashSet<String> = quality_definitions::Entity::find()
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|d| d.quality_name)
+        .collect();
+
     for spec in CANONICAL_QUALITY_DEFS {
+        if existing.contains(spec.quality_name) {
+            continue;
+        }
         let model = quality_definitions::ActiveModel {
             quality_name: Set(spec.quality_name.to_string()),
             title: Set(spec.title.to_string()),
@@ -740,8 +814,18 @@ async fn seed_quality_definitions_tx(tx: &DatabaseTransaction) -> Result<()> {
 }
 
 async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
+    let existing: HashSet<String> = job_schedules::Entity::find()
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|s| s.task_key)
+        .collect();
+
     let now = Utc::now();
     for &(task_key, interval_secs) in DEFAULT_SCHEDULES {
+        if existing.contains(task_key) {
+            continue;
+        }
         let next_run_at = (now + Duration::seconds(i64::from(interval_secs))).fixed_offset();
         let model = job_schedules::ActiveModel {
             task_key: Set(task_key.to_string()),

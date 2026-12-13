@@ -97,10 +97,11 @@ impl AcquisitionService {
         let mut claimed_ext_ids: HashSet<(i64, String)> = active_rows
             .iter()
             .filter_map(|r| {
+                let cid = r.client_id?;
                 r.external_id
                     .as_deref()
                     .filter(|e| !e.trim().is_empty())
-                    .map(|e| (r.client_id, e.trim().to_ascii_lowercase()))
+                    .map(|e| (cid, e.trim().to_ascii_lowercase()))
             })
             .collect();
 
@@ -113,15 +114,18 @@ impl AcquisitionService {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("CDH cancelled".into()));
             }
+            let Some(td_client_id) = td.client_id else {
+                continue;
+            };
             if !polled
                 .polled_clients
-                .get(&td.client_id)
+                .get(&td_client_id)
                 .copied()
                 .unwrap_or(false)
             {
                 continue;
             }
-            let Some(client_row) = clients_by_id.get(&td.client_id) else {
+            let Some(client_row) = clients_by_id.get(&td_client_id) else {
                 continue;
             };
             summary.tracked_checked += 1;
@@ -151,7 +155,7 @@ impl AcquisitionService {
 
             let Some(live) = polled
                 .live_items
-                .get(&(td.client_id, ext_id.to_ascii_lowercase()))
+                .get(&(td_client_id, ext_id.to_ascii_lowercase()))
             else {
                 // ImportedSeeding torrents that disappear from a healthy client are done seeding.
                 // For active downloads, wait 300s after grabbed_at before marking Removed so
@@ -574,11 +578,12 @@ impl AcquisitionService {
             return Ok(Some(e.trim().to_string()));
         }
 
+        let td_client_id = client_row.id;
         let want_title = normalize_match_title(&td.release_title);
         let candidates: Vec<&QueueItem> = live_items
             .values()
             .filter(|item| {
-                !claimed_ext_ids.contains(&(td.client_id, item.external_id.to_ascii_lowercase()))
+                !claimed_ext_ids.contains(&(td_client_id, item.external_id.to_ascii_lowercase()))
                     && normalize_match_title(&item.title) == want_title
                     && category_matches(
                         td.category.as_deref(),
@@ -616,7 +621,7 @@ impl AcquisitionService {
                 })
                 .await?;
             if saved {
-                claimed_ext_ids.insert((td.client_id, matched_ext.to_ascii_lowercase()));
+                claimed_ext_ids.insert((td_client_id, matched_ext.to_ascii_lowercase()));
                 *any_changed = true;
                 return Ok(Some(matched_ext));
             }

@@ -1974,7 +1974,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
         .write_tx(|tx| {
             Box::pin(async move {
                 tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(Some("manual-test".to_string())),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -2037,7 +2037,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
         .write_tx(|tx| {
             Box::pin(async move {
                 let s_match = tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(None),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -2055,7 +2055,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
                 .insert(tx)
                 .await?;
                 let s_orphan = tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(None),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -2080,7 +2080,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
                 .insert(tx)
                 .await?;
                 let s_imp = tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(Some("imp-hang".to_string())),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -2098,7 +2098,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
                 .insert(tx)
                 .await?;
                 let q_backfill = tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(None),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -2116,7 +2116,7 @@ async fn cdh_hygiene_seeding_manual_import_confinement_and_stuck_recovery() {
                 .insert(tx)
                 .await?;
                 let q_timeout = tracked_downloads::ActiveModel {
-                    client_id: Set(live_dc2.id.as_i64()),
+                    client_id: Set(Some(live_dc2.id.as_i64())),
                     external_id: Set(None),
                     protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
                     category: Set(Some("movies".to_string())),
@@ -3948,5 +3948,96 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
         pending_ids.contains(&hold_b.id),
         "Hold B must remain Pending when candidate season pack is rejected by Hold A"
     );
+}
+
+#[tokio::test]
+async fn delete_download_client_blocks_active_and_allows_terminal_tracked_downloads() {
+    let (_dir, rt) = test_runtime().await;
+    let client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Removable qBit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:8080".to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 10,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let td_id = rt
+        .db
+        .write_tx(|tx| {
+            let cid = client.id.as_i64();
+            Box::pin(async move {
+                let row = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(cid)),
+                    external_id: Set(Some("active-hash-1".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Active.Movie.2025.1080p.mkv".to_string()),
+                    state: Set(DownloadState::Downloading.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(row.id)
+            })
+        })
+        .await
+        .unwrap();
+
+    // Active download must block deletion with 409 Conflict.
+    let err = rt
+        .acquisition
+        .delete_download_client(client.id)
+        .await
+        .expect_err("active download must block client deletion");
+    assert!(matches!(err, CoreError::Conflict(_)));
+
+    // Once terminal ('imported'), deleting the client must succeed and set client_id = NULL.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = tracked_downloads::Entity::find_by_id(td_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut act: tracked_downloads::ActiveModel = row.into();
+                act.state = Set(DownloadState::Imported.as_str().to_string());
+                act.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.acquisition
+        .delete_download_client(client.id)
+        .await
+        .expect("client with only terminal tracked downloads must be deletable");
+
+    let preserved = tracked_downloads::Entity::find_by_id(td_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("terminal tracked download row must remain preserved");
+    assert_eq!(preserved.client_id, None);
 }
 

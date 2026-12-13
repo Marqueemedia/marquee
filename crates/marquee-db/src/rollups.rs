@@ -2,21 +2,27 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, sea_query::Expr,
 };
 
-use marquee_domain::{CustomFormatId, QualityProfileId, VersionTargetId};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{
-    CompiledRuleset, QualityProfile, QualityTierConfig, ScoreContext, SimpleProfileConfig,
-    effective_quality_rank, resolve_quality_name, score_release_with_context,
+    BadGroupsFeed, CompiledRuleset, QualityProfile, QualityTierConfig, ScoreContext,
+    SimpleProfileConfig, effective_quality_rank, evaluate_simple_rules, resolve_quality_name,
+    score_release_with_context,
 };
+use marquee_domain::{CustomFormatId, QualityProfileId, VersionTargetId};
 
 use crate::entities::{
     episodes, media_file_episodes, media_files, media_items, quality_profile_format_scores,
-    quality_profile_items, quality_profiles, version_target_episodes, version_targets,
+    quality_profile_items, quality_profiles, settings, version_target_episodes, version_targets,
 };
+
+const CONFIG_KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
+/// Minimum score delta above offline Simple scoring that indicates a persisted SeaDex bonus
+/// (`+1500` Alt / `+3000` Best) when rescoring without live SeaDex metadata.
+const SEADEX_MIN_BONUS_DELTA: i32 = 1500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetRollupSnapshot {
@@ -39,49 +45,107 @@ fn episode_has_aired(
         return ts.with_timezone(&Utc) <= now;
     }
     if let Some(date_str) = air_date.map(str::trim).filter(|s| !s.is_empty()) {
-        return chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-            .is_ok_and(|d| d <= now.date_naive());
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+            return d <= now.date_naive();
+        }
+        if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(date_str) {
+            return ts.with_timezone(&Utc) <= now;
+        }
     }
     false
 }
 
 fn resolution_rank(raw: &str) -> u8 {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "2160p" | "4k" | "uhd" => 6,
-        "1080p" | "1080i" => 5,
-        "720p" | "720i" => 4,
-        "576p" | "576i" => 3,
-        "480p" | "480i" => 2,
-        "sd" => 1,
+        "4320p" | "8k" => 12,
+        "2160p" | "4k" | "uhd" => 10,
+        "1080p" => 8,
+        "1080i" => 7,
+        "720p" => 6,
+        "720i" => 5,
+        "576p" => 4,
+        "576i" => 3,
+        "480p" => 2,
+        "480i" | "sd" => 1,
         _ => 0,
     }
 }
 
 fn hdr_rank(raw: &str) -> u8 {
     let lower = raw.trim().to_ascii_lowercase();
-    let has_dv = lower == "dv"
-        || lower.starts_with("dv ")
-        || lower.starts_with("dv/")
-        || lower.starts_with("dv+")
-        || lower.ends_with(" dv")
-        || lower.contains(" dv ")
-        || lower.contains(" dv/")
-        || lower.contains(" dv+")
-        || lower.contains("dolby vision")
-        || lower.contains("dovi");
-    if has_dv {
+    let has_dv = lower.contains("dolby vision")
+        || lower.contains("dovi")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "dv");
+    let has_hdr10_plus = lower.contains("hdr10+") || lower.contains("hdr10plus");
+    let has_hdr10 = lower.contains("hdr10");
+    let has_hlg = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "hlg");
+
+    if has_dv && has_hdr10_plus {
+        7
+    } else if has_dv && has_hdr10 {
+        6
+    } else if has_dv {
         5
-    } else if lower.contains("hdr10+") || lower.contains("hdr10plus") {
+    } else if has_hdr10_plus {
         4
-    } else if lower.contains("hdr10") {
+    } else if has_hdr10 {
         3
-    } else if lower.contains("hlg") {
+    } else if has_hlg {
         2
-    } else if lower == "hdr" || lower.contains("hdr") {
+    } else if lower.contains("hdr") {
         1
     } else {
         0
     }
+}
+
+fn file_source_name(file: &media_files::Model) -> &str {
+    file.original_filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&file.relative_path)
+}
+
+async fn load_bad_groups_in_tx(tx: &DatabaseTransaction) -> Result<Vec<String>, DbErr> {
+    let row = settings::Entity::find_by_id(CONFIG_KEY_BAD_GROUPS_FEED)
+        .one(tx)
+        .await?;
+    if let Some(row) = row {
+        match serde_json::from_str::<BadGroupsFeed>(&row.value_text) {
+            Ok(feed) if !feed.groups.is_empty() => return Ok(feed.groups),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "invalid quality.bad_groups_feed JSON; falling back to built-in list"
+                );
+            }
+        }
+    }
+    Ok(BadGroupsFeed::default().groups)
+}
+
+fn evaluate_file_simple(
+    file: &media_files::Model,
+    original_language: Option<&str>,
+    simple_cfg: &SimpleProfileConfig,
+    community_bad_groups: &[String],
+) -> (i32, bool) {
+    let source_name = file_source_name(file);
+    let parsed = parse_release_name(source_name);
+    let (score, _matched, rejections) = evaluate_simple_rules(
+        source_name,
+        &parsed,
+        simple_cfg,
+        community_bad_groups,
+        original_language,
+        None,
+    );
+    (score, rejections.is_empty())
 }
 
 fn compute_file_cf_score(
@@ -90,16 +154,14 @@ fn compute_file_cf_score(
     original_language: Option<&str>,
     profile: &QualityProfile,
     ruleset: &CompiledRuleset,
+    community_bad_groups: &[String],
 ) -> i32 {
-    let source_name = file
-        .original_filename
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&file.relative_path);
+    let source_name = file_source_name(file);
     let ctx = ScoreContext {
         size_bytes: u64::try_from(file.size_bytes).ok().filter(|&s| s > 0),
         runtime_mins,
         original_language,
+        community_bad_groups,
         ..Default::default()
     };
     score_release_with_context(source_name, profile, ruleset, &ctx).custom_format_score
@@ -111,6 +173,7 @@ fn file_meets_cutoff(
     original_language: Option<&str>,
     profile: Option<&QualityProfile>,
     ruleset: Option<&CompiledRuleset>,
+    community_bad_groups: &[String],
 ) -> bool {
     let Some(profile) = profile else {
         return true;
@@ -122,14 +185,7 @@ fn file_meets_cutoff(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            let source_name = file
-                .original_filename
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&file.relative_path);
-            resolve_quality_name(&parse_release_name(source_name))
-        });
+        .unwrap_or_else(|| resolve_quality_name(&parse_release_name(file_source_name(file))));
 
     let is_allowed = profile
         .qualities
@@ -148,7 +204,8 @@ fn file_meets_cutoff(
         return true;
     }
 
-    let Some(cutoff_rank) = effective_quality_rank(&profile.qualities, &profile.cutoff_quality) else {
+    let Some(cutoff_rank) = effective_quality_rank(&profile.qualities, &profile.cutoff_quality)
+    else {
         return false;
     };
 
@@ -157,14 +214,33 @@ fn file_meets_cutoff(
         return false;
     }
 
+    if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
+        let (computed_score, accepted) =
+            evaluate_file_simple(file, original_language, simple_cfg, community_bad_groups);
+        if !accepted {
+            return false;
+        }
+        let file_score = file.custom_format_score.unwrap_or(computed_score);
+        return file_score >= profile.effective_cutoff_format_score();
+    }
+
     let file_score = match file.custom_format_score {
         Some(score) => score,
         None => ruleset
-            .map(|rs| compute_file_cf_score(file, runtime_mins, original_language, profile, rs))
+            .map(|rs| {
+                compute_file_cf_score(
+                    file,
+                    runtime_mins,
+                    original_language,
+                    profile,
+                    rs,
+                    community_bad_groups,
+                )
+            })
             .unwrap_or(0),
     };
 
-    file_score >= profile.effective_cutoff_format_score()
+    file_score >= profile.min_format_score && file_score >= profile.effective_cutoff_format_score()
 }
 
 /// Load a complete domain [`QualityProfile`] inside an active database transaction.
@@ -209,12 +285,23 @@ pub async fn load_domain_quality_profile_in_tx(
     }
 
     let simple_config = if row.mode.eq_ignore_ascii_case("simple") {
-        Some(
-            row.simple_config_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<SimpleProfileConfig>(s).ok())
-                .unwrap_or_default(),
-        )
+        let cfg = match row.simple_config_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                match serde_json::from_str::<SimpleProfileConfig>(raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!(
+                            profile_id = row.id,
+                            error = %err,
+                            "invalid simple_config_json on quality profile; falling back to default"
+                        );
+                        SimpleProfileConfig::default()
+                    }
+                }
+            }
+            _ => SimpleProfileConfig::default(),
+        };
+        Some(cfg)
     } else {
         None
     };
@@ -257,10 +344,13 @@ pub async fn recompute_target_rollups_with_options(
     ruleset: Option<&CompiledRuleset>,
     rescore_files: bool,
 ) -> Result<Option<TargetRollupSnapshot>, DbErr> {
-    let Some(target) = version_targets::Entity::find_by_id(version_target_id.as_i64())
-        .one(tx)
-        .await?
-    else {
+    // Serialize concurrent rollup updates for the same target on PostgreSQL (SQLite already
+    // serializes all write transactions via `BEGIN IMMEDIATE` on its single-connection pool).
+    let mut vt_query = version_targets::Entity::find_by_id(version_target_id.as_i64());
+    if tx.get_database_backend() == DatabaseBackend::Postgres {
+        vt_query = vt_query.lock_exclusive();
+    }
+    let Some(target) = vt_query.one(tx).await? else {
         return Ok(None);
     };
 
@@ -274,27 +364,73 @@ pub async fn recompute_target_rollups_with_options(
     let runtime_mins = item.as_ref().and_then(|m| m.runtime_mins);
     let original_language = item.as_ref().and_then(|m| m.original_language.as_deref());
 
+    let needs_bad_groups = profile
+        .and_then(|p| p.simple_config.as_ref())
+        .is_some_and(|c| c.enabled && c.block_known_bad_groups);
+    let community_bad_groups = if needs_bad_groups {
+        load_bad_groups_in_tx(tx).await?
+    } else {
+        Vec::new()
+    };
+
     let mut files = media_files::Entity::find()
         .filter(media_files::Column::VersionTargetId.eq(target.id))
+        .order_by_asc(media_files::Column::Id)
         .all(tx)
         .await?;
 
-    if rescore_files
-        && let (Some(prof), Some(rs)) = (profile, ruleset)
-    {
-        for file in &mut files {
-            let new_score =
-                compute_file_cf_score(file, runtime_mins, original_language, prof, rs);
-            if file.custom_format_score != Some(new_score) {
-                media_files::Entity::update_many()
-                    .col_expr(
-                        media_files::Column::CustomFormatScore,
-                        Expr::value(Some(new_score)),
+    if rescore_files && let Some(prof) = profile {
+        let active_simple = prof.simple_config.as_ref().filter(|c| c.enabled);
+        if active_simple.is_some() || ruleset.is_some() {
+            let mut score_buckets: BTreeMap<i32, Vec<i64>> = BTreeMap::new();
+            for file in &mut files {
+                let new_score = if let Some(simple_cfg) = active_simple {
+                    let (computed, accepted) = evaluate_file_simple(
+                        file,
+                        original_language,
+                        simple_cfg,
+                        &community_bad_groups,
+                    );
+                    if simple_cfg.prefer_seadex
+                        && accepted
+                        && let Some(prev) = file.custom_format_score
+                        && prev >= computed.saturating_add(SEADEX_MIN_BONUS_DELTA)
+                    {
+                        // Preserve SeaDex-boosted score when rescoring offline without live SeaDex data.
+                        prev
+                    } else {
+                        computed
+                    }
+                } else if let Some(rs) = ruleset {
+                    compute_file_cf_score(
+                        file,
+                        runtime_mins,
+                        original_language,
+                        prof,
+                        rs,
+                        &community_bad_groups,
                     )
-                    .filter(media_files::Column::Id.eq(file.id))
-                    .exec(tx)
-                    .await?;
-                file.custom_format_score = Some(new_score);
+                } else {
+                    continue;
+                };
+
+                if file.custom_format_score != Some(new_score) {
+                    score_buckets.entry(new_score).or_default().push(file.id);
+                    file.custom_format_score = Some(new_score);
+                }
+            }
+
+            for (new_score, file_ids) in score_buckets {
+                for chunk in file_ids.chunks(500) {
+                    media_files::Entity::update_many()
+                        .col_expr(
+                            media_files::Column::CustomFormatScore,
+                            Expr::value(Some(new_score)),
+                        )
+                        .filter(media_files::Column::Id.is_in(chunk.to_vec()))
+                        .exec(tx)
+                        .await?;
+                }
             }
         }
     }
@@ -337,7 +473,14 @@ pub async fn recompute_target_rollups_with_options(
         }
         file_cutoff_map.insert(
             file.id,
-            file_meets_cutoff(file, runtime_mins, original_language, profile, ruleset),
+            file_meets_cutoff(
+                file,
+                runtime_mins,
+                original_language,
+                profile,
+                ruleset,
+                &community_bad_groups,
+            ),
         );
     }
 
@@ -380,31 +523,41 @@ pub async fn recompute_target_rollups_with_options(
             .await?;
 
         let now = Utc::now();
-        let mut ep_is_aired: HashMap<i64, bool> = HashMap::with_capacity(target_eps.len());
+        // Map episode_id -> (season_number, is_aired) using a narrow column projection.
+        type EpisodeAirMetaRow = (
+            i64,
+            i32,
+            Option<String>,
+            Option<chrono::DateTime<chrono::FixedOffset>>,
+        );
+        let mut ep_meta: HashMap<i64, (i32, bool)> = HashMap::with_capacity(target_eps.len());
         if !target_eps.is_empty() {
             let all_ep_ids: Vec<i64> = target_eps.iter().map(|vte| vte.episode_id).collect();
             for chunk in all_ep_ids.chunks(500) {
-                let ep_rows = episodes::Entity::find()
+                let ep_rows: Vec<EpisodeAirMetaRow> = episodes::Entity::find()
+                    .select_only()
+                    .column(episodes::Column::Id)
+                    .column(episodes::Column::SeasonNumber)
+                    .column(episodes::Column::AirDate)
+                    .column(episodes::Column::AirTimestamp)
                     .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+                    .into_tuple()
                     .all(tx)
                     .await?;
-                for ep in ep_rows {
-                    let aired = episode_has_aired(
-                        ep.air_date.as_deref(),
-                        ep.air_timestamp,
-                        now,
-                    );
-                    ep_is_aired.insert(ep.id, aired);
+                for (ep_id, season_number, air_date, air_timestamp) in ep_rows {
+                    let aired = episode_has_aired(air_date.as_deref(), air_timestamp, now);
+                    ep_meta.insert(ep_id, (season_number, aired));
                 }
             }
         }
 
         let mut mon_cnt = 0i32;
+        let mut mon_avail_cnt = 0i32;
         let mut aired_mon_cnt = 0i32;
-        let mut avail_cnt = 0i32;
+        let mut regular_avail_cnt = 0i32;
         let mut missing_cnt = 0i32;
         let mut all_monitored_met = true;
-        let mut all_available_met = true;
+        let mut all_regular_available_met = true;
         let mut buckets: [Vec<i64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
         for vte in target_eps {
@@ -414,7 +567,11 @@ pub async fn recompute_target_rollups_with_options(
                 .copied()
                 .unwrap_or(false);
             let was_monitored = vte.monitored;
-            let is_aired = ep_is_aired.get(&vte.episode_id).copied().unwrap_or(false);
+            let (season_number, is_aired) = ep_meta
+                .get(&vte.episode_id)
+                .copied()
+                .unwrap_or((1, false));
+            let is_special = season_number == 0;
 
             if (vte.has_file, vte.cutoff_met) != (new_has_file, new_cutoff_met) {
                 let idx = (usize::from(new_has_file) << 1) | usize::from(new_cutoff_met);
@@ -423,10 +580,15 @@ pub async fn recompute_target_rollups_with_options(
 
             if was_monitored {
                 mon_cnt = mon_cnt.saturating_add(1);
+                if new_has_file {
+                    mon_avail_cnt = mon_avail_cnt.saturating_add(1);
+                }
                 if is_aired {
                     aired_mon_cnt = aired_mon_cnt.saturating_add(1);
                     if !new_has_file {
-                        missing_cnt = missing_cnt.saturating_add(1);
+                        if target.monitored {
+                            missing_cnt = missing_cnt.saturating_add(1);
+                        }
                         all_monitored_met = false;
                     } else if !new_cutoff_met {
                         all_monitored_met = false;
@@ -435,10 +597,11 @@ pub async fn recompute_target_rollups_with_options(
                     all_monitored_met = false;
                 }
             }
-            if new_has_file {
-                avail_cnt = avail_cnt.saturating_add(1);
+
+            if new_has_file && !is_special {
+                regular_avail_cnt = regular_avail_cnt.saturating_add(1);
                 if !new_cutoff_met {
-                    all_available_met = false;
+                    all_regular_available_met = false;
                 }
             }
         }
@@ -466,10 +629,22 @@ pub async fn recompute_target_rollups_with_options(
             }
         }
 
+        // When episodes are monitored, count only monitored available episodes so
+        // `available_episode_count <= monitored_episode_count` always holds (preventing >100%
+        // progress or unmonitored Season 0 specials inflating progress). When no episodes are
+        // monitored, fall back to regular (non-special) episodes on disk.
+        let avail_cnt = if mon_cnt > 0 {
+            mon_avail_cnt
+        } else {
+            regular_avail_cnt
+        };
+
         let target_cutoff_met = if aired_mon_cnt > 0 {
             all_monitored_met
+        } else if mon_cnt > 0 {
+            mon_avail_cnt > 0 && all_monitored_met
         } else {
-            avail_cnt > 0 && all_available_met
+            regular_avail_cnt > 0 && all_regular_available_met
         };
 
         (mon_cnt, avail_cnt, missing_cnt, target_cutoff_met)
@@ -499,4 +674,40 @@ pub async fn recompute_target_rollups_with_options(
     active.update(tx).await?;
 
     Ok(Some(snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::{episode_has_aired, hdr_rank, resolution_rank};
+
+    #[test]
+    fn resolution_and_hdr_ranks_order_cleanly() {
+        assert!(resolution_rank("4320p") > resolution_rank("2160p"));
+        assert!(resolution_rank("8K") == resolution_rank("4320p"));
+        assert!(resolution_rank("1080p") > resolution_rank("1080i"));
+        assert!(resolution_rank("1080i") > resolution_rank("720p"));
+        assert!(resolution_rank("480p") > resolution_rank("480i"));
+
+        assert!(hdr_rank("DV HDR10+") > hdr_rank("DV HDR10"));
+        assert!(hdr_rank("DV HDR10") > hdr_rank("DV"));
+        assert!(hdr_rank("HDR10/DV") > hdr_rank("DV"));
+        assert!(hdr_rank("HDR10+DV") > hdr_rank("DV"));
+        assert!(hdr_rank("DV") > hdr_rank("HDR10+"));
+        assert!(hdr_rank("HDR10+") > hdr_rank("HDR10"));
+        assert!(hdr_rank("HDR10") > hdr_rank("HLG"));
+        assert!(hdr_rank("HLG") > hdr_rank("HDR"));
+        assert_eq!(hdr_rank("SDR"), 0);
+    }
+
+    #[test]
+    fn episode_has_aired_supports_date_and_rfc3339() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        assert!(episode_has_aired(Some("2026-06-15"), None, now));
+        assert!(!episode_has_aired(Some("2026-06-16"), None, now));
+        assert!(episode_has_aired(Some("2026-06-15T11:59:59Z"), None, now));
+        assert!(!episode_has_aired(Some("2026-06-15T12:00:01Z"), None, now));
+        assert!(!episode_has_aired(None, None, now));
+    }
 }

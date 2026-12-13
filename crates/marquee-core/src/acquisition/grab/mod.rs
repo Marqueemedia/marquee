@@ -232,7 +232,7 @@ impl AcquisitionService {
                 let quality = effective_quality.clone();
                 Box::pin(async move {
                     let row = tracked_downloads::ActiveModel {
-                        client_id: Set(client_row.id),
+                        client_id: Set(Some(client_row.id)),
                         external_id: Set(None),
                         protocol: Set(req.protocol.as_str().to_string()),
                         category: Set(Some(category)),

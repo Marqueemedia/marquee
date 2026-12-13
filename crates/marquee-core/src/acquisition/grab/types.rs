@@ -95,7 +95,7 @@ pub(crate) fn model_to_tracked_view(
 ) -> TrackedDownloadView {
     TrackedDownloadView {
         id: TrackedDownloadId::new(r.id),
-        client_id: DownloadClientId::new(r.client_id),
+        client_id: DownloadClientId::new(r.client_id.unwrap_or_default()),
         external_id: r.external_id,
         protocol: r
             .protocol

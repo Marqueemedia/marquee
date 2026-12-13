@@ -61,9 +61,14 @@ impl AcquisitionService {
             .transition(DownloadEvent::ManualImportStarted)
             .map_err(|e| CoreError::validation(e.to_string(), Some("state")))?;
 
-        let client_row = download_clients::Entity::find_by_id(td.client_id)
-            .one(self.db.read().conn())
-            .await?;
+        let client_row = match td.client_id {
+            Some(cid) => {
+                download_clients::Entity::find_by_id(cid)
+                    .one(self.db.read().conn())
+                    .await?
+            }
+            None => None,
+        };
 
         let safe_file_path = self
             .resolve_manual_import_path(&td, client_row.as_ref(), &file_path)

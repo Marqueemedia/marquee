@@ -446,6 +446,19 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
     assert_eq!(reloaded_vt.routed_by_rule_id, None);
     assert_eq!(reloaded_vt.routing_mode, "auto");
 
+    // Deleting the library directly while a version_target references it MUST fail on BOTH
+    // SQLite and PostgreSQL (fk_vt_library ON DELETE RESTRICT prevents silent metadata wipes).
+    let raw_lib_del = pools
+        .write_tx(|tx| {
+            Box::pin(async move { libraries::Entity::delete_by_id(lib_id).exec(tx).await })
+        })
+        .await;
+    assert!(
+        raw_lib_del.is_err(),
+        "fk_vt_library ON DELETE RESTRICT must reject raw library delete while targets exist on {:?}",
+        pools.engine()
+    );
+
     // Re-create a rule, delete the version target (to clear RESTRICT on libraries),
     // then delete the library — CASCADE must cleanly delete both root_folders and library_routing_rules
     // without a CASCADE + RESTRICT diamond failure.
@@ -486,6 +499,25 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
             .unwrap(),
         0
     );
+
+    // Clean up test rows so repeated runs against a persistent PostgreSQL database remain idempotent.
+    pools
+        .write_tx(|tx| {
+            use sea_orm::{ColumnTrait, QueryFilter};
+            Box::pin(async move {
+                jobs::Entity::delete_many()
+                    .filter(jobs::Column::DedupKey.eq("scan:lib:1"))
+                    .exec(tx)
+                    .await?;
+                tags::Entity::delete_many()
+                    .filter(tags::Column::Name.starts_with("stress-tag-"))
+                    .exec(tx)
+                    .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("cleanup test rows");
 }
 
 #[tokio::test]
@@ -1350,5 +1382,799 @@ async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute
         vt_after.cutoff_met,
         "1080p WEBRip target must meet 1080p WEB Simple cutoff after stage group backfill"
     );
+}
+
+#[tokio::test]
+async fn in_memory_sqlite_enforces_query_only_read_pool_and_redacts_pg_url_errors() {
+    // 1. In-memory SQLite gets an isolated query_only=ON reader pool.
+    let pools = DbPools::connect_and_migrate("sqlite::memory:")
+        .await
+        .expect("connect sqlite::memory:");
+    let backend = pools.read().conn().get_database_backend();
+
+    let ro_flag = pools
+        .read()
+        .conn()
+        .query_one_raw(Statement::from_string(backend, "PRAGMA query_only;"))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index::<i64>(0)
+        .unwrap();
+    assert_eq!(ro_flag, 1, "SQLite ReadDb must enforce PRAGMA query_only=ON");
+
+    let now = Utc::now().to_rfc3339();
+    let ro_insert = pools
+        .read()
+        .conn()
+        .execute_raw(Statement::from_string(
+            backend,
+            format!("INSERT INTO tags (name, created_at) VALUES ('mem-ro-guard', '{now}')"),
+        ))
+        .await;
+    assert!(ro_insert.is_err(), "in-memory ReadDb must reject writes");
+
+    let ro_temp = pools
+        .read()
+        .conn()
+        .execute_raw(Statement::from_string(
+            backend,
+            "CREATE TEMP TABLE should_fail_temp (id INTEGER)",
+        ))
+        .await;
+    assert!(
+        ro_temp.is_err(),
+        "PRAGMA query_only=ON must also block CREATE TEMP TABLE on ReadDb"
+    );
+
+    pools.health_check().await.expect("health_check checks reader and writer");
+    pools.close_gracefully().await;
+
+    // 2. Invalid PostgreSQL URL must redact credentials in the error chain.
+    let secret = "SuperSecretPgPass_98765!";
+    let bad_url = format!("postgres://admin:{secret}@:notaport/marquee");
+    let err = match DbPools::connect_and_migrate(&bad_url).await {
+        Ok(_) => panic!("malformed postgres URL must fail"),
+        Err(e) => e,
+    };
+    let full_err = format!("{err:#}");
+    assert!(
+        !full_err.contains(secret),
+        "PostgreSQL URL error must never leak plaintext password: {full_err}"
+    );
+}
+
+#[tokio::test]
+async fn migration_000004_enforces_hardened_constraints_unique_indexes_and_client_set_null() {
+    use marquee_db::entities::{
+        download_clients, media_aliases, remote_path_mappings, tracked_downloads,
+    };
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let now = Utc::now().fixed_offset();
+
+    // 1. tracked_downloads.client_id is nullable with ON DELETE SET NULL,
+    //    active (client_id, external_id) is unique, and negative counters are rejected.
+    let (dc_id, td_active_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let dc = download_clients::ActiveModel {
+                    name: Set("qBit Test".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-abc".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Movie.2025.1080p.mkv".to_string()),
+                    size_bytes: Set(Some(1024)),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((dc.id, td.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Duplicate active (client_id, external_id) must fail uq_td_active_client_ext.
+    let dup_active = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-abc".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Movie.2025.1080p.dup.mkv".to_string()),
+                    state: Set("queued".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(
+        dup_active.is_err(),
+        "uq_td_active_client_ext must reject duplicate active tracked_downloads"
+    );
+
+    // Negative size_bytes must be rejected by CHECK constraint.
+    let neg_size = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-neg".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Neg.Size.mkv".to_string()),
+                    size_bytes: Set(Some(-1)),
+                    state: Set("queued".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(neg_size.is_err(), "negative tracked_downloads.size_bytes must fail CHECK");
+
+    // Mark active row imported -> deleting download_client succeeds and sets client_id = NULL.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = tracked_downloads::Entity::find_by_id(td_active_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut act: tracked_downloads::ActiveModel = row.into();
+                act.state = Set("imported".to_string());
+                act.update(tx).await?;
+                download_clients::Entity::delete_by_id(dc_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("deleting client with terminal tracked download must SET NULL");
+
+    let after_td = tracked_downloads::Entity::find_by_id(td_active_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("terminal tracked_download preserved");
+    assert_eq!(after_td.client_id, None);
+
+    // 2. Duplicate remote_path_mappings (host, remote_path) & media_aliases rejected.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                remote_path_mappings::ActiveModel {
+                    host: Set("qbit".to_string()),
+                    remote_path: Set("/downloads".to_string()),
+                    local_path: Set("/mnt/downloads".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let dup_rpm = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                remote_path_mappings::ActiveModel {
+                    host: Set("qbit".to_string()),
+                    remote_path: Set("/downloads".to_string()),
+                    local_path: Set("/mnt/other".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_rpm.is_err(), "uq_remote_path_mappings_host_remote must reject duplicate");
+
+    let item_id = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Alias Test".to_string()),
+                    sort_title: Set("alias test".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_aliases::ActiveModel {
+                    media_item_id: Set(item.id),
+                    alias: Set("Alias One".to_string()),
+                    normalized_alias: Set("alias one".to_string()),
+                    source: Set("tmdb".to_string()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(item.id)
+            })
+        })
+        .await
+        .unwrap();
+    let dup_alias = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_aliases::ActiveModel {
+                    media_item_id: Set(item_id),
+                    alias: Set("Alias One!".to_string()),
+                    normalized_alias: Set("alias one".to_string()),
+                    source: Set("tmdb".to_string()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_alias.is_err(), "uq_media_aliases_item_norm_src must reject duplicate");
+}
+
+#[tokio::test]
+async fn migrations_000004_and_000003_down_and_up_roundtrip_preserves_sqlite_sequence() {
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        SqlxSqliteConnector,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // Boot via DbPools so all 4 migrations apply and seed defaults.
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // Insert 2 libraries and delete the second so sqlite_sequence > MAX(id).
+    let (kept_lib_id, deleted_lib_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let l1 = libraries::ActiveModel {
+                    name: Set("Keep Best Match".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let l2 = libraries::ActiveModel {
+                    name: Set("Temp Library".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                libraries::Entity::delete_by_id(l2.id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>((l1.id, l2.id))
+            })
+        })
+        .await
+        .unwrap();
+    pools.close_gracefully().await;
+
+    // Open single-connection writer directly and roll back migrations 000004 and 000003, then re-apply.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(2))
+        .await
+        .expect("down 000004 + 000003 must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-up 000003 + 000004 must succeed cleanly");
+
+    // Verify kept library survived (remapped from best_match -> none by 000003::down) and
+    // inserting a new library gets an ID strictly greater than deleted_lib_id (sqlite_sequence preserved!).
+    let kept = libraries::Entity::find_by_id(kept_lib_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("kept library present");
+    assert_eq!(kept.scan_quality_profile_mode, "none");
+
+    let new_lib = libraries::ActiveModel {
+        name: Set("After Roundtrip".to_string()),
+        media_type: Set("movie".to_string()),
+        scan_quality_profile_mode: Set("best_match".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_minimum_availability: Set("released".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await
+    .unwrap();
+    assert!(
+        new_lib.id > deleted_lib_id,
+        "sqlite_sequence high-water mark must not recycle deleted library id {} (got {})",
+        deleted_lib_id,
+        new_lib.id
+    );
+}
+
+#[tokio::test]
+async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials() {
+    use marquee_db::entities::{
+        episodes, media_file_episodes, media_files, quality_profiles, seasons,
+        version_target_episodes,
+    };
+    use marquee_db::rollups::{
+        load_domain_quality_profile_in_tx, recompute_target_rollups,
+        recompute_target_rollups_with_options,
+    };
+    use marquee_domain::quality::{QualityProfile, QualityTierConfig, SimpleProfileConfig};
+    use marquee_domain::{QualityProfileId, VersionTargetId};
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let now = Utc::now().fixed_offset();
+
+    // 1. Simple mode with ruleset = None must reject junk/3D/bad-group files for cutoff_met
+    //    and preserve SeaDex +3000 score on offline rescore when prefer_seadex = true.
+    let watch_asap = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Name.eq("Watch ASAP (Movies)"))
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (junk_vt_id, seadex_vt_id, seadex_file_id, series_vt_id) = pools
+        .write_tx(|tx| {
+            let prof_id = watch_asap.id;
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Rollup Hardening".to_string()),
+                    media_type: Set("movie".to_string()),
+                    default_quality_profile_id: Set(Some(prof_id)),
+                    scan_quality_profile_mode: Set("library_default".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/rollup-hardening".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                // Movie 1: 3D junk release by known bad group YTS -> must NOT meet Simple cutoff
+                let m1 = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Junk Movie".to_string()),
+                    sort_title: Set("junk movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt1 = version_targets::ActiveModel {
+                    media_item_id: Set(m1.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Junk Movie (2025)".to_string()),
+                    quality_profile_id: Set(Some(prof_id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_files::ActiveModel {
+                    version_target_id: Set(vt1.id),
+                    relative_path: Set("Junk.Movie.2025.1080p.WEBDL.3D-YTS.mkv".to_string()),
+                    size_bytes: Set(2_000_000_000),
+                    resolution: Set(Some("1080p".to_string())),
+                    quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                    custom_format_score: Set(Some(50)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                // Movie 2: Anime archival SeaDex-scored file
+                let m2 = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Anime Movie".to_string()),
+                    sort_title: Set("anime movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt2 = version_targets::ActiveModel {
+                    media_item_id: Set(m2.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Anime Movie (2025)".to_string()),
+                    quality_profile_id: Set(Some(prof_id)),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let f2 = media_files::ActiveModel {
+                    version_target_id: Set(vt2.id),
+                    relative_path: Set("Anime.Movie.2025.1080p.BluRay.10bit.FLAC-SCY.mkv".to_string()),
+                    size_bytes: Set(5_000_000_000),
+                    resolution: Set(Some("1080p".to_string())),
+                    quality_tier: Set(Some("Bluray-1080p".to_string())),
+                    custom_format_score: Set(Some(3250)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                // Series with 1 monitored aired S01E01 (has cutoff file), 1 unmonitored S01E02 (has file),
+                // and 1 unmonitored Season 0 special (has low-quality file)
+                let tv_lib = libraries::ActiveModel {
+                    name: Set("TV Rollup".to_string()),
+                    media_type: Set("series".to_string()),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let tv_rf = root_folders::ActiveModel {
+                    library_id: Set(tv_lib.id),
+                    path: Set("/media/tv-rollup".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let show = media_items::ActiveModel {
+                    media_type: Set("series".to_string()),
+                    title: Set("Specials Show".to_string()),
+                    sort_title: Set("specials show".to_string()),
+                    status: Set("continuing".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let s0 = seasons::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_number: Set(0),
+                    name: Set(Some("Specials".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let s1 = seasons::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_number: Set(1),
+                    name: Set(Some("Season 1".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep_sp = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(s0.id),
+                    season_number: Set(0),
+                    episode_number: Set(1),
+                    air_date: Set(Some("2024-01-01".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep1 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(s1.id),
+                    season_number: Set(1),
+                    episode_number: Set(1),
+                    air_date: Set(Some("2024-01-02".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let ep2 = episodes::ActiveModel {
+                    media_item_id: Set(show.id),
+                    season_id: Set(s1.id),
+                    season_number: Set(1),
+                    episode_number: Set(2),
+                    air_date: Set(Some("2024-01-09".to_string())),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt_tv = version_targets::ActiveModel {
+                    media_item_id: Set(show.id),
+                    library_id: Set(tv_lib.id),
+                    root_folder_id: Set(tv_rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Specials Show".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                for (eid, mon) in [(ep_sp.id, false), (ep1.id, true), (ep2.id, false)] {
+                    version_target_episodes::ActiveModel {
+                        version_target_id: Set(vt_tv.id),
+                        episode_id: Set(eid),
+                        monitored: Set(mon),
+                        has_file: Set(false),
+                        cutoff_met: Set(false),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                // Attach good 1080p file to ep1 & ep2, and 480p SD file to unmonitored special ep_sp.
+                let f_ep1 = media_files::ActiveModel {
+                    version_target_id: Set(vt_tv.id),
+                    relative_path: Set("Season 01/Show.S01E01.1080p.WEBDL.mkv".to_string()),
+                    size_bytes: Set(1_000_000),
+                    resolution: Set(Some("1080p".to_string())),
+                    quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                    custom_format_score: Set(Some(100)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let f_ep2 = media_files::ActiveModel {
+                    version_target_id: Set(vt_tv.id),
+                    relative_path: Set("Season 01/Show.S01E02.1080p.WEBDL.mkv".to_string()),
+                    size_bytes: Set(1_000_000),
+                    resolution: Set(Some("1080p".to_string())),
+                    quality_tier: Set(Some("WEBDL-1080p".to_string())),
+                    custom_format_score: Set(Some(100)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let f_sp = media_files::ActiveModel {
+                    version_target_id: Set(vt_tv.id),
+                    relative_path: Set("Specials/Show.S00E01.SD.mkv".to_string()),
+                    size_bytes: Set(500_000),
+                    resolution: Set(Some("480p".to_string())),
+                    quality_tier: Set(Some("SD".to_string())),
+                    custom_format_score: Set(Some(0)),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                for (fid, eid) in [(f_ep1.id, ep1.id), (f_ep2.id, ep2.id), (f_sp.id, ep_sp.id)] {
+                    media_file_episodes::ActiveModel {
+                        media_file_id: Set(fid),
+                        episode_id: Set(eid),
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+
+                Ok::<_, sea_orm::DbErr>((vt1.id, vt2.id, f2.id, vt_tv.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Check 1: Simple mode rejects 3D/YTS file even with ruleset = None.
+    let junk_snap = pools
+        .write_tx(|tx| {
+            let prof_id = QualityProfileId::new(watch_asap.id);
+            Box::pin(async move {
+                let prof = load_domain_quality_profile_in_tx(tx, prof_id)
+                    .await?
+                    .unwrap();
+                recompute_target_rollups(tx, VersionTargetId::new(junk_vt_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !junk_snap.cutoff_met,
+        "Simple mode must reject 3D/YTS junk file for cutoff_met"
+    );
+
+    // Check 2: Offline rescore with prefer_seadex preserves SeaDex +3000 score.
+    let seadex_prof = QualityProfile {
+        id: QualityProfileId::new(999),
+        name: "Anime Archival".to_string(),
+        media_type: "anime".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "Bluray-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: vec![QualityTierConfig {
+            name: "Bluray-1080p".to_string(),
+            allowed: true,
+            min_mb_per_min: None,
+            max_mb_per_min: None,
+            group: None,
+        }],
+        format_scores: Default::default(),
+        source: "simple".to_string(),
+        external_id: None,
+        simple_config: SimpleProfileConfig::for_anime_preset("archival_bd"),
+    };
+    let seadex_snap = pools
+        .write_tx(|tx| {
+            let prof = seadex_prof.clone();
+            Box::pin(async move {
+                recompute_target_rollups_with_options(
+                    tx,
+                    VersionTargetId::new(seadex_vt_id),
+                    Some(&prof),
+                    None,
+                    true,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seadex_snap.cutoff_met);
+    let seadex_file_after = media_files::Entity::find_by_id(seadex_file_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        seadex_file_after.custom_format_score,
+        Some(3250),
+        "offline rescore must preserve SeaDex bonus when prefer_seadex is enabled"
+    );
+
+    // Check 3: Series rollup keeps available_episode_count <= monitored_episode_count
+    // and ignores unmonitored Season 0 special.
+    let tv_prof = QualityProfile {
+        id: QualityProfileId::new(998),
+        name: "TV 1080p".to_string(),
+        media_type: "series".to_string(),
+        upgrade_allowed: true,
+        cutoff_quality: "WEBDL-1080p".to_string(),
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_increment: 1,
+        qualities: vec![
+            QualityTierConfig {
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            },
+            QualityTierConfig {
+                name: "SD".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            },
+        ],
+        format_scores: Default::default(),
+        source: "custom".to_string(),
+        external_id: None,
+        simple_config: None,
+    };
+    let tv_snap = pools
+        .write_tx(|tx| {
+            let prof = tv_prof.clone();
+            Box::pin(async move {
+                recompute_target_rollups(tx, VersionTargetId::new(series_vt_id), Some(&prof), None)
+                    .await
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tv_snap.monitored_episode_count, 1);
+    assert_eq!(
+        tv_snap.available_episode_count, 1,
+        "available_episode_count must not exceed monitored_episode_count due to unmonitored eps/specials"
+    );
+    assert_eq!(tv_snap.missing_monitored_count, 0);
+    assert!(tv_snap.cutoff_met);
 }
 

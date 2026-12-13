@@ -43,10 +43,10 @@ impl AcquisitionService {
 
         let mut tracked_by_key: HashMap<(i64, String), TrackedDownloadView> = HashMap::new();
         for r in active_rows {
-            if let Some(ref ext_id) = r.external_id {
+            if let (Some(cid), Some(ext_id)) = (r.client_id, r.external_id.clone()) {
                 let eps = ep_map.get(&r.id).cloned().unwrap_or_default();
                 tracked_by_key.insert(
-                    (r.client_id, ext_id.to_ascii_lowercase()),
+                    (cid, ext_id.to_ascii_lowercase()),
                     model_to_tracked_view(r, eps),
                 );
             }
@@ -317,18 +317,22 @@ impl AcquisitionService {
     ) -> Result<usize, CoreError> {
         let client_ids: Vec<i64> = stale_submitting
             .iter()
-            .map(|r| r.client_id)
+            .filter_map(|r| r.client_id)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let clients: HashMap<i64, download_clients::Model> = download_clients::Entity::find()
-            .filter(download_clients::Column::Id.is_in(client_ids))
-            .filter(download_clients::Column::Enabled.eq(true))
-            .all(self.db.read().conn())
-            .await?
-            .into_iter()
-            .map(|c| (c.id, c))
-            .collect();
+        let clients: HashMap<i64, download_clients::Model> = if client_ids.is_empty() {
+            HashMap::new()
+        } else {
+            download_clients::Entity::find()
+                .filter(download_clients::Column::Id.is_in(client_ids))
+                .filter(download_clients::Column::Enabled.eq(true))
+                .all(self.db.read().conn())
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c))
+                .collect()
+        };
 
         let mut queues_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
         for (cid, client_row) in &clients {
@@ -345,34 +349,37 @@ impl AcquisitionService {
             .await?
             .into_iter()
             .filter_map(|r| {
+                let cid = r.client_id?;
                 r.external_id
                     .filter(|e| !e.trim().is_empty())
-                    .map(|e| (r.client_id, e.trim().to_ascii_lowercase()))
+                    .map(|e| (cid, e.trim().to_ascii_lowercase()))
             })
             .collect();
 
         let mut recovered = 0usize;
         for td in stale_submitting {
-            let matched_ext = queues_by_client.get(&td.client_id).and_then(|items| {
-                if let Some(ext) = td.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                    return items
+            let matched_ext = td.client_id.and_then(|cid| {
+                queues_by_client.get(&cid).and_then(|items| {
+                    if let Some(ext) = td.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        return items
+                            .iter()
+                            .find(|i| i.external_id.eq_ignore_ascii_case(ext.trim()))
+                            .map(|i| i.external_id.clone());
+                    }
+                    let want_title = normalize_match_title(&td.release_title);
+                    items
                         .iter()
-                        .find(|i| i.external_id.eq_ignore_ascii_case(ext.trim()))
-                        .map(|i| i.external_id.clone());
-                }
-                let want_title = normalize_match_title(&td.release_title);
-                items
-                    .iter()
-                    .find(|i| {
-                        !claimed_ext.contains(&(td.client_id, i.external_id.to_ascii_lowercase()))
-                            && normalize_match_title(&i.title) == want_title
-                            && category_matches(
-                                td.category.as_deref(),
-                                i.category.as_deref(),
-                                &i.labels,
-                            )
-                    })
-                    .map(|i| i.external_id.clone())
+                        .find(|i| {
+                            !claimed_ext.contains(&(cid, i.external_id.to_ascii_lowercase()))
+                                && normalize_match_title(&i.title) == want_title
+                                && category_matches(
+                                    td.category.as_deref(),
+                                    i.category.as_deref(),
+                                    &i.labels,
+                                )
+                        })
+                        .map(|i| i.external_id.clone())
+                })
             });
 
             if let Some(ext_id) = matched_ext {
@@ -414,7 +421,9 @@ impl AcquisitionService {
                     })
                     .await?;
                 if updated {
-                    claimed_ext.insert((td.client_id, ext_id.to_ascii_lowercase()));
+                    if let Some(cid) = td.client_id {
+                        claimed_ext.insert((cid, ext_id.to_ascii_lowercase()));
+                    }
                     recovered += 1;
                 }
             } else {
@@ -423,7 +432,9 @@ impl AcquisitionService {
                 let quality = td.quality.clone();
                 let protocol = td.protocol.clone();
                 let indexer_name = td.indexer_name.clone();
-                let client_name = clients.get(&td.client_id).map(|c| c.name.clone());
+                let client_name = td
+                    .client_id
+                    .and_then(|cid| clients.get(&cid).map(|c| c.name.clone()));
                 let reason = "Download submission stalled before confirmation in client";
                 let updated = self
                     .db

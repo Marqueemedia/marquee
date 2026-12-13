@@ -6,14 +6,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sea_orm::{
-    AccessMode, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
-    DatabaseTransaction, DbErr, IsolationLevel, SqliteTransactionMode, SqlxSqliteConnector,
-    Statement, TransactionOptions, TransactionTrait,
+    AccessMode, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
+    IsolationLevel, SqliteTransactionMode, SqlxPostgresConnector, SqlxSqliteConnector, Statement,
+    TransactionOptions, TransactionTrait,
     sqlx::ConnectOptions as SqlxConnectOptions,
+    sqlx::postgres::{PgConnectOptions, PgPoolOptions},
     sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use serde::Serialize;
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use crate::migration::{Migrator, MigratorTrait};
 use crate::seed;
@@ -80,13 +82,15 @@ impl DbPools {
         }
 
         if is_sqlite {
-            let is_memory = lower.contains(":memory:") || lower.contains("mode=memory");
+            let (effective_url, is_memory, can_split_memory_reader) =
+                normalize_sqlite_url(trimmed);
             if !is_memory {
-                ensure_sqlite_parent_dir(trimmed)?;
+                ensure_sqlite_parent_dir(&effective_url).await?;
             }
 
-            let mut writer_opts = SqliteConnectOptions::from_str(trimmed)
+            let mut writer_opts = SqliteConnectOptions::from_str(&effective_url)
                 .context("Invalid SQLite database URL")?
+                .read_only(false)
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
@@ -111,22 +115,25 @@ impl DbPools {
                 .await
                 .context("Failed to run SQLite migrations")?;
 
-            let reader = if is_memory {
+            let reader = if is_memory && !can_split_memory_reader {
                 writer.clone()
             } else {
-                // Connect the read-only pool AFTER migrations create the DB file & WAL mode.
-                let mut reader_opts = SqliteConnectOptions::from_str(trimmed)
+                // Connect the read-only pool AFTER migrations create the DB file / schema.
+                let mut reader_opts = SqliteConnectOptions::from_str(&effective_url)
                     .context("Invalid SQLite reader URL")?
-                    .read_only(true)
                     .foreign_keys(true)
                     .busy_timeout(Duration::from_secs(15))
+                    .pragma("query_only", "ON")
                     .pragma("cache_size", "-32000")
                     .pragma("temp_store", "MEMORY")
                     .pragma("mmap_size", "134217728");
+                if !is_memory {
+                    reader_opts = reader_opts.read_only(true);
+                }
                 reader_opts = SqlxConnectOptions::disable_statement_logging(reader_opts);
 
                 let reader_pool = SqlitePoolOptions::new()
-                    .max_connections(8)
+                    .max_connections(if is_memory { 4 } else { 8 })
                     .min_connections(1)
                     .acquire_timeout(Duration::from_secs(15))
                     .connect_with(reader_opts)
@@ -149,38 +156,51 @@ impl DbPools {
             tracing::info!(engine = ?pools.engine, "database connected, migrated, and seeded");
             Ok(pools)
         } else {
-            let mut writer_opts = ConnectOptions::new(trimmed.to_string());
-            writer_opts
-                .connect_timeout(Duration::from_secs(10))
-                .acquire_timeout(Duration::from_secs(10))
-                .idle_timeout(Duration::from_secs(300))
-                .max_lifetime(Duration::from_secs(1800))
-                .sqlx_logging(false)
-                .max_connections(20)
-                .min_connections(1);
+            // Parse with sqlx directly (never via SeaORM ConnectOptions::new(url)) so raw
+            // DATABASE_URL credentials cannot leak into trace spans or parse error strings.
+            let mut writer_opts = PgConnectOptions::from_str(trimmed)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Invalid PostgreSQL database URL (credentials redacted; verify scheme, host, port, and percent-encoding)"
+                    )
+                })?
+                .application_name("marquee");
+            writer_opts = SqlxConnectOptions::disable_statement_logging(writer_opts);
 
-            let writer = Database::connect(writer_opts)
+            let mut reader_opts = writer_opts
+                .clone()
+                .options([("default_transaction_read_only", "on")]);
+            reader_opts = SqlxConnectOptions::disable_statement_logging(reader_opts);
+
+            let writer_pool = PgPoolOptions::new()
+                .max_connections(20)
+                .min_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .idle_timeout(Some(Duration::from_secs(300)))
+                .max_lifetime(Some(Duration::from_secs(1800)))
+                .test_before_acquire(false)
+                .connect_with(writer_opts)
                 .await
                 .context("Failed to connect to PostgreSQL database")?;
+
+            let writer = SqlxPostgresConnector::from_sqlx_postgres_pool(writer_pool);
 
             Migrator::up(&writer, None)
                 .await
                 .context("Failed to run PostgreSQL migrations")?;
 
-            let reader_url = build_postgres_reader_url(trimmed)?;
-            let mut reader_opts = ConnectOptions::new(reader_url);
-            reader_opts
-                .connect_timeout(Duration::from_secs(10))
-                .acquire_timeout(Duration::from_secs(10))
-                .idle_timeout(Duration::from_secs(300))
-                .max_lifetime(Duration::from_secs(1800))
-                .sqlx_logging(false)
+            let reader_pool = PgPoolOptions::new()
                 .max_connections(20)
-                .min_connections(1);
-
-            let reader = Database::connect(reader_opts)
+                .min_connections(1)
+                .acquire_timeout(Duration::from_secs(10))
+                .idle_timeout(Some(Duration::from_secs(300)))
+                .max_lifetime(Some(Duration::from_secs(1800)))
+                .test_before_acquire(false)
+                .connect_with(reader_opts)
                 .await
                 .context("Failed to connect to PostgreSQL read-only pool")?;
+
+            let reader = SqlxPostgresConnector::from_sqlx_postgres_pool(reader_pool);
 
             let pools = Self {
                 reader,
@@ -250,100 +270,146 @@ impl DbPools {
         self.reader
             .execute_raw(Statement::from_string(backend, "SELECT 1"))
             .await
-            .context("Database health check query failed")?;
+            .context("Database reader health check query failed")?;
+        self.writer
+            .execute_raw(Statement::from_string(backend, "SELECT 1"))
+            .await
+            .context("Database writer health check query failed")?;
         Ok(DbEngine::from_backend(backend))
     }
 
-    /// Perform best-effort maintenance and WAL checkpointing without closing active pools.
-    pub async fn checkpoint(&self) {
-        if self.engine == DbEngine::Sqlite {
+    async fn checkpoint_with_mode(&self, mode: &str) {
+        if self.engine == DbEngine::Sqlite && !self.is_in_memory_sqlite {
             let backend = self.writer.get_database_backend();
             if let Err(err) = self
                 .writer
                 .execute_raw(Statement::from_string(backend, "PRAGMA optimize;"))
                 .await
             {
-                tracing::debug!(error = ?err, "sqlite PRAGMA optimize skipped on shutdown");
+                tracing::debug!(error = ?err, "sqlite PRAGMA optimize skipped");
             }
             if let Err(err) = self
                 .writer
                 .execute_raw(Statement::from_string(
                     backend,
-                    "PRAGMA wal_checkpoint(PASSIVE);",
+                    format!("PRAGMA wal_checkpoint({mode});"),
                 ))
                 .await
             {
-                tracing::debug!(error = ?err, "sqlite wal_checkpoint skipped on shutdown");
+                tracing::debug!(error = ?err, mode, "sqlite wal_checkpoint skipped");
             }
         }
+    }
+
+    /// Perform best-effort maintenance and WAL checkpointing without closing active pools.
+    pub async fn checkpoint(&self) {
+        self.checkpoint_with_mode("PASSIVE").await;
     }
 
     /// Perform best-effort maintenance/checkpointing and close pools on final process exit.
     pub async fn close_gracefully(&self) {
         if self.engine == DbEngine::Sqlite && !self.is_in_memory_sqlite {
-            // Close reader snapshots first so WAL checkpoint can truncate cleanly.
+            // Close reader snapshots first so WAL checkpoint(TRUNCATE) can reclaim WAL cleanly.
             let _ = self.reader.clone().close().await;
-            self.checkpoint().await;
+            self.checkpoint_with_mode("TRUNCATE").await;
             let _ = self.writer.clone().close().await;
         } else {
-            self.checkpoint().await;
             let _ = self.reader.clone().close().await;
-            if self.engine == DbEngine::Postgres {
-                let _ = self.writer.clone().close().await;
-            }
+            let _ = self.writer.clone().close().await;
         }
     }
 }
 
-fn build_postgres_reader_url(raw: &str) -> Result<String> {
-    let mut parsed = url::Url::parse(raw).context("Invalid PostgreSQL database URL")?;
-    let mut existing_options: Option<String> = None;
-    let mut preserved = Vec::new();
-    for (k, v) in parsed.query_pairs() {
-        if k == "options" {
-            existing_options = Some(v.into_owned());
-        } else {
-            preserved.push((k.into_owned(), v.into_owned()));
-        }
+fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
     }
-    let ro_flag = "-c default_transaction_read_only=on";
-    let merged_options = match existing_options {
-        Some(prev) if !prev.trim().is_empty() => format!("{prev} {ro_flag}"),
-        _ => ro_flag.to_string(),
+}
+
+fn normalize_sqlite_url(raw: &str) -> (String, bool, bool) {
+    let Some(without_scheme) = strip_ascii_prefix(raw, "sqlite://")
+        .or_else(|| strip_ascii_prefix(raw, "sqlite:"))
+    else {
+        return (raw.to_string(), false, false);
     };
-    {
-        let mut qp = parsed.query_pairs_mut();
-        qp.clear();
-        for (k, v) in preserved {
-            qp.append_pair(&k, &v);
-        }
-        qp.append_pair("options", &merged_options);
+
+    let without_file = strip_ascii_prefix(without_scheme, "file:").unwrap_or(without_scheme);
+    let (path_part, query_part) = match without_file.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_file, None),
+    };
+
+    let has_mode_memory = query_part.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.eq_ignore_ascii_case("mode=memory"))
+    });
+    let has_cache_shared = query_part.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.eq_ignore_ascii_case("cache=shared"))
+    });
+    let is_colon_memory = path_part.eq_ignore_ascii_case(":memory:");
+
+    if is_colon_memory {
+        // Assign an isolated shared-cache in-memory URI so `DbPools` can maintain a dedicated
+        // `query_only=ON` reader pool even in `:memory:` tests.
+        let mem_id = Uuid::new_v4().simple();
+        return (
+            format!("sqlite:file:marquee-mem-{mem_id}?mode=memory&cache=shared"),
+            true,
+            true,
+        );
     }
-    Ok(parsed.to_string())
+
+    if has_mode_memory {
+        return (raw.to_string(), true, has_cache_shared);
+    }
+
+    (raw.to_string(), false, false)
 }
 
-fn sqlite_path_from_url(url: &str) -> Option<&str> {
-    let without_scheme = url
-        .strip_prefix("sqlite://")
-        .or_else(|| url.strip_prefix("sqlite:"))?;
-    let without_file = without_scheme
-        .strip_prefix("file:")
-        .unwrap_or(without_scheme);
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn sqlite_path_from_url(url: &str) -> Option<String> {
+    let without_scheme = strip_ascii_prefix(url, "sqlite://")
+        .or_else(|| strip_ascii_prefix(url, "sqlite:"))?;
+    let without_file = strip_ascii_prefix(without_scheme, "file:").unwrap_or(without_scheme);
     let path_only = without_file.split('?').next().unwrap_or(without_file);
-    if path_only.is_empty() || path_only == ":memory:" {
+    if path_only.is_empty() || path_only.eq_ignore_ascii_case(":memory:") {
         return None;
     }
-    Some(path_only)
+    Some(percent_decode_path(path_only))
 }
 
-fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
+async fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
     let Some(path_only) = sqlite_path_from_url(url) else {
         return Ok(());
     };
-    if let Some(parent) = Path::new(path_only).parent()
+    if let Some(parent) = Path::new(&path_only).parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).with_context(|| {
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
             format!(
                 "Failed to create SQLite parent directory at {}",
                 parent.display()
@@ -355,20 +421,47 @@ fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sqlite_path_from_url;
+    use super::{normalize_sqlite_url, sqlite_path_from_url};
 
     #[test]
-    fn sqlite_path_from_url_handles_standard_and_file_uri_forms() {
+    fn sqlite_path_from_url_handles_standard_case_and_percent_encoded_forms() {
         assert_eq!(
-            sqlite_path_from_url("sqlite:///data/marquee.db?mode=rwc"),
+            sqlite_path_from_url("sqlite:///data/marquee.db?mode=rwc").as_deref(),
             Some("/data/marquee.db")
         );
         assert_eq!(
-            sqlite_path_from_url("sqlite:file:/data/marquee.db?mode=rwc"),
+            sqlite_path_from_url("SQLITE:///data/my%20media/marquee.db?mode=rwc").as_deref(),
+            Some("/data/my media/marquee.db")
+        );
+        assert_eq!(
+            sqlite_path_from_url("sqlite:FILE:/data/marquee.db?mode=rwc").as_deref(),
             Some("/data/marquee.db")
         );
         assert_eq!(sqlite_path_from_url("sqlite::memory:"), None);
         assert_eq!(sqlite_path_from_url("sqlite:file::memory:?cache=shared"), None);
         assert_eq!(sqlite_path_from_url("postgres://user:pass@host/db"), None);
+    }
+
+    #[test]
+    fn normalize_sqlite_url_distinguishes_memory_from_path_substrings() {
+        let (norm_mem, is_mem, can_split) = normalize_sqlite_url("sqlite::memory:");
+        assert!(is_mem);
+        assert!(can_split);
+        assert!(norm_mem.starts_with("sqlite:file:marquee-mem-"));
+        assert!(norm_mem.ends_with("?mode=memory&cache=shared"));
+
+        let (_, is_dir_mem, _) =
+            normalize_sqlite_url("sqlite:///tmp/mode=memory_dir/marquee.db?mode=rwc");
+        assert!(!is_dir_mem);
+
+        let (_, is_uri_mem, can_split_shared) =
+            normalize_sqlite_url("sqlite:file:custom?mode=memory&cache=shared");
+        assert!(is_uri_mem);
+        assert!(can_split_shared);
+
+        let (_, is_uri_mem2, can_split_private) =
+            normalize_sqlite_url("sqlite:file:custom?mode=memory");
+        assert!(is_uri_mem2);
+        assert!(!can_split_private);
     }
 }

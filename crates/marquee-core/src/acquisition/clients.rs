@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use marquee_db::entities::{download_client_tags, download_clients, remote_path_mappings};
+use marquee_db::entities::{
+    download_client_tags, download_clients, remote_path_mappings, tracked_downloads,
+};
 use marquee_domain::{DownloadClientId, DownloadClientType, RemotePathMappingId, TagId};
 use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
     build_download_client, client_protocol, is_blackhole,
 };
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
 use secrecy::ExposeSecret;
 
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
@@ -275,13 +279,27 @@ impl AcquisitionService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let active_count = tracked_downloads::Entity::find()
+                        .filter(tracked_downloads::Column::ClientId.eq(id.as_i64()))
+                        .filter(
+                            tracked_downloads::Column::State
+                                .is_not_in(["imported", "failed", "removed"]),
+                        )
+                        .count(tx)
+                        .await?;
+                    if active_count > 0 {
+                        return Err(CoreError::Conflict(format!(
+                            "Cannot delete download client with {active_count} active download(s)"
+                        )));
+                    }
+
                     let res = download_clients::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
                         .await
                         .map_err(|e| {
                             if is_foreign_key_violation(&e) {
                                 CoreError::Conflict(
-                                    "Cannot delete download client referenced by tracked downloads"
+                                    "Cannot delete download client referenced by active records"
                                         .into(),
                                 )
                             } else {
