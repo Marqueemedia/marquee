@@ -4810,6 +4810,51 @@
         ]
       }
     },
+    "/api/v1/library/unmatched/count": {
+      "get": {
+        "tags": [
+          "Media"
+        ],
+        "operationId": "count_unmatched",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lightweight count of unmatched titles and unlinked episode files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnmatchedCountResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/logs/files": {
       "get": {
         "tags": [
@@ -22786,6 +22831,28 @@
           },
           "ok": {
             "type": "boolean"
+          }
+        }
+      },
+      "UnmatchedCountResponse": {
+        "type": "object",
+        "required": [
+          "unmatched_items_count",
+          "unmatched_files_count",
+          "total_count"
+        ],
+        "properties": {
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmatched_files_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmatched_items_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

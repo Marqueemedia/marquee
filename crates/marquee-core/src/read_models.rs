@@ -3,9 +3,12 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, Statement,
-    sea_query::{Alias, Expr, OnConflict},
+    sea_query::{
+        Alias, Expr, Func, LikeExpr, NullOrdering, OnConflict, Order, Query, SelectStatement,
+        SimpleExpr,
+    },
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -620,6 +623,7 @@ impl ReadModelService {
         query: LibraryBrowseQuery,
     ) -> Result<LibraryBrowseResponse, CoreError> {
         let conn = self.db.read().conn();
+        let backend = conn.get_database_backend();
 
         let vl = if let Some(vl_id) = query.virtual_library_id {
             let loaded = self.get_virtual_library(vl_id).await?;
@@ -631,32 +635,29 @@ impl ReadModelService {
             None
         };
 
-        let mut target_q = version_targets::Entity::find();
-        if let Some(lib_id) = query.library_id {
+        // Strict AND intersection between Virtual Library rules and query filters.
+        let library_ids: Option<Vec<i64>> = if let Some(lib_id) = query.library_id {
             if let Some(ref v) = vl
                 && !v.rules.library_ids.is_empty()
                 && !v.rules.library_ids.contains(&lib_id)
             {
                 return Ok(empty_browse_response(&query));
             }
-            target_q = target_q.filter(version_targets::Column::LibraryId.eq(lib_id.as_i64()));
+            Some(vec![lib_id.as_i64()])
         } else if let Some(ref v) = vl
             && !v.rules.library_ids.is_empty()
         {
-            let ids: Vec<i64> = v.rules.library_ids.iter().map(|i| i.as_i64()).collect();
-            target_q = target_q.filter(version_targets::Column::LibraryId.is_in(ids));
-        }
+            Some(v.rules.library_ids.iter().map(|i| i.as_i64()).collect())
+        } else {
+            None
+        };
 
-        // Strict AND intersection between Virtual Library rules and query filters.
         let effective_monitored = match (query.monitored, vl.as_ref().and_then(|v| v.rules.monitored))
         {
             (Some(a), Some(b)) if a != b => return Ok(empty_browse_response(&query)),
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        if let Some(m) = effective_monitored {
-            target_q = target_q.filter(version_targets::Column::Monitored.eq(m));
-        }
 
         let effective_cutoff = match (query.cutoff_met, vl.as_ref().and_then(|v| v.rules.cutoff_met))
         {
@@ -664,9 +665,6 @@ impl ReadModelService {
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        if let Some(cm) = effective_cutoff {
-            target_q = target_q.filter(version_targets::Column::CutoffMet.eq(cm));
-        }
 
         let effective_has_file = match (query.has_file, vl.as_ref().and_then(|v| v.rules.has_file))
         {
@@ -674,270 +672,41 @@ impl ReadModelService {
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        if let Some(hf) = effective_has_file {
-            if hf {
-                target_q = target_q.filter(version_targets::Column::FileCount.gt(0));
-            } else {
-                target_q = target_q.filter(version_targets::Column::FileCount.eq(0));
-            }
-        }
 
-        if let Some(qp_id) = query.quality_profile_id {
+        let quality_profile_ids: Option<Vec<i64>> = if let Some(qp_id) = query.quality_profile_id {
             if let Some(ref v) = vl
                 && !v.rules.quality_profile_ids.is_empty()
                 && !v.rules.quality_profile_ids.contains(&qp_id)
             {
                 return Ok(empty_browse_response(&query));
             }
-            target_q =
-                target_q.filter(version_targets::Column::QualityProfileId.eq(qp_id.as_i64()));
+            Some(vec![qp_id.as_i64()])
         } else if let Some(ref v) = vl
             && !v.rules.quality_profile_ids.is_empty()
         {
-            let ids: Vec<i64> = v
-                .rules
-                .quality_profile_ids
-                .iter()
-                .map(|i| i.as_i64())
-                .collect();
-            target_q = target_q.filter(version_targets::Column::QualityProfileId.is_in(ids));
-        }
+            Some(
+                v.rules
+                    .quality_profile_ids
+                    .iter()
+                    .map(|i| i.as_i64())
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
-        // Tag filter: intersect VL tag set and query tag filter (AND), and filter in memory to
-        // avoid unbounded SQL `IN (...)` parameter lists.
-        let mut allowed_target_ids: Option<HashSet<i64>> = None;
-        if let Some(ref v) = vl
-            && !v.rules.tag_ids.is_empty()
-        {
-            let vl_tids: Vec<i64> = v.rules.tag_ids.iter().map(|t| t.as_i64()).collect();
-            let set = fetch_target_ids_for_tags(conn, &vl_tids).await?;
-            if set.is_empty() {
-                return Ok(empty_browse_response(&query));
-            }
-            allowed_target_ids = Some(set);
-        }
-        if let Some(tid) = query.tag_id {
-            let q_set = fetch_target_ids_for_tags(conn, &[tid.as_i64()]).await?;
-            allowed_target_ids = Some(match allowed_target_ids {
-                Some(existing) => existing.intersection(&q_set).copied().collect(),
-                None => q_set,
-            });
-            if allowed_target_ids.as_ref().is_some_and(HashSet::is_empty) {
-                return Ok(empty_browse_response(&query));
-            }
-        }
-
-        if query.wanted_missing == Some(true) {
-            if effective_monitored == Some(false) {
-                return Ok(empty_browse_response(&query));
-            }
-            target_q = target_q.filter(
-                Condition::all()
-                    .add(version_targets::Column::Monitored.eq(true))
-                    .add(
-                        Condition::any()
-                            .add(version_targets::Column::MissingMonitoredCount.gt(0))
-                            .add(
-                                Condition::all()
-                                    .add(version_targets::Column::FileCount.eq(0))
-                                    .add(version_targets::Column::MonitoredEpisodeCount.eq(0)),
-                            ),
-                    ),
-            );
-        }
-        if query.wanted_cutoff == Some(true) {
-            if effective_monitored == Some(false)
-                || effective_has_file == Some(false)
-                || effective_cutoff == Some(true)
-            {
-                return Ok(empty_browse_response(&query));
-            }
-            target_q = target_q.filter(
-                Condition::all()
-                    .add(version_targets::Column::Monitored.eq(true))
-                    .add(version_targets::Column::FileCount.gt(0))
-                    .add(version_targets::Column::CutoffMet.eq(false))
-                    .add(version_targets::Column::MissingMonitoredCount.eq(0)),
-            );
-        }
-
-        // Fast SQL-paginated path when no facets/scrubber, no item-level/tag filters,
-        // and sorting by target-native columns (`Added` or `Size`).
-        let vl_has_item_or_text_filters = vl.as_ref().is_some_and(|v| {
-            !v.rules.genre_ids.is_empty()
-                || v.media_type != VirtualMediaType::Any
-                || v.rules.search.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || v.rules.status.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || !v.rules.resolutions.is_empty()
-                || !v.rules.hdr_formats.is_empty()
-                || v.rules.year_min.is_some()
-                || v.rules.year_max.is_some()
-        });
-        let query_has_item_or_text_filters = query.media_type.is_some()
-            || query.genre_id.is_some()
-            || query.search.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || query.status.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || query.resolution.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || query.hdr.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || query.starts_with.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || query.year_min.is_some()
-            || query.year_max.is_some();
-
-        if !query.include_facets
-            && !query.include_scrubber
-            && allowed_target_ids.is_none()
-            && !vl_has_item_or_text_filters
-            && !query_has_item_or_text_filters
-            && matches!(query.sort_by, BrowseSortField::Added | BrowseSortField::Size)
-        {
-            let total = target_q.clone().count(conn).await?;
-            if total == 0 {
-                return Ok(empty_browse_response(&query));
-            }
-            let total_size_bytes: i64 = {
-                use sea_orm::sea_query::ExprTrait as _;
-                target_q
-                    .clone()
-                    .select_only()
-                    .column_as(
-                        Expr::col(version_targets::Column::TotalSizeBytes)
-                            .sum()
-                            .cast_as(Alias::new("BIGINT")),
-                        "total_size",
-                    )
-                    .into_tuple::<Option<i64>>()
-                    .one(conn)
-                    .await?
-                    .flatten()
-                    .unwrap_or(0)
-            };
-            let missing_count = target_q
-                .clone()
-                .filter(
-                    Condition::all()
-                        .add(version_targets::Column::Monitored.eq(true))
-                        .add(
-                            Condition::any()
-                                .add(version_targets::Column::MissingMonitoredCount.gt(0))
-                                .add(
-                                    Condition::all()
-                                        .add(version_targets::Column::FileCount.eq(0))
-                                        .add(version_targets::Column::MonitoredEpisodeCount.eq(0)),
-                                ),
-                        ),
-                )
-                .count(conn)
-                .await?;
-            let page = query.page.unwrap_or(1).max(1);
-            let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
-            let offset = (page - 1).saturating_mul(page_size);
-
-            let ordered_q = match (query.sort_by, query.sort_dir) {
-                (BrowseSortField::Added, SortDirection::Asc) => target_q
-                    .order_by_asc(version_targets::Column::CreatedAt)
-                    .order_by_asc(version_targets::Column::Id),
-                (BrowseSortField::Added, SortDirection::Desc) => target_q
-                    .order_by_desc(version_targets::Column::CreatedAt)
-                    .order_by_desc(version_targets::Column::Id),
-                (BrowseSortField::Size, SortDirection::Asc) => target_q
-                    .order_by_asc(version_targets::Column::TotalSizeBytes)
-                    .order_by_asc(version_targets::Column::Id),
-                (BrowseSortField::Size, SortDirection::Desc) => target_q
-                    .order_by_desc(version_targets::Column::TotalSizeBytes)
-                    .order_by_desc(version_targets::Column::Id),
-                _ => unreachable!(),
-            };
-
-            let page_targets = ordered_q.offset(offset).limit(page_size).all(conn).await?;
-            let page_item_ids: Vec<i64> = page_targets
-                .iter()
-                .map(|t| t.media_item_id)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let item_map = fetch_media_items_by_ids(conn, &page_item_ids).await?;
-
-            let items: Vec<BrowseTargetCard> = page_targets
-                .into_iter()
-                .filter_map(|t| {
-                    let item = item_map.get(&t.media_item_id)?;
-                    let item_mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
-                    Some(BrowseTargetCard {
-                        version_target_id: VersionTargetId::new(t.id),
-                        media_item_id: MediaItemId::new(item.id),
-                        library_id: LibraryId::new(t.library_id),
-                        media_type: item_mt,
-                        title: item.title.clone(),
-                        sort_title: item.sort_title.clone(),
-                        year: item.year,
-                        status: item.status.clone(),
-                        poster_url: item.poster_url.clone(),
-                        label: t.label,
-                        monitored: t.monitored,
-                        quality_profile_id: t.quality_profile_id.map(QualityProfileId::new),
-                        file_count: t.file_count,
-                        total_size_bytes: t.total_size_bytes,
-                        monitored_episode_count: t.monitored_episode_count,
-                        available_episode_count: t.available_episode_count,
-                        missing_monitored_count: t.missing_monitored_count,
-                        best_resolution: t.best_resolution,
-                        best_hdr: t.best_hdr,
-                        cutoff_met: t.cutoff_met,
-                        created_at: t.created_at.with_timezone(&Utc),
-                    })
-                })
-                .collect();
-            let has_more = (offset + items.len() as u64) < total;
-            return Ok(LibraryBrowseResponse {
-                items,
-                total,
-                total_size_bytes,
-                missing_count,
-                page,
-                page_size,
-                has_more,
-                facets: None,
-                scrubber: None,
-            });
-        }
-
-        let mut target_rows = target_q.all(conn).await?;
-        if let Some(ref allowed) = allowed_target_ids {
-            target_rows.retain(|t| allowed.contains(&t.id));
-        }
-        if target_rows.is_empty() {
+        let wanted_missing = query.wanted_missing == Some(true);
+        if wanted_missing && effective_monitored == Some(false) {
             return Ok(empty_browse_response(&query));
         }
 
-        let item_ids: Vec<i64> = target_rows
-            .iter()
-            .map(|t| t.media_item_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let item_map = fetch_media_items_by_ids(conn, &item_ids).await?;
-
-        // Genre filter: intersect VL genres and query genre (AND), chunked over item_ids.
-        let mut genre_allowed_items: Option<HashSet<i64>> = None;
-        if let Some(ref v) = vl
-            && !v.rules.genre_ids.is_empty()
+        let wanted_cutoff = query.wanted_cutoff == Some(true);
+        if wanted_cutoff
+            && (effective_monitored == Some(false)
+                || effective_has_file == Some(false)
+                || effective_cutoff == Some(true))
         {
-            let vl_gids: Vec<i64> = v.rules.genre_ids.iter().map(|g| g.as_i64()).collect();
-            let set = fetch_item_ids_for_genres(conn, &vl_gids, &item_ids).await?;
-            if set.is_empty() {
-                return Ok(empty_browse_response(&query));
-            }
-            genre_allowed_items = Some(set);
-        }
-        if let Some(gid) = query.genre_id {
-            let q_set = fetch_item_ids_for_genres(conn, &[gid.as_i64()], &item_ids).await?;
-            genre_allowed_items = Some(match genre_allowed_items {
-                Some(existing) => existing.intersection(&q_set).copied().collect(),
-                None => q_set,
-            });
-            if genre_allowed_items.as_ref().is_some_and(HashSet::is_empty) {
-                return Ok(empty_browse_response(&query));
-            }
+            return Ok(empty_browse_response(&query));
         }
 
         let vl_media_type = vl.as_ref().and_then(|v| match v.media_type {
@@ -951,6 +720,7 @@ impl ReadModelService {
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+
         let query_search_lower = query
             .search
             .as_deref()
@@ -963,6 +733,7 @@ impl ReadModelService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
+
         let query_status = query
             .status
             .as_deref()
@@ -980,6 +751,7 @@ impl ReadModelService {
             (Some(a), _) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+
         let res_filter = query
             .resolution
             .as_deref()
@@ -1012,6 +784,7 @@ impl ReadModelService {
                     .collect()
             })
             .unwrap_or_default();
+
         let year_min = match (query.year_min, vl.as_ref().and_then(|v| v.rules.year_min)) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -1022,6 +795,12 @@ impl ReadModelService {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+        if let (Some(ymin), Some(ymax)) = (year_min, year_max)
+            && ymin > ymax
+        {
+            return Ok(empty_browse_response(&query));
+        }
+
         let starts_with = query
             .starts_with
             .as_deref()
@@ -1029,206 +808,444 @@ impl ReadModelService {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase());
 
-        let mut cards: Vec<BrowseTargetCard> = Vec::new();
-        // Disjunctive facet tallies so selecting one resolution/HDR/status/media_type
-        // does not collapse the dropdown to a single option.
-        let mut facet_resolutions: BTreeMap<String, u64> = BTreeMap::new();
-        let mut facet_hdr_formats: BTreeMap<String, u64> = BTreeMap::new();
-        let mut facet_statuses: BTreeMap<String, u64> = BTreeMap::new();
-        let mut facet_media_types: BTreeMap<String, u64> = BTreeMap::new();
-        for t in target_rows {
-            let Some(item) = item_map.get(&t.media_item_id) else {
-                continue;
-            };
-            if let Some(ref allowed) = genre_allowed_items
-                && !allowed.contains(&item.id)
-            {
-                continue;
-            }
-            let item_mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Movie);
-            if let Some(vmt) = vl_media_type
-                && item_mt != vmt
-            {
-                continue;
-            }
-            if let Some(ref q) = vl_search_lower
-                && !item.title.to_lowercase().contains(q)
-                && !item.sort_title.to_lowercase().contains(q)
-            {
-                continue;
-            }
-            if let Some(ref q) = query_search_lower
-                && !item.title.to_lowercase().contains(q)
-                && !item.sort_title.to_lowercase().contains(q)
-            {
-                continue;
-            }
-            if !vl_resolutions.is_empty()
-                && t.best_resolution
-                    .as_deref()
-                    .is_none_or(|r| !vl_resolutions.contains(&r.to_lowercase()))
-            {
-                continue;
-            }
-            if !vl_hdrs.is_empty()
-                && t.best_hdr
-                    .as_deref()
-                    .is_none_or(|h| !vl_hdrs.contains(&h.to_lowercase()))
-            {
-                continue;
-            }
-            if let Some(ref vst) = vl_status
-                && item.status.to_lowercase() != *vst
-            {
-                continue;
-            }
-            if let Some(ymin) = year_min
-                && item.year.is_none_or(|y| y < ymin)
-            {
-                continue;
-            }
-            if let Some(ymax) = year_max
-                && item.year.is_none_or(|y| y > ymax)
-            {
-                continue;
-            }
-
-            let mt_ok = effective_media_type.is_none_or(|mt| item_mt == mt);
-            let status_ok = status_filter
+        let filters = BrowseSqlFilters {
+            library_ids,
+            quality_profile_ids,
+            monitored: effective_monitored,
+            cutoff_met: effective_cutoff,
+            has_file: effective_has_file,
+            wanted_missing,
+            wanted_cutoff,
+            vl_tag_ids: vl
                 .as_ref()
-                .is_none_or(|st| item.status.to_lowercase() == *st);
-            let res_ok = res_filter
+                .map(|v| v.rules.tag_ids.iter().map(|t| t.as_i64()).collect())
+                .unwrap_or_default(),
+            query_tag_id: query.tag_id.map(|t| t.as_i64()),
+            vl_genre_ids: vl
                 .as_ref()
-                .is_none_or(|rf| t.best_resolution.as_deref().is_some_and(|r| r.to_lowercase() == *rf));
-            let hdr_ok = hdr_filter
-                .as_ref()
-                .is_none_or(|hf| t.best_hdr.as_deref().is_some_and(|h| h.to_lowercase() == *hf));
-
-            if query.include_facets {
-                if status_ok && res_ok && hdr_ok {
-                    *facet_media_types
-                        .entry(item_mt.as_str().to_string())
-                        .or_insert(0) += 1;
-                }
-                if mt_ok && res_ok && hdr_ok {
-                    *facet_statuses.entry(item.status.clone()).or_insert(0) += 1;
-                }
-                if mt_ok && status_ok && hdr_ok
-                    && let Some(ref r) = t.best_resolution
-                {
-                    *facet_resolutions.entry(r.clone()).or_insert(0) += 1;
-                }
-                if mt_ok && status_ok && res_ok
-                    && let Some(ref h) = t.best_hdr
-                {
-                    *facet_hdr_formats.entry(h.clone()).or_insert(0) += 1;
-                }
-            }
-
-            if !mt_ok || !status_ok || !res_ok || !hdr_ok {
-                continue;
-            }
-
-            cards.push(BrowseTargetCard {
-                version_target_id: VersionTargetId::new(t.id),
-                media_item_id: MediaItemId::new(item.id),
-                library_id: LibraryId::new(t.library_id),
-                media_type: item_mt,
-                title: item.title.clone(),
-                sort_title: item.sort_title.clone(),
-                year: item.year,
-                status: item.status.clone(),
-                poster_url: item.poster_url.clone(),
-                label: t.label,
-                monitored: t.monitored,
-                quality_profile_id: t.quality_profile_id.map(QualityProfileId::new),
-                file_count: t.file_count,
-                total_size_bytes: t.total_size_bytes,
-                monitored_episode_count: t.monitored_episode_count,
-                available_episode_count: t.available_episode_count,
-                missing_monitored_count: t.missing_monitored_count,
-                best_resolution: t.best_resolution,
-                best_hdr: t.best_hdr,
-                cutoff_met: t.cutoff_met,
-                created_at: t.created_at.with_timezone(&Utc),
-            });
-        }
-
-        // Sort deterministically
-        cards.sort_by(|a, b| {
-            let ord = match query.sort_by {
-                BrowseSortField::SortTitle => a
-                    .sort_title
-                    .to_lowercase()
-                    .cmp(&b.sort_title.to_lowercase())
-                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
-                BrowseSortField::Year => a
-                    .year
-                    .cmp(&b.year)
-                    .then_with(|| a.sort_title.to_lowercase().cmp(&b.sort_title.to_lowercase())),
-                BrowseSortField::Added => a
-                    .created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
-                BrowseSortField::Size => a
-                    .total_size_bytes
-                    .cmp(&b.total_size_bytes)
-                    .then_with(|| a.version_target_id.cmp(&b.version_target_id)),
-            };
-            match query.sort_dir {
-                SortDirection::Asc => ord,
-                SortDirection::Desc => ord.reverse(),
-            }
-        });
-
-        let facets = if query.include_facets {
-            let mut base = compute_facets(&cards);
-            let to_vec = |m: BTreeMap<String, u64>| -> Vec<FacetBucket> {
-                m.into_iter()
-                    .map(|(value, count)| FacetBucket { value, count })
-                    .collect()
-            };
-            base.media_types = to_vec(facet_media_types);
-            base.resolutions = to_vec(facet_resolutions);
-            base.hdr_formats = to_vec(facet_hdr_formats);
-            base.statuses = to_vec(facet_statuses);
-            Some(base)
-        } else {
-            None
+                .map(|v| v.rules.genre_ids.iter().map(|g| g.as_i64()).collect())
+                .unwrap_or_default(),
+            query_genre_id: query.genre_id.map(|g| g.as_i64()),
+            vl_media_type: vl_media_type.map(|m| m.as_str()),
+            effective_media_type: effective_media_type.map(|m| m.as_str()),
+            vl_search: vl_search_lower,
+            query_search: query_search_lower,
+            vl_status,
+            status_filter,
+            vl_resolutions,
+            res_filter,
+            vl_hdrs,
+            hdr_filter,
+            year_min,
+            year_max,
+            starts_with,
         };
 
-        let scrubber = if query.include_scrubber {
-            Some(compute_scrubber(&cards, query.sort_dir))
-        } else {
-            None
-        };
-
-        if let Some(ref sw) = starts_with {
-            cards.retain(|c| scrubber_letter(&c.sort_title) == *sw);
-        }
-
-        let total = cards.len() as u64;
-        let total_size_bytes: i64 = cards
-            .iter()
-            .fold(0i64, |acc, c| acc.saturating_add(c.total_size_bytes.max(0)));
-        let missing_count: u64 = cards
-            .iter()
-            .filter(|c| {
-                c.monitored
-                    && (c.missing_monitored_count > 0
-                        || (c.file_count == 0 && c.monitored_episode_count == 0))
-            })
-            .count() as u64;
         let page = query.page.unwrap_or(1).max(1);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
-        let offset_u64 = (page - 1).saturating_mul(page_size);
-        let offset = usize::try_from(offset_u64).unwrap_or(usize::MAX);
-        let page_items: Vec<BrowseTargetCard> = cards
-            .into_iter()
-            .skip(offset)
-            .take(page_size as usize)
-            .collect();
-        let has_more = offset_u64.saturating_add(page_items.len() as u64) < total;
+        let offset = (page - 1).saturating_mul(page_size);
+
+        // 1. Single aggregate query for total, total_size_bytes, and missing_count.
+        let mut totals_stmt = filters.base_select(BrowseFilterScope::ALL);
+        {
+            use sea_orm::sea_query::ExprTrait as _;
+            totals_stmt
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::Id))
+                        .count()
+                        .cast_as(Alias::new("BIGINT")),
+                    Alias::new("total"),
+                )
+                .expr_as(
+                    Expr::case(
+                        Expr::col((
+                            version_targets::Entity,
+                            version_targets::Column::TotalSizeBytes,
+                        ))
+                        .gt(0),
+                        Expr::col((
+                            version_targets::Entity,
+                            version_targets::Column::TotalSizeBytes,
+                        )),
+                    )
+                    .finally(0)
+                    .sum()
+                    .if_null(0)
+                    .cast_as(Alias::new("BIGINT")),
+                    Alias::new("total_size_bytes"),
+                )
+                .expr_as(
+                    Expr::case(sql_is_missing_expr(), 1)
+                        .finally(0)
+                        .sum()
+                        .if_null(0)
+                        .cast_as(Alias::new("BIGINT")),
+                    Alias::new("missing_count"),
+                );
+        }
+
+        let (total, total_size_bytes, missing_count) = match conn
+            .query_one_raw(backend.build(&totals_stmt))
+            .await?
+        {
+            Some(row) => (
+                row.try_get_by_index::<i64>(0).unwrap_or(0).max(0) as u64,
+                row.try_get_by_index::<i64>(1).unwrap_or(0).max(0),
+                row.try_get_by_index::<i64>(2).unwrap_or(0).max(0) as u64,
+            ),
+            None => (0, 0, 0),
+        };
+
+        if total == 0 && !query.include_facets && !query.include_scrubber {
+            return Ok(empty_browse_response(&query));
+        }
+
+        // 2. Paginated page query with SQL ORDER BY + LIMIT/OFFSET.
+        let page_items: Vec<BrowseTargetCard> = if total == 0 || offset >= total {
+            Vec::new()
+        } else {
+            let mut page_stmt = filters.base_select(BrowseFilterScope::ALL);
+            page_stmt
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::Id)),
+                    Alias::new("version_target_id"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::Id)),
+                    Alias::new("media_item_id"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::LibraryId)),
+                    Alias::new("library_id"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::MediaType)),
+                    Alias::new("media_type"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::Title)),
+                    Alias::new("title"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::SortTitle)),
+                    Alias::new("sort_title"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::Year)),
+                    Alias::new("year"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::Status)),
+                    Alias::new("status"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::PosterUrl)),
+                    Alias::new("poster_url"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::Label)),
+                    Alias::new("label"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::Monitored)),
+                    Alias::new("monitored"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::QualityProfileId,
+                    )),
+                    Alias::new("quality_profile_id"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::FileCount)),
+                    Alias::new("file_count"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::TotalSizeBytes,
+                    )),
+                    Alias::new("total_size_bytes"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::MonitoredEpisodeCount,
+                    )),
+                    Alias::new("monitored_episode_count"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::AvailableEpisodeCount,
+                    )),
+                    Alias::new("available_episode_count"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::MissingMonitoredCount,
+                    )),
+                    Alias::new("missing_monitored_count"),
+                )
+                .expr_as(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::BestResolution,
+                    )),
+                    Alias::new("best_resolution"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::BestHdr)),
+                    Alias::new("best_hdr"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::CutoffMet)),
+                    Alias::new("cutoff_met"),
+                )
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::CreatedAt)),
+                    Alias::new("created_at"),
+                );
+
+            let dir = match query.sort_dir {
+                SortDirection::Asc => Order::Asc,
+                SortDirection::Desc => Order::Desc,
+            };
+            let sort_title_lower =
+                Func::lower(Expr::col((media_items::Entity, media_items::Column::SortTitle)));
+            match query.sort_by {
+                BrowseSortField::SortTitle => {
+                    page_stmt
+                        .order_by_expr(sort_title_lower.into(), dir.clone())
+                        .order_by(
+                            (version_targets::Entity, version_targets::Column::Id),
+                            dir,
+                        );
+                }
+                BrowseSortField::Year => {
+                    let nulls = match query.sort_dir {
+                        SortDirection::Asc => NullOrdering::First,
+                        SortDirection::Desc => NullOrdering::Last,
+                    };
+                    page_stmt
+                        .order_by_with_nulls(
+                            (media_items::Entity, media_items::Column::Year),
+                            dir.clone(),
+                            nulls,
+                        )
+                        .order_by_expr(sort_title_lower.into(), dir.clone())
+                        .order_by(
+                            (version_targets::Entity, version_targets::Column::Id),
+                            dir,
+                        );
+                }
+                BrowseSortField::Added => {
+                    page_stmt
+                        .order_by(
+                            (version_targets::Entity, version_targets::Column::CreatedAt),
+                            dir.clone(),
+                        )
+                        .order_by(
+                            (version_targets::Entity, version_targets::Column::Id),
+                            dir,
+                        );
+                }
+                BrowseSortField::Size => {
+                    page_stmt
+                        .order_by(
+                            (
+                                version_targets::Entity,
+                                version_targets::Column::TotalSizeBytes,
+                            ),
+                            dir.clone(),
+                        )
+                        .order_by(
+                            (version_targets::Entity, version_targets::Column::Id),
+                            dir,
+                        );
+                }
+            }
+
+            page_stmt.limit(page_size).offset(offset);
+
+            let rows = BrowsePageRow::find_by_statement(backend.build(&page_stmt))
+                .all(conn)
+                .await?;
+            rows.into_iter()
+                .map(|r| BrowseTargetCard {
+                    version_target_id: VersionTargetId::new(r.version_target_id),
+                    media_item_id: MediaItemId::new(r.media_item_id),
+                    library_id: LibraryId::new(r.library_id),
+                    media_type: MediaType::from_str(&r.media_type).unwrap_or(MediaType::Movie),
+                    title: r.title,
+                    sort_title: r.sort_title,
+                    year: r.year,
+                    status: r.status,
+                    poster_url: r.poster_url,
+                    label: r.label,
+                    monitored: r.monitored,
+                    quality_profile_id: r.quality_profile_id.map(QualityProfileId::new),
+                    file_count: r.file_count,
+                    total_size_bytes: r.total_size_bytes,
+                    monitored_episode_count: r.monitored_episode_count,
+                    available_episode_count: r.available_episode_count,
+                    missing_monitored_count: r.missing_monitored_count,
+                    best_resolution: r.best_resolution,
+                    best_hdr: r.best_hdr,
+                    cutoff_met: r.cutoff_met,
+                    created_at: r.created_at.with_timezone(&Utc),
+                })
+                .collect()
+        };
+
+        // 3. Disjunctive SQL facets (only when requested, typically page 1).
+        let facets = if query.include_facets {
+            let media_types = query_facet_buckets(
+                conn,
+                &filters,
+                BrowseFilterScope {
+                    include_media_type: false,
+                    include_status: true,
+                    include_res: true,
+                    include_hdr: true,
+                    include_starts_with: false,
+                },
+                Expr::col((media_items::Entity, media_items::Column::MediaType)).into(),
+                false,
+            )
+            .await?;
+            let statuses = query_facet_buckets(
+                conn,
+                &filters,
+                BrowseFilterScope {
+                    include_media_type: true,
+                    include_status: false,
+                    include_res: true,
+                    include_hdr: true,
+                    include_starts_with: false,
+                },
+                Expr::col((media_items::Entity, media_items::Column::Status)).into(),
+                false,
+            )
+            .await?;
+            let resolutions = query_facet_buckets(
+                conn,
+                &filters,
+                BrowseFilterScope {
+                    include_media_type: true,
+                    include_status: true,
+                    include_res: false,
+                    include_hdr: true,
+                    include_starts_with: false,
+                },
+                Expr::col((
+                    version_targets::Entity,
+                    version_targets::Column::BestResolution,
+                ))
+                .into(),
+                true,
+            )
+            .await?;
+            let hdr_formats = query_facet_buckets(
+                conn,
+                &filters,
+                BrowseFilterScope {
+                    include_media_type: true,
+                    include_status: true,
+                    include_res: true,
+                    include_hdr: false,
+                    include_starts_with: false,
+                },
+                Expr::col((version_targets::Entity, version_targets::Column::BestHdr)).into(),
+                true,
+            )
+            .await?;
+
+            let mut mon_stmt = filters.base_select(BrowseFilterScope::WITHOUT_STARTS_WITH);
+            {
+                use sea_orm::sea_query::ExprTrait as _;
+                mon_stmt
+                    .expr_as(
+                        Expr::case(
+                            Expr::col((version_targets::Entity, version_targets::Column::Monitored))
+                                .eq(true),
+                            1,
+                        )
+                        .finally(0)
+                        .sum()
+                        .if_null(0)
+                        .cast_as(Alias::new("BIGINT")),
+                        Alias::new("monitored_count"),
+                    )
+                    .expr_as(
+                        Expr::case(
+                            Expr::col((version_targets::Entity, version_targets::Column::Monitored))
+                                .eq(false),
+                            1,
+                        )
+                        .finally(0)
+                        .sum()
+                        .if_null(0)
+                        .cast_as(Alias::new("BIGINT")),
+                        Alias::new("unmonitored_count"),
+                    );
+            }
+            let (monitored_count, unmonitored_count) = match conn
+                .query_one_raw(backend.build(&mon_stmt))
+                .await?
+            {
+                Some(row) => (
+                    row.try_get_by_index::<i64>(0).unwrap_or(0).max(0) as u64,
+                    row.try_get_by_index::<i64>(1).unwrap_or(0).max(0) as u64,
+                ),
+                None => (0, 0),
+            };
+
+            Some(BrowseFacets {
+                media_types,
+                resolutions,
+                hdr_formats,
+                statuses,
+                monitored_count,
+                unmonitored_count,
+            })
+        } else {
+            None
+        };
+
+        // 4. SQL alpha scrubber (only when requested).
+        let scrubber = if query.include_scrubber {
+            let initial_expr = sql_sort_title_initial_expr();
+            let mut scrub_stmt = filters.base_select(BrowseFilterScope::WITHOUT_STARTS_WITH);
+            {
+                use sea_orm::sea_query::ExprTrait as _;
+                scrub_stmt
+                    .expr_as(initial_expr.clone(), Alias::new("initial"))
+                    .expr_as(
+                        Expr::col((version_targets::Entity, version_targets::Column::Id))
+                            .count()
+                            .cast_as(Alias::new("BIGINT")),
+                        Alias::new("cnt"),
+                    )
+                    .add_group_by([initial_expr]);
+            }
+            let rows = conn.query_all_raw(backend.build(&scrub_stmt)).await?;
+            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+            for row in rows {
+                let raw_initial: String = row.try_get_by_index(0).unwrap_or_default();
+                let cnt: i64 = row.try_get_by_index(1).unwrap_or(0);
+                if cnt > 0 {
+                    *counts.entry(scrubber_letter(&raw_initial)).or_insert(0) += cnt as u64;
+                }
+            }
+            Some(build_scrubber_buckets(counts, query.sort_dir))
+        } else {
+            None
+        };
+
+        let has_more = offset.saturating_add(page_items.len() as u64) < total;
 
         Ok(LibraryBrowseResponse {
             items: page_items,
@@ -2231,46 +2248,455 @@ fn paginate_wanted(items: Vec<WantedItemView>, filter: &WantedFilter) -> WantedP
     }
 }
 
-fn compute_facets(cards: &[BrowseTargetCard]) -> BrowseFacets {
-    let mut media_types: BTreeMap<String, u64> = BTreeMap::new();
-    let mut resolutions: BTreeMap<String, u64> = BTreeMap::new();
-    let mut hdr_formats: BTreeMap<String, u64> = BTreeMap::new();
-    let mut statuses: BTreeMap<String, u64> = BTreeMap::new();
-    let mut monitored_count = 0u64;
-    let mut unmonitored_count = 0u64;
+#[derive(Debug, FromQueryResult)]
+struct BrowsePageRow {
+    version_target_id: i64,
+    media_item_id: i64,
+    library_id: i64,
+    media_type: String,
+    title: String,
+    sort_title: String,
+    year: Option<i32>,
+    status: String,
+    poster_url: Option<String>,
+    label: String,
+    monitored: bool,
+    quality_profile_id: Option<i64>,
+    file_count: i32,
+    total_size_bytes: i64,
+    monitored_episode_count: i32,
+    available_episode_count: i32,
+    missing_monitored_count: i32,
+    best_resolution: Option<String>,
+    best_hdr: Option<String>,
+    cutoff_met: bool,
+    created_at: sea_orm::prelude::DateTimeWithTimeZone,
+}
 
-    for c in cards {
-        *media_types
-            .entry(c.media_type.as_str().to_string())
-            .or_insert(0) += 1;
-        if let Some(ref r) = c.best_resolution {
-            *resolutions.entry(r.clone()).or_insert(0) += 1;
-        }
-        if let Some(ref h) = c.best_hdr {
-            *hdr_formats.entry(h.clone()).or_insert(0) += 1;
-        }
-        *statuses.entry(c.status.clone()).or_insert(0) += 1;
-        if c.monitored {
-            monitored_count += 1;
-        } else {
-            unmonitored_count += 1;
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+struct BrowseFilterScope {
+    include_media_type: bool,
+    include_status: bool,
+    include_res: bool,
+    include_hdr: bool,
+    include_starts_with: bool,
+}
 
-    let to_vec = |m: BTreeMap<String, u64>| -> Vec<FacetBucket> {
-        m.into_iter()
-            .map(|(value, count)| FacetBucket { value, count })
-            .collect()
+impl BrowseFilterScope {
+    const ALL: Self = Self {
+        include_media_type: true,
+        include_status: true,
+        include_res: true,
+        include_hdr: true,
+        include_starts_with: true,
     };
 
-    BrowseFacets {
-        media_types: to_vec(media_types),
-        resolutions: to_vec(resolutions),
-        hdr_formats: to_vec(hdr_formats),
-        statuses: to_vec(statuses),
-        monitored_count,
-        unmonitored_count,
+    const WITHOUT_STARTS_WITH: Self = Self {
+        include_media_type: true,
+        include_status: true,
+        include_res: true,
+        include_hdr: true,
+        include_starts_with: false,
+    };
+}
+
+struct BrowseSqlFilters {
+    library_ids: Option<Vec<i64>>,
+    quality_profile_ids: Option<Vec<i64>>,
+    monitored: Option<bool>,
+    cutoff_met: Option<bool>,
+    has_file: Option<bool>,
+    wanted_missing: bool,
+    wanted_cutoff: bool,
+    vl_tag_ids: Vec<i64>,
+    query_tag_id: Option<i64>,
+    vl_genre_ids: Vec<i64>,
+    query_genre_id: Option<i64>,
+    vl_media_type: Option<&'static str>,
+    effective_media_type: Option<&'static str>,
+    vl_search: Option<String>,
+    query_search: Option<String>,
+    vl_status: Option<String>,
+    status_filter: Option<String>,
+    vl_resolutions: Vec<String>,
+    res_filter: Option<String>,
+    vl_hdrs: Vec<String>,
+    hdr_filter: Option<String>,
+    year_min: Option<i32>,
+    year_max: Option<i32>,
+    starts_with: Option<String>,
+}
+
+fn escape_like_contains(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 4);
+    out.push('%');
+    for ch in needle.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
     }
+    out.push('%');
+    out
+}
+
+fn sql_is_missing_expr() -> SimpleExpr {
+    use sea_orm::sea_query::ExprTrait as _;
+    Expr::col((version_targets::Entity, version_targets::Column::Monitored))
+        .eq(true)
+        .and(
+            Expr::col((
+                version_targets::Entity,
+                version_targets::Column::MissingMonitoredCount,
+            ))
+            .gt(0)
+            .or(
+                Expr::col((version_targets::Entity, version_targets::Column::FileCount))
+                    .eq(0)
+                    .and(
+                        Expr::col((
+                            version_targets::Entity,
+                            version_targets::Column::MonitoredEpisodeCount,
+                        ))
+                        .eq(0),
+                    ),
+            ),
+        )
+}
+
+fn sql_sort_title_initial_expr() -> SimpleExpr {
+    let trimmed = Func::cust(Alias::new("TRIM"))
+        .arg(Expr::col((media_items::Entity, media_items::Column::SortTitle)));
+    let first = Func::cust(Alias::new("SUBSTR"))
+        .arg(trimmed)
+        .arg(Expr::val(1))
+        .arg(Expr::val(1));
+    Func::upper(first).into()
+}
+
+const ASCII_LETTERS: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+
+impl BrowseSqlFilters {
+    fn base_select(&self, scope: BrowseFilterScope) -> SelectStatement {
+        use sea_orm::sea_query::ExprTrait as _;
+        let mut stmt = Query::select();
+        stmt.from(version_targets::Entity).inner_join(
+            media_items::Entity,
+            Expr::col((media_items::Entity, media_items::Column::Id))
+                .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+        );
+
+        if let Some(ref ids) = self.library_ids {
+            if ids.len() == 1 {
+                stmt.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                        .eq(ids[0]),
+                );
+            } else {
+                stmt.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                        .is_in(ids.iter().copied()),
+                );
+            }
+        }
+        if let Some(ref ids) = self.quality_profile_ids {
+            if ids.len() == 1 {
+                stmt.and_where(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::QualityProfileId,
+                    ))
+                    .eq(ids[0]),
+                );
+            } else {
+                stmt.and_where(
+                    Expr::col((
+                        version_targets::Entity,
+                        version_targets::Column::QualityProfileId,
+                    ))
+                    .is_in(ids.iter().copied()),
+                );
+            }
+        }
+        if let Some(m) = self.monitored {
+            stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::Monitored)).eq(m),
+            );
+        }
+        if let Some(cm) = self.cutoff_met {
+            stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::CutoffMet)).eq(cm),
+            );
+        }
+        if let Some(hf) = self.has_file {
+            if hf {
+                stmt.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::FileCount)).gt(0),
+                );
+            } else {
+                stmt.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::FileCount)).eq(0),
+                );
+            }
+        }
+        if self.wanted_missing {
+            stmt.and_where(sql_is_missing_expr());
+        }
+        if self.wanted_cutoff {
+            stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::Monitored))
+                    .eq(true)
+                    .and(
+                        Expr::col((version_targets::Entity, version_targets::Column::FileCount))
+                            .gt(0),
+                    )
+                    .and(
+                        Expr::col((version_targets::Entity, version_targets::Column::CutoffMet))
+                            .eq(false),
+                    )
+                    .and(
+                        Expr::col((
+                            version_targets::Entity,
+                            version_targets::Column::MissingMonitoredCount,
+                        ))
+                        .eq(0),
+                    ),
+            );
+        }
+
+        if !self.vl_tag_ids.is_empty() {
+            let mut sub = Query::select();
+            sub.expr(Expr::val(1))
+                .from(version_target_tags::Entity)
+                .and_where(
+                    Expr::col((
+                        version_target_tags::Entity,
+                        version_target_tags::Column::VersionTargetId,
+                    ))
+                    .equals((version_targets::Entity, version_targets::Column::Id)),
+                )
+                .and_where(
+                    Expr::col((
+                        version_target_tags::Entity,
+                        version_target_tags::Column::TagId,
+                    ))
+                    .is_in(self.vl_tag_ids.iter().copied()),
+                );
+            stmt.and_where(Expr::exists(sub));
+        }
+        if let Some(tid) = self.query_tag_id {
+            let mut sub = Query::select();
+            sub.expr(Expr::val(1))
+                .from(version_target_tags::Entity)
+                .and_where(
+                    Expr::col((
+                        version_target_tags::Entity,
+                        version_target_tags::Column::VersionTargetId,
+                    ))
+                    .equals((version_targets::Entity, version_targets::Column::Id)),
+                )
+                .and_where(
+                    Expr::col((
+                        version_target_tags::Entity,
+                        version_target_tags::Column::TagId,
+                    ))
+                    .eq(tid),
+                );
+            stmt.and_where(Expr::exists(sub));
+        }
+        if !self.vl_genre_ids.is_empty() {
+            let mut sub = Query::select();
+            sub.expr(Expr::val(1))
+                .from(media_item_genres::Entity)
+                .and_where(
+                    Expr::col((
+                        media_item_genres::Entity,
+                        media_item_genres::Column::MediaItemId,
+                    ))
+                    .equals((media_items::Entity, media_items::Column::Id)),
+                )
+                .and_where(
+                    Expr::col((
+                        media_item_genres::Entity,
+                        media_item_genres::Column::GenreId,
+                    ))
+                    .is_in(self.vl_genre_ids.iter().copied()),
+                );
+            stmt.and_where(Expr::exists(sub));
+        }
+        if let Some(gid) = self.query_genre_id {
+            let mut sub = Query::select();
+            sub.expr(Expr::val(1))
+                .from(media_item_genres::Entity)
+                .and_where(
+                    Expr::col((
+                        media_item_genres::Entity,
+                        media_item_genres::Column::MediaItemId,
+                    ))
+                    .equals((media_items::Entity, media_items::Column::Id)),
+                )
+                .and_where(
+                    Expr::col((
+                        media_item_genres::Entity,
+                        media_item_genres::Column::GenreId,
+                    ))
+                    .eq(gid),
+                );
+            stmt.and_where(Expr::exists(sub));
+        }
+
+        // Virtual library rules always apply (even for disjunctive facets).
+        if let Some(vmt) = self.vl_media_type {
+            stmt.and_where(
+                Expr::col((media_items::Entity, media_items::Column::MediaType)).eq(vmt),
+            );
+        }
+        for needle in [&self.vl_search, &self.query_search].into_iter().flatten() {
+            let pattern = escape_like_contains(needle);
+            let title_match = Expr::expr(Func::lower(Expr::col((
+                media_items::Entity,
+                media_items::Column::Title,
+            ))))
+            .like(LikeExpr::new(pattern.clone()).escape('\\'));
+            let sort_match = Expr::expr(Func::lower(Expr::col((
+                media_items::Entity,
+                media_items::Column::SortTitle,
+            ))))
+            .like(LikeExpr::new(pattern).escape('\\'));
+            stmt.and_where(title_match.or(sort_match));
+        }
+        if !self.vl_resolutions.is_empty() {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    version_targets::Entity,
+                    version_targets::Column::BestResolution,
+                ))))
+                .is_in(self.vl_resolutions.iter().cloned()),
+            );
+        }
+        if !self.vl_hdrs.is_empty() {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    version_targets::Entity,
+                    version_targets::Column::BestHdr,
+                ))))
+                .is_in(self.vl_hdrs.iter().cloned()),
+            );
+        }
+        if let Some(ref vst) = self.vl_status {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    media_items::Entity,
+                    media_items::Column::Status,
+                ))))
+                .eq(vst.clone()),
+            );
+        }
+        if let Some(ymin) = self.year_min {
+            stmt.and_where(Expr::col((media_items::Entity, media_items::Column::Year)).gte(ymin));
+        }
+        if let Some(ymax) = self.year_max {
+            stmt.and_where(Expr::col((media_items::Entity, media_items::Column::Year)).lte(ymax));
+        }
+
+        // Disjunctive query filters.
+        if scope.include_media_type
+            && let Some(mt) = self.effective_media_type
+        {
+            stmt.and_where(Expr::col((media_items::Entity, media_items::Column::MediaType)).eq(mt));
+        }
+        if scope.include_status
+            && let Some(ref st) = self.status_filter
+        {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    media_items::Entity,
+                    media_items::Column::Status,
+                ))))
+                .eq(st.clone()),
+            );
+        }
+        if scope.include_res
+            && let Some(ref rf) = self.res_filter
+        {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    version_targets::Entity,
+                    version_targets::Column::BestResolution,
+                ))))
+                .eq(rf.clone()),
+            );
+        }
+        if scope.include_hdr
+            && let Some(ref hf) = self.hdr_filter
+        {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    version_targets::Entity,
+                    version_targets::Column::BestHdr,
+                ))))
+                .eq(hf.clone()),
+            );
+        }
+
+        if scope.include_starts_with
+            && let Some(ref sw) = self.starts_with
+        {
+            let initial = sql_sort_title_initial_expr();
+            if sw == "#" {
+                stmt.and_where(Expr::expr(initial).is_not_in(ASCII_LETTERS));
+            } else if sw.len() == 1 && sw.as_bytes()[0].is_ascii_uppercase() {
+                stmt.and_where(Expr::expr(initial).eq(sw.clone()));
+            } else {
+                // Non-scrubber value cannot match any scrubber_letter().
+                stmt.and_where(Expr::val(1).eq(0));
+            }
+        }
+
+        stmt
+    }
+}
+
+async fn query_facet_buckets(
+    conn: &sea_orm::DatabaseConnection,
+    filters: &BrowseSqlFilters,
+    scope: BrowseFilterScope,
+    col_expr: SimpleExpr,
+    skip_nulls: bool,
+) -> Result<Vec<FacetBucket>, CoreError> {
+    use sea_orm::sea_query::ExprTrait as _;
+    let backend = conn.get_database_backend();
+    let mut stmt = filters.base_select(scope);
+    if skip_nulls {
+        stmt.and_where(Expr::expr(col_expr.clone()).is_not_null());
+    }
+    stmt.expr_as(col_expr.clone(), Alias::new("val"))
+        .expr_as(
+            Expr::col((version_targets::Entity, version_targets::Column::Id))
+                .count()
+                .cast_as(Alias::new("BIGINT")),
+            Alias::new("cnt"),
+        )
+        .add_group_by([col_expr]);
+
+    let rows = conn.query_all_raw(backend.build(&stmt)).await?;
+    let mut map: BTreeMap<String, u64> = BTreeMap::new();
+    for row in rows {
+        let val: Option<String> = row.try_get_by_index(0).ok();
+        let cnt: i64 = row.try_get_by_index(1).unwrap_or(0);
+        if let Some(v) = val
+            && cnt > 0
+        {
+            *map.entry(v).or_insert(0) += cnt as u64;
+        }
+    }
+    Ok(map
+        .into_iter()
+        .map(|(value, count)| FacetBucket { value, count })
+        .collect())
 }
 
 fn scrubber_letter(sort_title: &str) -> String {
@@ -2280,11 +2706,10 @@ fn scrubber_letter(sort_title: &str) -> String {
     }
 }
 
-fn compute_scrubber(cards: &[BrowseTargetCard], sort_dir: SortDirection) -> Vec<ScrubberBucket> {
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    for c in cards {
-        *counts.entry(scrubber_letter(&c.sort_title)).or_insert(0) += 1;
-    }
+fn build_scrubber_buckets(
+    mut counts: BTreeMap<String, u64>,
+    sort_dir: SortDirection,
+) -> Vec<ScrubberBucket> {
     let mut ordered: Vec<(String, u64)> = Vec::with_capacity(counts.len());
     let hash_count = counts.remove("#");
     match sort_dir {
@@ -2405,44 +2830,6 @@ async fn fetch_movie_details_by_item_ids(
         }
     }
     Ok(map)
-}
-
-async fn fetch_target_ids_for_tags(
-    conn: &sea_orm::DatabaseConnection,
-    tag_ids: &[i64],
-) -> Result<HashSet<i64>, CoreError> {
-    let mut out = HashSet::new();
-    for chunk in tag_ids.chunks(IN_CHUNK_SIZE) {
-        let rows = version_target_tags::Entity::find()
-            .filter(version_target_tags::Column::TagId.is_in(chunk.to_vec()))
-            .all(conn)
-            .await?;
-        for r in rows {
-            out.insert(r.version_target_id);
-        }
-    }
-    Ok(out)
-}
-
-async fn fetch_item_ids_for_genres(
-    conn: &sea_orm::DatabaseConnection,
-    genre_ids: &[i64],
-    item_ids: &[i64],
-) -> Result<HashSet<i64>, CoreError> {
-    let item_set: HashSet<i64> = item_ids.iter().copied().collect();
-    let mut out = HashSet::new();
-    for g_chunk in genre_ids.chunks(IN_CHUNK_SIZE) {
-        let rows = media_item_genres::Entity::find()
-            .filter(media_item_genres::Column::GenreId.is_in(g_chunk.to_vec()))
-            .all(conn)
-            .await?;
-        for r in rows {
-            if item_set.contains(&r.media_item_id) {
-                out.insert(r.media_item_id);
-            }
-        }
-    }
-    Ok(out)
 }
 
 async fn fetch_vte_by_targets(

@@ -15,10 +15,10 @@ use marquee_integrations::metadata::{
     AnimeCourAiring, FribbEntry, ShowEpisodeKey, TmdbClient, XemEpisodeMapping,
     correlate_anime_episodes,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, Func, LikeExpr, OnConflict, Query};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, LikeExpr, OnConflict, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -80,6 +80,13 @@ pub struct UnmatchedFileView {
 pub struct UnmatchedSummaryView {
     pub unmatched_items: Vec<UnmatchedItemView>,
     pub unmatched_files: Vec<UnmatchedFileView>,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct UnmatchedCountView {
+    pub unmatched_items_count: usize,
+    pub unmatched_files_count: usize,
     pub total_count: usize,
 }
 
@@ -2100,6 +2107,140 @@ impl CatalogService {
             unmatched_items,
             unmatched_files,
             total_count,
+        })
+    }
+
+    pub async fn count_unmatched(
+        &self,
+        library_id: Option<LibraryId>,
+    ) -> Result<UnmatchedCountView, CoreError> {
+        let conn = self.db.read().conn();
+        let backend = conn.get_database_backend();
+
+        // 1. Distinct media_items with at least one version_target (in library_id if specified)
+        //    that have no positive TMDB external ID.
+        let mut tmdb_exists = Query::select();
+        tmdb_exists
+            .expr(Expr::val(1))
+            .from(media_external_ids::Entity)
+            .and_where(
+                Expr::col((
+                    media_external_ids::Entity,
+                    media_external_ids::Column::MediaItemId,
+                ))
+                .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+            )
+            .and_where(
+                Expr::col((
+                    media_external_ids::Entity,
+                    media_external_ids::Column::Provider,
+                ))
+                .is_in([
+                    ExternalIdProvider::TmdbMovie.as_str(),
+                    ExternalIdProvider::TmdbTv.as_str(),
+                ]),
+            )
+            .and_where(
+                Expr::col((
+                    media_external_ids::Entity,
+                    media_external_ids::Column::ExternalId,
+                ))
+                .ne(""),
+            )
+            .and_where(
+                Expr::col((
+                    media_external_ids::Entity,
+                    media_external_ids::Column::ExternalId,
+                ))
+                .ne("0"),
+            );
+
+        let mut items_stmt = Query::select();
+        items_stmt
+            .expr_as(
+                Expr::col((version_targets::Entity, version_targets::Column::MediaItemId))
+                    .count_distinct()
+                    .cast_as(Alias::new("BIGINT")),
+                Alias::new("cnt"),
+            )
+            .from(version_targets::Entity)
+            .inner_join(
+                media_items::Entity,
+                Expr::col((media_items::Entity, media_items::Column::Id))
+                    .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+            )
+            .and_where(Expr::exists(tmdb_exists).not());
+        if let Some(lid) = library_id {
+            items_stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                    .eq(lid.as_i64()),
+            );
+        }
+
+        let unmatched_items_count = usize::try_from(
+            conn.query_one_raw(backend.build(&items_stmt))
+                .await?
+                .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+
+        // 2. Non-movie media_files not linked to any episode in media_file_episodes.
+        let mut ep_exists = Query::select();
+        ep_exists
+            .expr(Expr::val(1))
+            .from(media_file_episodes::Entity)
+            .and_where(
+                Expr::col((
+                    media_file_episodes::Entity,
+                    media_file_episodes::Column::MediaFileId,
+                ))
+                .equals((media_files::Entity, media_files::Column::Id)),
+            );
+
+        let mut files_stmt = Query::select();
+        files_stmt
+            .expr_as(
+                Expr::col((media_files::Entity, media_files::Column::Id))
+                    .count()
+                    .cast_as(Alias::new("BIGINT")),
+                Alias::new("cnt"),
+            )
+            .from(media_files::Entity)
+            .inner_join(
+                version_targets::Entity,
+                Expr::col((version_targets::Entity, version_targets::Column::Id))
+                    .equals((media_files::Entity, media_files::Column::VersionTargetId)),
+            )
+            .inner_join(
+                media_items::Entity,
+                Expr::col((media_items::Entity, media_items::Column::Id))
+                    .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+            )
+            .and_where(
+                Expr::col((media_items::Entity, media_items::Column::MediaType))
+                    .ne(MediaType::Movie.as_str()),
+            )
+            .and_where(Expr::exists(ep_exists).not());
+        if let Some(lid) = library_id {
+            files_stmt.and_where(
+                Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                    .eq(lid.as_i64()),
+            );
+        }
+
+        let unmatched_files_count = usize::try_from(
+            conn.query_one_raw(backend.build(&files_stmt))
+                .await?
+                .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+
+        Ok(UnmatchedCountView {
+            unmatched_items_count,
+            unmatched_files_count,
+            total_count: unmatched_items_count + unmatched_files_count,
         })
     }
 

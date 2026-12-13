@@ -1172,6 +1172,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/unmatched/count": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["count_unmatched"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logs/files": {
         parameters: {
             query?: never;
@@ -5778,6 +5794,11 @@ export interface components {
             mode: string;
             ok: boolean;
         };
+        UnmatchedCountResponse: {
+            total_count: number;
+            unmatched_files_count: number;
+            unmatched_items_count: number;
+        };
         UnmatchedFileResponse: {
             audio_codec?: string | null;
             file_id: components["schemas"]["MediaFileId"];
@@ -8976,6 +8997,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UnmatchedSummaryResponse"];
+                };
+            };
+        };
+    };
+    count_unmatched: {
+        parameters: {
+            query?: {
+                library_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lightweight count of unmatched titles and unlinked episode files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnmatchedCountResponse"];
                 };
             };
         };

@@ -236,7 +236,7 @@ export async function getQueueSummary(): Promise<{
 /** Sidebar unmatched badge: counts unmatched scanned titles and unlinked episode files. */
 export async function getUnmatchedCount(): Promise<{ count: number; supported: boolean }> {
   try {
-    const res = await api.get('/api/v1/library/unmatched');
+    const res = await api.get('/api/v1/library/unmatched/count');
     return { count: res.total_count, supported: true };
   } catch (err) {
     if (isApiClientError(err, 404) || isApiClientError(err, 405) || isApiClientError(err, 403)) {

@@ -754,6 +754,28 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     assert_eq!(vl_browse.total, 1);
     assert_eq!(vl_browse.items[0].title, "Arrival");
 
+    // 3b. Lightweight unmatched count matches full list_unmatched (global & per-library)
+    let unmatched_full = runtime.catalog.list_unmatched(None).await.expect("list unmatched");
+    let unmatched_cnt = runtime.catalog.count_unmatched(None).await.expect("count unmatched");
+    assert_eq!(unmatched_cnt.unmatched_items_count, unmatched_full.unmatched_items.len());
+    assert_eq!(unmatched_cnt.unmatched_files_count, unmatched_full.unmatched_files.len());
+    assert_eq!(unmatched_cnt.total_count, unmatched_full.total_count);
+
+    let series_unmatched_full = runtime
+        .catalog
+        .list_unmatched(Some(series_lib.id))
+        .await
+        .expect("list series unmatched");
+    let series_unmatched_cnt = runtime
+        .catalog
+        .count_unmatched(Some(series_lib.id))
+        .await
+        .expect("count series unmatched");
+    assert_eq!(
+        series_unmatched_cnt.total_count,
+        series_unmatched_full.total_count
+    );
+
     // 4. Wanted missing & cutoff
     let missing = runtime
         .read_models

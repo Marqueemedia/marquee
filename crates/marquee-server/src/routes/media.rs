@@ -18,7 +18,8 @@ use marquee_core::{
     JOB_LIBRARY_RESCAN, JOB_TARGET_MOVE, JOB_TARGET_SEARCH, LookupResultView, MediaAliasView,
     MediaCatalogFilter, MediaFileView, MediaItemDetail, MediaItemSummary, MoveTargetRequest,
     MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView, TargetEpisodeView,
-    TargetListFilter, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
+    TargetListFilter, UnmatchedCountView, UnmatchedFileView, UnmatchedItemView,
+    UnmatchedSummaryView,
     UpdateCollectionInput, UpdateMediaItemInput, UpdateVersionTargetInput, UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
     UpsertSeasonInput, UpsertSeriesInput, VersionTargetDetail, VersionTargetSummary,
@@ -2249,6 +2250,23 @@ pub struct AssignFileEpisodesBody {
     pub episode_ids: Vec<EpisodeId>,
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnmatchedCountResponse {
+    pub unmatched_items_count: usize,
+    pub unmatched_files_count: usize,
+    pub total_count: usize,
+}
+
+impl From<UnmatchedCountView> for UnmatchedCountResponse {
+    fn from(v: UnmatchedCountView) -> Self {
+        Self {
+            unmatched_items_count: v.unmatched_items_count,
+            unmatched_files_count: v.unmatched_files_count,
+            total_count: v.total_count,
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/library/unmatched",
@@ -2267,6 +2285,28 @@ async fn list_unmatched(
         .runtime
         .catalog
         .list_unmatched(q.library_id.map(LibraryId::new))
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/library/unmatched/count",
+    tag = "Media",
+    params(UnmatchedQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Lightweight count of unmatched titles and unlinked episode files", body = UnmatchedCountResponse))
+)]
+async fn count_unmatched(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<UnmatchedQuery>,
+) -> Result<Json<UnmatchedCountResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let res = state
+        .runtime
+        .catalog
+        .count_unmatched(q.library_id.map(LibraryId::new))
         .await?;
     Ok(Json(res.into()))
 }
@@ -2373,6 +2413,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_media))
         .routes(routes!(list_unmatched))
+        .routes(routes!(count_unmatched))
         .routes(routes!(upsert_movie))
         .routes(routes!(upsert_series))
         .routes(routes!(list_genres))

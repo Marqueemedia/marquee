@@ -49,8 +49,9 @@ pub use catalog::{
     CollectionSummary, EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView,
     JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH, MediaAliasView, MediaCatalogFilter,
     MediaItemDetail, MediaItemSummary, MovieDetailsView,
-    SeasonWithEpisodesView, SeriesDetailsView, UnmatchedFileView, UnmatchedItemView,
-    UnmatchedSummaryView, UpdateCollectionInput, UpdateMediaItemInput, UpsertAliasInput,
+    SeasonWithEpisodesView, SeriesDetailsView, UnmatchedCountView, UnmatchedFileView,
+    UnmatchedItemView, UnmatchedSummaryView, UpdateCollectionInput, UpdateMediaItemInput,
+    UpsertAliasInput,
     UpsertCollectionInput, UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput,
     UpsertSeasonInput, UpsertSeriesInput,
 };
