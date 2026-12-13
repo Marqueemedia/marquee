@@ -6,7 +6,7 @@ mod relocation;
 mod transfer;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -220,6 +220,22 @@ impl ImportService {
         &self,
         cfg: MediaManagementConfig,
     ) -> Result<MediaManagementConfig, CoreError> {
+        if let Some(ref bin_raw) = cfg.recycle_bin_path
+            && !bin_raw.trim().is_empty()
+        {
+            let bin_path = Path::new(bin_raw.trim());
+            let all_roots = root_folders::Entity::find()
+                .all(self.db.read().conn())
+                .await?;
+            for rf in &all_roots {
+                crate::media_fs::ensure_recycle_bin_disjoint_from_root_async(
+                    bin_path,
+                    Path::new(&rf.path),
+                    "recycle_bin_path",
+                )
+                .await?;
+            }
+        }
         save_media_management_config(&self.config_store, cfg).await
     }
 
@@ -244,8 +260,19 @@ impl ImportService {
         let Some(bin_path) = cfg.recycle_bin_path else {
             return Ok(RecycleBinCleanupSummary::default());
         };
+        let path_buf = PathBuf::from(&bin_path);
+        let all_roots = root_folders::Entity::find()
+            .all(self.db.read().conn())
+            .await?;
+        for rf in &all_roots {
+            crate::media_fs::ensure_recycle_bin_disjoint_from_root_async(
+                &path_buf,
+                Path::new(&rf.path),
+                "recycle_bin_path",
+            )
+            .await?;
+        }
         let cleanup_days = cfg.recycle_bin_cleanup_days;
-        let path_buf = PathBuf::from(bin_path);
         tokio::task::spawn_blocking(move || cleanup_expired_recycle_bin(&path_buf, cleanup_days))
             .await
             .map_err(|e| {

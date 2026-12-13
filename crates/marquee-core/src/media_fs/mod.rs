@@ -19,8 +19,9 @@ pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
 
 pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
 pub use paths::{
-    check_minimum_free_space, ensure_within_root, is_ignored_dir_name, is_within_recycle_bin,
-    normalize_rel_path, resolve_target_base_dir, resolve_target_dir,
+    check_minimum_free_space, ensure_recycle_bin_disjoint_from_root,
+    ensure_recycle_bin_disjoint_from_root_async, ensure_within_root, is_ignored_dir_name,
+    is_within_recycle_bin, normalize_rel_path, resolve_target_base_dir, resolve_target_dir,
 };
 pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{

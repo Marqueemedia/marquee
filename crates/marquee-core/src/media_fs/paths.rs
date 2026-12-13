@@ -3,6 +3,45 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::CoreError;
 
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_forbidden_system_recycle_root(norm: &Path) -> bool {
+    let s = norm.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    matches!(
+        trimmed,
+        "" | "/"
+            | "/bin"
+            | "/boot"
+            | "/dev"
+            | "/etc"
+            | "/home"
+            | "/lib"
+            | "/lib64"
+            | "/media"
+            | "/mnt"
+            | "/opt"
+            | "/proc"
+            | "/root"
+            | "/run"
+            | "/sbin"
+            | "/srv"
+            | "/sys"
+            | "/tmp"
+            | "/usr"
+            | "/var"
+    )
+}
+
 fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
     let raw = bin_path.to_string_lossy();
     if raw.chars().any(char::is_control) {
@@ -26,7 +65,80 @@ fn validate_recycle_bin_path_syntax(bin_path: &Path) -> Result<(), CoreError> {
             Some("recycle_bin_path"),
         ));
     }
+    let norm = lexical_normalize_abs(bin_path);
+    if is_forbidden_system_recycle_root(&norm) {
+        return Err(CoreError::validation(
+            format!(
+                "recycle_bin_path '{}' cannot be a top-level system or mount directory; use a dedicated subdirectory",
+                bin_path.display()
+            ),
+            Some("recycle_bin_path"),
+        ));
+    }
     Ok(())
+}
+
+fn check_recycle_bin_disjoint_pair(
+    bin_norm: &Path,
+    root_norm: &Path,
+    bin_canon: Option<&Path>,
+    root_canon: Option<&Path>,
+    field: &str,
+) -> Result<(), CoreError> {
+    let lexical_conflict = bin_norm == root_norm || root_norm.starts_with(bin_norm);
+    let canon_conflict = matches!(
+        (bin_canon, root_canon),
+        (Some(bc), Some(rc)) if bc == rc || rc.starts_with(bc)
+    );
+    if lexical_conflict || canon_conflict {
+        return Err(CoreError::validation(
+            format!(
+                "recycle_bin_path '{}' cannot equal or be an ancestor of library root folder '{}'",
+                bin_norm.display(),
+                root_norm.display()
+            ),
+            Some(field),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures `bin_path` is neither equal to nor an ancestor of `root_path` (sync version).
+pub fn ensure_recycle_bin_disjoint_from_root(
+    bin_path: &Path,
+    root_path: &Path,
+    field: &str,
+) -> Result<(), CoreError> {
+    let bin_norm = lexical_normalize_abs(bin_path);
+    let root_norm = lexical_normalize_abs(root_path);
+    let bin_canon = std::fs::canonicalize(bin_path).ok();
+    let root_canon = std::fs::canonicalize(root_path).ok();
+    check_recycle_bin_disjoint_pair(
+        &bin_norm,
+        &root_norm,
+        bin_canon.as_deref(),
+        root_canon.as_deref(),
+        field,
+    )
+}
+
+/// Ensures `bin_path` is neither equal to nor an ancestor of `root_path` (async version).
+pub async fn ensure_recycle_bin_disjoint_from_root_async(
+    bin_path: &Path,
+    root_path: &Path,
+    field: &str,
+) -> Result<(), CoreError> {
+    let bin_norm = lexical_normalize_abs(bin_path);
+    let root_norm = lexical_normalize_abs(root_path);
+    let bin_canon = tokio::fs::canonicalize(bin_path).await.ok();
+    let root_canon = tokio::fs::canonicalize(root_path).await.ok();
+    check_recycle_bin_disjoint_pair(
+        &bin_norm,
+        &root_norm,
+        bin_canon.as_deref(),
+        root_canon.as_deref(),
+        field,
+    )
 }
 
 pub(super) fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
@@ -479,5 +591,28 @@ mod tests {
             &tmp.path().join("other/Movie.mkv"),
             Some(&bin)
         ));
+    }
+
+    #[test]
+    fn recycle_bin_rejects_system_dirs_and_root_ancestors() {
+        for forbidden in ["/media", "/tmp", "/home", "/etc", "/var", "/mnt", "/"] {
+            assert!(
+                validate_recycle_bin_path(Path::new(forbidden)).is_err(),
+                "expected system dir '{forbidden}' to be rejected"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("media");
+        let movies = media.join("movies");
+        let bin_sibling = media.join(".recycle");
+        std::fs::create_dir_all(&movies).unwrap();
+        std::fs::create_dir_all(&bin_sibling).unwrap();
+
+        // Equal to or ancestor of root folder must be rejected.
+        assert!(ensure_recycle_bin_disjoint_from_root(&movies, &movies, "recycle_bin_path").is_err());
+        assert!(ensure_recycle_bin_disjoint_from_root(&media, &movies, "recycle_bin_path").is_err());
+        // Sibling dedicated subdirectory is allowed.
+        assert!(ensure_recycle_bin_disjoint_from_root(&bin_sibling, &movies, "recycle_bin_path").is_ok());
     }
 }

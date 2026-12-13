@@ -84,6 +84,34 @@ impl AcquisitionService {
         delete_files: bool,
         blocklist: bool,
     ) -> Result<(), CoreError> {
+        self.remove_queue_item_with_client_control(
+            client_id,
+            external_id,
+            true,
+            delete_files,
+            blocklist,
+        )
+        .await
+    }
+
+    pub async fn remove_queue_item_with_client_control(
+        &self,
+        client_id: DownloadClientId,
+        external_id: &str,
+        remove_from_client: bool,
+        delete_files: bool,
+        blocklist: bool,
+    ) -> Result<(), CoreError> {
+        if remove_from_client && delete_files {
+            let media_cfg = crate::media_fs::load_media_management_config(&self.config_store).await?;
+            if media_cfg.read_only_mode {
+                return Err(CoreError::Forbidden(
+                    "Read-Only Safe Mode is enabled; deleting download files from the client is blocked"
+                        .to_string(),
+                ));
+            }
+        }
+
         let client_row = download_clients::Entity::find_by_id(client_id.as_i64())
             .one(self.db.read().conn())
             .await?
@@ -91,18 +119,20 @@ impl AcquisitionService {
                 CoreError::NotFound(format!("Download client {} not found", client_id.as_i64()))
             })?;
 
-        let adapter = self.build_client_adapter(&client_row)?;
-        adapter
-            .remove(external_id, delete_files)
-            .await
-            .map_err(|e| {
-                CoreError::BadRequest(format!(
-                    "Failed removing download '{}' from '{}': {}",
-                    external_id,
-                    client_row.name,
-                    redact_urls_in_text(&e.to_string())
-                ))
-            })?;
+        if remove_from_client {
+            let adapter = self.build_client_adapter(&client_row)?;
+            adapter
+                .remove(external_id, delete_files)
+                .await
+                .map_err(|e| {
+                    CoreError::BadRequest(format!(
+                        "Failed removing download '{}' from '{}': {}",
+                        external_id,
+                        client_row.name,
+                        redact_urls_in_text(&e.to_string())
+                    ))
+                })?;
+        }
 
         let now = Utc::now().fixed_offset();
         let ext_lower = external_id.trim().to_ascii_lowercase();

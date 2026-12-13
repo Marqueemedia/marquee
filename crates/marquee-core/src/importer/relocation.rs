@@ -10,7 +10,7 @@ use marquee_domain::{
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::error::CoreError;
-use crate::media_fs::{ExtractedFileMetadata, resolve_target_base_dir};
+use crate::media_fs::{ExtractedFileMetadata, ensure_within_root, resolve_target_base_dir};
 use crate::routing::EvaluateRoutingInput;
 
 use super::{ImportService, TargetImportContext};
@@ -208,16 +208,12 @@ impl ImportService {
                 let mut retire_pairs = Vec::new();
                 if let Some(srf) = sib_rf {
                     let sroot = PathBuf::from(&srf.path);
-                    if let Ok((sdir, s_standalone)) =
-                        resolve_target_base_dir(&sroot, &sib_model.folder_path)
-                    {
+                    if let Ok((sdir, _)) = resolve_target_base_dir(&sroot, &sib_model.folder_path) {
                         for sf in sib_files {
-                            let abs = if s_standalone {
-                                sdir.clone()
-                            } else {
-                                sdir.join(&sf.relative_path)
-                            };
-                            retire_pairs.push((abs, sroot.clone()));
+                            let abs = sdir.join(&sf.relative_path);
+                            if let Ok(checked) = ensure_within_root(&sroot, &abs) {
+                                retire_pairs.push((checked, sroot.clone()));
+                            }
                         }
                     }
                 }

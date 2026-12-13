@@ -52,13 +52,55 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
 }
 
+fn ensure_regular_non_symlink_file(path: &Path, role: &str) -> Result<(), CoreError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed reading metadata for {role} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(CoreError::validation(
+            format!("Refusing to operate on symlink {role} '{}'", path.display()),
+            Some("path"),
+        ));
+    }
+    if !ft.is_file() {
+        return Err(CoreError::validation(
+            format!(
+                "Refusing to operate on non-regular {role} '{}' (directories are not allowed)",
+                path.display()
+            ),
+            Some("path"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn atomic_transfer_file(
     src: &Path,
     dest: &Path,
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<TransferOutcome, CoreError> {
-    let dest_is_symlink = std::fs::symlink_metadata(dest)
+    ensure_regular_non_symlink_file(src, "transfer source")?;
+
+    let dest_meta = std::fs::symlink_metadata(dest).ok();
+    if let Some(ref meta) = dest_meta
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_dir()
+    {
+        return Err(CoreError::validation(
+            format!(
+                "Refusing to transfer file onto existing directory '{}'",
+                dest.display()
+            ),
+            Some("path"),
+        ));
+    }
+    let dest_is_symlink = dest_meta
+        .as_ref()
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
 
@@ -269,6 +311,7 @@ pub fn move_to_recycle_bin_as(
     root_path: &Path,
     recycle_bin_path: &Path,
 ) -> Result<PathBuf, CoreError> {
+    ensure_regular_non_symlink_file(src_path, "recycle source")?;
     validate_recycle_bin_path(recycle_bin_path)?;
     create_dir_all_with_perms(recycle_bin_path, None)?;
 
@@ -483,5 +526,33 @@ mod tests {
             age < Duration::from_secs(60),
             "recycled read-only file mtime must be refreshed to deletion time (age={age:?})"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_transfer_and_recycle_bin_reject_directories_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        let subdir = root.join("Movie (2024)");
+        let bin = tmp.path().join("recycle");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let real_file = subdir.join("movie.mkv");
+        std::fs::write(&real_file, b"video").unwrap();
+        let link_file = subdir.join("link.mkv");
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        // Directory sources must be rejected by both atomic_transfer_file and move_to_recycle_bin.
+        assert!(atomic_transfer_file(&subdir, &tmp.path().join("out"), TransferMode::Move, None).is_err());
+        assert!(move_to_recycle_bin(&subdir, &root, &bin).is_err());
+        assert!(subdir.exists(), "directory must remain untouched on disk");
+
+        // Symlink sources must be rejected by both atomic_transfer_file and move_to_recycle_bin.
+        assert!(atomic_transfer_file(&link_file, &tmp.path().join("out.mkv"), TransferMode::Move, None).is_err());
+        assert!(move_to_recycle_bin(&link_file, &root, &bin).is_err());
+        assert!(std::fs::symlink_metadata(&link_file).is_ok());
+
+        // Transferring a regular file onto an existing directory must also fail.
+        assert!(atomic_transfer_file(&real_file, &subdir, TransferMode::Move, None).is_err());
+        assert!(real_file.exists());
     }
 }

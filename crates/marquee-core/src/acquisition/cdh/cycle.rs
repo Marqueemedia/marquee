@@ -209,7 +209,8 @@ impl AcquisitionService {
                     {
                         any_changed = true;
                         summary.failed += 1;
-                        if client_row.remove_failed
+                        if !media_cfg.read_only_mode
+                            && client_row.remove_failed
                             && let Ok(adapter) = self.build_client_adapter(client_row)
                         {
                             let _ = adapter.remove(&ext_id, true).await;
@@ -231,6 +232,7 @@ impl AcquisitionService {
                         cur_state,
                         client_row,
                         &ext_id,
+                        media_cfg.read_only_mode,
                         &compiled_hygiene,
                         &mut summary,
                         &mut any_changed,
@@ -246,6 +248,14 @@ impl AcquisitionService {
             // ImportedSeeding -> completed when seeding goal is met (client completed, ratio, or seed time)
             if cur_state == DownloadState::ImportedSeeding {
                 if is_seeding_finished(live, td_eps, &auto_cfg, indexer_opt) {
+                    if client_row.remove_completed && media_cfg.read_only_mode {
+                        tracing::warn!(
+                            tracked_download_id = td.id,
+                            client_name = %client_row.name,
+                            "CDH skipping removal of finished seeding torrent because Read-Only Safe Mode is active"
+                        );
+                        continue;
+                    }
                     if client_row.remove_completed
                         && let Ok(adapter) = self.build_client_adapter(client_row)
                         && let Err(err) = adapter.remove(&ext_id, true).await
@@ -390,7 +400,9 @@ impl AcquisitionService {
                                     {
                                         any_changed = true;
                                         summary.failed += 1;
-                                        if let Ok(adapter) = self.build_client_adapter(client_row) {
+                                        if !media_cfg.read_only_mode
+                                            && let Ok(adapter) = self.build_client_adapter(client_row)
+                                        {
                                             let _ = adapter.remove(&ext_id, true).await;
                                         }
                                         self.try_trigger_fallback_search(&td, td_eps).await;
@@ -637,6 +649,7 @@ impl AcquisitionService {
         cur_state: DownloadState,
         client_row: &download_clients::Model,
         ext_id: &str,
+        read_only_mode: bool,
         compiled_hygiene: &CompiledHygienePolicy,
         summary: &mut CdhCycleSummary,
         any_changed: &mut bool,
@@ -694,7 +707,10 @@ impl AcquisitionService {
                     {
                         *any_changed = true;
                         summary.failed += 1;
-                        if let Ok(adapter) = self.build_client_adapter(client_row) {
+                        if !read_only_mode
+                            && client_row.remove_failed
+                            && let Ok(adapter) = self.build_client_adapter(client_row)
+                        {
                             let _ = adapter.remove(ext_id, true).await;
                         }
                         return Ok(EarlyHygieneResult::BlockedAndRemoved);

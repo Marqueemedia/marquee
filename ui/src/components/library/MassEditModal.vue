@@ -66,6 +66,7 @@ const organizingBulk = ref(false);
 const deletingBulk = ref(false);
 const searchProgress = ref({ current: 0, total: 0 });
 const deleteProgress = ref({ current: 0, total: 0 });
+const confirmBulkOrganize = ref(false);
 const confirmBulkDelete = ref(false);
 const deleteFilesOnRemove = ref(false);
 const addExclusionsOnDelete = ref(false);
@@ -191,6 +192,7 @@ async function runBulkOrganize(): Promise<void> {
   try {
     const job = await applyOrganizeBulk({ target_ids: [...props.targetIds] });
     jobsStore.track(job.job_id, 'organize_apply_bulk');
+    confirmBulkOrganize.value = false;
     statusMsg.value = `Queued bulk organize & rename job #${job.job_id} for ${props.targetIds.length} target(s).`;
   } catch (err) {
     errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to queue bulk organize.';
@@ -223,6 +225,7 @@ async function runBulkDelete(): Promise<void> {
         failures.push(err instanceof ApiClientError ? err.message : 'Remove failed');
       }
     }
+    confirmBulkOrganize.value = false;
     confirmBulkDelete.value = false;
     if (removedIds.length > 0) {
       emit('removed', removedIds);
@@ -245,6 +248,7 @@ watch(
     if (!isOpen) return;
     errorMsg.value = '';
     statusMsg.value = '';
+    confirmBulkOrganize.value = false;
     confirmBulkDelete.value = false;
     deleteFilesOnRemove.value = false;
     addExclusionsOnDelete.value = false;
@@ -405,22 +409,61 @@ watch(
             class="btn btn-sm"
             :disabled="readOnlyMode || isBusy || targetIds.length === 0"
             :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
-            @click="runBulkOrganize"
+            @click="
+              confirmBulkOrganize = !confirmBulkOrganize;
+              if (confirmBulkOrganize) confirmBulkDelete = false;
+            "
           >
             <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
             <FolderSync v-else class="h-3.5 w-3.5" />
-            <span>Organize &amp; Rename ({{ targetIds.length }})</span>
+            <span>Organize &amp; Rename ({{ targetIds.length }})…</span>
           </button>
           <button
             v-if="canDelete"
             type="button"
             class="btn btn-sm text-err"
             :disabled="isBusy || targetIds.length === 0"
-            @click="confirmBulkDelete = !confirmBulkDelete"
+            @click="
+              confirmBulkDelete = !confirmBulkDelete;
+              if (confirmBulkDelete) confirmBulkOrganize = false;
+            "
           >
             <Trash2 class="h-3.5 w-3.5" />
             <span>Remove Selected…</span>
           </button>
+        </div>
+
+        <div
+          v-if="confirmBulkOrganize && !readOnlyMode"
+          class="border border-warn/40 bg-warn-soft rounded-ui p-3 space-y-2.5 text-xs"
+        >
+          <p class="text-warn font-medium">
+            Rename and organize files on disk for {{ targetIds.length }} selected target(s) using
+            your active Media Management naming templates?
+          </p>
+          <p class="text-[11px] text-muted">
+            Existing files on disk will be moved/renamed in the background. Use Media Management
+            Settings &rarr; Bulk Organize if you want to inspect per-file diffs first.
+          </p>
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="organizingBulk"
+              @click="confirmBulkOrganize = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="organizingBulk || targetIds.length === 0"
+              @click="runBulkOrganize"
+            >
+              <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
+              <span>Confirm Organize &amp; Rename</span>
+            </button>
+          </div>
         </div>
 
         <div

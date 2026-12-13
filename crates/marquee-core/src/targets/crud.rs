@@ -1279,7 +1279,16 @@ pub(super) async fn delete_disk_files(
 
     tokio::task::spawn_blocking(move || {
         for d in deletions {
-            if std::fs::symlink_metadata(&d.file_path).is_ok() {
+            if let Ok(meta) = std::fs::symlink_metadata(&d.file_path) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(CoreError::validation(
+                        format!(
+                            "Refusing to delete non-regular or symlink path '{}'",
+                            d.file_path.display()
+                        ),
+                        Some("delete_files"),
+                    ));
+                }
                 let safe_path = ensure_within_root(&d.root_path, &d.file_path)?;
                 if let Some(ref rb) = recycle_bin {
                     move_to_recycle_bin(&safe_path, &d.root_path, Path::new(rb))?;

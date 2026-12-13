@@ -1188,4 +1188,412 @@ async fn routing_audit_auto_priority_after_delete_and_condition_normalization() 
     assert!(matches!(bad_name, Err(CoreError::Validation { .. })));
 }
 
+#[tokio::test]
+async fn filesystem_safety_audit_regressions() {
+    let (_dir, rt) = test_runtime().await;
+    let base = _dir.path();
+    let media_dir = base.join("media");
+    let movies_dir = media_dir.join("movies");
+    let movies_4k_dir = media_dir.join("movies-4k");
+    let recycle_dir = base.join("recycle");
+    let downloads_dir = base.join("downloads");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    std::fs::create_dir_all(&movies_4k_dir).unwrap();
+    std::fs::create_dir_all(&recycle_dir).unwrap();
+    std::fs::create_dir_all(&downloads_dir).unwrap();
+
+    // Create two movie libraries.
+    let lib_hd = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies HD Safety".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_hd = lib_hd.root_folders[0].id;
+
+    let lib_4k = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies 4K Safety".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_4k_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let rf_4k = lib_4k.root_folders[0].id;
+
+    // 1. Finding #3: recycle_bin_path equal to or ancestor of a root folder is rejected.
+    let mut bad_mm = rt.importer.get_media_management_config().await.unwrap();
+    bad_mm.recycle_bin_path = Some(media_dir.to_string_lossy().to_string());
+    assert!(
+        matches!(
+            rt.importer.update_media_management_config(bad_mm.clone()).await,
+            Err(CoreError::Validation { .. })
+        ),
+        "ancestor recycle_bin_path must be rejected"
+    );
+    bad_mm.recycle_bin_path = Some(movies_dir.to_string_lossy().to_string());
+    assert!(
+        matches!(
+            rt.importer.update_media_management_config(bad_mm).await,
+            Err(CoreError::Validation { .. })
+        ),
+        "equal recycle_bin_path must be rejected"
+    );
+
+    // Valid recycle bin succeeds; adding a root folder inside it is rejected.
+    let mut mm = rt.importer.get_media_management_config().await.unwrap();
+    mm.recycle_bin_path = Some(recycle_dir.to_string_lossy().to_string());
+    mm.delete_empty_folders = false;
+    mm.rename_movies = false;
+    mm.use_ffprobe = false;
+    rt.importer.update_media_management_config(mm).await.unwrap();
+
+    let nested_in_bin = recycle_dir.join("movies-inside-bin");
+    std::fs::create_dir_all(&nested_in_bin).unwrap();
+    assert!(
+        matches!(
+            rt.libraries
+                .add_root_folder(lib_hd.id, &nested_in_bin.to_string_lossy(), false)
+                .await,
+            Err(CoreError::Validation { .. })
+        ),
+        "root folder inside recycle_bin_path must be rejected"
+    );
+
+    // 2. Finding #1: Standalone movie file sibling retirement during import-time relocation
+    // must retire ONLY the movie file and NEVER move the library root folder into recycle_bin_path.
+    let bystander_movie = movies_4k_dir.join("Bystander.2020.mkv");
+    std::fs::write(&bystander_movie, b"bystander-content").unwrap();
+    let standalone_sibling = movies_4k_dir.join("Dune.2021.1080p.mkv");
+    std::fs::write(&standalone_sibling, b"old-standalone-content").unwrap();
+
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "438631".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    // Target A in 4K library is a standalone movie file right in `movies_4k_dir`.
+    let sib_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib_4k.id,
+            root_folder_id: rf_4k,
+            label: "4K Standalone".to_string(),
+            folder_path: standalone_sibling.to_string_lossy().to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: sib_target.summary.id,
+            relative_path: "Dune.2021.1080p.mkv".to_string(),
+            size_bytes: 22,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("x265".to_string()),
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("WEB-DL".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: None,
+            edition: None,
+            original_filename: Some("Dune.2021.1080p.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Target B in HD library with routing rule that relocates 2160p -> lib_4k replacing existing sibling.
+    let hd_folder = movies_dir.join("Dune (2021)");
+    std::fs::create_dir_all(&hd_folder).unwrap();
+    let hd_target = rt
+        .targets
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib_hd.id,
+                root_folder_id: rf_hd,
+                label: "HD".to_string(),
+                folder_path: hd_folder.to_string_lossy().to_string(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: true,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            },
+            RoutingMode::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+
+    rt.routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "4K Movies Replace".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: lib_4k.id,
+            target_root_folder_id: rf_4k,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                resolutions: vec!["2160p".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::ReplaceExisting,
+            apply_to_unified_arr: true,
+        })
+        .await
+        .unwrap();
+
+    let incoming_4k = downloads_dir.join("Dune.2021.2160p.WEB-DL.x265.mkv");
+    std::fs::write(&incoming_4k, b"new-4k-video-content").unwrap();
+    let import_res = rt
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: incoming_4k,
+            version_target_id: hd_target.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Dune.2021.2160p.WEB-DL.x265.mkv".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        movies_4k_dir.is_dir(),
+        "4K library root folder MUST remain intact on disk"
+    );
+    assert!(
+        bystander_movie.is_file(),
+        "bystander movie in same root folder MUST remain untouched"
+    );
+    assert!(
+        !standalone_sibling.exists(),
+        "standalone replaced sibling file should have been moved to recycle bin"
+    );
+    assert!(
+        import_res.recycled_paths.iter().any(|p| p.is_file()),
+        "only the replaced movie file should be recycled"
+    );
+
+    // 3. Finding #4: move_target refuses to overwrite an untracked destination file on disk,
+    // and respects delete_empty_folders = false when moving cleanly.
+    let src_move_dir = movies_dir.join("Interstellar (2014)");
+    let dst_move_dir = movies_4k_dir.join("Interstellar (2014)");
+    std::fs::create_dir_all(&src_move_dir).unwrap();
+    std::fs::create_dir_all(&dst_move_dir).unwrap();
+    let src_video = src_move_dir.join("Interstellar.2014.mkv");
+    let untracked_dst = dst_move_dir.join("Interstellar.2014.mkv");
+    std::fs::write(&src_video, b"source-interstellar").unwrap();
+    std::fs::write(&untracked_dst, b"precious-untracked-file").unwrap();
+
+    let item2 = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Interstellar".to_string(),
+            year: Some(2014),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(169),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "157336".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    let move_tgt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item2.id,
+            library_id: lib_hd.id,
+            root_folder_id: rf_hd,
+            label: "HD".to_string(),
+            folder_path: src_move_dir.to_string_lossy().to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.targets
+        .upsert_media_file(marquee_core::UpsertMediaFileInput {
+            version_target_id: move_tgt.summary.id,
+            relative_path: "Interstellar.2014.mkv".to_string(),
+            size_bytes: 19,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: None,
+            quality_tier: None,
+            custom_format_score: None,
+            edition: None,
+            original_filename: None,
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Attempt move onto untracked existing file -> must fail with Conflict without overwriting!
+    let overwrite_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: move_tgt.summary.id,
+                dest_library_id: lib_4k.id,
+                dest_root_folder_id: rf_4k,
+                dest_folder_path: Some(dst_move_dir.to_string_lossy().to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(overwrite_err, Err(CoreError::Conflict(_))),
+        "move_target must refuse to overwrite an untracked file on disk"
+    );
+    assert_eq!(
+        std::fs::read(&untracked_dst).unwrap(),
+        b"precious-untracked-file"
+    );
+    assert!(src_video.is_file());
+
+    // Remove untracked file and perform clean move; delete_empty_folders = false must preserve src_move_dir.
+    std::fs::remove_file(&untracked_dst).unwrap();
+    rt.targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: move_tgt.summary.id,
+                dest_library_id: lib_4k.id,
+                dest_root_folder_id: rf_4k,
+                dest_folder_path: Some(dst_move_dir.to_string_lossy().to_string()),
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::Fail,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(dst_move_dir.join("Interstellar.2014.mkv").is_file());
+    assert!(
+        src_move_dir.is_dir(),
+        "source folder must be preserved when delete_empty_folders is false"
+    );
+
+    // 4. Finding #5: remove_queue_item blocks delete_files=true when read_only_mode is enabled.
+    let mut ro = rt.importer.get_media_management_config().await.unwrap();
+    ro.read_only_mode = true;
+    rt.importer.update_media_management_config(ro).await.unwrap();
+    let ro_err = rt
+        .acquisition
+        .remove_queue_item(marquee_domain::DownloadClientId::new(1), "abc123", true, false)
+        .await;
+    assert!(
+        matches!(ro_err, Err(CoreError::Forbidden(_))),
+        "remove_queue_item(delete_files=true) must be blocked in read_only_mode"
+    );
+}
+
+
 

@@ -61,7 +61,7 @@ const clientFilter = ref('all');
 
 // Modals
 const removeTarget = ref<QueueEntryResponse | null>(null);
-const removeDeleteData = ref(false);
+const removeDeleteFiles = ref(false);
 const removeBlocklist = ref(false);
 const removing = ref(false);
 const removeError = ref<string | null>(null);
@@ -152,7 +152,7 @@ onMounted(() => void loadTab());
 
 function openRemove(entry: QueueEntryResponse): void {
   removeTarget.value = entry;
-  removeDeleteData.value = false;
+  removeDeleteFiles.value = false;
   removeBlocklist.value = false;
   removeError.value = null;
 }
@@ -163,7 +163,7 @@ async function confirmRemove(): Promise<void> {
   removeError.value = null;
   try {
     await removeQueueItem(removeTarget.value.item.client_id, removeTarget.value.item.external_id, {
-      delete_data: removeDeleteData.value,
+      delete_files: removeDeleteFiles.value && !auth.readOnlyMode,
       blocklist: removeBlocklist.value,
     });
     removeTarget.value = null;
@@ -565,9 +565,20 @@ function rowBarColor(entry: QueueEntryResponse): string {
       @confirm="confirmRemove"
     >
       <div class="space-y-2 pt-1">
-        <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-          <input v-model="removeDeleteData" type="checkbox" class="accent-[var(--accent)]" />
-          <span>Delete downloaded files from client</span>
+        <label
+          class="flex items-center gap-2 text-xs text-fg"
+          :class="auth.readOnlyMode ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'"
+        >
+          <input
+            v-model="removeDeleteFiles"
+            type="checkbox"
+            class="accent-[var(--accent)]"
+            :disabled="auth.readOnlyMode"
+          />
+          <span>
+            Delete downloaded files from client
+            <span v-if="auth.readOnlyMode" class="text-muted">(disabled in Read-Only Safe Mode)</span>
+          </span>
         </label>
         <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="removeBlocklist" type="checkbox" class="accent-[var(--accent)]" />

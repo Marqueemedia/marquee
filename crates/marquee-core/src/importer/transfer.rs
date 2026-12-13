@@ -239,29 +239,52 @@ pub(super) async fn retire_import_files(input: RetireFilesInput) -> Vec<PathBuf>
             );
 
         for (old_path, old_root, label) in retire_targets {
-            if old_path == input.dest_abs || !old_path.exists() {
+            if old_path == input.dest_abs {
                 continue;
             }
+            let Ok(meta) = std::fs::symlink_metadata(&old_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                tracing::warn!(
+                    old_path = %old_path.display(),
+                    kind = label,
+                    "Refusing to retire non-regular or symlink path"
+                );
+                continue;
+            }
+            let safe_old = match ensure_within_root(&old_root, &old_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        old_path = %old_path.display(),
+                        kind = label,
+                        "Refusing to retire path outside root folder"
+                    );
+                    continue;
+                }
+            };
             if let Some(ref bin) = recycle_bin {
-                match move_to_recycle_bin(&old_path, &old_root, bin) {
+                match move_to_recycle_bin(&safe_old, &old_root, bin) {
                     Ok(rec_path) => recycled.push(rec_path),
                     Err(e) => tracing::warn!(
                         error = %e,
-                        old_path = %old_path.display(),
+                        old_path = %safe_old.display(),
                         kind = label,
                         "Failed moving retired file to recycle bin"
                     ),
                 }
-            } else if let Err(e) = std::fs::remove_file(&old_path) {
+            } else if let Err(e) = std::fs::remove_file(&safe_old) {
                 tracing::warn!(
                     error = %e,
-                    old_path = %old_path.display(),
+                    old_path = %safe_old.display(),
                     kind = label,
                     "Failed deleting retired file"
                 );
             }
             if input.cfg.delete_empty_folders
-                && let Some(parent) = old_path.parent()
+                && let Some(parent) = safe_old.parent()
             {
                 prune_empty_dirs_up_to(parent, &old_root);
             }

@@ -431,9 +431,10 @@ pub async fn delete_queue_item(
         .ok_or_else(|| ArrError::not_found(format!("Queue item {id} not found")))?;
     runtime
         .acquisition
-        .remove_queue_item(
+        .remove_queue_item_with_client_control(
             td.client_id,
             &entry.item.external_id,
+            q.remove_from_client,
             q.remove_from_client,
             q.blocklist,
         )
@@ -468,9 +469,10 @@ pub async fn delete_queue_bulk(
         {
             runtime
                 .acquisition
-                .remove_queue_item(
+                .remove_queue_item_with_client_control(
                     td.client_id,
                     &entry.item.external_id,
+                    q.remove_from_client,
                     q.remove_from_client,
                     q.blocklist,
                 )

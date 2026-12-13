@@ -677,7 +677,7 @@ describe('LibraryView', () => {
       await flushPromises();
       const dialog = document.body.querySelector('[role="dialog"]')!;
 
-      // Organize & Rename button queues a single bulk organize job for selected IDs
+      // Organize & Rename button requires confirmation before queueing bulk organize job
       applyOrganizeBulkMock.mockClear();
       const organizeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
         b.textContent?.includes('Organize & Rename'),
@@ -685,6 +685,14 @@ describe('LibraryView', () => {
       expect(organizeBtn).toBeDefined();
       expect(organizeBtn.disabled).toBe(false);
       organizeBtn.click();
+      await flushPromises();
+      expect(applyOrganizeBulkMock).not.toHaveBeenCalled();
+
+      const confirmOrganizeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Confirm Organize & Rename'),
+      ) as HTMLButtonElement;
+      expect(confirmOrganizeBtn).toBeDefined();
+      confirmOrganizeBtn.click();
       await flushPromises();
       expect(applyOrganizeBulkMock).toHaveBeenCalledWith({ target_ids: ['100', '200'] });
       expect(dialog.textContent).toContain('job #777');

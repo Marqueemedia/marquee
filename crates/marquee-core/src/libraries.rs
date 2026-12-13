@@ -11,7 +11,8 @@ use serde::Serialize;
 use marquee_db::{
     DbPools,
     entities::{
-        libraries, library_default_tags, quality_profiles, root_folders, tags, version_targets,
+        libraries, library_default_tags, quality_profiles, root_folders, settings, tags,
+        version_targets,
     },
 };
 use marquee_domain::{
@@ -80,6 +81,24 @@ fn validate_root_folder_path(raw: &str, field: &str) -> Result<String, CoreError
         ));
     }
     Ok(clean.to_string())
+}
+
+async fn load_configured_recycle_bin_path(db: &DbPools) -> Result<Option<String>, CoreError> {
+    let row = settings::Entity::find_by_id(crate::media_fs::CONFIG_KEY_MEDIA_MANAGEMENT)
+        .one(db.read().conn())
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let parsed: marquee_domain::naming::MediaManagementConfig =
+        match serde_json::from_str(&row.value_text) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+    Ok(parsed
+        .recycle_bin_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +229,18 @@ impl LibraryService {
             let validated = validate_root_folder_path(trimmed, "root_folders")?;
             if seen_roots.insert(validated.clone()) {
                 clean_roots.push(validated);
+            }
+        }
+        if !clean_roots.is_empty()
+            && let Some(ref bin) = load_configured_recycle_bin_path(&self.db).await?
+        {
+            for root in &clean_roots {
+                crate::media_fs::ensure_recycle_bin_disjoint_from_root_async(
+                    Path::new(bin),
+                    Path::new(root),
+                    "root_folders",
+                )
+                .await?;
             }
         }
         let tag_ids: Vec<i64> = input
@@ -465,6 +496,14 @@ impl LibraryService {
         is_default: bool,
     ) -> Result<RootFolderView, CoreError> {
         let clean = validate_root_folder_path(path, "path")?;
+        if let Some(ref bin) = load_configured_recycle_bin_path(&self.db).await? {
+            crate::media_fs::ensure_recycle_bin_disjoint_from_root_async(
+                Path::new(bin),
+                Path::new(&clean),
+                "path",
+            )
+            .await?;
+        }
 
         let now = Utc::now().fixed_offset();
         let inserted = self

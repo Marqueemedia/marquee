@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use uuid::Uuid;
 use marquee_domain::routing::{SiblingTargetInfo, assess_target_collision};
 use marquee_domain::{
     CollisionLevel, LibraryId, MediaItemId, QualityProfileId, RootFolderId, RoutingRuleId,
@@ -25,7 +27,7 @@ use crate::jobs::{JobContext, JobHandler};
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, TransferMode, atomic_transfer_file,
     check_minimum_free_space, create_dir_all_with_perms, ensure_within_root, hash_dedup_key,
-    load_media_management_config, move_to_recycle_bin, normalize_rel_path,
+    load_media_management_config, move_to_recycle_bin, move_to_recycle_bin_as, normalize_rel_path,
     prune_empty_dirs_up_to, resolve_target_dir,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
@@ -55,7 +57,13 @@ fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == media_file || !path.is_file() {
+        if path == media_file {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -171,14 +179,24 @@ struct MovePreflight {
 
 struct DiskTransferOutcome {
     transferred_pairs: Vec<(PathBuf, PathBuf)>,
+    /// Staged `.marquee-bak-*` backups of replaced-target files: `(bak_path, logical_orig_path, rep_root)`.
+    staged_backups: Vec<(PathBuf, PathBuf, PathBuf)>,
     updated_rel_paths: Vec<(i64, String)>,
     files_moved: usize,
 }
 
-fn rollback_transferred_pairs(pairs: &[(PathBuf, PathBuf)]) {
+fn rollback_transferred_pairs(
+    pairs: &[(PathBuf, PathBuf)],
+    staged_backups: &[(PathBuf, PathBuf, PathBuf)],
+) {
     for (src, dst) in pairs.iter().rev() {
-        if dst.exists() && !src.exists() {
+        if std::fs::symlink_metadata(dst).is_ok() && std::fs::symlink_metadata(src).is_err() {
             let _ = atomic_transfer_file(dst, src, TransferMode::Move, None);
+        }
+    }
+    for (bak, orig, _) in staged_backups.iter().rev() {
+        if std::fs::symlink_metadata(bak).is_ok() && std::fs::symlink_metadata(orig).is_err() {
+            let _ = atomic_transfer_file(bak, orig, TransferMode::Move, None);
         }
     }
 }
@@ -226,18 +244,22 @@ impl TargetService {
             .commit_move_tx(&req, &plan, &transfer, replaced_id)
             .await
         {
-            if !transfer.transferred_pairs.is_empty() {
+            if !transfer.transferred_pairs.is_empty() || !transfer.staged_backups.is_empty() {
                 let pairs = transfer.transferred_pairs;
-                let _ = tokio::task::spawn_blocking(move || rollback_transferred_pairs(&pairs))
-                    .await;
+                let backups = transfer.staged_backups;
+                let _ = tokio::task::spawn_blocking(move || {
+                    rollback_transferred_pairs(&pairs, &backups);
+                })
+                .await;
             }
             return Err(err);
         }
 
-        // 4. Post-commit cleanup: retire replaced sibling files & prune empty source directories.
+        // 4. Post-commit cleanup: retire staged backups & replaced sibling files, and optionally prune empty dirs.
         post_commit_move_cleanup(
             &plan.cfg,
             plan.replaced_target,
+            transfer.staged_backups,
             plan.old_target_dir,
             plan.old_root_path,
             transfer.files_moved > 0,
@@ -771,6 +793,7 @@ async fn transfer_target_files_on_disk(
     {
         return Ok(DiskTransferOutcome {
             transferred_pairs: Vec::new(),
+            staged_backups: Vec::new(),
             updated_rel_paths: Vec::new(),
             files_moved: 0,
         });
@@ -779,7 +802,7 @@ async fn transfer_target_files_on_disk(
     let perms_owned = plan
         .cfg
         .set_permissions
-        .then(|| (plan.cfg.chmod_file.clone(), plan.cfg.chmod_folder.clone()));
+        .then(|| (plan.cfg.chmod_folder.clone(), plan.cfg.chmod_file.clone()));
     let folder_mode = plan
         .cfg
         .set_permissions
@@ -791,6 +814,14 @@ async fn transfer_target_files_on_disk(
         .iter()
         .map(|f| (f.id, f.relative_path.clone()))
         .collect();
+    let replaced_spec: Option<(PathBuf, String, Vec<String>)> =
+        plan.replaced_target.as_ref().map(|rep| {
+            (
+                PathBuf::from(&rep.root_folder.path),
+                rep.target.folder_path.clone(),
+                rep.files.iter().map(|f| f.relative_path.clone()).collect(),
+            )
+        });
     let old_root = plan.old_root_path.clone();
     let dest_root = plan.dest_root_path.clone();
     let old_dir = plan.old_target_dir.clone();
@@ -800,10 +831,50 @@ async fn transfer_target_files_on_disk(
 
     tokio::task::spawn_blocking(move || {
         let mut transferred_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut staged_backups: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         let mut updated_rel_paths: Vec<(i64, String)> = Vec::new();
         let mut files_moved: usize = 0;
 
-        let is_standalone = old_dir.is_file();
+        // Collect canonical paths owned by the replaced target (and its regular sidecars)
+        // so ReplaceExisting can stage reversible `.marquee-bak-*` backups rather than
+        // overwriting files on disk. Untracked files are never overwritten.
+        let mut replaced_owned_canon: HashSet<PathBuf> = HashSet::new();
+        let mut replaced_root_path: Option<PathBuf> = None;
+        if let Some((rep_root, rep_folder_path, rep_rel_paths)) = replaced_spec {
+            if let Ok(rep_dir) = resolve_target_dir(&rep_root, &rep_folder_path) {
+                let rep_standalone = std::fs::symlink_metadata(&rep_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .unwrap_or(false);
+                for rel in rep_rel_paths {
+                    let abs = if rep_standalone {
+                        rep_dir.clone()
+                    } else {
+                        rep_dir.join(&rel)
+                    };
+                    if let Ok(checked) = ensure_within_root(&rep_root, &abs)
+                        && let Ok(meta) = std::fs::symlink_metadata(&checked)
+                        && !meta.file_type().is_symlink()
+                        && meta.file_type().is_file()
+                    {
+                        for sc in collect_matching_sidecars(&checked) {
+                            if ensure_within_root(&rep_root, &sc).is_ok()
+                                && let Ok(sc_c) = std::fs::canonicalize(&sc)
+                            {
+                                replaced_owned_canon.insert(sc_c);
+                            }
+                        }
+                        if let Ok(c) = std::fs::canonicalize(&checked) {
+                            replaced_owned_canon.insert(c);
+                        }
+                    }
+                }
+            }
+            replaced_root_path = Some(rep_root);
+        }
+
+        let is_standalone = std::fs::symlink_metadata(&old_dir)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
         if !is_standalone {
             create_dir_all_with_perms(&dest_dir, folder_mode.as_deref())?;
         } else if let Some(parent) = dest_dir.parent() {
@@ -812,11 +883,11 @@ async fn transfer_target_files_on_disk(
 
         let perms_ref = perms_owned
             .as_ref()
-            .map(|(f, d)| (f.as_str(), d.as_str()));
+            .map(|(d, f)| (d.as_str(), f.as_str()));
 
         for (file_id, rel_path) in files_to_move {
             if cancel_c.is_cancelled() {
-                rollback_transferred_pairs(&transferred_pairs);
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
                 return Err(CoreError::Conflict("Target move cancelled".to_string()));
             }
 
@@ -825,11 +896,21 @@ async fn transfer_target_files_on_disk(
             } else {
                 old_dir.join(&rel_path)
             };
-            if !src_abs.exists() {
+            let Ok(src_meta) = std::fs::symlink_metadata(&src_abs) else {
                 continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(CoreError::validation(
+                    format!(
+                        "Refusing to move non-regular or symlink source path '{}'",
+                        src_abs.display()
+                    ),
+                    Some("folder_path"),
+                ));
             }
             if let Err(e) = ensure_within_root(&old_root, &src_abs) {
-                rollback_transferred_pairs(&transferred_pairs);
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
                 return Err(e);
             }
 
@@ -838,14 +919,53 @@ async fn transfer_target_files_on_disk(
             } else {
                 dest_dir.join(&rel_path)
             };
-            if allow_filename_disambig
-                && dst_abs.exists()
-                && std::fs::canonicalize(&src_abs).ok() != std::fs::canonicalize(&dst_abs).ok()
-            {
-                dst_abs = disambiguate_dest_file_path(&dst_abs, &dest_label);
+            let same_file = std::fs::canonicalize(&src_abs)
+                .ok()
+                .zip(std::fs::canonicalize(&dst_abs).ok())
+                .is_some_and(|(s, d)| s == d);
+
+            if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
+                if allow_filename_disambig {
+                    dst_abs = disambiguate_dest_file_path(&dst_abs, &dest_label);
+                } else {
+                    let is_owned_by_replaced = std::fs::symlink_metadata(&dst_abs)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        && std::fs::canonicalize(&dst_abs)
+                            .ok()
+                            .is_some_and(|c| replaced_owned_canon.contains(&c));
+                    if is_owned_by_replaced
+                        && let Some(ref rep_root) = replaced_root_path
+                        && let Some(parent) = dst_abs.parent()
+                    {
+                        let bak =
+                            parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
+                        if let Err(e) = std::fs::rename(&dst_abs, &bak) {
+                            rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                            return Err(CoreError::Internal(anyhow::anyhow!(
+                                "Failed staging backup of replaced file '{}': {e}",
+                                dst_abs.display()
+                            )));
+                        }
+                        staged_backups.push((bak, dst_abs.clone(), rep_root.clone()));
+                    } else {
+                        rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                        return Err(CoreError::Conflict(format!(
+                            "Destination file '{}' already exists on disk",
+                            dst_abs.display()
+                        )));
+                    }
+                }
+            }
+            if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(CoreError::Conflict(format!(
+                    "Destination file '{}' already exists on disk",
+                    dst_abs.display()
+                )));
             }
             if let Err(e) = ensure_within_root(&dest_root, &dst_abs) {
-                rollback_transferred_pairs(&transferred_pairs);
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
                 return Err(e);
             }
 
@@ -854,31 +974,62 @@ async fn transfer_target_files_on_disk(
             if let Some(parent) = dst_abs.parent()
                 && let Err(e) = create_dir_all_with_perms(parent, folder_mode.as_deref())
             {
-                rollback_transferred_pairs(&transferred_pairs);
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
                 return Err(e);
             }
 
             if let Err(e) = atomic_transfer_file(&src_abs, &dst_abs, TransferMode::Move, perms_ref)
             {
-                rollback_transferred_pairs(&transferred_pairs);
+                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
                 return Err(e);
             }
             transferred_pairs.push((src_abs.clone(), dst_abs.clone()));
             files_moved += 1;
 
-            // Move matching sidecars next to the moved media file.
+            // Move matching regular non-symlink sidecars next to the moved media file.
             let old_stem = src_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let new_stem = dst_abs.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let dst_parent = dst_abs.parent().unwrap_or(&dest_dir);
             for sc in sidecars {
+                if ensure_within_root(&old_root, &sc).is_err() {
+                    continue;
+                }
                 let Some(sc_name) = sc.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let suffix = sc_name.strip_prefix(old_stem).unwrap_or(sc_name);
                 let sc_dst = dst_parent.join(format!("{new_stem}{suffix}"));
-                if ensure_within_root(&dest_root, &sc_dst).is_ok()
-                    && atomic_transfer_file(&sc, &sc_dst, TransferMode::Move, perms_ref).is_ok()
-                {
+                if ensure_within_root(&dest_root, &sc_dst).is_err() {
+                    continue;
+                }
+                let sc_same = std::fs::canonicalize(&sc)
+                    .ok()
+                    .zip(std::fs::canonicalize(&sc_dst).ok())
+                    .is_some_and(|(s, d)| s == d);
+                if !sc_same && std::fs::symlink_metadata(&sc_dst).is_ok() {
+                    let sc_owned_by_replaced = std::fs::symlink_metadata(&sc_dst)
+                        .ok()
+                        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                        && std::fs::canonicalize(&sc_dst)
+                            .ok()
+                            .is_some_and(|c| replaced_owned_canon.contains(&c));
+                    if sc_owned_by_replaced
+                        && let Some(ref rep_root) = replaced_root_path
+                        && let Some(parent) = sc_dst.parent()
+                    {
+                        let bak =
+                            parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
+                        if std::fs::rename(&sc_dst, &bak).is_ok() {
+                            staged_backups.push((bak, sc_dst.clone(), rep_root.clone()));
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        // Do not silently overwrite an unrelated existing sidecar.
+                        continue;
+                    }
+                }
+                if atomic_transfer_file(&sc, &sc_dst, TransferMode::Move, perms_ref).is_ok() {
                     transferred_pairs.push((sc, sc_dst));
                 }
             }
@@ -894,6 +1045,7 @@ async fn transfer_target_files_on_disk(
 
         Ok(DiskTransferOutcome {
             transferred_pairs,
+            staged_backups,
             updated_rel_paths,
             files_moved,
         })
@@ -905,6 +1057,7 @@ async fn transfer_target_files_on_disk(
 async fn post_commit_move_cleanup(
     cfg: &marquee_domain::naming::MediaManagementConfig,
     replaced_target: Option<ReplacedTargetFiles>,
+    staged_backups: Vec<(PathBuf, PathBuf, PathBuf)>,
     old_target_dir: PathBuf,
     old_root_path: PathBuf,
     moved_any: bool,
@@ -914,39 +1067,64 @@ async fn post_commit_move_cleanup(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let delete_empty_folders = cfg.delete_empty_folders;
 
     let _ = tokio::task::spawn_blocking(move || {
+        // Retire staged `.marquee-bak-*` backups of overwritten replaced-target files first.
+        for (bak_path, logical_orig_path, rep_root) in staged_backups {
+            if let Ok(meta) = std::fs::symlink_metadata(&bak_path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                if let Some(ref rb) = recycle_bin_opt {
+                    let _ = move_to_recycle_bin_as(&bak_path, &logical_orig_path, &rep_root, rb);
+                } else {
+                    let _ = std::fs::remove_file(&bak_path);
+                }
+            }
+        }
+
         if let Some(rep) = replaced_target {
             let rep_root = PathBuf::from(&rep.root_folder.path);
             if let Ok(rep_dir) = resolve_target_dir(&rep_root, &rep.target.folder_path) {
-                let rep_standalone = rep_dir.is_file();
+                let rep_standalone = std::fs::symlink_metadata(&rep_dir)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .unwrap_or(false);
                 for rf in rep.files {
                     let abs = if rep_standalone {
                         rep_dir.clone()
                     } else {
                         rep_dir.join(&rf.relative_path)
                     };
-                    if abs.exists() && ensure_within_root(&rep_root, &abs).is_ok() {
-                        let sidecars = collect_matching_sidecars(&abs);
+                    if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                        && !meta.file_type().is_symlink()
+                        && meta.file_type().is_file()
+                        && let Ok(safe_abs) = ensure_within_root(&rep_root, &abs)
+                    {
+                        let sidecars = collect_matching_sidecars(&safe_abs);
                         if let Some(ref rb) = recycle_bin_opt {
-                            let _ = move_to_recycle_bin(&abs, &rep_root, rb);
+                            let _ = move_to_recycle_bin(&safe_abs, &rep_root, rb);
                             for sc in sidecars {
-                                let _ = move_to_recycle_bin(&sc, &rep_root, rb);
+                                if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
+                                    let _ = move_to_recycle_bin(&safe_sc, &rep_root, rb);
+                                }
                             }
                         } else {
-                            let _ = std::fs::remove_file(&abs);
+                            let _ = std::fs::remove_file(&safe_abs);
                             for sc in sidecars {
-                                let _ = std::fs::remove_file(&sc);
+                                if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
+                                    let _ = std::fs::remove_file(&safe_sc);
+                                }
                             }
                         }
                     }
                 }
-                if !rep_standalone {
+                if delete_empty_folders && !rep_standalone {
                     let _ = prune_empty_dirs_up_to(&rep_dir, &rep_root);
                 }
             }
         }
-        if moved_any && old_target_dir.is_dir() {
+        if delete_empty_folders && moved_any && old_target_dir.is_dir() {
             let _ = prune_empty_dirs_up_to(&old_target_dir, &old_root_path);
         }
     })
