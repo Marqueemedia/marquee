@@ -122,10 +122,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
         fetchpriority="low"
         class="h-full w-full object-cover object-top"
       />
-      <div
-        class="absolute inset-0"
-        style="background: radial-gradient(ellipse at top right, transparent 10%, var(--card) 75%), linear-gradient(to bottom, transparent 0%, var(--card) 92%)"
-      />
+      <div class="absolute inset-0 hero-backdrop-scrim" />
     </div>
 
     <div class="relative z-10 p-4 sm:p-5 space-y-4">

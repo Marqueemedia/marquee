@@ -573,4 +573,105 @@ async fn stage1b_csrf_origin_arr_cache_control_and_rate_limit_headers() {
     );
 }
 
+#[tokio::test]
+async fn spa_root_emits_strict_csp_and_security_headers() {
+    use axum::extract::ConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let mut proxy = ProxyConfig::default();
+    proxy.public_origin = Some("https://marquee.example.com".to_string());
+    proxy.trusted_proxies = vec!["172.16.0.0/12".parse().unwrap()];
+    let (_dir, _runtime, app, _admin, _api_key) =
+        boot_admin_env("spa_security_headers.sqlite", proxy).await;
+
+    // Trusted HTTPS proxy request to `/` must return HTML with strict CSP + HSTS.
+    let mut https_req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("host", "marquee.example.com")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    https_req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(172, 18, 0, 5)),
+        54321,
+    )));
+    let res = app.clone().oneshot(https_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let headers = res.headers();
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'none'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("script-src 'self'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("style-src 'self';"), "unexpected CSP: {csp}");
+    assert!(!csp.contains("'unsafe-inline'"), "unexpected CSP: {csp}");
+    assert!(!csp.contains("'unsafe-eval'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("font-src 'self'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("img-src 'self' data: https:"), "unexpected CSP: {csp}");
+    assert!(csp.contains("connect-src 'self'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("object-src 'none'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("frame-ancestors 'self'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("base-uri 'self'"), "unexpected CSP: {csp}");
+    assert!(csp.contains("form-action 'self'"), "unexpected CSP: {csp}");
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("strict-origin-when-cross-origin")
+    );
+    assert_eq!(
+        headers
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+
+    // Direct plain HTTP request must omit HSTS while preserving all other security headers.
+    let mut http_req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("host", "192.168.1.50:9898")
+        .body(Body::empty())
+        .unwrap();
+    http_req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        54322,
+    )));
+    let http_res = app.clone().oneshot(http_req).await.unwrap();
+    assert_eq!(http_res.status(), StatusCode::OK);
+    assert!(
+        http_res
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none()
+    );
+    assert!(
+        http_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_some()
+    );
+}
+
+
 

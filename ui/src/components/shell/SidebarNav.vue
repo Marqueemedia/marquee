@@ -462,8 +462,7 @@ function activityIcon(icon: ActivityIconName) {
 
             <span
               v-else-if="item.id === 'unmatched' && shell.unmatchedCount > 0"
-              class="px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none rounded-chip"
-              style="background-color: var(--warn-soft); color: var(--warn)"
+              class="px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none rounded-chip bg-warn-soft text-warn"
             >
               {{ shell.unmatchedCount }}
             </span>

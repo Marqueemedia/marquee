@@ -889,6 +889,12 @@
   animation: livePulse 1.8s ease-in-out infinite;
 }
 
+.hero-backdrop-scrim {
+  background:
+    radial-gradient(ellipse at top right, transparent 10%, var(--card) 75%),
+    linear-gradient(to bottom, transparent 0%, var(--card) 92%);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .skeleton {
