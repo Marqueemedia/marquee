@@ -71,8 +71,11 @@ pub use iam::{
     SessionView, UpdateUserInput, UserIdentityView, UserView,
 };
 pub use importer::{
+    BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
+    BulkOrganizePreviewResponse, BulkOrganizeTargetFailure, BulkOrganizeTargetPreview,
     ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_ORGANIZE_APPLY,
-    JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
+    JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler,
+    OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
 };
 pub use jobs::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,

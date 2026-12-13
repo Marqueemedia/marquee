@@ -5514,6 +5514,47 @@
         ]
       }
     },
+    "/api/v1/media-management/organize/apply-bulk": {
+      "post": {
+        "tags": [
+          "MediaManagement"
+        ],
+        "operationId": "organize_apply_bulk",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkOrganizeApplyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Single cancellable bulk organize job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/media-management/organize/apply/{target_id}": {
       "post": {
         "tags": [
@@ -5538,6 +5579,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media-management/organize/preview-bulk": {
+      "post": {
+        "tags": [
+          "MediaManagement"
+        ],
+        "operationId": "organize_preview_bulk",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkOrganizePreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Paginated server-side bulk organize preview across a library or target list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkOrganizePreviewPageResponse"
                 }
               }
             }
@@ -12887,6 +12969,195 @@
             "items": {
               "$ref": "#/components/schemas/VersionTargetId"
             }
+          }
+        }
+      },
+      "BulkOrganizeApplyBody": {
+        "type": "object",
+        "properties": {
+          "exclude_target_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          },
+          "library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          }
+        }
+      },
+      "BulkOrganizePreviewBody": {
+        "type": "object",
+        "properties": {
+          "library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "only_changed": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/VersionTargetId"
+            }
+          }
+        }
+      },
+      "BulkOrganizePreviewPageResponse": {
+        "type": "object",
+        "required": [
+          "total_targets_scanned",
+          "targets_needing_rename",
+          "files_to_rename",
+          "clean_targets",
+          "total",
+          "page",
+          "page_size",
+          "has_more",
+          "items"
+        ],
+        "properties": {
+          "clean_targets": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "files_to_rename": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BulkOrganizeTargetPreviewResponse"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "targets_needing_rename": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_targets_scanned": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "BulkOrganizeTargetPreviewResponse": {
+        "type": "object",
+        "required": [
+          "version_target_id",
+          "media_item_id",
+          "library_id",
+          "media_type",
+          "title",
+          "label",
+          "total_files",
+          "changed_files",
+          "items"
+        ],
+        "properties": {
+          "changed_files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrganizePreviewItemResponse"
+            }
+          },
+          "label": {
+            "type": "string"
+          },
+          "library_id": {
+            "$ref": "#/components/schemas/LibraryId"
+          },
+          "media_item_id": {
+            "$ref": "#/components/schemas/MediaItemId"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "version_target_id": {
+            "$ref": "#/components/schemas/VersionTargetId"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

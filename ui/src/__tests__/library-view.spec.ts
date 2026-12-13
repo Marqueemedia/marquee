@@ -24,6 +24,7 @@ const createTargetMock = vi.fn().mockResolvedValue({ summary: { id: '200' } });
 const listTargetsMock = vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100, has_more: false });
 const bulkEditTargetsMock = vi.fn().mockResolvedValue([]);
 const deleteTargetMock = vi.fn().mockResolvedValue(undefined);
+const applyOrganizeBulkMock = vi.fn().mockResolvedValue({ job_id: '777' });
 const automaticSearchMock = vi.fn().mockResolvedValue({
   version_target_id: '100',
   query_used: 'Arrival',
@@ -38,6 +39,10 @@ const automaticSearchMock = vi.fn().mockResolvedValue({
 
 vi.mock('@/api/acquisition', () => ({
   automaticSearch: (...args: unknown[]) => automaticSearchMock(...args),
+}));
+
+vi.mock('@/api/mediaManagement', () => ({
+  applyOrganizeBulk: (...args: unknown[]) => applyOrganizeBulkMock(...args),
 }));
 
 vi.mock('@/api/libraries', () => ({
@@ -671,6 +676,18 @@ describe('LibraryView', () => {
     try {
       await flushPromises();
       const dialog = document.body.querySelector('[role="dialog"]')!;
+
+      // Organize & Rename button queues a single bulk organize job for selected IDs
+      applyOrganizeBulkMock.mockClear();
+      const organizeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Organize & Rename'),
+      ) as HTMLButtonElement;
+      expect(organizeBtn).toBeDefined();
+      expect(organizeBtn.disabled).toBe(false);
+      organizeBtn.click();
+      await flushPromises();
+      expect(applyOrganizeBulkMock).toHaveBeenCalledWith({ target_ids: ['100', '200'] });
+      expect(dialog.textContent).toContain('job #777');
 
       // Selecting same tag for Add and Remove triggers conflict warning and disables Apply
       const selects = Array.from(dialog.querySelectorAll('select')) as HTMLSelectElement[];

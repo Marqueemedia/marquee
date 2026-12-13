@@ -207,6 +207,64 @@ vi.mock('@/api/mediaManagement', () => ({
   }),
   cleanupRecycleBin: vi.fn(),
   removeImportExclusion: vi.fn(),
+  applyOrganize: vi.fn().mockResolvedValue({ job_id: '51' }),
+  previewOrganizeBulk: vi.fn().mockResolvedValue({
+    total_targets_scanned: 3120,
+    targets_needing_rename: 2,
+    files_to_rename: 3,
+    clean_targets: 3118,
+    total: 2,
+    page: 1,
+    page_size: 50,
+    has_more: false,
+    items: [
+      {
+        version_target_id: '101',
+        media_item_id: '11',
+        library_id: '1',
+        media_type: 'movie',
+        title: 'Arrival',
+        year: 2016,
+        label: 'Default',
+        total_files: 1,
+        changed_files: 1,
+        items: [
+          {
+            media_file_id: '1001',
+            current_relative_path: 'arrival.raw.mkv',
+            proposed_relative_path: 'Arrival (2016).mkv',
+            changed: true,
+          },
+        ],
+      },
+      {
+        version_target_id: '102',
+        media_item_id: '12',
+        library_id: '1',
+        media_type: 'movie',
+        title: 'Dune',
+        year: 2021,
+        label: 'Default',
+        total_files: 1,
+        changed_files: 1,
+        items: [
+          {
+            media_file_id: '1002',
+            current_relative_path: 'dune.raw.mkv',
+            proposed_relative_path: 'Dune (2021).mkv',
+            changed: true,
+          },
+        ],
+      },
+    ],
+  }),
+  applyOrganizeBulk: vi.fn().mockResolvedValue({ job_id: '900' }),
+}));
+
+vi.mock('@/api/system', () => ({
+  listJobs: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50, has_more: false }),
+  getJob: vi.fn().mockResolvedValue({ id: '900', kind: 'organize_apply_bulk', state: 'completed', result: null }),
+  cancelJob: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('@/api/quality', () => ({
@@ -496,6 +554,63 @@ describe('Settings — Media & Acquisition', () => {
     const recycleInput = wrapper.find('input[placeholder="/media/.recycle"]');
     await recycleInput.setValue('');
     expect(wrapper.text()).toContain('Recycle Bin is not configured.');
+  });
+
+  it('Bulk Organize tab uses server-side paginated preview, tracks exclusions, and queues a single cancellable bulk job', async () => {
+    const mmApi = await import('@/api/mediaManagement');
+    const sysApi = await import('@/api/system');
+    vi.mocked(mmApi.previewOrganizeBulk).mockClear();
+    vi.mocked(mmApi.applyOrganizeBulk).mockClear();
+    vi.mocked(sysApi.cancelJob).mockClear();
+
+    const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+
+    const organizeTab = wrapper.findAll('button').find((b) => b.text().includes('Bulk Organize'));
+    expect(organizeTab).toBeDefined();
+    await organizeTab!.trigger('click');
+    await flushPromises();
+
+    expect(mmApi.previewOrganizeBulk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        library_id: null,
+        only_changed: true,
+        page: 1,
+        page_size: 50,
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(wrapper.text()).toContain('3,120');
+    expect(wrapper.text()).toContain('Arrival');
+    expect(wrapper.text()).toContain('Dune');
+    expect(wrapper.text()).toContain('Rename All (2)');
+
+    // Exclude Dune from the bulk run
+    const duneCheckbox = wrapper.find('input[aria-label="Include Dune in bulk rename"]');
+    expect(duneCheckbox.exists()).toBe(true);
+    await duneCheckbox.trigger('change');
+    expect(wrapper.text()).toContain('Excluded 1');
+    expect(wrapper.text()).toContain('Rename All (1)');
+
+    // Queue single bulk organize job
+    const renameAllBtn = wrapper.findAll('button').find((b) => b.text().includes('Rename All (1)'));
+    expect(renameAllBtn).toBeDefined();
+    await renameAllBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mmApi.applyOrganizeBulk).toHaveBeenCalledWith({
+      library_id: null,
+      search: null,
+      exclude_target_ids: ['102'],
+    });
+    expect(wrapper.text()).toContain('Bulk organize job #900 queued');
+
+    // Live progress banner shows Cancel button that calls cancelJob('900')
+    const cancelBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Cancel');
+    expect(cancelBtn).toBeDefined();
+    await cancelBtn!.trigger('click');
+    await flushPromises();
+    expect(sysApi.cancelJob).toHaveBeenCalledWith('900');
   });
 
   it('renders QualitySettingsView with outcome banner, stances, and live simulator', async () => {

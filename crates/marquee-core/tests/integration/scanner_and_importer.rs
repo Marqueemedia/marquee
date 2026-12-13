@@ -2414,5 +2414,203 @@ async fn organize_skips_unmatched_tv_files_and_relocates_matching_sidecars() {
     assert!(unmatched_file.exists(), "unmatched bonus file must remain untouched");
 }
 
+#[tokio::test]
+async fn bulk_organize_preview_paginates_and_apply_coalesces_refreshes() {
+    use marquee_core::{
+        BulkOrganizeApplyRequest, BulkOrganizePreviewQuery, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    };
+    use marquee_db::entities::{media_files, outbox_events, version_targets};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (tmp, rt) = test_runtime().await;
+    let root = tmp.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Bulk Movies".to_string(),
+            media_type: MediaType::Movie,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            default_tag_ids: vec![],
+            monitor_on_scan: true,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    // Set simple deterministic movie naming format: "{Movie Title} ({Release Year})"
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.movie_file_format = "{Movie Title} ({Release Year})".to_string();
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    // Create 3 movies: Alpha (needs rename), Beta (needs rename), Gamma (already clean)
+    let specs = [
+        ("Alpha", 2020, "alpha.messy.release.mkv"),
+        ("Beta", 2021, "beta.messy.release.mkv"),
+        ("Gamma", 2022, "Gamma (2022).mkv"),
+    ];
+    let mut target_ids = Vec::new();
+    for (title, year, rel_file) in specs {
+        let m = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: title.to_string(),
+                year: Some(year),
+                overview: None,
+                status: Some("released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(100),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                collection_id: None,
+                external_ids: vec![],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+        let folder = format!("{title} ({year})");
+        let dir = root.join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(rel_file), b"video-data").unwrap();
+
+        let vt = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: m.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "Default".to_string(),
+                folder_path: folder,
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            })
+            .await
+            .unwrap();
+
+        let tid = vt.summary.id.as_i64();
+        let rel_owned = rel_file.to_string();
+        let now = chrono::Utc::now().fixed_offset();
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    media_files::ActiveModel {
+                        version_target_id: Set(tid),
+                        relative_path: Set(rel_owned),
+                        size_bytes: Set(10),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let vt_row = version_targets::Entity::find_by_id(tid)
+                        .one(tx)
+                        .await?
+                        .unwrap();
+                    let mut am: version_targets::ActiveModel = vt_row.into();
+                    am.file_count = Set(1);
+                    am.total_size_bytes = Set(10);
+                    am.update(tx).await?;
+                    Ok::<(), marquee_core::CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+        target_ids.push(vt.summary.id);
+    }
+
+    // 1. Server-side paginated bulk preview (only_changed = true, page_size = 1)
+    let page1 = rt
+        .importer
+        .preview_organize_bulk(BulkOrganizePreviewQuery {
+            library_id: Some(lib.id),
+            only_changed: true,
+            page: 1,
+            page_size: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page1.total_targets_scanned, 3);
+    assert_eq!(page1.targets_needing_rename, 2);
+    assert_eq!(page1.files_to_rename, 2);
+    assert_eq!(page1.clean_targets, 1);
+    assert_eq!(page1.total, 2);
+    assert!(page1.has_more);
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].title, "Alpha");
+    assert_eq!(page1.items[0].items[0].proposed_relative_path, "Alpha (2020).mkv");
+
+    let page2 = rt
+        .importer
+        .preview_organize_bulk(BulkOrganizePreviewQuery {
+            library_id: Some(lib.id),
+            only_changed: true,
+            page: 2,
+            page_size: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!page2.has_more);
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].title, "Beta");
+
+    // 2. Bulk apply excluding Beta -> renames Alpha only, skips Gamma, coalesces media server refresh to 1 event
+    let report = rt
+        .importer
+        .apply_organize_bulk(
+            BulkOrganizeApplyRequest {
+                library_id: Some(lib.id),
+                exclude_target_ids: vec![target_ids[1]],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.total_targets, 2); // Alpha + Gamma (Beta excluded)
+    assert_eq!(report.renamed_targets, 1);
+    assert_eq!(report.renamed_files, 1);
+    assert_eq!(report.failed_targets, 0);
+    assert!(!report.cancelled);
+
+    assert!(root.join("Alpha (2020)/Alpha (2020).mkv").exists());
+    assert!(root.join("Beta (2021)/beta.messy.release.mkv").exists()); // excluded -> untouched
+    assert!(root.join("Gamma (2022)/Gamma (2022).mkv").exists());
+
+    let refresh_events = outbox_events::Entity::find()
+        .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_MEDIA_SERVER_REFRESH))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(
+        refresh_events.len(),
+        1,
+        "bulk organize should coalesce media server refreshes to 1 per touched root folder"
+    );
+}
+
+
 
 

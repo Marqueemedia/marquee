@@ -36,8 +36,8 @@ use crate::iam::{
     SessionCleanupJobHandler,
 };
 use crate::importer::{
-    ImportService, JOB_ORGANIZE_APPLY, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyJobHandler,
-    RecycleBinCleanupJobHandler,
+    ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
+    OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
@@ -240,6 +240,10 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_COLLECTION_SYNC, Arc::new(CollectionSyncJobHandler));
         jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
         jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
+        jobs.register_handler_sync(
+            JOB_ORGANIZE_APPLY_BULK,
+            Arc::new(OrganizeApplyBulkJobHandler),
+        );
         jobs.register_handler_sync(JOB_RSS_SYNC, Arc::new(RssSyncJobHandler));
         jobs.register_handler_sync(JOB_PROWLARR_SYNC, Arc::new(ProwlarrSyncJobHandler));
         jobs.register_handler_sync(

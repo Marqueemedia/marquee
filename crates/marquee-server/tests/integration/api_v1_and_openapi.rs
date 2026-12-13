@@ -85,6 +85,8 @@ async fn openapi_spec_covers_all_v1_route_groups() {
         "/api/v1/media-management/hygiene",
         "/api/v1/media-management/naming/reference",
         "/api/v1/media-management/naming/preview",
+        "/api/v1/media-management/organize/preview-bulk",
+        "/api/v1/media-management/organize/apply-bulk",
         "/api/v1/media-management/exclusions",
         "/api/v1/media-servers",
         "/api/v1/notifications",
@@ -427,6 +429,28 @@ async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    // Bulk organize preview: allowed for Admin, forbidden for Viewer
+    let (status, _, _, bulk_prev_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/preview-bulk",
+        &admin_hdrs,
+        Some(json!({ "only_changed": true, "page": 1, "page_size": 50 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bulk_prev_json["total_targets_scanned"], 0);
+
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/preview-bulk",
+        &viewer_hdrs,
+        Some(json!({ "only_changed": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (status, _, _, ref_json) = send(
         &app,

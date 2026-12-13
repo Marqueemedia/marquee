@@ -15,6 +15,10 @@ export type TokenDoc = Schema<'TokenDoc'>;
 export type NamingPresetsResponse = Schema<'NamingPresetsResponse'>;
 export type NamingReferenceResponse = Schema<'NamingReferenceResponse'>;
 export type OrganizePreviewItemResponse = Schema<'OrganizePreviewItemResponse'>;
+export type BulkOrganizePreviewBody = Schema<'BulkOrganizePreviewBody'>;
+export type BulkOrganizeTargetPreviewResponse = Schema<'BulkOrganizeTargetPreviewResponse'>;
+export type BulkOrganizePreviewPageResponse = Schema<'BulkOrganizePreviewPageResponse'>;
+export type BulkOrganizeApplyBody = Schema<'BulkOrganizeApplyBody'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
 export type ImportFileBody = Schema<'ImportFileBody'>;
 export type ImportFileResultResponse = Schema<'ImportFileResultResponse'>;
@@ -62,6 +66,23 @@ export function previewOrganize(targetId: string): Promise<OrganizePreviewItemRe
 /** Enqueues the organize/rename for a target. 202 → `{ job_id }`; track via jobs/SSE. */
 export function applyOrganize(targetId: string): Promise<AsyncJobAcceptedResponse> {
   return api.post('/api/v1/media-management/organize/apply/{target_id}', { path: { target_id: targetId } });
+}
+
+/** Server-side paginated bulk organize preview across an entire library or target list. */
+export function previewOrganizeBulk(
+  body: BulkOrganizePreviewBody,
+  signal?: AbortSignal,
+): Promise<BulkOrganizePreviewPageResponse> {
+  return api.post('/api/v1/media-management/organize/preview-bulk', {
+    body,
+    signal,
+    timeoutMs: 120_000,
+  });
+}
+
+/** Enqueues a single cancellable bulk organize job. 202 → `{ job_id }`; track via jobs/SSE. */
+export function applyOrganizeBulk(body: BulkOrganizeApplyBody): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/media-management/organize/apply-bulk', { body });
 }
 
 /** Imports an arbitrary file on disk into a target (synchronous; may take a while). */

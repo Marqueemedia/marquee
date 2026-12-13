@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use marquee_domain::VersionTargetId;
 use serde_json::{Value, json};
 
+use crate::importer::BulkOrganizeApplyRequest;
 use crate::jobs::{JobContext, JobHandler};
 
 pub struct RecycleBinCleanupJobHandler;
@@ -52,5 +53,22 @@ impl JobHandler for OrganizeApplyJobHandler {
             "renamed_count": report.renamed_count,
             "skipped_count": report.skipped_count,
         })))
+    }
+}
+
+/// Async job handler for `organize_apply_bulk`.
+pub struct OrganizeApplyBulkJobHandler;
+
+#[async_trait]
+impl JobHandler for OrganizeApplyBulkJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let req: BulkOrganizeApplyRequest = serde_json::from_value(ctx.payload.clone())
+            .map_err(|e| anyhow::anyhow!("invalid organize_apply_bulk payload: {e}"))?;
+        let report = ctx
+            .runtime
+            .importer
+            .apply_organize_bulk(req, Some(&ctx))
+            .await?;
+        Ok(Some(serde_json::to_value(report)?))
     }
 }

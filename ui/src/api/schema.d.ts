@@ -1364,6 +1364,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media-management/organize/apply-bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["organize_apply_bulk"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media-management/organize/apply/{target_id}": {
         parameters: {
             query?: never;
@@ -1374,6 +1390,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["organize_apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media-management/organize/preview-bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["organize_preview_bulk"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3232,6 +3264,48 @@ export interface components {
             remove_tag_ids?: components["schemas"]["TagId"][];
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
             target_ids: components["schemas"]["VersionTargetId"][];
+        };
+        BulkOrganizeApplyBody: {
+            exclude_target_ids?: components["schemas"]["VersionTargetId"][];
+            library_id?: components["schemas"]["LibraryId"] | null;
+            search?: string | null;
+            target_ids?: components["schemas"]["VersionTargetId"][] | null;
+        };
+        BulkOrganizePreviewBody: {
+            library_id?: components["schemas"]["LibraryId"] | null;
+            only_changed?: boolean;
+            /** Format: int64 */
+            page?: number;
+            /** Format: int64 */
+            page_size?: number;
+            search?: string | null;
+            target_ids?: components["schemas"]["VersionTargetId"][] | null;
+        };
+        BulkOrganizePreviewPageResponse: {
+            clean_targets: number;
+            files_to_rename: number;
+            has_more: boolean;
+            items: components["schemas"]["BulkOrganizeTargetPreviewResponse"][];
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            targets_needing_rename: number;
+            total: number;
+            total_targets_scanned: number;
+        };
+        BulkOrganizeTargetPreviewResponse: {
+            changed_files: number;
+            items: components["schemas"]["OrganizePreviewItemResponse"][];
+            label: string;
+            library_id: components["schemas"]["LibraryId"];
+            media_item_id: components["schemas"]["MediaItemId"];
+            media_type: string;
+            title: string;
+            total_files: number;
+            version_target_id: components["schemas"]["VersionTargetId"];
+            /** Format: int32 */
+            year?: number | null;
         };
         CalendarEntryResponse: {
             date: string;
@@ -9351,6 +9425,30 @@ export interface operations {
             };
         };
     };
+    organize_apply_bulk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkOrganizeApplyBody"];
+            };
+        };
+        responses: {
+            /** @description Single cancellable bulk organize job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
     organize_apply: {
         parameters: {
             query?: never;
@@ -9370,6 +9468,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    organize_preview_bulk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkOrganizePreviewBody"];
+            };
+        };
+        responses: {
+            /** @description Paginated server-side bulk organize preview across a library or target list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkOrganizePreviewPageResponse"];
                 };
             };
         };

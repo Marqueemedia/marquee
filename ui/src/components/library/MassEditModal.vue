@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { Loader2, Trash2, Zap } from 'lucide-vue-next';
+import { FolderSync, Loader2, Trash2, Zap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { automaticSearch } from '@/api/acquisition';
 import type { RootFolderResponse } from '@/api/libraries';
+import { applyOrganizeBulk } from '@/api/mediaManagement';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { listTags, type TagResponse } from '@/api/tags';
 import { bulkEditTargets, deleteTarget, type MinimumAvailability } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { qualityProfileOptionLabel } from '@/lib/quality';
+import { useJobsStore } from '@/stores/jobs';
 
 const BULK_EDIT_CHUNK_SIZE = 500;
 
@@ -57,8 +59,10 @@ const minAvailability = ref<'' | MinimumAvailability>('');
 const rootFolderId = ref<string>('');
 const addTagId = ref<string>('');
 const removeTagId = ref<string>('');
+const jobsStore = useJobsStore();
 const saving = ref(false);
 const searchingBulk = ref(false);
+const organizingBulk = ref(false);
 const deletingBulk = ref(false);
 const searchProgress = ref({ current: 0, total: 0 });
 const deleteProgress = ref({ current: 0, total: 0 });
@@ -68,7 +72,9 @@ const addExclusionsOnDelete = ref(false);
 const errorMsg = ref('');
 const statusMsg = ref('');
 
-const isBusy = computed(() => saving.value || searchingBulk.value || deletingBulk.value);
+const isBusy = computed(
+  () => saving.value || searchingBulk.value || organizingBulk.value || deletingBulk.value,
+);
 const tagConflict = computed(() => addTagId.value !== '' && addTagId.value === removeTagId.value);
 
 const hasChanges = computed(
@@ -174,6 +180,22 @@ async function runBulkSearch(): Promise<void> {
   } finally {
     searchingBulk.value = false;
     searchProgress.value = { current: 0, total: 0 };
+  }
+}
+
+async function runBulkOrganize(): Promise<void> {
+  if (props.targetIds.length === 0 || props.readOnlyMode || isBusy.value) return;
+  organizingBulk.value = true;
+  errorMsg.value = '';
+  statusMsg.value = '';
+  try {
+    const job = await applyOrganizeBulk({ target_ids: [...props.targetIds] });
+    jobsStore.track(job.job_id, 'organize_apply_bulk');
+    statusMsg.value = `Queued bulk organize & rename job #${job.job_id} for ${props.targetIds.length} target(s).`;
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to queue bulk organize.';
+  } finally {
+    organizingBulk.value = false;
   }
 }
 
@@ -377,6 +399,17 @@ watch(
               Searching {{ searchProgress.current }} / {{ searchProgress.total }}…
             </span>
             <span v-else>Auto-Search Selected ({{ targetIds.length }})</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="readOnlyMode || isBusy || targetIds.length === 0"
+            :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
+            @click="runBulkOrganize"
+          >
+            <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
+            <FolderSync v-else class="h-3.5 w-3.5" />
+            <span>Organize &amp; Rename ({{ targetIds.length }})</span>
           </button>
           <button
             v-if="canDelete"

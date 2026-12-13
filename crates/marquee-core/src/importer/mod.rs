@@ -18,8 +18,8 @@ use marquee_db::entities::{
 use marquee_domain::hygiene::HygienePolicy;
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, DownloadProtocol, EpisodeId, MediaFileId,
-    TrackedDownloadId, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, DownloadProtocol, EpisodeId, LibraryId, MediaFileId,
+    MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::mediainfo::MediaInfoProber;
 use sea_orm::{
@@ -40,11 +40,14 @@ use crate::quality::QualityService;
 use crate::routing::RoutingService;
 use crate::targets::MediaFileView;
 
-pub use self::jobs::{OrganizeApplyJobHandler, RecycleBinCleanupJobHandler};
+pub use self::jobs::{
+    OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
+};
 use self::naming::clean_opt_len;
 
 pub const JOB_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";
 pub const JOB_ORGANIZE_APPLY: &str = "organize_apply";
+pub const JOB_ORGANIZE_APPLY_BULK: &str = "organize_apply_bulk";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +100,71 @@ pub struct OrganizeApplyReport {
     pub renamed_count: usize,
     pub skipped_count: usize,
     pub items: Vec<OrganizePreviewItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BulkOrganizePreviewQuery {
+    pub library_id: Option<LibraryId>,
+    pub target_ids: Option<Vec<VersionTargetId>>,
+    pub search: Option<String>,
+    pub only_changed: bool,
+    pub page: u64,
+    pub page_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkOrganizeTargetPreview {
+    pub version_target_id: VersionTargetId,
+    pub media_item_id: MediaItemId,
+    pub library_id: LibraryId,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub label: String,
+    pub total_files: usize,
+    pub changed_files: usize,
+    pub items: Vec<OrganizePreviewItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkOrganizePreviewResponse {
+    pub total_targets_scanned: usize,
+    pub targets_needing_rename: usize,
+    pub files_to_rename: usize,
+    pub clean_targets: usize,
+    pub total: usize,
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+    pub items: Vec<BulkOrganizeTargetPreview>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BulkOrganizeApplyRequest {
+    pub library_id: Option<LibraryId>,
+    pub target_ids: Option<Vec<VersionTargetId>>,
+    #[serde(default)]
+    pub exclude_target_ids: Vec<VersionTargetId>,
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkOrganizeTargetFailure {
+    pub version_target_id: VersionTargetId,
+    pub title: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkOrganizeApplyReport {
+    pub total_targets: usize,
+    pub processed_targets: usize,
+    pub renamed_targets: usize,
+    pub renamed_files: usize,
+    pub skipped_files: usize,
+    pub failed_targets: usize,
+    pub cancelled: bool,
+    pub failures: Vec<BulkOrganizeTargetFailure>,
 }
 
 pub(super) struct TargetImportContext {
@@ -266,6 +334,171 @@ impl ImportService {
             file_ep_map,
             sibling_target_count,
         })
+    }
+
+    /// Batch-load `TargetImportContext` rows for up to a few hundred target IDs using
+    /// constant-count `IN (...)` queries against `ReadDb`, preserving the caller's order.
+    pub(super) async fn load_target_contexts_batch(
+        &self,
+        target_ids: &[i64],
+    ) -> Result<Vec<TargetImportContext>, CoreError> {
+        if target_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.db.read().conn();
+
+        let targets = version_targets::Entity::find()
+            .filter(version_targets::Column::Id.is_in(target_ids.to_vec()))
+            .all(conn)
+            .await?;
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut target_map: HashMap<i64, version_targets::Model> =
+            targets.into_iter().map(|t| (t.id, t)).collect();
+        let ordered_targets: Vec<version_targets::Model> = target_ids
+            .iter()
+            .filter_map(|id| target_map.remove(id))
+            .collect();
+
+        let mut root_ids: Vec<i64> = ordered_targets.iter().map(|t| t.root_folder_id).collect();
+        root_ids.sort_unstable();
+        root_ids.dedup();
+        let root_map: HashMap<i64, root_folders::Model> = root_folders::Entity::find()
+            .filter(root_folders::Column::Id.is_in(root_ids))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+
+        let mut media_ids: Vec<i64> = ordered_targets.iter().map(|t| t.media_item_id).collect();
+        media_ids.sort_unstable();
+        media_ids.dedup();
+        let media_map: HashMap<i64, media_items::Model> = media_items::Entity::find()
+            .filter(media_items::Column::Id.is_in(media_ids.clone()))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m))
+            .collect();
+
+        let non_movie_ids: Vec<i64> = media_map
+            .values()
+            .filter(|m| m.media_type != "movie")
+            .map(|m| m.id)
+            .collect();
+
+        let series_map: HashMap<i64, series_details::Model> = if non_movie_ids.is_empty() {
+            HashMap::new()
+        } else {
+            series_details::Entity::find()
+                .filter(series_details::Column::MediaItemId.is_in(non_movie_ids.clone()))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|sd| (sd.media_item_id, sd))
+                .collect()
+        };
+
+        let mut ext_map: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
+        for ext in media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::MediaItemId.is_in(media_ids.clone()))
+            .all(conn)
+            .await?
+        {
+            ext_map.entry(ext.media_item_id).or_default().push(ext);
+        }
+
+        let mut eps_map: HashMap<i64, Vec<episodes::Model>> = HashMap::new();
+        if !non_movie_ids.is_empty() {
+            for ep in episodes::Entity::find()
+                .filter(episodes::Column::MediaItemId.is_in(non_movie_ids))
+                .order_by_asc(episodes::Column::SeasonNumber)
+                .order_by_asc(episodes::Column::EpisodeNumber)
+                .all(conn)
+                .await?
+            {
+                eps_map.entry(ep.media_item_id).or_default().push(ep);
+            }
+        }
+
+        let present_target_ids: Vec<i64> = ordered_targets.iter().map(|t| t.id).collect();
+        let all_files = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(present_target_ids))
+            .order_by_asc(media_files::Column::Id)
+            .all(conn)
+            .await?;
+
+        let mut files_by_target: HashMap<i64, Vec<media_files::Model>> = HashMap::new();
+        let mut all_file_ids: Vec<i64> = Vec::with_capacity(all_files.len());
+        for f in all_files {
+            all_file_ids.push(f.id);
+            files_by_target
+                .entry(f.version_target_id)
+                .or_default()
+                .push(f);
+        }
+
+        let mut all_file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+        for chunk in all_file_ids.chunks(250) {
+            let joins = media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+                .all(conn)
+                .await?;
+            for j in joins {
+                all_file_ep_map
+                    .entry(j.media_file_id)
+                    .or_default()
+                    .push(j.episode_id);
+            }
+        }
+
+        let mut sibling_counts: HashMap<i64, u64> = HashMap::new();
+        for row in version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.is_in(media_ids))
+            .all(conn)
+            .await?
+        {
+            *sibling_counts.entry(row.media_item_id).or_insert(0) += 1;
+        }
+
+        let mut out = Vec::with_capacity(ordered_targets.len());
+        for target in ordered_targets {
+            let Some(root_folder) = root_map.get(&target.root_folder_id).cloned() else {
+                continue;
+            };
+            let Some(media_item) = media_map.get(&target.media_item_id).cloned() else {
+                continue;
+            };
+            let existing_files = files_by_target.remove(&target.id).unwrap_or_default();
+            let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for f in &existing_files {
+                if let Some(ep_ids) = all_file_ep_map.remove(&f.id) {
+                    file_ep_map.insert(f.id, ep_ids);
+                }
+            }
+            let media_id = media_item.id;
+            let series_detail = series_map.get(&media_id).cloned();
+            let external_ids = ext_map.get(&media_id).cloned().unwrap_or_default();
+            let item_episodes = eps_map.get(&media_id).cloned().unwrap_or_default();
+            let sibling_target_count = sibling_counts.get(&media_id).copied().unwrap_or(1);
+
+            out.push(TargetImportContext {
+                target,
+                root_folder,
+                media_item,
+                series_detail,
+                external_ids,
+                item_episodes,
+                existing_files,
+                file_ep_map,
+                sibling_target_count,
+            });
+        }
+
+        Ok(out)
     }
 
     pub(super) async fn record_import_failed(
