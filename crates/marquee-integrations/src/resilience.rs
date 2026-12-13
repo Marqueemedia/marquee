@@ -249,18 +249,23 @@ impl HttpResilience {
             match make_req().send().await {
                 Ok(res) => {
                     let status = res.status();
-                    if status == StatusCode::TOO_MANY_REQUESTS
+                    let respects_retry_after = matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                    );
+                    if respects_retry_after
                         && parse_retry_after(res.headers()).is_some_and(|w| w > inline_cap)
                     {
                         tracing::debug!(
                             provider = provider_label,
-                            "upstream 429 Retry-After exceeds inline retry cap; returning immediately"
+                            status = status.as_u16(),
+                            "upstream Retry-After exceeds inline retry cap; returning immediately"
                         );
                         return Ok(res);
                     }
                     if is_transient_status(status) && attempt + 1 < total_attempts {
                         let exp_wait = self.backoff_delay(attempt);
-                        let wait = if status == StatusCode::TOO_MANY_REQUESTS {
+                        let wait = if respects_retry_after {
                             parse_retry_after(res.headers())
                                 .unwrap_or(exp_wait)
                                 .clamp(

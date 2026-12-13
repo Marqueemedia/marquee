@@ -61,25 +61,55 @@ pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
                 return true;
             }
             let seg = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96 or SIIT ::ffff:0:0/96
+            // NAT64 well-known prefix 64:ff9b::/96, local-use NAT64 64:ff9b:1::/48,
+            // SIIT ::ffff:0:0/96, or deprecated IPv4-compatible ::/96 (excluding :: and ::1).
             let is_nat64 = seg[0] == 0x0064
                 && seg[1] == 0xff9b
                 && seg[2] == 0
                 && seg[3] == 0
                 && seg[4] == 0
                 && seg[5] == 0;
+            let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
             let is_siit = seg[0] == 0
                 && seg[1] == 0
                 && seg[2] == 0
                 && seg[3] == 0
                 && seg[4] == 0xffff
                 && seg[5] == 0;
-            if is_nat64 || is_siit {
+            let is_ipv4_compat = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && !v6.is_loopback()
+                && !v6.is_unspecified();
+            if is_nat64 || is_local_nat64 || is_siit || is_ipv4_compat {
                 let embedded = Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     (seg[6] & 0xff) as u8,
                     (seg[7] >> 8) as u8,
                     (seg[7] & 0xff) as u8,
+                );
+                return is_blocked_metadata_v4(embedded);
+            }
+            // 6to4 prefix 2002::/16 embeds IPv4 in segments 1..=2.
+            if seg[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                return is_blocked_metadata_v4(embedded);
+            }
+            // Teredo prefix 2001:0000::/32 embeds bitwise-inverted IPv4 in segments 6..=7.
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                let embedded = Ipv4Addr::new(
+                    !((seg[6] >> 8) as u8),
+                    !((seg[6] & 0xff) as u8),
+                    !((seg[7] >> 8) as u8),
+                    !((seg[7] & 0xff) as u8),
                 );
                 return is_blocked_metadata_v4(embedded);
             }
@@ -320,12 +350,15 @@ pub fn redact_url_secrets(raw: &str) -> String {
         }
     }
 
+    let is_magnet = parsed.scheme().eq_ignore_ascii_case("magnet");
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
             let lower = k.to_ascii_lowercase();
             if SENSITIVE_QUERY_KEYS.contains(&lower.as_str()) {
                 (k.into_owned(), "REDACTED".to_string())
+            } else if is_magnet && lower == "tr" {
+                (k.into_owned(), redact_url_secrets(&v))
             } else {
                 (k.into_owned(), v.into_owned())
             }
@@ -340,6 +373,13 @@ pub fn redact_url_secrets(raw: &str) -> String {
         for (k, v) in pairs {
             ser.append_pair(&k, &v);
         }
+    }
+
+    if let Some(frag) = parsed.fragment().map(str::to_string)
+        && frag.contains('=')
+    {
+        let redacted_frag = redact_additional_params(&frag);
+        parsed.set_fragment(Some(&redacted_frag));
     }
 
     parsed.to_string()
@@ -817,6 +857,23 @@ mod tests {
         assert!(is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::new(
             0x0064, 0xff9b, 0, 0, 0, 0, 0xa9fe, 0xa9fe
         ))));
+        // Local-use NAT64 64:ff9b:1::169.254.169.254
+        assert!(is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::new(
+            0x0064, 0xff9b, 0x0001, 0, 0, 0, 0xa9fe, 0xa9fe
+        ))));
+        // 6to4 2002:a9fe:a9fe::1
+        assert!(is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2002, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1
+        ))));
+        // Deprecated IPv4-compatible ::169.254.169.254 (::1 loopback stays allowed)
+        assert!(is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe
+        ))));
+        assert!(!is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // Teredo 2001:0000:: embedding inverted 169.254.169.254 (~0xa9fe = 0x5601)
+        assert!(is_blocked_metadata_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0000, 0, 0, 0, 0, 0x5601, 0x5601
+        ))));
 
         // Standard homelab LAN / localhost remain allowed
         assert!(!is_blocked_metadata_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
@@ -888,5 +945,14 @@ mod tests {
             redact_secrets_in_text("failed calling https://idx.local/api?apikey=123 with Basic dXNlcjpwYXNz"),
             "failed calling https://idx.local/api?apikey=REDACTED with Basic REDACTED"
         );
+        assert_eq!(
+            redact_url_secrets("https://app.example/callback#access_token=secret123&state=abc"),
+            "https://app.example/callback#access_token=REDACTED&state=abc"
+        );
+        let redacted_magnet = redact_url_secrets(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dmysecret"
+        );
+        assert!(!redacted_magnet.contains("mysecret"));
+        assert!(redacted_magnet.contains("REDACTED"));
     }
 }

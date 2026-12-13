@@ -24,6 +24,8 @@ use super::{
 
 const INDEXER_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 const INDEXER_DEFAULT_LIMIT: usize = 100;
+const MAX_CAPS_CATEGORIES: usize = 5_000;
+const MAX_RSS_ITEMS: usize = 10_000;
 
 /// Construct a full Newznab/Torznab endpoint URL given `base_url` and an optional custom `api_path`.
 /// Preserves existing query/fragment components on `base_url` and avoids double-appending `api_path`.
@@ -503,11 +505,10 @@ async fn run_indexer_query(
     }
 
     if include_ids {
-        if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let digits = strip_tt_prefix(imdb);
-            if !digits.is_empty() {
-                params.push(("imdbid", digits.to_string()));
-            }
+        if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(digits) = normalize_imdb_digits(imdb)
+        {
+            params.push(("imdbid", digits.to_string()));
         }
         if let Some(tmdb) = query.tmdb_id {
             params.push(("tmdbid", tmdb.to_string()));
@@ -574,13 +575,24 @@ async fn run_indexer_query(
     parse_rss_xml(&xml, config.protocol)
 }
 
-fn strip_tt_prefix(raw: &str) -> &str {
-    raw.strip_prefix("tt")
-        .or_else(|| raw.strip_prefix("TT"))
-        .or_else(|| raw.strip_prefix("Tt"))
-        .or_else(|| raw.strip_prefix("tT"))
-        .unwrap_or(raw)
+fn normalize_imdb_digits(raw: &str) -> Option<&str> {
+    let digits = raw
         .trim()
+        .strip_prefix("tt")
+        .or_else(|| raw.trim().strip_prefix("TT"))
+        .or_else(|| raw.trim().strip_prefix("Tt"))
+        .or_else(|| raw.trim().strip_prefix("tT"))
+        .unwrap_or_else(|| raw.trim())
+        .trim();
+    if !digits.is_empty()
+        && digits.len() <= 12
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !digits.bytes().all(|b| b == b'0')
+    {
+        Some(digits)
+    } else {
+        None
+    }
 }
 
 fn local_xml_name(name: &str) -> &str {
@@ -754,7 +766,7 @@ fn apply_caps_element(
         if (5070..=5079).contains(&id) {
             caps.supports_anime = true;
         }
-        if seen_cats.insert(id) {
+        if seen_cats.len() < MAX_CAPS_CATEGORIES && seen_cats.insert(id) {
             let name = read_xml_attr(e, "name")
                 .map(|n| n.trim().to_string())
                 .filter(|n| !n.is_empty())
@@ -902,6 +914,7 @@ pub fn parse_rss_xml(
                     active_tag = None;
                     current_text.clear();
                     if let Some(item) = current.take()
+                        && releases.len() < MAX_RSS_ITEMS
                         && let Some(release) = finalize_rss_item(item, dl_protocol)
                     {
                         releases.push(release);
@@ -1064,8 +1077,7 @@ fn handle_item_element_attrs(
                 item.language = Some(attr_val.to_string());
             }
             "imdb" | "imdbid" => {
-                let digits = strip_tt_prefix(attr_val);
-                if !digits.is_empty() && !digits.chars().all(|c| c == '0') {
+                if let Some(digits) = normalize_imdb_digits(attr_val) {
                     item.imdb_id = Some(format!("tt{digits}"));
                 }
             }
@@ -1130,7 +1142,7 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
             .any(|f| f.eq_ignore_ascii_case("G_Freeleech"));
 
     let leechers = item.leechers.or_else(|| match (item.peers, item.seeders) {
-        (Some(p), Some(s)) => Some((p - s).max(0)),
+        (Some(p), Some(s)) => Some(p.saturating_sub(s).max(0)),
         (Some(p), None) => Some(p),
         _ => None,
     });
@@ -1163,4 +1175,32 @@ fn finalize_rss_item(item: PendingRssItem, protocol: DownloadProtocol) -> Option
         tmdb_id: item.tmdb_id,
         tvdb_id: item.tvdb_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_imdb_digits_rejects_non_numeric_and_zero_values() {
+        assert_eq!(normalize_imdb_digits("tt0133093"), Some("0133093"));
+        assert_eq!(normalize_imdb_digits("0133093"), Some("0133093"));
+        assert_eq!(normalize_imdb_digits("TT1234567"), Some("1234567"));
+        assert_eq!(normalize_imdb_digits("N/A"), None);
+        assert_eq!(normalize_imdb_digits("tt0000000"), None);
+        assert_eq!(normalize_imdb_digits("tt12345/evil"), None);
+        assert_eq!(normalize_imdb_digits("tt1234567890123"), None);
+    }
+
+    #[test]
+    fn parse_rss_xml_ignores_malformed_imdb_attr() {
+        let xml = r#"<rss><channel><item>
+            <title>Test.2024.1080p</title>
+            <enclosure url="https://idx.example/dl/1" length="1000" />
+            <torznab:attr name="imdbid" value="N/A" />
+        </item></channel></rss>"#;
+        let items = parse_rss_xml(xml, IndexerProtocol::Torznab).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].imdb_id, None);
+    }
 }

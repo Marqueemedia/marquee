@@ -229,7 +229,8 @@ pub fn collect_unique_aliases(info: &AniListMediaInfo, extra: &[String]) -> Vec<
     let mut out = Vec::new();
     let mut push = |val: &str| {
         let trimmed = val.trim();
-        if trimmed.is_empty() || trimmed.len() > 200 {
+        let chars = trimmed.chars().count();
+        if chars == 0 || chars > 200 || trimmed.chars().any(char::is_control) {
             return;
         }
         let key = trimmed.to_ascii_lowercase();
@@ -638,6 +639,7 @@ fn is_private_or_loopback_host(url: &Url) -> bool {
     let clean = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if clean == "localhost" || clean.ends_with(".localhost") || clean.ends_with(".local") {
         return true;
@@ -831,6 +833,9 @@ impl AnimeClient {
     }
 
     pub async fn fetch_anilist_by_id(&self, anilist_id: i32) -> Result<Option<AniListMediaInfo>> {
+        if anilist_id <= 0 {
+            return Ok(None);
+        }
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let body = serde_json::json!({
             "query": ANILIST_BY_ID_QUERY,
@@ -984,6 +989,9 @@ impl AnimeClient {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .context("Fribb redirect missing Location header")?;
+                    if location.chars().any(char::is_control) {
+                        bail!("Fribb redirect Location contains disallowed control characters");
+                    }
                     let next_url = current_url
                         .join(location)
                         .context("Invalid Fribb redirect Location URL")?;
@@ -1054,6 +1062,9 @@ impl AnimeClient {
     }
 
     pub async fn fetch_xem_mappings(&self, origin: &str, id: i32) -> Result<Vec<XemEpisodeMapping>> {
+        if id <= 0 {
+            return Ok(Vec::new());
+        }
         let clean_origin = origin.trim().to_ascii_lowercase();
         if !matches!(clean_origin.as_str(), "tvdb" | "anidb") {
             bail!("Unsupported TheXEM origin '{origin}'; expected 'tvdb' or 'anidb'");

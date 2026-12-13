@@ -329,7 +329,14 @@ pub async fn poll_discovery_pin(
         let mut connections: Vec<DiscoveredPlexConnection> = Vec::new();
         for conn in resource.connections {
             let uri = conn.uri.trim().trim_end_matches('/').to_string();
-            if uri.is_empty() || seen_uris.contains(&uri) || reject_cloud_metadata_url(&uri).is_err()
+            let has_embedded_creds = url::Url::parse(&uri)
+                .map(|u| !u.username().is_empty() || u.password().is_some())
+                .unwrap_or(true);
+            if uri.is_empty()
+                || uri.chars().any(char::is_control)
+                || has_embedded_creds
+                || seen_uris.contains(&uri)
+                || reject_cloud_metadata_url(&uri).is_err()
             {
                 continue;
             }
@@ -476,9 +483,13 @@ pub async fn fetch_server_users(
         .context("Failed to fetch Plex shared users")?;
 
     if shared_res.status().is_success() {
-        let xml = read_limited_text(shared_res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .unwrap_or_default();
+        let xml = match read_limited_text(shared_res, DEFAULT_MAX_RESPONSE_BYTES).await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed reading Plex shared users XML body");
+                String::new()
+            }
+        };
         for shared in parse_plex_shared_users_xml(&xml, target_machine) {
             if seen_ids.insert(shared.plex_id.clone()) {
                 users.push(shared);
@@ -573,6 +584,7 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                 if e.name().as_ref().eq_ignore_ascii_case("User")
                     && let Some(u) = current.take()
                     && u.has_target_server
+                    && out.len() < 10_000
                 {
                     out.push(DiscoveredPlexUser {
                         plex_id: u.plex_id,

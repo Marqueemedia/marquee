@@ -180,7 +180,7 @@ impl ProwlarrClient {
         if raw_base.trim().is_empty() {
             bail!("Prowlarr base URL is required");
         }
-        let base = validate_base_url(&raw_base, "")?;
+        let base = validate_http_url_no_creds(&raw_base)?;
         if api_key.expose_secret().trim().is_empty() {
             bail!("Prowlarr API key is required");
         }
@@ -265,6 +265,13 @@ impl ProwlarrClient {
         let mut warnings = Vec::new();
         let mut indexers = Vec::with_capacity(raw_indexers.len());
         for raw in raw_indexers {
+            if raw.id <= 0 {
+                warnings.push(format!(
+                    "Skipped Prowlarr indexer '{}' with invalid remote id {}",
+                    raw.name, raw.id
+                ));
+                continue;
+            }
             let protocol = match raw.protocol.trim().to_ascii_lowercase().as_str() {
                 "usenet" => IndexerProtocol::Newznab,
                 "torrent" => IndexerProtocol::Torznab,
@@ -474,13 +481,18 @@ fn build_client_url_internal(
         }
         .or_else(|| field_str(fields, "watchFolder"))
         .context("Blackhole client missing folder path")?;
+        if folder.chars().any(char::is_control)
+            || folder.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            bail!("Blackhole folder path contains disallowed control characters or '..'");
+        }
         return Ok(folder);
     }
 
     let host = field_str(fields, "host").context("Download client missing host")?;
     let host_lower = host.to_ascii_lowercase();
     if host_lower.starts_with("http://") || host_lower.starts_with("https://") {
-        return validate_base_url(&host, &host);
+        return validate_http_url_no_creds(&host);
     }
 
     if host.contains('@')
@@ -554,7 +566,20 @@ fn build_client_url_internal(
     };
 
     let built = format!("{scheme}://{authority}{suffix}");
-    validate_base_url(&built, &built)
+    validate_http_url_no_creds(&built)
+}
+
+fn validate_http_url_no_creds(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        bail!("URL contains disallowed control characters");
+    }
+    let clean = validate_base_url(trimmed, trimmed)?;
+    let parsed = url::Url::parse(&clean).context("Invalid URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("URL must not contain embedded username or password credentials");
+    }
+    Ok(clean)
 }
 
 fn flatten_caps_categories(cats: &[ProwlarrCapsCategoryRaw], depth: usize, out: &mut Vec<i32>) {
@@ -606,4 +631,37 @@ pub fn indexer_matches_tags(item_tags: &[i64], indexer_tags: &[(i64, &str)]) -> 
         return true;
     }
     routing.iter().any(|id| item_tags.contains(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_embedded_creds_and_blackhole_traversal() {
+        let http = HttpClientFactory::new_default();
+        assert!(
+            ProwlarrClient::new(
+                http,
+                "http://user:pass@127.0.0.1:9696",
+                SecretString::from("key".to_string()),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            build_client_url(
+                DownloadClientType::Qbittorrent,
+                &[serde_json::json!({ "name": "host", "value": "http://u:p@127.0.0.1:8080" })]
+            )
+            .is_err()
+        );
+        assert!(
+            build_client_url(
+                DownloadClientType::TorrentBlackhole,
+                &[serde_json::json!({ "name": "torrentFolder", "value": "/downloads/../etc" })]
+            )
+            .is_err()
+        );
+    }
 }

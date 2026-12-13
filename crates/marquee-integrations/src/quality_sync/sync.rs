@@ -24,6 +24,7 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 const FETCH_CONCURRENCY: usize = 8;
 const MAX_CUSTOM_FORMAT_URLS: usize = 500;
 const MAX_PROFILE_URLS: usize = 200;
+const MAX_QUALITY_NESTING_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1198,10 +1199,13 @@ fn is_github_host(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    else {
         return false;
     };
     matches!(
@@ -1274,7 +1278,7 @@ fn convert_trash_cf(
             if min.is_some() || max.is_some() {
                 let min_v = min.unwrap_or(0.0);
                 let pattern = match max {
-                    Some(max_v) if max_v > 0.0 => format!("{min_v}..{max_v}"),
+                    Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
                     _ => format!("{min_v}.."),
                 };
                 conditions.push(FormatCondition {
@@ -1390,10 +1394,14 @@ fn convert_profilarr_profile(
         entries: &[ProfilarrQualityEntry],
         parent_allowed: bool,
         parent_group: Option<&str>,
+        depth: usize,
         order: &mut Vec<String>,
         out: &mut BTreeMap<String, QualityTierConfig>,
         group_to_best: &mut BTreeMap<String, String>,
     ) {
+        if depth >= MAX_QUALITY_NESTING_DEPTH {
+            return;
+        }
         for q in entries {
             let effective_allowed = parent_allowed && q.allowed;
             if q.qualities.is_empty() {
@@ -1438,6 +1446,7 @@ fn convert_profilarr_profile(
                     &q.qualities,
                     effective_allowed,
                     next_group,
+                    depth + 1,
                     order,
                     out,
                     group_to_best,
@@ -1450,6 +1459,7 @@ fn convert_profilarr_profile(
         &prof.qualities,
         true,
         None,
+        0,
         &mut order,
         &mut allowed_map,
         &mut group_to_best,
@@ -1782,7 +1792,7 @@ fn valid_github_ref(branch: &str) -> bool {
 }
 
 fn is_safe_manifest_segment(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.chars().any(char::is_control) {
         return false;
     }
     let decoded = decode_percent(seg);
@@ -1790,7 +1800,7 @@ fn is_safe_manifest_segment(seg: &str) -> bool {
         && decoded != ".."
         && !decoded.contains('/')
         && !decoded.contains('\\')
-        && !decoded.contains('\0')
+        && !decoded.chars().any(char::is_control)
 }
 
 fn sanitize_mb_per_min_bounds(min: Option<f64>, max: Option<f64>) -> (Option<f64>, Option<f64>) {
@@ -1889,4 +1899,27 @@ pub fn slugify(input: &str) -> String {
         out.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_host_rejects_embedded_credentials_and_http() {
+        assert!(is_github_host("https://api.github.com/repos/a/b"));
+        assert!(is_github_host("https://raw.githubusercontent.com/a/b/main/x.json"));
+        assert!(!is_github_host("http://api.github.com/repos/a/b"));
+        assert!(!is_github_host("https://user:pass@api.github.com/repos/a/b"));
+        assert!(!is_github_host("https://evil.example.com/repos/a/b"));
+    }
+
+    #[test]
+    fn manifest_segment_rejects_traversal_and_control_chars() {
+        assert!(is_safe_manifest_segment("profile-1.yml"));
+        assert!(!is_safe_manifest_segment(".."));
+        assert!(!is_safe_manifest_segment("%2e%2e"));
+        assert!(!is_safe_manifest_segment("bad\nfile.yml"));
+        assert!(!is_safe_manifest_segment("bad%0afile.yml"));
+    }
 }

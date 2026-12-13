@@ -514,6 +514,10 @@ impl TmdbClient {
             bail!("TMDB API key is required");
         }
         let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TMDB_BASE_URL)?;
+        let parsed_base = url::Url::parse(&clean_base).context("Invalid TMDB base URL")?;
+        if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+            bail!("TMDB base URL must not contain embedded username or password credentials");
+        }
 
         Ok(Self {
             http,
@@ -643,7 +647,7 @@ impl TmdbClient {
                 overview: non_empty(m.overview),
                 poster_url: image_url(TMDB_IMAGE_BASE, m.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, m.backdrop_path),
-                vote_average: m.vote_average.filter(|&v| v > 0.0),
+                vote_average: m.vote_average.filter(|&v| v.is_finite() && v > 0.0),
             })
             .collect())
     }
@@ -677,7 +681,7 @@ impl TmdbClient {
                 overview: non_empty(t.overview),
                 poster_url: image_url(TMDB_IMAGE_BASE, t.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, t.backdrop_path),
-                vote_average: t.vote_average.filter(|&v| v > 0.0),
+                vote_average: t.vote_average.filter(|&v| v.is_finite() && v > 0.0),
             })
             .collect())
     }
@@ -720,13 +724,16 @@ impl TmdbClient {
                     overview: non_empty(item.overview),
                     poster_url: image_url(TMDB_IMAGE_BASE, item.poster_path),
                     backdrop_url: image_url(TMDB_BACKDROP_BASE, item.backdrop_path),
-                    vote_average: item.vote_average.filter(|&v| v > 0.0),
+                    vote_average: item.vote_average.filter(|&v| v.is_finite() && v > 0.0),
                 })
             })
             .collect())
     }
 
     pub async fn movie_details(&self, tmdb_id: i32) -> Result<TmdbMovieDetails> {
+        if tmdb_id <= 0 {
+            bail!("Invalid TMDB movie ID {tmdb_id}");
+        }
         let path = format!("/movie/{tmdb_id}");
         let params = [
             ("append_to_response", "external_ids,release_dates"),
@@ -835,6 +842,9 @@ impl TmdbClient {
     }
 
     pub async fn tv_details(&self, tmdb_id: i32) -> Result<TmdbTvDetails> {
+        if tmdb_id <= 0 {
+            bail!("Invalid TMDB TV ID {tmdb_id}");
+        }
         let path = format!("/tv/{tmdb_id}");
         let params = [
             ("append_to_response", "external_ids,content_ratings"),
@@ -911,6 +921,9 @@ impl TmdbClient {
         tmdb_id: i32,
         season_number: i32,
     ) -> Result<Vec<TmdbEpisodeSummary>> {
+        if tmdb_id <= 0 || season_number < 0 {
+            bail!("Invalid TMDB season lookup ({tmdb_id}, S{season_number})");
+        }
         let path = format!("/tv/{tmdb_id}/season/{season_number}");
         let params = [("language", self.preferences.language.as_str())];
         let raw: TmdbSeasonDetailRaw = self
@@ -935,6 +948,9 @@ impl TmdbClient {
         &self,
         collection_tmdb_id: i32,
     ) -> Result<TmdbCollectionDetails> {
+        if collection_tmdb_id <= 0 {
+            bail!("Invalid TMDB collection ID {collection_tmdb_id}");
+        }
         let path = format!("/collection/{collection_tmdb_id}");
         let params = [("language", self.preferences.language.as_str())];
         let raw: TmdbCollectionDetailRaw = self
@@ -971,6 +987,9 @@ impl TmdbClient {
     }
 
     pub async fn find_tv_by_tvdb_id(&self, tvdb_id: i32) -> Result<Option<TmdbSearchResult>> {
+        if tvdb_id <= 0 {
+            return Ok(None);
+        }
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/find/{tvdb_id}", self.base_url);
         let res = send_with_resilience(&self.resilience, "tmdb", || {
@@ -1005,7 +1024,7 @@ impl TmdbClient {
                 overview: non_empty(r.overview),
                 poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
-                vote_average: r.vote_average.filter(|&v| v > 0.0),
+                vote_average: r.vote_average.filter(|&v| v.is_finite() && v > 0.0),
             }
         }))
     }
@@ -1053,7 +1072,7 @@ impl TmdbClient {
                 overview: non_empty(r.overview),
                 poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
-                vote_average: r.vote_average.filter(|&v| v > 0.0),
+                vote_average: r.vote_average.filter(|&v| v.is_finite() && v > 0.0),
             }
         }))
     }
@@ -1101,12 +1120,15 @@ impl TmdbClient {
                 overview: non_empty(r.overview),
                 poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
                 backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
-                vote_average: r.vote_average.filter(|&v| v > 0.0),
+                vote_average: r.vote_average.filter(|&v| v.is_finite() && v > 0.0),
             }
         }))
     }
 
     pub async fn tv_episode_groups(&self, tmdb_id: i32) -> Result<Vec<TmdbEpisodeGroupSummary>> {
+        if tmdb_id <= 0 {
+            return Ok(Vec::new());
+        }
         let path = format!("/tv/{tmdb_id}/episode_groups");
         let raw: TmdbEpisodeGroupsResponse = self
             .get_json(&path, &[], "TMDB episode groups request failed")
@@ -1273,6 +1295,9 @@ impl TmdbClient {
         media_type: MediaType,
         tmdb_id: i32,
     ) -> Result<Vec<TmdbDiscoverEntry>> {
+        if tmdb_id <= 0 {
+            return Ok(Vec::new());
+        }
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let (kind, default_mt) = match media_type {
             MediaType::Movie => ("movie", "movies"),
@@ -1388,8 +1413,12 @@ fn map_discover_raw(raw: TmdbDiscoverRaw, default_media_type: &str) -> Option<Tm
         overview: non_empty_trimmed(raw.overview),
         poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
         backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
-        vote_average: raw.vote_average.filter(|&v| v > 0.0),
-        popularity: raw.popularity,
+        vote_average: raw.vote_average.filter(|&v| v.is_finite() && v > 0.0),
+        popularity: if raw.popularity.is_finite() {
+            raw.popularity
+        } else {
+            0.0
+        },
     })
 }
 
@@ -1408,7 +1437,12 @@ fn non_empty_trimmed(val: Option<String>) -> Option<String> {
 
 fn image_url(base: &str, path: Option<String>) -> Option<String> {
     path.map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            !p.is_empty()
+                && !p.starts_with("//")
+                && !p.contains("..")
+                && !p.chars().any(char::is_control)
+        })
         .map(|p| {
             if p.starts_with('/') {
                 format!("{base}{p}")

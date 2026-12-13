@@ -235,6 +235,10 @@ impl TvdbClient {
         }
         let clean_pin = pin.filter(|p| !p.expose_secret().trim().is_empty());
         let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TVDB_BASE_URL)?;
+        let parsed_base = url::Url::parse(&clean_base).context("Invalid TVDB base URL")?;
+        if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+            bail!("TVDB base URL must not contain embedded username or password credentials");
+        }
 
         let mut hasher = Sha256::new();
         hasher.update(api_key.expose_secret().trim().as_bytes());
@@ -378,6 +382,9 @@ impl TvdbClient {
     }
 
     pub async fn series_extended(&self, tvdb_id: i32) -> Result<Option<TvdbSeriesExtended>> {
+        if tvdb_id <= 0 {
+            return Ok(None);
+        }
         let path = format!("/series/{tvdb_id}/extended");
         let Some(resp): Option<TvdbSeriesExtendedResponse> =
             self.authorized_get(&path, &[]).await?
@@ -487,6 +494,9 @@ impl TvdbClient {
         tvdb_id: i32,
         season_type: &str,
     ) -> Result<Vec<TvdbEpisode>> {
+        if tvdb_id <= 0 {
+            return Ok(Vec::new());
+        }
         let clean_type = season_type.trim();
         let clean_type = if clean_type.is_empty() {
             "default"

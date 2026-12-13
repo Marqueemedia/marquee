@@ -488,6 +488,8 @@ impl DownloadClient for HttpDownloadClient {
         ratio: Option<f64>,
         mins: Option<i32>,
     ) -> Result<()> {
+        let ratio = ratio.filter(|r| r.is_finite() && *r >= 0.0);
+        let mins = mins.filter(|&m| m >= 0);
         if ratio.is_none() && mins.is_none() {
             return Ok(());
         }
@@ -568,6 +570,9 @@ pub(crate) fn validate_download_url(raw: &str, allow_magnet: bool) -> Result<&st
     if starts_with_ascii_ci(trimmed, b"magnet:") {
         if !allow_magnet {
             bail!("Magnet links are not supported by this download client");
+        }
+        if extract_magnet_infohash(trimmed).is_none() {
+            bail!("Magnet link must contain a valid xt=urn:btih or xt=urn:btmh infohash");
         }
         return Ok(trimmed);
     }
@@ -795,6 +800,21 @@ fn skip_bencode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()>
             *pos += 1;
             let end_rel = bytes[*pos..].iter().position(|&b| b == b'e')?;
             if end_rel == 0 {
+                return None;
+            }
+            let num = &bytes[*pos..*pos + end_rel];
+            let digits = if num[0] == b'-' {
+                if num.len() < 2 || num[1] == b'0' {
+                    return None;
+                }
+                &num[1..]
+            } else {
+                if num.len() > 1 && num[0] == b'0' {
+                    return None;
+                }
+                num
+            };
+            if !digits.iter().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             *pos += end_rel + 1;
@@ -1039,6 +1059,22 @@ mod tests {
         let b32_exact = "magnet:?xt=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU";
         let decoded = extract_magnet_infohash(b32_exact).expect("valid 32-char base32 hash");
         assert_eq!(decoded.len(), 40);
+
+        assert!(validate_download_url(hex_magnet, true).is_ok());
+        assert!(validate_download_url("magnet:?xt=urn:btih:", true).is_err());
+        assert!(validate_download_url("magnet:?dn=NoHash", true).is_err());
+    }
+
+    #[test]
+    fn bencode_parser_rejects_malformed_integers() {
+        let valid = b"d4:infod6:lengthi1234e4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(valid).is_some());
+
+        let bad_int = b"d4:infod6:lengthiNOTANUMe4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(bad_int).is_none());
+
+        let neg_zero = b"d4:infod6:lengthi-0e4:name4:test6:pieces20:01234567890123456789ee";
+        assert!(extract_torrent_infohash(neg_zero).is_none());
     }
 
     #[test]
