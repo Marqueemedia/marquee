@@ -2391,3 +2391,294 @@ async fn read_models_audit_discover_and_lookup_respect_custom_tmdb_base_url_and_
     assert_eq!(found_by_imdb[0].imdb_id.as_deref(), Some("tt0137523"));
     assert_eq!(found_by_imdb[0].local_media_item_id, None);
 }
+
+#[tokio::test]
+async fn part_3b_media_server_notification_library_and_outbox_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Media server origin-change secret guard, embedded creds rejection, and Plex token type guard.
+    let bad_creds = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Bad Creds".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://user:pass@127.0.0.1:8096".to_string(),
+                api_token: Some("tok".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(
+        bad_creds,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "base_url"
+    ));
+
+    let bad_plex_tok = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Bad Plex Token".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:8096".to_string(),
+                api_token: None,
+                plex_discovery_token: Some("disc-tok".to_string()),
+                plex_machine_id: Some("machine-1".to_string()),
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            Some("user-1"),
+        )
+        .await;
+    assert!(matches!(
+        bad_plex_tok,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "plex_discovery_token"
+    ));
+
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Local Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:18096".to_string(),
+                api_token: Some("jf-secret-token".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Changing origin while preserving api_token (None) must fail.
+    let err_origin = runtime
+        .media_servers
+        .update(
+            srv.id,
+            SaveMediaServerInput {
+                name: "Local Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:28096".to_string(),
+                api_token: None,
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(
+        err_origin,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // 2. Notification channel origin-change secret guard & public URL embedded-creds rejection.
+    let bad_notif_url = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Bad URL".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some("https://user:pass@hooks.example.com/hook".to_string()),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await;
+    assert!(matches!(
+        bad_notif_url,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "config.url"
+    ));
+
+    let chan = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Origin Guard Webhook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: false,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some("http://127.0.0.1:19001/hook".to_string()),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig {
+                signing_secret: Some("hmac-secret-xyz".to_string()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Changing origin while preserving signing_secret (secrets: None) must fail.
+    let err_notif_origin = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Origin Guard Webhook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: false,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("http://127.0.0.1:29001/hook".to_string()),
+                    ..Default::default()
+                },
+                secrets: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        err_notif_origin,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+
+    // Explicitly clearing signing_secret via Some("") allows the origin change.
+    let cleared_chan = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Origin Guard Webhook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: false,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("http://127.0.0.1:29001/hook".to_string()),
+                    ..Default::default()
+                },
+                secrets: Some(ChannelSecretConfig {
+                    signing_secret: Some(String::new()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cleared_chan.has_signing_secret);
+
+    // 3. Targeted outbox retries for deleted/disabled media server & disabled notification channel succeed as no-ops.
+    let srv_id_raw = srv.id.as_i64();
+    let chan_id_raw = chan.id.as_i64();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "server_id": 999999, "event": "import", "path": "/data/x" }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "server_id": srv_id_raw, "event": "import", "path": "/data/x" }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "channel_id": chan_id_raw, "event": "on_grab", "title": "Test" }),
+                    },
+                )
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let handler = runtime.default_outbox_handler();
+    let batch = runtime.outbox.process_batch(&*handler).await.unwrap();
+    assert_eq!(batch.sent, 3);
+    assert_eq!(batch.retried, 0);
+
+    // 4. LibraryService attributes invalid scan_quality_profile_id accurately.
+    let bad_lib = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "Bad Scan QP".to_string(),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::Explicit,
+            scan_quality_profile_id: Some(marquee_domain::QualityProfileId::new(999999)),
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(matches!(
+        bad_lib,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "scan_quality_profile_id"
+    ));
+}

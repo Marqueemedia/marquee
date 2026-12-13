@@ -3298,3 +3298,655 @@ async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_
     assert_eq!(r3.state, DownloadState::Imported.as_str());
 }
 
+#[tokio::test]
+async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr_endpoints() {
+    let (_dir, rt) = test_runtime().await;
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit Secret".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: "http://127.0.0.1:18080".to_string(),
+            username: Some("admin".to_string()),
+            secret: Some("super-secret-dc".to_string()),
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Testing a saved download client against a different origin without re-entering secret must fail.
+    let err_dc = rt
+        .acquisition
+        .test_download_client_config(
+            Some(dc.id),
+            DownloadClientType::Qbittorrent,
+            "http://127.0.0.1:19999",
+            Some("admin".to_string()),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(err_dc, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "secret"));
+
+    // Create indexer with non-finite seed_ratio_limit (must normalize to None) and secret API key.
+    let idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Idx Secret".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: "http://127.0.0.1:19117".to_string(),
+            api_key: Some("super-secret-idx".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 30,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: Some(f64::INFINITY),
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(idx.seed_ratio_limit, None);
+
+    // Testing a saved indexer against a different origin without re-entering api_key must fail.
+    let err_idx = rt
+        .acquisition
+        .test_indexer_config(
+            Some(idx.id),
+            IndexerProtocol::Torznab,
+            "http://127.0.0.1:19998",
+            Some("/api".to_string()),
+            None,
+            false,
+            None,
+        )
+        .await;
+    assert!(matches!(err_idx, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));
+
+    // Prowlarr origin guards on save, test, and sync.
+    rt.acquisition
+        .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
+            base_url: "http://127.0.0.1:19696".to_string(),
+            api_key: Some("prowlarr-secret".to_string()),
+            sync_indexers: true,
+            sync_download_clients: true,
+            tag_filter: String::new(),
+        })
+        .await
+        .unwrap();
+
+    let err_save = rt
+        .acquisition
+        .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
+            base_url: "http://127.0.0.1:29696".to_string(),
+            api_key: None,
+            sync_indexers: true,
+            sync_download_clients: true,
+            tag_filter: String::new(),
+        })
+        .await;
+    assert!(matches!(err_save, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));
+
+    let err_test = rt
+        .acquisition
+        .test_prowlarr_connection(Some("http://127.0.0.1:29696"), None)
+        .await;
+    assert!(matches!(err_test, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));
+
+    let err_sync = rt
+        .acquisition
+        .sync_prowlarr(Some("http://127.0.0.1:29696"), None, None, None)
+        .await;
+    assert!(matches!(err_sync, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));
+
+    // Blank blocklist lookup must return false without querying empty title.
+    assert!(
+        !rt.acquisition
+            .is_release_blocklisted("   ", None)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
+    let (_dir, rt) = test_runtime().await;
+    let prowlarr_srv = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Prowlarr",
+            "version": "1.25.0"
+        })))
+        .mount(&prowlarr_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tag"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "label": "marquee" },
+            { "id": 2, "label": "other" }
+        ])))
+        .mount(&prowlarr_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/indexer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 10,
+                "name": "Tagged Indexer",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 15,
+                "tags": [1],
+                "fields": [{ "name": "minimumSeeders", "value": 2 }],
+                "capabilities": { "categories": [{ "id": 2000 }] }
+            },
+            {
+                "id": 11,
+                "name": "Untagged Indexer",
+                "enable": true,
+                "protocol": "torrent",
+                "priority": 25,
+                "tags": [2],
+                "fields": [],
+                "capabilities": { "categories": [{ "id": 2000 }] }
+            }
+        ])))
+        .mount(&prowlarr_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/downloadclient"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "Tagged qBit",
+                "enable": true,
+                "implementation": "QBittorrent",
+                "priority": 1,
+                "tags": [1],
+                "fields": [
+                    { "name": "host", "value": "127.0.0.1" },
+                    { "name": "port", "value": 8080 },
+                    { "name": "useSsl", "value": false },
+                    { "name": "username", "value": "admin" },
+                    { "name": "password", "value": "secret-pass" }
+                ]
+            },
+            {
+                "name": "Other qBit",
+                "enable": true,
+                "implementation": "QBittorrent",
+                "priority": 2,
+                "tags": [2],
+                "fields": [
+                    { "name": "host", "value": "127.0.0.1" },
+                    { "name": "port", "value": 8081 },
+                    { "name": "useSsl", "value": false }
+                ]
+            }
+        ])))
+        .mount(&prowlarr_srv)
+        .await;
+
+    rt.acquisition
+        .save_prowlarr_config(marquee_core::SaveProwlarrConfigInput {
+            base_url: prowlarr_srv.uri(),
+            api_key: Some("prowlarr-key-123".to_string()),
+            sync_indexers: true,
+            sync_download_clients: true,
+            tag_filter: "Marquee".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // First sync creates only the items matching tag_filter = "Marquee".
+    let s1 = rt
+        .acquisition
+        .sync_prowlarr(None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(s1.indexers_created, 1);
+    assert_eq!(s1.download_clients_created, 1);
+
+    let idxs = rt.acquisition.list_indexers().await.unwrap();
+    assert_eq!(idxs.len(), 1);
+    assert_eq!(idxs[0].name, "Tagged Indexer");
+    let dcs = rt.acquisition.list_download_clients().await.unwrap();
+    assert_eq!(dcs.len(), 1);
+    assert_eq!(dcs[0].name, "Tagged qBit");
+
+    // Customize local settings on both the synced indexer and synced download client.
+    rt.acquisition
+        .update_indexer(
+            idxs[0].id,
+            SaveIndexerInput {
+                name: idxs[0].name.clone(),
+                protocol: idxs[0].protocol,
+                base_url: idxs[0].base_url.clone(),
+                api_key: None,
+                categories: idxs[0].categories.clone(),
+                enabled: true,
+                enable_rss: false,
+                enable_interactive_search: true,
+                enable_automatic_search: false,
+                priority: idxs[0].priority,
+                rate_limit_per_min: 12,
+                minimum_seeders: idxs[0].minimum_seeders,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: Some(idxs[0].api_path.clone()),
+                additional_params: Some("passkey=rawsecret123".to_string()),
+                retention_days: Some(365),
+                allow_insecure_tls: true,
+                seed_ratio_limit: Some(2.0),
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::Prefer,
+                skip_stalled_strikes: true,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    rt.acquisition
+        .update_download_client(
+            dcs[0].id,
+            SaveDownloadClientInput {
+                name: dcs[0].name.clone(),
+                client_type: dcs[0].client_type,
+                base_url: dcs[0].base_url.clone(),
+                username: dcs[0].username.clone(),
+                secret: None,
+                category_movies: Some(dcs[0].category_movies.clone()),
+                category_tv: Some(dcs[0].category_tv.clone()),
+                category_anime: Some(dcs[0].category_anime.clone()),
+                priority: dcs[0].priority,
+                enabled: true,
+                remove_completed: false,
+                remove_failed: false,
+                add_paused: false,
+                ignore_tls_errors: true,
+                seed_relocate_path: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Second sync must update both while preserving local settings and unredacted additional_params.
+    let s2 = rt
+        .acquisition
+        .sync_prowlarr(None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(s2.indexers_updated, 1);
+    assert_eq!(s2.download_clients_updated, 1);
+
+    let idx_after = rt.acquisition.get_indexer(idxs[0].id).await.unwrap();
+    assert!(!idx_after.enable_rss);
+    assert!(!idx_after.enable_automatic_search);
+    assert_eq!(idx_after.rate_limit_per_min, 12);
+    assert_eq!(idx_after.retention_days, Some(365));
+    assert!(idx_after.allow_insecure_tls);
+    let raw_idx = indexers::Entity::find_by_id(idxs[0].id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        raw_idx.additional_params.as_deref(),
+        Some("passkey=rawsecret123")
+    );
+
+    let dc_after = rt.acquisition.get_download_client(dcs[0].id).await.unwrap();
+    assert!(!dc_after.remove_completed);
+    assert!(!dc_after.remove_failed);
+    assert!(dc_after.ignore_tls_errors);
+}
+
+#[tokio::test]
+async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede() {
+    let (dir, rt) = test_runtime().await;
+    let tv_root = dir.path().join("tv");
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV Profile".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Remux-2160p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let series = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Delayed Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "900001".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: Some(1),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: Some(2),
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let series_detail = rt.catalog.get_item(series.id).await.unwrap();
+    let ep1_id = series_detail.seasons[0].episodes[0].id;
+    let ep2_id = series_detail.seasons[0].episodes[1].id;
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Delayed Show (2024)".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                preferred_protocol: PreferredProtocol::Usenet,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 60,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: false,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Validation: empty release_title and empty episode_ids on series must be rejected before creating a hold.
+    let err_empty_title = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep1_id],
+            release_title: "   ".to_string(),
+            download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await;
+    assert!(matches!(err_empty_title, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "release_title"));
+
+    let err_empty_eps = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Delayed.Show.S01E01.1080p.WEB-DL-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await;
+    assert!(matches!(err_empty_eps, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "episode_ids"));
+
+    // Hold B (Ep 2, WEBDL-1080p) inserted FIRST, Hold A (Ep 1, Remux-2160p) inserted SECOND.
+    let hold_b = match rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep2_id],
+            release_title: "Delayed.Show.S01E02.1080p.WEB-DL-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await
+        .unwrap()
+    {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => panic!("expected delayed hold B"),
+    };
+
+    let hold_a = match rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep1_id],
+            release_title: "Delayed.Show.S01E01.2160p.REMUX-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+        })
+        .await
+        .unwrap()
+    {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => panic!("expected delayed hold A"),
+    };
+
+    // Season pack covering [Ep 1, Ep 2] at Bluray-1080p beats Hold B but loses to Hold A.
+    // It must return Hold A and leave Hold B untouched as Pending (no destructive partial supersede).
+    let pack_out = match rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![ep1_id, ep2_id],
+            release_title: "Delayed.Show.S01.1080p.BluRay-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(0),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: true,
+            bypass_delay: false,
+        })
+        .await
+        .unwrap()
+    {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => panic!("expected existing better hold A"),
+    };
+    assert_eq!(pack_out.id, hold_a.id);
+
+    let pending = rt
+        .acquisition
+        .list_pending_delayed_grabs(Some(DelayedGrabState::Pending), PageRequest::default())
+        .await
+        .unwrap();
+    let pending_ids: Vec<_> = pending.items.iter().map(|p| p.id).collect();
+    assert!(pending_ids.contains(&hold_a.id));
+    assert!(
+        pending_ids.contains(&hold_b.id),
+        "Hold B must remain Pending when candidate season pack is rejected by Hold A"
+    );
+}
+

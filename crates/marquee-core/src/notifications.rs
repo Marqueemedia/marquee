@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::notification_channels};
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text};
+use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, same_url_origin};
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload,
@@ -158,9 +158,17 @@ impl NotificationService {
             .unwrap_or(NotificationChannelType::Webhook);
         let config: ChannelPublicConfig =
             serde_json::from_str(&row.config_json).unwrap_or_default();
-        let secrets = self
-            .decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())
-            .unwrap_or_default();
+        let secrets = match self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref()) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    notification_channel_id = row.id,
+                    error = %err,
+                    "Failed to decrypt notification channel secrets when building view"
+                );
+                ChannelSecretConfig::default()
+            }
+        };
         Ok(NotificationChannelView {
             id: NotificationChannelId::new(row.id),
             name: row.name,
@@ -201,9 +209,16 @@ impl NotificationService {
 
     fn validate_input(input: &SaveNotificationChannelInput) -> Result<String, CoreError> {
         let name = input.name.trim().to_string();
-        if name.is_empty() || name.len() > 128 {
+        let name_chars = name.chars().count();
+        if name_chars == 0 || name_chars > 128 {
             return Err(CoreError::validation(
                 "Notification channel name must be between 1 and 128 characters",
+                Some("name"),
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "Notification channel name must not contain control characters",
                 Some("name"),
             ));
         }
@@ -214,7 +229,7 @@ impl NotificationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_webhook_url(url, "config.url")?;
+            validate_webhook_url(url, "config.url", true)?;
         }
         if let Some(wh) = input
             .secrets
@@ -223,7 +238,7 @@ impl NotificationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_webhook_url(wh, "secrets.webhook_url")?;
+            validate_webhook_url(wh, "secrets.webhook_url", false)?;
         }
         Ok(name)
     }
@@ -355,10 +370,27 @@ impl NotificationService {
                             CoreError::NotFound(format!("Notification channel {id} not found"))
                         })?;
 
+                    let existing_public: ChannelPublicConfig =
+                        serde_json::from_str(&existing.config_json).unwrap_or_default();
+                    let current_secrets = svc.decrypt_secrets_for_id(
+                        existing.id,
+                        existing.secret_config_enc.as_deref(),
+                    )?;
+                    if notification_url_origin_changed(
+                        existing_public.url.as_deref(),
+                        input.config.url.as_deref(),
+                    ) && preserves_stored_channel_credentials(
+                        &current_secrets,
+                        incoming_secrets.as_ref(),
+                    ) {
+                        return Err(CoreError::validation(
+                            "Changing notification channel URL origin requires re-entering or clearing stored credentials",
+                            Some("secrets"),
+                        ));
+                    }
+
                     let merged_secret_enc = if let Some(ref incoming) = incoming_secrets {
-                        let mut current = svc
-                            .decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())
-                            .unwrap_or_default();
+                        let mut current = current_secrets;
                         current.merge_from(incoming);
                         svc.encrypt_secrets_for_id(existing.id, &current)?
                     } else {
@@ -520,7 +552,7 @@ impl NotificationService {
 
         match channel.send(payload).await {
             Ok(()) => {
-                let _ = self
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         Box::pin(async move {
@@ -539,7 +571,14 @@ impl NotificationService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        notification_channel_id = channel_id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist notification delivery success status"
+                    );
+                }
                 Ok(NotificationDispatchOutcome {
                     channel_id,
                     channel_name: row.name.clone(),
@@ -549,7 +588,7 @@ impl NotificationService {
             }
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
-                let _ = self
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         let safe_err = safe_err.clone();
@@ -568,7 +607,14 @@ impl NotificationService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        notification_channel_id = channel_id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist notification delivery error status"
+                    );
+                }
                 Ok(NotificationDispatchOutcome {
                     channel_id,
                     channel_name: row.name.clone(),
@@ -647,7 +693,10 @@ impl OutboxHandler for NotificationOutboxHandler {
             let row = notification_channels::Entity::find_by_id(cid)
                 .one(self.service.db.read().conn())
                 .await?;
-            if let Some(row) = row {
+            if let Some(row) = row
+                && row.enabled
+                && NotificationService::is_subscribed(&row, event)
+            {
                 let outcome = self.service.send_row(&row, &notif).await?;
                 if !outcome.ok {
                     anyhow::bail!(
@@ -713,7 +762,37 @@ impl OutboxHandler for NotificationOutboxHandler {
     }
 }
 
-fn validate_webhook_url(raw: &str, field: &str) -> Result<(), CoreError> {
+fn notification_url_origin_changed(old_url: Option<&str>, new_url: Option<&str>) -> bool {
+    let old_clean = old_url.map(str::trim).filter(|s| !s.is_empty());
+    let new_clean = new_url.map(str::trim).filter(|s| !s.is_empty());
+    match (old_clean, new_clean) {
+        (None, None) => false,
+        (Some(a), Some(b)) => !same_url_origin(a, b),
+        (None, Some(_)) | (Some(_), None) => true,
+    }
+}
+
+fn preserves_stored_channel_credentials(
+    existing: &ChannelSecretConfig,
+    incoming: Option<&ChannelSecretConfig>,
+) -> bool {
+    let has_str = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let preserved = |existing_field: &Option<String>,
+                     incoming_field: Option<&Option<String>>| {
+        has_str(existing_field) && incoming_field.is_none_or(Option::is_none)
+    };
+    preserved(&existing.token, incoming.map(|i| &i.token))
+        || preserved(&existing.user_key, incoming.map(|i| &i.user_key))
+        || preserved(&existing.signing_secret, incoming.map(|i| &i.signing_secret))
+}
+
+fn validate_webhook_url(raw: &str, field: &str, reject_embedded_creds: bool) -> Result<(), CoreError> {
+    if raw.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "Webhook URL must not contain control characters",
+            Some(field),
+        ));
+    }
     let parsed = url::Url::parse(raw)
         .map_err(|e| CoreError::validation(format!("Invalid URL: {e}"), Some(field)))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -728,7 +807,61 @@ fn validate_webhook_url(raw: &str, field: &str) -> Result<(), CoreError> {
             Some(field),
         ));
     }
+    if reject_embedded_creds && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return Err(CoreError::validation(
+            "Public config URL must not contain embedded username or password credentials",
+            Some(field),
+        ));
+    }
     marquee_integrations::http::reject_cloud_metadata_url(raw)
         .map_err(|e| CoreError::validation(e.to_string(), Some(field)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_change_and_credential_preservation_checks() {
+        assert!(!notification_url_origin_changed(None, None));
+        assert!(!notification_url_origin_changed(
+            Some("https://hooks.example.com/a"),
+            Some("https://hooks.example.com/b")
+        ));
+        assert!(notification_url_origin_changed(
+            Some("https://hooks.example.com/a"),
+            Some("https://evil.example.com/a")
+        ));
+        assert!(notification_url_origin_changed(
+            None,
+            Some("https://evil.example.com/a")
+        ));
+
+        let existing = ChannelSecretConfig {
+            signing_secret: Some("hmac-1".to_string()),
+            ..Default::default()
+        };
+        assert!(preserves_stored_channel_credentials(&existing, None));
+        assert!(preserves_stored_channel_credentials(
+            &existing,
+            Some(&ChannelSecretConfig::default())
+        ));
+        // Explicitly clearing signing_secret via Some("") does NOT preserve it.
+        assert!(!preserves_stored_channel_credentials(
+            &existing,
+            Some(&ChannelSecretConfig {
+                signing_secret: Some(String::new()),
+                ..Default::default()
+            })
+        ));
+        // Explicitly supplying a new signing_secret does NOT preserve the old one.
+        assert!(!preserves_stored_channel_credentials(
+            &existing,
+            Some(&ChannelSecretConfig {
+                signing_secret: Some("new-secret".to_string()),
+                ..Default::default()
+            })
+        ));
+    }
 }

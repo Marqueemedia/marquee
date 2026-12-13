@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use marquee_db::{DbPools, entities::media_servers};
 use marquee_domain::{MediaServerId, MediaServerType};
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, validate_base_url};
+use marquee_integrations::http::{
+    HttpClientFactory, redact_urls_in_text, same_url_origin, validate_base_url,
+};
 use marquee_integrations::media_servers::{
     HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,
     PlexDiscoveryStore,
@@ -26,6 +28,7 @@ use crate::outbox::OutboxHandler;
 
 const MEDIA_SERVER_TOKEN_AAD: &[u8] = b"marquee:media_server:api_token";
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
+const MAX_PATH_MAPPINGS: usize = 64;
 
 pub(crate) fn media_server_row_aad(id: i64) -> Vec<u8> {
     format!("media_servers:{id}:api_token").into_bytes()
@@ -180,14 +183,37 @@ impl MediaServerService {
 
     fn validate_input(input: &SaveMediaServerInput) -> Result<(String, String), CoreError> {
         let name = input.name.trim().to_string();
-        if name.is_empty() || name.len() > 128 {
+        let name_chars = name.chars().count();
+        if name_chars == 0 || name_chars > 128 {
             return Err(CoreError::validation(
                 "Media server name must be between 1 and 128 characters",
                 Some("name"),
             ));
         }
-        let base_url = validate_base_url(input.base_url.trim(), "")
+        if name.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "Media server name must not contain control characters",
+                Some("name"),
+            ));
+        }
+        let raw_url = input.base_url.trim();
+        if raw_url.chars().any(char::is_control) {
+            return Err(CoreError::validation(
+                "Media server base_url must not contain control characters",
+                Some("base_url"),
+            ));
+        }
+        let base_url = validate_base_url(raw_url, "")
             .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
+        let parsed = url::Url::parse(&base_url)
+            .map_err(|_| CoreError::validation("Invalid base_url", Some("base_url")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CoreError::validation(
+                "Media server base_url must not contain embedded username or password credentials",
+                Some("base_url"),
+            ));
+        }
+        validate_path_mappings(&input.path_mappings)?;
         Ok((name, base_url))
     }
 
@@ -199,14 +225,34 @@ impl MediaServerService {
         if let Some(ref raw) = input.api_token {
             return Ok(Some(raw.trim().to_string()));
         }
-        if let (Some(uid), Some(disc_tok)) = (
-            actor_user_id,
-            input
-                .plex_discovery_token
+        if let Some(disc_tok) = input
+            .plex_discovery_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if input.server_type != MediaServerType::Plex {
+                return Err(CoreError::validation(
+                    "plex_discovery_token can only be used with Plex media servers",
+                    Some("plex_discovery_token"),
+                ));
+            }
+            let Some(uid) = actor_user_id else {
+                return Err(CoreError::validation(
+                    "Authenticated user context is required to resolve plex_discovery_token",
+                    Some("plex_discovery_token"),
+                ));
+            };
+            if input
+                .plex_machine_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(CoreError::validation(
+                    "plex_machine_id is required when using plex_discovery_token",
+                    Some("plex_machine_id"),
+                ));
+            }
             let resolved = self
                 .plex_discovery
                 .resolve_token(uid, disc_tok, input.plex_machine_id.as_deref())
@@ -366,6 +412,18 @@ impl MediaServerService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+                    if new_token_enc.is_none()
+                        && existing
+                            .api_token_enc
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty())
+                        && !same_url_origin(&existing.base_url, &base_url)
+                    {
+                        return Err(CoreError::validation(
+                            "Changing media server base_url origin requires providing a new api_token or clearing it explicitly",
+                            Some("api_token"),
+                        ));
+                    }
                     let mut am: media_servers::ActiveModel = existing.into();
                     am.name = Set(name);
                     am.server_type = Set(input.server_type.as_str().to_string());
@@ -427,7 +485,7 @@ impl MediaServerService {
             Ok(info) => {
                 let sname = info.server_name.clone();
                 let sver = info.server_version.clone();
-                let _ = self
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         let sname = sname.clone();
@@ -446,12 +504,19 @@ impl MediaServerService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        media_server_id = id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist media server test success status"
+                    );
+                }
                 Ok(info)
             }
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
-                let _ = self
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         let safe_err = safe_err.clone();
@@ -466,7 +531,14 @@ impl MediaServerService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        media_server_id = id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist media server test error status"
+                    );
+                }
                 Err(CoreError::External(safe_err))
             }
         }
@@ -478,28 +550,6 @@ impl MediaServerService {
         actor_user_id: Option<&str>,
     ) -> Result<MediaServerTestResult, CoreError> {
         let (_name, base_url) = Self::validate_input(&input)?;
-        if input
-            .plex_discovery_token
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            if input.server_type != MediaServerType::Plex {
-                return Err(CoreError::validation(
-                    "plex_discovery_token can only be used with Plex media servers",
-                    Some("plex_discovery_token"),
-                ));
-            }
-            if input
-                .plex_machine_id
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(CoreError::validation(
-                    "plex_machine_id is required when testing with plex_discovery_token",
-                    Some("plex_machine_id"),
-                ));
-            }
-        }
         let token = self
             .resolve_incoming_token(actor_user_id, &input)
             .await?
@@ -591,7 +641,8 @@ impl MediaServerService {
 
         match res {
             Ok(msg) => {
-                let _ = self
+                let safe_msg = redact_urls_in_text(&msg);
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         Box::pin(async move {
@@ -608,17 +659,24 @@ impl MediaServerService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        media_server_id = server_id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist media server refresh success status"
+                    );
+                }
                 Ok(MediaServerRefreshOutcome {
                     server_id,
                     server_name: row.name.clone(),
                     ok: true,
-                    message: msg,
+                    message: safe_msg,
                 })
             }
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
-                let _ = self
+                if let Err(db_err) = self
                     .db
                     .write_tx(|tx| {
                         let safe_err = safe_err.clone();
@@ -635,7 +693,14 @@ impl MediaServerService {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        media_server_id = server_id.as_i64(),
+                        error = %db_err,
+                        "Failed to persist media server refresh error status"
+                    );
+                }
                 Ok(MediaServerRefreshOutcome {
                     server_id,
                     server_name: row.name.clone(),
@@ -703,7 +768,16 @@ impl OutboxHandler for MediaServerOutboxHandler {
             .map(MediaServerId::new);
 
         if let Some(sid) = target_server_id {
-            let outcome = self.service.refresh_server(sid, path, event).await?;
+            let row = media_servers::Entity::find_by_id(sid.as_i64())
+                .one(self.service.db.read().conn())
+                .await?;
+            let Some(row) = row else {
+                return Ok(());
+            };
+            if !row.enabled || (path.is_some() && !MediaServerService::is_subscribed(&row, event)) {
+                return Ok(());
+            }
+            let outcome = self.service.refresh_row(&row, path, event).await?;
             if !outcome.ok {
                 anyhow::bail!(
                     "Media server refresh failed: {}: {}",
@@ -759,5 +833,58 @@ impl OutboxHandler for MediaServerOutboxHandler {
             .map(|o| format!("{}: {}", o.server_name, o.message))
             .collect();
         anyhow::bail!("Media server refresh failed: {}", failures.join("; "));
+    }
+}
+
+fn validate_path_mappings(mappings: &[PathMapping]) -> Result<(), CoreError> {
+    if mappings.len() > MAX_PATH_MAPPINGS {
+        return Err(CoreError::validation(
+            format!("Cannot configure more than {MAX_PATH_MAPPINGS} path mappings"),
+            Some("path_mappings"),
+        ));
+    }
+    for mapping in mappings {
+        for (label, raw) in [
+            ("local_prefix", mapping.local_prefix.trim()),
+            ("remote_prefix", mapping.remote_prefix.trim()),
+        ] {
+            if raw.is_empty()
+                || raw.chars().count() > 512
+                || raw.chars().any(char::is_control)
+                || raw.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err(CoreError::validation(
+                    format!(
+                        "path_mappings.{label} must be 1..512 non-control characters without '..'"
+                    ),
+                    Some("path_mappings"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_path_mappings_rejects_control_chars_and_traversal() {
+        assert!(validate_path_mappings(&[PathMapping {
+            local_prefix: "/data/movies".to_string(),
+            remote_prefix: "/media/movies".to_string(),
+        }])
+        .is_ok());
+        assert!(validate_path_mappings(&[PathMapping {
+            local_prefix: "/data/../etc".to_string(),
+            remote_prefix: "/media".to_string(),
+        }])
+        .is_err());
+        assert!(validate_path_mappings(&[PathMapping {
+            local_prefix: "/data\nmovies".to_string(),
+            remote_prefix: "/media".to_string(),
+        }])
+        .is_err());
     }
 }

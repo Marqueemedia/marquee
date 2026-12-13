@@ -4,13 +4,15 @@ use std::path::{Component, Path};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
 
 use marquee_db::{
     DbPools,
-    entities::{libraries, library_default_tags, root_folders, tags},
+    entities::{
+        libraries, library_default_tags, quality_profiles, root_folders, tags, version_targets,
+    },
 };
 use marquee_domain::{
     LibraryId, MediaType, MinimumAvailability, MonitorPreset, QualityProfileId, RootFolderId,
@@ -20,18 +22,38 @@ use marquee_domain::{
 use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 
 const MAX_ROOT_FOLDERS_PER_LIBRARY: usize = 64;
+const SQL_IN_CHUNK_SIZE: usize = 500;
+
+fn validate_library_name(raw: &str) -> Result<String, CoreError> {
+    let clean = raw.trim();
+    let chars = clean.chars().count();
+    if chars == 0 || chars > 128 {
+        return Err(CoreError::validation(
+            "Library name must be between 1 and 128 characters",
+            Some("name"),
+        ));
+    }
+    if clean.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "Library name must not contain control characters",
+            Some("name"),
+        ));
+    }
+    Ok(clean.to_string())
+}
 
 fn validate_root_folder_path(raw: &str, field: &str) -> Result<String, CoreError> {
     let clean = raw.trim();
-    if clean.is_empty() || clean.len() > 512 {
+    let chars = clean.chars().count();
+    if chars == 0 || chars > 512 {
         return Err(CoreError::validation(
             "Root folder path must be between 1 and 512 characters",
             Some(field),
         ));
     }
-    if clean.contains('\0') {
+    if clean.chars().any(char::is_control) {
         return Err(CoreError::validation(
-            "Root folder path must not contain NUL bytes",
+            "Root folder path must not contain control characters",
             Some(field),
         ));
     }
@@ -160,13 +182,7 @@ impl LibraryService {
     }
 
     pub async fn create(&self, input: CreateLibraryInput) -> Result<LibraryView, CoreError> {
-        let name = input.name.trim().to_string();
-        if name.is_empty() || name.len() > 128 {
-            return Err(CoreError::validation(
-                "Library name must be between 1 and 128 characters",
-                Some("name"),
-            ));
-        }
+        let name = validate_library_name(&input.name)?;
 
         if input.scan_quality_profile_mode == ScanProfileMode::Explicit
             && input.scan_quality_profile_id.is_none()
@@ -212,6 +228,18 @@ impl LibraryService {
                 let clean_roots = clean_roots.clone();
                 let tag_ids = tag_ids.clone();
                 Box::pin(async move {
+                    ensure_quality_profile_exists(
+                        tx,
+                        input.default_quality_profile_id,
+                        "default_quality_profile_id",
+                    )
+                    .await?;
+                    ensure_quality_profile_exists(
+                        tx,
+                        input.scan_quality_profile_id,
+                        "scan_quality_profile_id",
+                    )
+                    .await?;
                     let lib = libraries::ActiveModel {
                         name: Set(name.clone()),
                         media_type: Set(input.media_type.as_str().to_string()),
@@ -277,24 +305,8 @@ impl LibraryService {
                     }
 
                     if !tag_ids.is_empty() {
-                        let existing_tags = tags::Entity::find()
-                            .filter(tags::Column::Id.is_in(tag_ids.clone()))
-                            .all(tx)
-                            .await?;
-                        if existing_tags.len() != tag_ids.len() {
-                            return Err(CoreError::validation(
-                                "One or more tag IDs do not exist",
-                                Some("default_tag_ids"),
-                            ));
-                        }
-                        for tid in tag_ids {
-                            library_default_tags::ActiveModel {
-                                library_id: Set(lib.id),
-                                tag_id: Set(tid),
-                            }
-                            .insert(tx)
-                            .await?;
-                        }
+                        ensure_tags_exist(tx, &tag_ids).await?;
+                        insert_library_default_tags(tx, lib.id, &tag_ids).await?;
                     }
 
                     Ok::<_, CoreError>(LibraryId::new(lib.id))
@@ -302,8 +314,14 @@ impl LibraryService {
             })
             .await?;
 
-        if input.media_type == MediaType::Anime {
-            let _ = marquee_db::seed::seed_anime_profiles_if_needed(&self.db).await;
+        if input.media_type == MediaType::Anime
+            && let Err(err) = marquee_db::seed::seed_anime_profiles_if_needed(&self.db).await
+        {
+            tracing::warn!(
+                library_id = lib_id.as_i64(),
+                error = %err,
+                "Failed seeding default anime quality profiles after creating anime library"
+            );
         }
 
         self.get(lib_id).await
@@ -346,16 +364,11 @@ impl LibraryService {
 
                     let mut active: libraries::ActiveModel = existing.into();
                     if let Some(raw_name) = input.name {
-                        let clean = raw_name.trim().to_string();
-                        if clean.is_empty() || clean.len() > 128 {
-                            return Err(CoreError::validation(
-                                "Library name must be between 1 and 128 characters",
-                                Some("name"),
-                            ));
-                        }
+                        let clean = validate_library_name(&raw_name)?;
                         active.name = Set(clean);
                     }
                     if let Some(qp) = input.default_quality_profile_id {
+                        ensure_quality_profile_exists(tx, qp, "default_quality_profile_id").await?;
                         active.default_quality_profile_id =
                             Set(qp.map(QualityProfileId::as_i64));
                     }
@@ -363,6 +376,7 @@ impl LibraryService {
                         active.scan_quality_profile_mode = Set(mode.as_str().to_string());
                     }
                     if let Some(qp) = input.scan_quality_profile_id {
+                        ensure_quality_profile_exists(tx, qp, "scan_quality_profile_id").await?;
                         active.scan_quality_profile_id = Set(qp.map(QualityProfileId::as_i64));
                     }
                     if let Some(preset) = input.default_monitor_preset {
@@ -407,24 +421,8 @@ impl LibraryService {
                             .exec(tx)
                             .await?;
                         if !tag_ids.is_empty() {
-                            let existing_tags = tags::Entity::find()
-                                .filter(tags::Column::Id.is_in(tag_ids.clone()))
-                                .all(tx)
-                                .await?;
-                            if existing_tags.len() != tag_ids.len() {
-                                return Err(CoreError::validation(
-                                    "One or more tag IDs do not exist",
-                                    Some("default_tag_ids"),
-                                ));
-                            }
-                            for tid in tag_ids {
-                                library_default_tags::ActiveModel {
-                                    library_id: Set(id.as_i64()),
-                                    tag_id: Set(tid),
-                                }
-                                .insert(tx)
-                                .await?;
-                            }
+                            ensure_tags_exist(tx, &tag_ids).await?;
+                            insert_library_default_tags(tx, id.as_i64(), &tag_ids).await?;
                         }
                     }
 
@@ -442,20 +440,10 @@ impl LibraryService {
                 Box::pin(async move {
                     // Delete version_targets before deleting the library so cascading
                     // root_folders deletion does not collide with fk_vt_root_folder (RESTRICT).
-                    let backend = tx.get_database_backend();
-                    let stmt = match backend {
-                        DatabaseBackend::Postgres => Statement::from_sql_and_values(
-                            backend,
-                            "DELETE FROM version_targets WHERE library_id = $1",
-                            [id.as_i64().into()],
-                        ),
-                        _ => Statement::from_sql_and_values(
-                            backend,
-                            "DELETE FROM version_targets WHERE library_id = ?",
-                            [id.as_i64().into()],
-                        ),
-                    };
-                    tx.execute_raw(stmt).await?;
+                    version_targets::Entity::delete_many()
+                        .filter(version_targets::Column::LibraryId.eq(id.as_i64()))
+                        .exec(tx)
+                        .await?;
 
                     let res = libraries::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
                     if res.rows_affected == 0 {
@@ -520,16 +508,15 @@ impl LibraryService {
                     }
 
                     if is_default {
-                        let existing_roots = root_folders::Entity::find()
+                        root_folders::Entity::update_many()
+                            .col_expr(
+                                root_folders::Column::IsDefault,
+                                sea_orm::sea_query::Expr::value(false),
+                            )
                             .filter(root_folders::Column::LibraryId.eq(library_id.as_i64()))
                             .filter(root_folders::Column::IsDefault.eq(true))
-                            .all(tx)
+                            .exec(tx)
                             .await?;
-                        for rf in existing_roots {
-                            let mut active: root_folders::ActiveModel = rf.into();
-                            active.is_default = Set(false);
-                            active.update(tx).await?;
-                        }
                     }
 
                     root_folders::ActiveModel {
@@ -604,51 +591,123 @@ impl LibraryService {
     }
 }
 
+async fn ensure_quality_profile_exists(
+    tx: &sea_orm::DatabaseTransaction,
+    profile_id: Option<QualityProfileId>,
+    field: &str,
+) -> Result<(), CoreError> {
+    let Some(pid) = profile_id else {
+        return Ok(());
+    };
+    if quality_profiles::Entity::find_by_id(pid.as_i64())
+        .one(tx)
+        .await?
+        .is_none()
+    {
+        return Err(CoreError::validation(
+            "Referenced quality profile does not exist",
+            Some(field),
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_tags_exist(
+    tx: &sea_orm::DatabaseTransaction,
+    tag_ids: &[i64],
+) -> Result<(), CoreError> {
+    let mut found = 0usize;
+    for chunk in tag_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let count = tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.iter().copied()))
+            .count(tx)
+            .await?;
+        found = found.saturating_add(count as usize);
+    }
+    if found != tag_ids.len() {
+        return Err(CoreError::validation(
+            "One or more tag IDs do not exist",
+            Some("default_tag_ids"),
+        ));
+    }
+    Ok(())
+}
+
+async fn insert_library_default_tags(
+    tx: &sea_orm::DatabaseTransaction,
+    library_id: i64,
+    tag_ids: &[i64],
+) -> Result<(), CoreError> {
+    for chunk in tag_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let models: Vec<library_default_tags::ActiveModel> = chunk
+            .iter()
+            .map(|&tid| library_default_tags::ActiveModel {
+                library_id: Set(library_id),
+                tag_id: Set(tid),
+            })
+            .collect();
+        library_default_tags::Entity::insert_many(models)
+            .exec(tx)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn hydrate_libraries<C: ConnectionTrait>(
     conn: &C,
     libs: Vec<libraries::Model>,
 ) -> Result<Vec<LibraryView>, CoreError> {
     let lib_ids: Vec<i64> = libs.iter().map(|l| l.id).collect();
-    let roots = root_folders::Entity::find()
-        .filter(root_folders::Column::LibraryId.is_in(lib_ids.clone()))
-        .order_by_asc(root_folders::Column::Path)
-        .all(conn)
-        .await?;
-
     let mut roots_by_lib: HashMap<i64, Vec<RootFolderView>> = HashMap::new();
-    for rf in roots {
-        roots_by_lib
-            .entry(rf.library_id)
-            .or_default()
-            .push(RootFolderView {
-                id: RootFolderId::new(rf.id),
-                library_id: LibraryId::new(rf.library_id),
-                path: rf.path,
-                is_default: rf.is_default,
-                created_at: rf.created_at.with_timezone(&Utc),
-            });
+    for chunk in lib_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let roots = root_folders::Entity::find()
+            .filter(root_folders::Column::LibraryId.is_in(chunk.iter().copied()))
+            .order_by_asc(root_folders::Column::Path)
+            .all(conn)
+            .await?;
+        for rf in roots {
+            roots_by_lib
+                .entry(rf.library_id)
+                .or_default()
+                .push(RootFolderView {
+                    id: RootFolderId::new(rf.id),
+                    library_id: LibraryId::new(rf.library_id),
+                    path: rf.path,
+                    is_default: rf.is_default,
+                    created_at: rf.created_at.with_timezone(&Utc),
+                });
+        }
+    }
+    for roots in roots_by_lib.values_mut() {
+        roots.sort_by(|a, b| a.path.cmp(&b.path));
     }
 
-    let tag_links = library_default_tags::Entity::find()
-        .filter(library_default_tags::Column::LibraryId.is_in(lib_ids))
-        .all(conn)
-        .await?;
+    let mut tag_links = Vec::new();
+    for chunk in lib_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        tag_links.extend(
+            library_default_tags::Entity::find()
+                .filter(library_default_tags::Column::LibraryId.is_in(chunk.iter().copied()))
+                .all(conn)
+                .await?,
+        );
+    }
     let tag_ids: Vec<i64> = tag_links
         .iter()
         .map(|l| l.tag_id)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let tag_rows = if tag_ids.is_empty() {
-        Vec::new()
-    } else {
-        tags::Entity::find()
-            .filter(tags::Column::Id.is_in(tag_ids))
+    let mut tag_map: HashMap<i64, String> = HashMap::new();
+    for chunk in tag_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        for t in tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.iter().copied()))
             .order_by_asc(tags::Column::Name)
             .all(conn)
             .await?
-    };
-    let tag_map: HashMap<i64, String> = tag_rows.into_iter().map(|t| (t.id, t.name)).collect();
+        {
+            tag_map.insert(t.id, t.name);
+        }
+    }
     let mut tags_by_lib: HashMap<i64, Vec<LibraryTagRef>> = HashMap::new();
     for link in tag_links {
         if let Some(name) = tag_map.get(&link.tag_id) {
@@ -685,4 +744,23 @@ async fn hydrate_libraries<C: ConnectionTrait>(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_library_name_and_root_path_handle_cjk_and_control_chars() {
+        let cjk = "映画".repeat(64);
+        assert!(validate_library_name(&cjk).is_ok());
+        assert!(validate_library_name(&format!("{cjk}一")).is_err());
+        assert!(validate_library_name("Bad\nLib").is_err());
+
+        assert!(validate_root_folder_path("/data/movies", "path").is_ok());
+        assert!(validate_root_folder_path("/data/movies\n", "path").is_ok()); // trimmed trailing newline
+        assert!(validate_root_folder_path("/data/mov\nies", "path").is_err());
+        assert!(validate_root_folder_path("/data/../etc", "path").is_err());
+        assert!(validate_root_folder_path("relative/path", "path").is_err());
+    }
 }

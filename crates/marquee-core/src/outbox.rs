@@ -25,6 +25,7 @@ use crate::runtime::AppRuntime;
 const MAX_OUTBOX_ATTEMPTS: i32 = 5;
 const OUTBOX_LEASE_SECS: i64 = 120;
 const OUTBOX_BATCH_SIZE: u64 = 50;
+const OUTBOX_RECOVERY_BATCH_SIZE: u64 = 500;
 
 #[derive(Debug, Clone)]
 pub struct OutboxEventInput {
@@ -141,7 +142,9 @@ impl OutboxDispatcher {
                             Condition::any()
                                 .add(outbox_events::Column::LeasedUntil.is_null())
                                 .add(outbox_events::Column::LeasedUntil.lte(now_fixed)),
-                        );
+                        )
+                        .order_by_asc(outbox_events::Column::Id)
+                        .limit(OUTBOX_RECOVERY_BATCH_SIZE);
                     if tx.get_database_backend() == DatabaseBackend::Postgres {
                         q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
                     }
@@ -149,7 +152,7 @@ impl OutboxDispatcher {
 
                     let mut count = 0u64;
                     for row in expired {
-                        let next_attempts = row.attempts + 1;
+                        let next_attempts = row.attempts.saturating_add(1);
                         let is_dead = next_attempts >= MAX_OUTBOX_ATTEMPTS;
                         let mut upd = outbox_events::Entity::update_many()
                             .col_expr(outbox_events::Column::Attempts, Expr::value(next_attempts))
@@ -251,9 +254,8 @@ impl OutboxDispatcher {
                         }
                     }
 
-                    let mut dispatch_rows = Vec::new();
-                    let mut coalesced = 0usize;
-
+                    let mut superseded_ids = Vec::new();
+                    let mut claimed_candidates = Vec::new();
                     for row in due {
                         let is_superseded = row
                             .dedup_key
@@ -263,42 +265,68 @@ impl OutboxDispatcher {
                             .is_some_and(|latest_id| *latest_id != row.id);
 
                         if is_superseded {
-                            let res = outbox_events::Entity::update_many()
-                                .col_expr(
-                                    outbox_events::Column::State,
-                                    Expr::value(OutboxState::Sent.as_str()),
-                                )
-                                .col_expr(
-                                    outbox_events::Column::LeasedUntil,
-                                    Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
-                                )
-                                .filter(outbox_events::Column::Id.eq(row.id))
-                                .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
-                                .exec(tx)
-                                .await?;
-                            if res.rows_affected > 0 {
-                                coalesced += 1;
-                            }
+                            superseded_ids.push(row.id);
                         } else {
-                            let res = outbox_events::Entity::update_many()
-                                .col_expr(
-                                    outbox_events::Column::State,
-                                    Expr::value(OutboxState::Processing.as_str()),
-                                )
-                                .col_expr(
-                                    outbox_events::Column::LeasedUntil,
-                                    Expr::value(Some(lease_until)),
-                                )
-                                .filter(outbox_events::Column::Id.eq(row.id))
-                                .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
-                                .exec(tx)
-                                .await?;
-                            if res.rows_affected > 0 {
-                                let mut claimed = row;
+                            claimed_candidates.push(row);
+                        }
+                    }
+
+                    let mut coalesced = 0usize;
+                    if !superseded_ids.is_empty() {
+                        let res = outbox_events::Entity::update_many()
+                            .col_expr(
+                                outbox_events::Column::State,
+                                Expr::value(OutboxState::Sent.as_str()),
+                            )
+                            .col_expr(
+                                outbox_events::Column::LeasedUntil,
+                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                            )
+                            .filter(outbox_events::Column::Id.is_in(superseded_ids))
+                            .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
+                            .exec(tx)
+                            .await?;
+                        coalesced = res.rows_affected as usize;
+                    }
+
+                    let mut dispatch_rows = Vec::with_capacity(claimed_candidates.len());
+                    if !claimed_candidates.is_empty() {
+                        let claimed_ids: Vec<i64> =
+                            claimed_candidates.iter().map(|r| r.id).collect();
+                        let res = outbox_events::Entity::update_many()
+                            .col_expr(
+                                outbox_events::Column::State,
+                                Expr::value(OutboxState::Processing.as_str()),
+                            )
+                            .col_expr(
+                                outbox_events::Column::LeasedUntil,
+                                Expr::value(Some(lease_until)),
+                            )
+                            .filter(outbox_events::Column::Id.is_in(claimed_ids))
+                            .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
+                            .exec(tx)
+                            .await?;
+                        if res.rows_affected as usize == claimed_candidates.len() {
+                            for mut claimed in claimed_candidates {
                                 claimed.state = OutboxState::Processing.as_str().to_string();
                                 claimed.leased_until = Some(lease_until);
                                 dispatch_rows.push(claimed);
                             }
+                        } else {
+                            // Defensive fallback if another writer modified a subset concurrently:
+                            // re-read only the rows that carry our exact lease timestamp.
+                            let claimed_ids_recheck: Vec<i64> =
+                                claimed_candidates.iter().map(|r| r.id).collect();
+                            dispatch_rows = outbox_events::Entity::find()
+                                .filter(outbox_events::Column::Id.is_in(claimed_ids_recheck))
+                                .filter(
+                                    outbox_events::Column::State
+                                        .eq(OutboxState::Processing.as_str()),
+                                )
+                                .filter(outbox_events::Column::LeasedUntil.eq(lease_until))
+                                .order_by_asc(outbox_events::Column::Id)
+                                .all(tx)
+                                .await?;
                         }
                     }
 
@@ -320,7 +348,7 @@ impl OutboxDispatcher {
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
                 let remaining_ids: Vec<i64> = to_dispatch[idx..].iter().map(|r| r.id).collect();
                 let lease_filter = current_lease_until;
-                let _ = self
+                if let Err(err) = self
                     .db
                     .write_tx(|tx| {
                         Box::pin(async move {
@@ -345,7 +373,13 @@ impl OutboxDispatcher {
                             Ok::<(), CoreError>(())
                         })
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to release remaining outbox leases on shutdown"
+                    );
+                }
                 break;
             }
 
@@ -353,11 +387,11 @@ impl OutboxDispatcher {
                 let remaining_ids: Vec<i64> = to_dispatch[idx..].iter().map(|r| r.id).collect();
                 let old_lease = current_lease_until;
                 let extended_lease = (Utc::now() + Duration::seconds(OUTBOX_LEASE_SECS)).fixed_offset();
-                if self
+                match self
                     .db
                     .write_tx(|tx| {
                         Box::pin(async move {
-                            outbox_events::Entity::update_many()
+                            let res = outbox_events::Entity::update_many()
                                 .col_expr(
                                     outbox_events::Column::LeasedUntil,
                                     Expr::value(Some(extended_lease)),
@@ -369,21 +403,36 @@ impl OutboxDispatcher {
                                 .filter(outbox_events::Column::LeasedUntil.eq(old_lease))
                                 .exec(tx)
                                 .await?;
-                            Ok::<(), CoreError>(())
+                            Ok::<u64, CoreError>(res.rows_affected)
                         })
                     })
                     .await
-                    .is_ok()
                 {
-                    current_lease_until = extended_lease;
-                    lease_started = Instant::now();
+                    Ok(n) if n > 0 => {
+                        current_lease_until = extended_lease;
+                        lease_started = Instant::now();
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            remaining = to_dispatch.len().saturating_sub(idx),
+                            "outbox batch lease was reclaimed before renewal; aborting remaining dispatches"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to extend outbox batch lease; aborting remaining dispatches"
+                        );
+                        break;
+                    }
                 }
             }
 
             let row_id = row.id;
             let expected_attempts = row.attempts;
             let expected_lease = current_lease_until;
-            let next_attempts = row.attempts + 1;
+            let next_attempts = row.attempts.saturating_add(1);
             let span = tracing::info_span!(
                 "outbox_dispatch",
                 outbox_id = row_id,
