@@ -1112,7 +1112,7 @@ impl ReadModelService {
                     include_hdr: true,
                     include_starts_with: false,
                 },
-                Expr::col((media_items::Entity, media_items::Column::MediaType)).into(),
+                Expr::col((media_items::Entity, media_items::Column::MediaType)),
                 false,
             )
             .await?;
@@ -1126,7 +1126,7 @@ impl ReadModelService {
                     include_hdr: true,
                     include_starts_with: false,
                 },
-                Expr::col((media_items::Entity, media_items::Column::Status)).into(),
+                Expr::col((media_items::Entity, media_items::Column::Status)),
                 false,
             )
             .await?;
@@ -1143,8 +1143,7 @@ impl ReadModelService {
                 Expr::col((
                     version_targets::Entity,
                     version_targets::Column::BestResolution,
-                ))
-                .into(),
+                )),
                 true,
             )
             .await?;
@@ -1158,7 +1157,7 @@ impl ReadModelService {
                     include_hdr: false,
                     include_starts_with: false,
                 },
-                Expr::col((version_targets::Entity, version_targets::Column::BestHdr)).into(),
+                Expr::col((version_targets::Entity, version_targets::Column::BestHdr)),
                 true,
             )
             .await?;
@@ -2365,12 +2364,14 @@ fn sql_is_missing_expr() -> SimpleExpr {
 }
 
 fn sql_sort_title_initial_expr() -> SimpleExpr {
+    // Use SQL integer literals (`Expr::cust("1")`) rather than bind parameters (`Expr::val(1)`)
+    // so PostgreSQL sees identical ASTs in `SELECT` and `GROUP BY` instead of `$1, $2` vs `$3, $4`.
     let trimmed = Func::cust(Alias::new("TRIM"))
         .arg(Expr::col((media_items::Entity, media_items::Column::SortTitle)));
     let first = Func::cust(Alias::new("SUBSTR"))
         .arg(trimmed)
-        .arg(Expr::val(1))
-        .arg(Expr::val(1));
+        .arg(Expr::cust("1"))
+        .arg(Expr::cust("1"));
     Func::upper(first).into()
 }
 
@@ -2860,4 +2861,47 @@ fn ics_escape(input: &str) -> String {
         .replace(',', "\\,")
         .replace('\n', "\\n")
         .replace('\r', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::sea_query::PostgresQueryBuilder;
+
+    #[test]
+    fn scrubber_group_by_matches_select_expression_on_postgres() {
+        let initial_expr = sql_sort_title_initial_expr();
+        let mut stmt = Query::select();
+        {
+            use sea_orm::sea_query::ExprTrait as _;
+            stmt.from(version_targets::Entity)
+                .inner_join(
+                    media_items::Entity,
+                    Expr::col((media_items::Entity, media_items::Column::Id))
+                        .equals((version_targets::Entity, version_targets::Column::MediaItemId)),
+                )
+                .expr_as(initial_expr.clone(), Alias::new("initial"))
+                .expr_as(
+                    Expr::col((version_targets::Entity, version_targets::Column::Id))
+                        .count()
+                        .cast_as(Alias::new("BIGINT")),
+                    Alias::new("cnt"),
+                )
+                .add_group_by([initial_expr]);
+        }
+        let (sql, values) = stmt.build(PostgresQueryBuilder);
+        assert!(
+            values.0.is_empty(),
+            "scrubber SELECT/GROUP BY must not introduce positional bind params: {sql}"
+        );
+        let expected = r#"UPPER(SUBSTR(TRIM("media_items"."sort_title"), 1, 1))"#;
+        assert!(
+            sql.contains(&format!(r#"SELECT {expected} AS "initial""#)),
+            "unexpected SELECT SQL: {sql}"
+        );
+        assert!(
+            sql.ends_with(&format!("GROUP BY {expected}")),
+            "GROUP BY must match SELECT expression identically for PostgreSQL: {sql}"
+        );
+    }
 }

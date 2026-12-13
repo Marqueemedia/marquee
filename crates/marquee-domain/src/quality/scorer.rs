@@ -628,10 +628,17 @@ pub fn select_best_matching_simple_profile(
         })
         .collect();
 
-    let mut best: Option<(
-        (usize, usize, usize, Reverse<usize>, i64, Reverse<usize>, bool, Reverse<i64>),
-        crate::QualityProfileId,
-    )> = None;
+    type ProfileMatchRank = (
+        usize,
+        usize,
+        usize,
+        Reverse<usize>,
+        i64,
+        Reverse<usize>,
+        bool,
+        Reverse<i64>,
+    );
+    let mut best: Option<(ProfileMatchRank, crate::QualityProfileId)> = None;
 
     for profile in profiles {
         if !profile.media_type.eq_ignore_ascii_case(media_type) || profile.simple_config.is_none() {

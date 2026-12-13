@@ -2250,7 +2250,7 @@ async fn refresh_metadata_sets_last_sync_populates_network_preserves_anime_corre
 
     let tmdb = TmdbClient::new(
         HttpClientFactory::new_default(),
-        &server.uri(),
+        server.uri(),
         SecretString::from("test-key".to_string()),
         TmdbPreferences::default(),
     )
@@ -2299,7 +2299,7 @@ async fn refresh_metadata_sets_last_sync_populates_network_preserves_anime_corre
 
     let failing_tmdb = TmdbClient::new(
         HttpClientFactory::new_default(),
-        &failing_server.uri(),
+        failing_server.uri(),
         SecretString::from("test-key".to_string()),
         TmdbPreferences::default(),
     )
@@ -2444,7 +2444,7 @@ async fn rematch_clears_stale_seasons_episodes_external_ids_and_movie_collection
 
     let tmdb = TmdbClient::new(
         HttpClientFactory::new_default(),
-        &server.uri(),
+        server.uri(),
         SecretString::from("test-key".to_string()),
         TmdbPreferences::default(),
     )
