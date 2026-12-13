@@ -6,21 +6,33 @@ on:
     # Weekly automated security & DAST scan (Sundays at 04:00 UTC)
     - cron: "0 4 * * 0"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+  packages: read
 
 jobs:
-  rustsec-audit:
-    name: RustSec Cargo Audit
+  dependency-audit:
+    name: Dependency Advisories (Rust + UI)
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/marquee-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Run RustSec Audit
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: RustSec advisory check (cargo-deny)
+        run: cargo deny check advisories
+
+      - name: UI production dependency audit (npm audit)
+        working-directory: ui
+        run: npm audit --omit=dev --audit-level=high
 
   zap-baseline:
     name: OWASP ZAP Baseline DAST Scan
@@ -29,14 +41,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Build local Docker image
-        run: docker build -t marquee-v2:dast .
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull latest Marquee v2 image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:latest
+        run: docker pull "${IMAGE,,}"
 
       - name: Start Marquee v2 container for DAST
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:latest
         run: |
           docker run -d --name marquee-v2-dast \
             -p 127.0.0.1:9898:9898 \
-            marquee-v2:dast
+            "${IMAGE,,}"
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:9898/healthz >/dev/null 2>&1; then
               echo "Marquee v2 is healthy"
@@ -52,6 +75,8 @@ jobs:
         with:
           target: "http://127.0.0.1:9898"
           cmd_options: "-a"
+          allow_issue_writing: false
+          artifact_name: "zap-baseline-report"
           fail_action: false
 
       - name: Stop container
