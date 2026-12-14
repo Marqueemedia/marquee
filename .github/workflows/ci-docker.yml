@@ -244,6 +244,7 @@ jobs:
   docker-manifest:
     name: Merge & Push Multi-Arch OCI Manifest (GHCR)
     needs: [docker-build]
+    if: always() && needs.docker-build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
