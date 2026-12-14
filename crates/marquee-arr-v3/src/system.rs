@@ -195,10 +195,21 @@ pub async fn list_tags(
 
 pub async fn list_tag_details(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let tags = runtime.tags.list().await?;
+    let libs = runtime.libraries.list().await?;
+    let lib_media_types: HashMap<i64, MediaType> = libs
+        .iter()
+        .filter(|l| scope.allows_library(l.id, l.media_type))
+        .map(|l| (l.id.as_i64(), l.media_type))
+        .collect();
+    let targets = crate::media::list_scoped_targets(&runtime, scope).await?;
+    let delay_profiles = runtime.quality.list_delay_profiles().await?;
+    let release_profiles = runtime.quality.list_release_profiles().await?;
+
     let include_admin_refs = principal.has_permission("system.settings");
     let (indexers, download_clients) = if include_admin_refs {
         (
@@ -211,6 +222,30 @@ pub async fn list_tag_details(
     let out: Vec<Value> = tags
         .into_iter()
         .map(|t| {
+            let mut movie_ids = Vec::new();
+            let mut series_ids = Vec::new();
+            for target in &targets {
+                if !target.tag_ids.contains(&t.id) {
+                    continue;
+                }
+                match lib_media_types.get(&target.library_id.as_i64()) {
+                    Some(MediaType::Movie) => movie_ids.push(target.id.as_i64()),
+                    Some(MediaType::Series | MediaType::Anime) => {
+                        series_ids.push(target.id.as_i64())
+                    }
+                    None => {}
+                }
+            }
+            let delay_profile_ids: Vec<i64> = delay_profiles
+                .iter()
+                .filter(|d| d.tag_ids.contains(&t.id))
+                .map(|d| d.id.as_i64())
+                .collect();
+            let restriction_ids: Vec<i64> = release_profiles
+                .iter()
+                .filter(|r| r.tag_ids.contains(&t.id))
+                .map(|r| r.id.as_i64())
+                .collect();
             let indexer_ids: Vec<i64> = indexers
                 .iter()
                 .filter(|i| i.tag_ids.contains(&t.id))
@@ -224,12 +259,12 @@ pub async fn list_tag_details(
             let mut obj = json!({
                 "id": t.id.as_i64(),
                 "label": t.name,
-                "delayProfileIds": [],
+                "delayProfileIds": delay_profile_ids,
                 "notificationIds": [],
-                "restrictionIds": [],
+                "restrictionIds": restriction_ids,
                 "importListIds": [],
-                "movieIds": [],
-                "seriesIds": [],
+                "movieIds": movie_ids,
+                "seriesIds": series_ids,
             });
             if include_admin_refs
                 && let Some(map) = obj.as_object_mut()
@@ -520,21 +555,65 @@ pub async fn list_language_profiles(
 }
 
 // ---------------------------------------------------------------------------
-// Config (`/config/naming`, `/config/mediamanagement`)
+// Config (`/config/naming`, `/config/naming/{id}`, `/config/mediamanagement`, `/config/mediamanagement/{id}`)
 // ---------------------------------------------------------------------------
+
+fn format_colon_replacement(val: ColonReplacement, is_sonarr: bool) -> Value {
+    if is_sonarr {
+        json!(match val {
+            ColonReplacement::Delete => 0,
+            ColonReplacement::Dash => 1,
+            ColonReplacement::SpaceDash => 2,
+            ColonReplacement::SpaceDashSpace => 3,
+            ColonReplacement::Smart => 4,
+        })
+    } else {
+        json!(match val {
+            ColonReplacement::Delete => "delete",
+            ColonReplacement::Dash => "dash",
+            ColonReplacement::SpaceDash => "spaceDash",
+            ColonReplacement::SpaceDashSpace => "spaceDashSpace",
+            ColonReplacement::Smart => "smart",
+        })
+    }
+}
+
+fn format_multi_episode_style(val: MultiEpisodeStyle, is_sonarr: bool) -> Value {
+    if is_sonarr {
+        json!(match val {
+            MultiEpisodeStyle::Extend => 0,
+            MultiEpisodeStyle::Duplicate => 1,
+            MultiEpisodeStyle::Repeat => 2,
+            MultiEpisodeStyle::Scene => 3,
+            MultiEpisodeStyle::Range => 4,
+            MultiEpisodeStyle::PrefixedRange => 5,
+        })
+    } else {
+        json!(match val {
+            MultiEpisodeStyle::Extend => "extend",
+            MultiEpisodeStyle::Duplicate => "duplicate",
+            MultiEpisodeStyle::Repeat => "repeat",
+            MultiEpisodeStyle::Scene => "scene",
+            MultiEpisodeStyle::Range => "range",
+            MultiEpisodeStyle::PrefixedRange => "prefixedRange",
+        })
+    }
+}
 
 pub async fn get_naming_config(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
+    let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let cfg = runtime.importer.get_media_management_config().await?;
     Ok(Json(json!({
         "id": 1,
         "renameMovies": cfg.rename_movies,
         "renameEpisodes": cfg.rename_episodes,
         "replaceIllegalCharacters": cfg.replace_illegal_characters,
-        "colonReplacementFormat": format!("{:?}", cfg.colon_replacement).to_lowercase(),
+        "colonReplacementFormat": format_colon_replacement(cfg.colon_replacement, is_sonarr),
         "standardMovieFormat": cfg.movie_file_format,
         "movieFolderFormat": cfg.movie_folder_format,
         "standardEpisodeFormat": cfg.standard_episode_format,
@@ -543,12 +622,26 @@ pub async fn get_naming_config(
         "seriesFolderFormat": cfg.series_folder_format,
         "seasonFolderFormat": cfg.season_folder_format,
         "specialsFolderFormat": cfg.specials_folder_format,
-        "multiEpisodeStyle": format!("{:?}", cfg.multi_episode_style).to_lowercase(),
+        "multiEpisodeStyle": format_multi_episode_style(cfg.multi_episode_style, is_sonarr),
     })))
+}
+
+pub async fn get_naming_config_by_id(
+    state: State<Arc<AppRuntime>>,
+    scope: ArrScopeExt,
+    principal: ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.0.require_permission("system.settings")?;
+    if id != 1 {
+        return Err(ArrError::not_found(format!("Naming config {id} not found")));
+    }
+    get_naming_config(state, scope, principal).await
 }
 
 pub async fn update_naming_config(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -598,7 +691,21 @@ pub async fn update_naming_config(
         cfg.specials_folder_format = v.to_string();
     }
     runtime.importer.update_media_management_config(cfg).await?;
-    get_naming_config(State(runtime), ArrPrincipal(principal)).await
+    get_naming_config(State(runtime), ArrScopeExt(scope), ArrPrincipal(principal)).await
+}
+
+pub async fn update_naming_config_by_id(
+    state: State<Arc<AppRuntime>>,
+    scope: ArrScopeExt,
+    principal: ArrPrincipal,
+    ArrId(id): ArrId,
+    body: Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.0.require_permission("system.settings")?;
+    if id != 1 {
+        return Err(ArrError::not_found(format!("Naming config {id} not found")));
+    }
+    update_naming_config(state, scope, principal, body).await
 }
 
 fn parse_colon_replacement(v: &Value) -> Option<ColonReplacement> {
@@ -677,6 +784,20 @@ pub async fn get_media_management_config(
     })))
 }
 
+pub async fn get_media_management_config_by_id(
+    state: State<Arc<AppRuntime>>,
+    principal: ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.0.require_permission("system.settings")?;
+    if id != 1 {
+        return Err(ArrError::not_found(format!(
+            "Media management config {id} not found"
+        )));
+    }
+    get_media_management_config(state, principal).await
+}
+
 pub async fn update_media_management_config(
     State(runtime): State<Arc<AppRuntime>>,
     ArrPrincipal(principal): ArrPrincipal,
@@ -713,6 +834,21 @@ pub async fn update_media_management_config(
     }
     runtime.importer.update_media_management_config(cfg).await?;
     get_media_management_config(State(runtime), ArrPrincipal(principal)).await
+}
+
+pub async fn update_media_management_config_by_id(
+    state: State<Arc<AppRuntime>>,
+    principal: ArrPrincipal,
+    ArrId(id): ArrId,
+    body: Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.0.require_permission("system.settings")?;
+    if id != 1 {
+        return Err(ArrError::not_found(format!(
+            "Media management config {id} not found"
+        )));
+    }
+    update_media_management_config(state, principal, body).await
 }
 
 // ---------------------------------------------------------------------------

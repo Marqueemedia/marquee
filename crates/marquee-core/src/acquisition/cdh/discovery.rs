@@ -78,16 +78,25 @@ impl AcquisitionService {
                 && let Some(folder_season) = extract_season_from_folder(dir_name)
                 && let Some(bare_ep) = extract_bare_episode_number(file_name)
             {
-                let mut set = BTreeSet::new();
+                let mut scene_set = BTreeSet::new();
                 for ep in &item_episodes {
-                    if (ep.season_number == folder_season && ep.episode_number == bare_ep)
-                        || (ep.scene_season_number == Some(folder_season)
-                            && ep.scene_episode_number == Some(bare_ep))
+                    if ep.scene_season_number == Some(folder_season)
+                        && ep.scene_episode_number == Some(bare_ep)
                     {
-                        set.insert(ep.id);
+                        scene_set.insert(ep.id);
                     }
                 }
-                eps = set.into_iter().map(EpisodeId::new).collect();
+                if !scene_set.is_empty() {
+                    eps = scene_set.into_iter().map(EpisodeId::new).collect();
+                } else {
+                    let mut canonical_set = BTreeSet::new();
+                    for ep in &item_episodes {
+                        if ep.season_number == folder_season && ep.episode_number == bare_ep {
+                            canonical_set.insert(ep.id);
+                        }
+                    }
+                    eps = canonical_set.into_iter().map(EpisodeId::new).collect();
+                }
             }
 
             if eps.is_empty() {

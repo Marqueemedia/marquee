@@ -80,6 +80,8 @@ pub struct TmdbMovieDetails {
     pub tmdb_id: i32,
     pub imdb_id: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
     pub year: Option<i32>,
     pub overview: Option<String>,
     pub status: String,
@@ -121,6 +123,8 @@ pub struct TmdbTvDetails {
     pub tvdb_id: Option<i32>,
     pub imdb_id: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub original_name: Option<String>,
     pub year: Option<i32>,
     pub overview: Option<String>,
     pub status: String,
@@ -317,6 +321,8 @@ struct TmdbCollectionDetailRaw {
 struct TmdbMovieDetailRaw {
     id: i32,
     title: String,
+    #[serde(default)]
+    original_title: Option<String>,
     release_date: Option<String>,
     overview: Option<String>,
     status: Option<String>,
@@ -359,6 +365,8 @@ struct TmdbSeasonRaw {
 struct TmdbTvDetailRaw {
     id: i32,
     name: String,
+    #[serde(default)]
+    original_name: Option<String>,
     first_air_date: Option<String>,
     overview: Option<String>,
     status: Option<String>,
@@ -823,6 +831,7 @@ impl TmdbClient {
             tmdb_id: raw.id,
             imdb_id,
             title: raw.title,
+            original_title: non_empty_trimmed(raw.original_title),
             year: parse_year(raw.release_date.as_deref()),
             overview: non_empty(raw.overview),
             status: normalize_status(raw.status.as_deref()),
@@ -888,6 +897,7 @@ impl TmdbClient {
             tvdb_id: raw.external_ids.tvdb_id.filter(|&id| id > 0),
             imdb_id: non_empty_trimmed(raw.external_ids.imdb_id),
             title: raw.name,
+            original_name: non_empty_trimmed(raw.original_name),
             year: parse_year(raw.first_air_date.as_deref()),
             overview: non_empty(raw.overview),
             status: normalize_status(raw.status.as_deref()),
@@ -924,11 +934,25 @@ impl TmdbClient {
         if tmdb_id <= 0 || season_number < 0 {
             bail!("Invalid TMDB season lookup ({tmdb_id}, S{season_number})");
         }
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let path = format!("/tv/{tmdb_id}/season/{season_number}");
-        let params = [("language", self.preferences.language.as_str())];
-        let raw: TmdbSeasonDetailRaw = self
-            .get_json(&path, &params, "TMDB season episodes failed")
-            .await?;
+        let url = format!("{}{}", self.base_url, path);
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
+            self.build_get(&client, &url)
+                .query(&[("language", self.preferences.language.as_str())])
+        })
+        .await
+        .context("TMDB season episodes failed")?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !res.status().is_success() {
+            bail!("TMDB {} returned HTTP {}", path, res.status());
+        }
+        let raw: TmdbSeasonDetailRaw = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("Invalid TMDB JSON from {path}"))?;
 
         Ok(raw
             .episodes
@@ -1459,9 +1483,85 @@ fn parse_year(date: Option<&str>) -> Option<i32> {
 fn normalize_status(raw: Option<&str>) -> String {
     match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "released" => "released".to_string(),
-        "in production" | "post production" | "planned" | "rumored" => "announced".to_string(),
+        "in production" | "post production" | "planned" | "rumored" | "pilot" => {
+            "announced".to_string()
+        }
         "returning series" => "continuing".to_string(),
         "ended" | "canceled" => "ended".to_string(),
-        _ => "released".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn normalize_status_maps_pilot_to_announced_and_unknown_to_unknown() {
+        assert_eq!(normalize_status(Some("Released")), "released");
+        assert_eq!(normalize_status(Some("Pilot")), "announced");
+        assert_eq!(normalize_status(Some("Planned")), "announced");
+        assert_eq!(normalize_status(Some("Returning Series")), "continuing");
+        assert_eq!(normalize_status(Some("Canceled")), "ended");
+        assert_eq!(normalize_status(Some("SomeFutureStatus")), "unknown");
+        assert_eq!(normalize_status(None), "unknown");
+    }
+
+    #[tokio::test]
+    async fn tv_season_episodes_treats_404_as_empty_and_parses_original_titles() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/tv/100/season/99"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/movie/55"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 55,
+                "title": "Spirited Away",
+                "original_title": "千と千尋の神隠し",
+                "release_date": "2001-07-20",
+                "status": "Released",
+                "original_language": "ja",
+                "runtime": 125
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/tv/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 100,
+                "name": "Frieren: Beyond Journey's End",
+                "original_name": "葬送のフリーレン",
+                "first_air_date": "2023-09-29",
+                "status": "Pilot",
+                "original_language": "ja"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TmdbClient::new(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            "test-v3-key",
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+
+        let eps = client.tv_season_episodes(100, 99).await.unwrap();
+        assert!(eps.is_empty());
+
+        let movie = client.movie_details(55).await.unwrap();
+        assert_eq!(movie.original_title.as_deref(), Some("千と千尋の神隠し"));
+
+        let tv = client.tv_details(100).await.unwrap();
+        assert_eq!(tv.original_name.as_deref(), Some("葬送のフリーレン"));
+        assert_eq!(tv.status, "announced");
     }
 }

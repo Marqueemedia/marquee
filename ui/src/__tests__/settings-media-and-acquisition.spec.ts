@@ -298,6 +298,17 @@ vi.mock('@/api/quality', () => ({
     },
   ]),
   listAnimePresets: vi.fn().mockResolvedValue([]),
+  getSimpleCatalog: vi.fn().mockResolvedValue({
+    version: 1,
+    movie_stages: [],
+    tv_stages: [],
+    starter_presets: [],
+    anime_presets: [],
+    size_strategies: [],
+  }),
+  cloneSimpleProfileToAdvanced: vi.fn(),
+  getQualitySyncSettings: vi.fn().mockResolvedValue({ github_token_configured: false }),
+  updateQualitySyncSettings: vi.fn().mockResolvedValue({ github_token_configured: false }),
   getBadGroupsFeed: vi.fn().mockResolvedValue({
     source: 'trash',
     groups: ['YTS', 'MeGusta'],

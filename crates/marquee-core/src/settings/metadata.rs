@@ -237,6 +237,34 @@ impl SettingsService {
         .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))
     }
 
+    pub async fn tvdb_client(&self) -> Result<TvdbClient, CoreError> {
+        let meta = self.get_metadata().await?;
+        let secrets = self.get_metadata_secrets().await?;
+        let key = secrets.tvdb_api_key.clone().ok_or_else(|| {
+            CoreError::validation("TVDB API key is not configured", Some("tvdb_api_key"))
+        })?;
+        TvdbClient::new(
+            self.http.clone(),
+            meta.settings.tvdb_base_url.trim(),
+            SecretString::from(key),
+            secrets.tvdb_pin.clone().map(SecretString::from),
+        )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
+        .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))
+    }
+
+    pub fn tvmaze_client(&self) -> Result<TvMazeClient, CoreError> {
+        TvMazeClient::new(self.http.clone(), "")
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+    }
+
+    pub fn anime_client(&self) -> Result<AnimeClient, CoreError> {
+        AnimeClient::new(self.http.clone(), "", "", "")
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+    }
+
     pub async fn test_tmdb(
         &self,
         override_api_key: Option<&str>,
@@ -439,6 +467,22 @@ impl JobHandler for AnimeMappingSyncJobHandler {
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Anime mapping sync cancelled");
         }
+        let is_scheduled = ctx
+            .payload
+            .get("schedule_task_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if is_scheduled {
+            let meta = ctx.runtime.settings.get_metadata().await?;
+            if !meta.settings.anime_mapping_sync_enabled {
+                return Ok(Some(json!({
+                    "status": "skipped_disabled",
+                    "skipped": true,
+                    "upserted": 0,
+                    "message": "Anime mapping sync skipped (disabled in metadata settings)",
+                })));
+            }
+        }
         let anime_client = AnimeClient::new(ctx.runtime.http_factory.clone(), "", "", "")?
             .with_resilience(ctx.runtime.http_resilience.clone());
         let cached_etag = ctx
@@ -588,5 +632,59 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn anime_mapping_sync_skips_scheduled_run_when_disabled() {
+        use marquee_domain::{JobState, QueueClass};
+
+        use crate::jobs::EnqueueJobRequest;
+        use crate::runtime::AppRuntime;
+        use crate::settings::{JOB_ANIME_MAPPING_SYNC, MetadataSettings};
+
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let rt = Arc::new(AppRuntime::new(
+            db,
+            Arc::new(SecretKey::ephemeral_for_tests()),
+        ));
+        rt.settings
+            .update_metadata(UpdateMetadataSettingsInput {
+                settings: MetadataSettings {
+                    anime_mapping_sync_enabled: false,
+                    ..Default::default()
+                },
+                tmdb_api_key: None,
+                tvdb_api_key: None,
+                tvdb_pin: None,
+            })
+            .await
+            .unwrap();
+
+        let enq = rt
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_ANIME_MAPPING_SYNC.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: None,
+                priority: 10,
+                payload: json!({ "schedule_task_key": "anime_mapping_sync" }),
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        rt.jobs.dispatch_due_once(&rt).await.unwrap();
+
+        let mut out = Value::Null;
+        for _ in 0..50 {
+            let view = rt.jobs.get(enq.job_id).await.unwrap();
+            if view.state == JobState::Succeeded {
+                out = view.result.unwrap_or(Value::Null);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(out["status"], "skipped_disabled");
+        assert_eq!(out["skipped"], true);
     }
 }

@@ -67,11 +67,17 @@ pub struct SyncedCustomFormat {
     pub include_when_renaming: bool,
     pub conditions: Vec<FormatCondition>,
     pub source: String,
+    /// Optional TRaSH Guides score-set map (`"default"` / `"sqp-1"` -> score) persisted for
+    /// direct-paste profile `formatItems` resolution.
+    #[serde(default)]
+    pub trash_scores: BTreeMap<String, i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncedQualityProfile {
     pub external_id: String,
+    #[serde(default)]
+    pub external_slug: Option<String>,
     pub name: String,
     pub media_type: String,
     pub upgrade_allowed: bool,
@@ -83,6 +89,13 @@ pub struct SyncedQualityProfile {
     /// Maps `SyncedCustomFormat.external_id -> score` (decoupled from DB primary keys).
     pub format_scores: BTreeMap<String, i32>,
     pub source: String,
+    /// Optional TRaSH score set (e.g. `"default"`, `"sqp-1"`) for direct-paste resolution.
+    #[serde(default)]
+    pub trash_score_set: Option<String>,
+    /// Optional TRaSH `formatItems` map (`CF Display Name -> trash_id`) preserved for direct-paste
+    /// score resolution against locally synced Custom Formats.
+    #[serde(default)]
+    pub format_items: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -148,6 +161,22 @@ struct ProfilarrCondition {
     #[serde(default)]
     regex: Option<String>,
     #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default, alias = "qualityModifier")]
+    quality_modifier: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default, alias = "exceptLanguage")]
+    except_language: bool,
+    #[serde(default, alias = "indexer_flag", alias = "indexerFlag")]
+    flag: Option<String>,
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+    #[serde(default)]
     negate: bool,
     #[serde(default = "default_true")]
     required: bool,
@@ -166,17 +195,61 @@ fn default_one() -> i32 {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ProfilarrCutoff {
+    Name(String),
+    Obj {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, rename = "id")]
+        _id: Option<serde_json::Value>,
+    },
+}
+
+impl ProfilarrCutoff {
+    fn as_name(&self) -> Option<&str> {
+        match self {
+            Self::Name(s) => Some(s.as_str()),
+            Self::Obj { name, .. } => name.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct ProfilarrQualityProfile {
     name: String,
-    #[serde(alias = "upgradesAllowed", default = "default_true")]
+    #[serde(
+        alias = "upgradesAllowed",
+        alias = "upgrades_allowed",
+        default = "default_true"
+    )]
     upgrade_allowed: bool,
-    #[serde(alias = "cutoff", default)]
-    cutoff_quality: Option<String>,
-    #[serde(alias = "minCustomFormatScore", default)]
+    #[serde(
+        alias = "cutoff",
+        alias = "upgrade_until",
+        alias = "upgradeUntil",
+        default
+    )]
+    cutoff_quality: Option<ProfilarrCutoff>,
+    #[serde(
+        alias = "minCustomFormatScore",
+        alias = "min_custom_format_score",
+        default
+    )]
     min_format_score: i32,
-    #[serde(alias = "upgradeUntilScore", default)]
+    #[serde(
+        alias = "upgradeUntilScore",
+        alias = "upgrade_until_score",
+        default
+    )]
     cutoff_format_score: i32,
-    #[serde(alias = "minScoreIncrement", default = "default_one")]
+    #[serde(
+        alias = "minScoreIncrement",
+        alias = "min_score_increment",
+        default = "default_one"
+    )]
     min_upgrade_increment: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     qualities: Vec<ProfilarrQualityEntry>,
@@ -186,6 +259,31 @@ struct ProfilarrQualityProfile {
         deserialize_with = "deserialize_null_default"
     )]
     custom_formats: Vec<ProfilarrFormatScoreEntry>,
+    #[serde(
+        alias = "customFormatsRadarr",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    custom_formats_radarr: Vec<ProfilarrFormatScoreEntry>,
+    #[serde(
+        alias = "customFormatsSonarr",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    custom_formats_sonarr: Vec<ProfilarrFormatScoreEntry>,
+}
+
+impl ProfilarrQualityProfile {
+    fn effective_custom_formats(&self, is_sonarr: bool) -> Vec<&ProfilarrFormatScoreEntry> {
+        let mut out: Vec<&ProfilarrFormatScoreEntry> = self.custom_formats.iter().collect();
+        let scoped = if is_sonarr {
+            &self.custom_formats_sonarr
+        } else {
+            &self.custom_formats_radarr
+        };
+        out.extend(scoped.iter());
+        out
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -859,14 +957,25 @@ impl QualitySyncClient {
             });
         };
 
-        let selected_set: BTreeSet<&str> =
-            selected_profile_urls.iter().map(String::as_str).collect();
-        let mut target_profile_urls: Vec<String> = if selected_set.is_empty() {
+        let selected_exact: BTreeSet<&str> = selected_profile_urls
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let selected_slugs: BTreeSet<String> = selected_exact
+            .iter()
+            .map(|s| slugify(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut target_profile_urls: Vec<String> = if selected_exact.is_empty() {
             profile_urls
         } else {
             profile_urls
                 .into_iter()
-                .filter(|u| selected_set.contains(u.as_str()))
+                .filter(|u| {
+                    selected_exact.contains(u.as_str())
+                        || selected_slugs.contains(&slug_from_url(u, ""))
+                })
                 .collect()
         };
 
@@ -886,7 +995,7 @@ impl QualitySyncClient {
         }
 
         // When explicit profiles were requested and 0 matched, avoid downloading up to 500 unused CFs.
-        if !selected_set.is_empty() && target_profile_urls.is_empty() {
+        if !selected_exact.is_empty() && target_profile_urls.is_empty() {
             return Ok(QualitySyncResult {
                 kind: catalog_kind.as_str().to_string(),
                 skipped_not_modified: false,
@@ -916,7 +1025,7 @@ impl QualitySyncClient {
                         Ok(txt) => {
                             match serde_saphyr::from_str::<ProfilarrQualityProfile>(&txt) {
                                 Ok(prof) => {
-                                    for cf in &prof.custom_formats {
+                                    for cf in prof.effective_custom_formats(is_sonarr) {
                                         needed_cf_names.insert(cf.name.to_ascii_lowercase());
                                     }
                                     parsed_profiles.push((url, prof));
@@ -932,7 +1041,7 @@ impl QualitySyncClient {
 
                 let mut custom_formats = Vec::new();
                 let mut name_to_ext_id = BTreeMap::new();
-                if selected_set.is_empty() || !parsed_profiles.is_empty() {
+                if selected_exact.is_empty() || !parsed_profiles.is_empty() {
                     total_attempted += cf_urls.len();
                     let mut cf_stream = self.fetch_stream(cf_urls, allow_github_auth);
                     while let Some((url, res)) = cf_stream.next().await {
@@ -946,7 +1055,7 @@ impl QualitySyncClient {
                                 match serde_saphyr::from_str::<ProfilarrCustomFormat>(&txt) {
                                     Ok(cf) => {
                                         let lower = cf.name.to_ascii_lowercase();
-                                        if selected_set.is_empty() || needed_cf_names.contains(&lower) {
+                                        if selected_exact.is_empty() || needed_cf_names.contains(&lower) {
                                             let slug = slug_from_url(&url, &cf.name);
                                             let external_id = format!("profilarr:{slug}");
                                             match convert_profilarr_cf(&cf, &external_id) {
@@ -973,7 +1082,14 @@ impl QualitySyncClient {
                     .map(|(url, prof)| {
                         let slug = slug_from_url(&url, &prof.name);
                         let external_id = format!("profilarr:{slug}");
-                        convert_profilarr_profile(&prof, media_type, &external_id, &name_to_ext_id)
+                        convert_profilarr_profile(
+                            &prof,
+                            media_type,
+                            is_sonarr,
+                            &external_id,
+                            Some(slug),
+                            &name_to_ext_id,
+                        )
                     })
                     .collect();
 
@@ -1001,7 +1117,7 @@ impl QualitySyncClient {
                                     for cf_name in prof.format_scores.keys() {
                                         needed_cf_names.insert(cf_name.to_ascii_lowercase());
                                     }
-                                    parsed_profiles.push(prof);
+                                    parsed_profiles.push((url, prof));
                                 }
                                 Err(err) => warnings.push(format!(
                                     "Skipped invalid TRaSH profile {safe_url}: {err}"
@@ -1017,7 +1133,7 @@ impl QualitySyncClient {
                 let mut name_to_ext_id = BTreeMap::new();
                 let mut cf_trash_scores: BTreeMap<String, BTreeMap<String, i32>> = BTreeMap::new();
 
-                if selected_set.is_empty() || !parsed_profiles.is_empty() {
+                if selected_exact.is_empty() || !parsed_profiles.is_empty() {
                     total_attempted += cf_urls.len();
                     let mut cf_stream = self.fetch_stream(cf_urls, allow_github_auth);
                     while let Some((url, res)) = cf_stream.next().await {
@@ -1031,7 +1147,7 @@ impl QualitySyncClient {
                                 match serde_json::from_str::<TrashCustomFormat>(&txt) {
                                     Ok(cf) => {
                                         let lower = cf.name.to_ascii_lowercase();
-                                        if selected_set.is_empty()
+                                        if selected_exact.is_empty()
                                             || needed_trash_ids.contains(&cf.trash_id)
                                             || needed_cf_names.contains(&lower)
                                         {
@@ -1066,10 +1182,12 @@ impl QualitySyncClient {
 
                 let profiles = parsed_profiles
                     .into_iter()
-                    .map(|prof| {
+                    .map(|(url, prof)| {
+                        let slug = slug_from_url(&url, &prof.name);
                         convert_trash_profile(
                             &prof,
                             media_type,
+                            Some(slug),
                             &trash_id_to_ext_id,
                             &name_to_ext_id,
                             &cf_trash_scores,
@@ -1135,14 +1253,16 @@ impl QualitySyncClient {
                 if let Ok(prof) = serde_saphyr::from_str::<ProfilarrQualityProfile>(payload)
                     && (!prof.qualities.is_empty()
                         || prof.cutoff_quality.is_some()
-                        || !prof.custom_formats.is_empty())
+                        || !prof.effective_custom_formats(is_sonarr).is_empty())
                 {
                     let slug = slugify(&prof.name);
                     let ext_id = format!("profilarr:{slug}");
                     return Ok(ParsedRawPayload::QualityProfile(convert_profilarr_profile(
                         &prof,
                         media_type,
+                        is_sonarr,
                         &ext_id,
+                        Some(slug),
                         &BTreeMap::new(),
                     )));
                 }
@@ -1163,9 +1283,11 @@ impl QualitySyncClient {
                         || !prof.format_items.is_empty()
                         || !prof.format_scores.is_empty())
                 {
+                    let slug = slugify(&prof.name);
                     return Ok(ParsedRawPayload::QualityProfile(convert_trash_profile(
                         &prof,
                         media_type,
+                        (!slug.is_empty()).then_some(slug),
                         &BTreeMap::new(),
                         &BTreeMap::new(),
                         &BTreeMap::new(),
@@ -1214,19 +1336,128 @@ fn is_github_host(raw_url: &str) -> bool {
     )
 }
 
+fn map_profilarr_source(raw: &str) -> (&'static str, String) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bluray" | "blu-ray" => ("source", "BluRay".to_string()),
+        "bluray_raw" | "blurayraw" | "remux" => ("quality_modifier", "REMUX".to_string()),
+        "webdl" | "web_dl" | "web-dl" | "web" => ("source", "WEB-?DL".to_string()),
+        "webrip" | "web_rip" | "web-rip" => ("source", "WEBRip".to_string()),
+        "hdtv" | "tv" | "television" => ("source", "HDTV".to_string()),
+        "television_raw" | "televisionraw" | "raw_hd" | "rawhd" => {
+            ("quality_modifier", "Raw-?HD".to_string())
+        }
+        "dvd" => ("source", "DVD".to_string()),
+        "cam" => ("source", "CAM".to_string()),
+        "telesync" => ("source", "TELESYNC".to_string()),
+        "telecine" => ("release_title", r"\b(?:TELECINE|TC)\b".to_string()),
+        "workprint" => ("release_title", r"\b(?:WORKPRINT|WP)\b".to_string()),
+        other => ("source", other.to_string()),
+    }
+}
+
+fn map_profilarr_quality_modifier(raw: &str) -> (&'static str, String) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "remux" => ("quality_modifier", "REMUX".to_string()),
+        "brdisk" | "br-disk" | "br_disk" => ("quality_modifier", "BR-?DISK".to_string()),
+        "rawhd" | "raw-hd" | "raw_hd" => ("quality_modifier", "RAW-?HD".to_string()),
+        "regional" => ("quality_modifier", "REGIONAL".to_string()),
+        "screener" => (
+            "release_title",
+            r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
+        ),
+        other => ("quality_modifier", other.to_string()),
+    }
+}
+
 fn convert_profilarr_cf(
     cf: &ProfilarrCustomFormat,
     external_id: &str,
 ) -> std::result::Result<SyncedCustomFormat, String> {
     let mut conditions = Vec::with_capacity(cf.conditions.len());
     for c in &cf.conditions {
-        let pat = c
+        let fallback_pat = c
             .pattern
             .as_deref()
             .or(c.regex.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let Some(pat) = pat else {
+
+        let type_lower = c.cond_type.trim().to_ascii_lowercase();
+        let resolved: Option<(String, String, bool)> = match type_lower.as_str() {
+            "size" => {
+                let min = c.min.filter(|&v| v.is_finite() && v >= 0.0);
+                let max = c.max.filter(|&v| v.is_finite() && v >= 0.0);
+                if min.is_some() || max.is_some() {
+                    let min_v = min.unwrap_or(0.0);
+                    let pat = match max {
+                        Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
+                        _ => format!("{min_v}.."),
+                    };
+                    Some(("size".to_string(), pat, c.negate))
+                } else {
+                    fallback_pat.map(|p| ("size".to_string(), p.to_string(), c.negate))
+                }
+            }
+            "source" => {
+                if let Some(src) = c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (ct, pat) = map_profilarr_source(src);
+                    Some((ct.to_string(), pat, c.negate))
+                } else {
+                    fallback_pat.map(|p| ("source".to_string(), p.to_string(), c.negate))
+                }
+            }
+            "resolution" => {
+                if let Some(res) = c
+                    .resolution
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pat = if res.bytes().all(|b| b.is_ascii_digit()) {
+                        format!("{res}p")
+                    } else {
+                        res.to_string()
+                    };
+                    Some(("resolution".to_string(), pat, c.negate))
+                } else {
+                    fallback_pat.map(|p| ("resolution".to_string(), p.to_string(), c.negate))
+                }
+            }
+            "quality_modifier" => {
+                if let Some(qm) = c
+                    .quality_modifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (ct, pat) = map_profilarr_quality_modifier(qm);
+                    Some((ct.to_string(), pat, c.negate))
+                } else {
+                    fallback_pat.map(|p| ("quality_modifier".to_string(), p.to_string(), c.negate))
+                }
+            }
+            "language" => {
+                let lang = c
+                    .language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(fallback_pat);
+                lang.map(|p| ("language".to_string(), p.to_string(), c.negate ^ c.except_language))
+            }
+            "indexer_flag" => {
+                let fl = c
+                    .flag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(fallback_pat);
+                fl.map(|p| ("indexer_flag".to_string(), p.to_string(), c.negate))
+            }
+            _ => fallback_pat.map(|p| (c.cond_type.clone(), p.to_string(), c.negate)),
+        };
+
+        let Some((condition_type, pattern, negate)) = resolved else {
             if c.required {
                 return Err(format!(
                     "Skipped Profilarr CF '{}': required condition '{}' has no pattern",
@@ -1237,13 +1468,13 @@ fn convert_profilarr_cf(
         };
         conditions.push(FormatCondition {
             name: if c.name.trim().is_empty() {
-                c.cond_type.clone()
+                condition_type.clone()
             } else {
                 c.name.clone()
             },
-            condition_type: c.cond_type.clone(),
-            pattern: pat.to_string(),
-            negate: c.negate,
+            condition_type,
+            pattern,
+            negate,
             required: c.required,
         });
     }
@@ -1255,6 +1486,7 @@ fn convert_profilarr_cf(
         include_when_renaming: cf.include_when_renaming,
         conditions,
         source: "profilarr".to_string(),
+        trash_scores: BTreeMap::new(),
     })
 }
 
@@ -1313,11 +1545,23 @@ fn convert_trash_cf(
             continue;
         };
 
+        let except_lang = if spec
+            .implementation
+            .eq_ignore_ascii_case("LanguageSpecification")
+        {
+            spec.fields
+                .get("exceptLanguage")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
         conditions.push(FormatCondition {
             name: spec.name.clone(),
             condition_type,
             pattern,
-            negate: spec.negate,
+            negate: spec.negate ^ except_lang,
             required: spec.required,
         });
     }
@@ -1329,6 +1573,7 @@ fn convert_trash_cf(
         include_when_renaming: cf.include_when_renaming,
         conditions,
         source: "trash".to_string(),
+        trash_scores: cf.trash_scores.clone(),
     })
 }
 
@@ -1383,7 +1628,9 @@ fn merge_tier_entry(
 fn convert_profilarr_profile(
     prof: &ProfilarrQualityProfile,
     media_type: &str,
+    is_sonarr: bool,
     external_id: &str,
+    external_slug: Option<String>,
     name_to_ext_id: &BTreeMap<String, String>,
 ) -> SyncedQualityProfile {
     let mut order = Vec::new();
@@ -1468,7 +1715,8 @@ fn convert_profilarr_profile(
     let tiers = build_ordered_tiers(&order, &allowed_map);
     let cutoff = prof
         .cutoff_quality
-        .as_deref()
+        .as_ref()
+        .and_then(ProfilarrCutoff::as_name)
         .and_then(|c| {
             group_to_best
                 .get(&c.trim().to_ascii_lowercase())
@@ -1479,7 +1727,7 @@ fn convert_profilarr_profile(
         .unwrap_or_else(|| "Bluray-1080p".to_string());
 
     let mut format_scores = BTreeMap::new();
-    for entry in &prof.custom_formats {
+    for entry in prof.effective_custom_formats(is_sonarr) {
         let lower = entry.name.to_ascii_lowercase();
         let key = name_to_ext_id
             .get(&lower)
@@ -1490,6 +1738,7 @@ fn convert_profilarr_profile(
 
     SyncedQualityProfile {
         external_id: external_id.to_string(),
+        external_slug,
         name: prof.name.clone(),
         media_type: media_type.to_string(),
         upgrade_allowed: prof.upgrade_allowed,
@@ -1500,12 +1749,15 @@ fn convert_profilarr_profile(
         qualities: tiers,
         format_scores,
         source: "profilarr".to_string(),
+        trash_score_set: None,
+        format_items: BTreeMap::new(),
     }
 }
 
 fn convert_trash_profile(
     prof: &TrashQualityProfile,
     media_type: &str,
+    external_slug: Option<String>,
     trash_id_to_ext_id: &BTreeMap<String, String>,
     name_to_ext_id: &BTreeMap<String, String>,
     cf_trash_scores: &BTreeMap<String, BTreeMap<String, i32>>,
@@ -1618,6 +1870,7 @@ fn convert_trash_profile(
 
     SyncedQualityProfile {
         external_id: format!("trash:{}", prof.trash_id),
+        external_slug,
         name: prof.name.clone(),
         media_type: media_type.to_string(),
         upgrade_allowed: prof.upgrade_allowed,
@@ -1628,6 +1881,8 @@ fn convert_trash_profile(
         qualities: tiers,
         format_scores,
         source: "trash".to_string(),
+        trash_score_set: prof.trash_score_set.clone(),
+        format_items: prof.format_items.clone(),
     }
 }
 
@@ -1725,6 +1980,7 @@ pub fn map_arr_numeric_field(
         "LanguageSpecification" => match v {
             -2 => Some("Original".to_string()),
             -1 => Some("Any".to_string()),
+            0 => Some("Unknown".to_string()),
             1 => Some("English".to_string()),
             2 => Some("French".to_string()),
             3 => Some("Spanish".to_string()),
@@ -1733,23 +1989,86 @@ pub fn map_arr_numeric_field(
             6 => Some("Danish".to_string()),
             7 => Some("Dutch".to_string()),
             8 => Some("Japanese".to_string()),
+            9 => Some("Icelandic".to_string()),
             10 => Some("Chinese".to_string()),
             11 => Some("Russian".to_string()),
             12 => Some("Polish".to_string()),
+            13 => Some("Vietnamese".to_string()),
             14 => Some("Swedish".to_string()),
             15 => Some("Norwegian".to_string()),
             16 => Some("Finnish".to_string()),
             17 => Some("Turkish".to_string()),
             18 => Some("Portuguese".to_string()),
+            19 => Some("Flemish".to_string()),
+            20 => Some("Greek".to_string()),
             21 => Some("Korean".to_string()),
             22 => Some("Hungarian".to_string()),
             23 => Some("Hebrew".to_string()),
-            24 => Some("Czech".to_string()),
-            25 => Some("Hindi".to_string()),
-            26 => Some("Thai".to_string()),
-            29 => Some("Arabic".to_string()),
-            30 => Some("Ukrainian".to_string()),
-            _ => None,
+            24 => Some("Lithuanian".to_string()),
+            25 => Some("Czech".to_string()),
+            // IDs >= 26 diverge between Sonarr v4 and Radarr v5 Language enums
+            _ if is_sonarr => match v {
+                26 => Some("Arabic".to_string()),
+                27 => Some("Hindi".to_string()),
+                28 => Some("Bulgarian".to_string()),
+                29 => Some("Malayalam".to_string()),
+                30 => Some("Ukrainian".to_string()),
+                31 => Some("Slovak".to_string()),
+                32 => Some("Thai".to_string()),
+                33 => Some("Portuguese".to_string()), // Portuguese (Brazil)
+                34 => Some("Spanish".to_string()),    // Spanish (Latino)
+                35 => Some("Romanian".to_string()),
+                36 => Some("Latvian".to_string()),
+                37 => Some("Persian".to_string()),
+                38 => Some("Catalan".to_string()),
+                39 => Some("Croatian".to_string()),
+                40 => Some("Serbian".to_string()),
+                41 => Some("Bosnian".to_string()),
+                42 => Some("Estonian".to_string()),
+                43 => Some("Tamil".to_string()),
+                44 => Some("Indonesian".to_string()),
+                45 => Some("Telugu".to_string()),
+                46 => Some("Macedonian".to_string()),
+                47 => Some("Slovenian".to_string()),
+                48 => Some("Bengali".to_string()),
+                49 => Some("Kannada".to_string()),
+                50 => Some("Albanian".to_string()),
+                51 => Some("Afrikaans".to_string()),
+                _ => None,
+            },
+            _ => match v {
+                26 => Some("Hindi".to_string()),
+                27 => Some("Romanian".to_string()),
+                28 => Some("Thai".to_string()),
+                29 => Some("Bulgarian".to_string()),
+                30 => Some("Portuguese".to_string()), // Portuguese (Brazil)
+                31 => Some("Arabic".to_string()),
+                32 => Some("Ukrainian".to_string()),
+                33 => Some("Persian".to_string()),
+                34 => Some("Bengali".to_string()),
+                35 => Some("Slovak".to_string()),
+                36 => Some("Latvian".to_string()),
+                37 => Some("Spanish".to_string()), // Spanish (Latino)
+                38 => Some("Catalan".to_string()),
+                39 => Some("Croatian".to_string()),
+                40 => Some("Serbian".to_string()),
+                41 => Some("Bosnian".to_string()),
+                42 => Some("Estonian".to_string()),
+                43 => Some("Tamil".to_string()),
+                44 => Some("Indonesian".to_string()),
+                45 => Some("Macedonian".to_string()),
+                46 => Some("Slovenian".to_string()),
+                47 => Some("Malayalam".to_string()),
+                48 => Some("Kannada".to_string()),
+                49 => Some("Albanian".to_string()),
+                50 => Some("Afrikaans".to_string()),
+                51 => Some("Telugu".to_string()),
+                52 => Some("Marathi".to_string()),
+                53 => Some("Punjabi".to_string()),
+                54 => Some("Gujarati".to_string()),
+                55 => Some("Sinhala".to_string()),
+                _ => None,
+            },
         },
         "IndexerFlagSpecification" => match v {
             1 => Some("G_Freeleech".to_string()),
@@ -1921,5 +2240,192 @@ mod tests {
         assert!(!is_safe_manifest_segment("%2e%2e"));
         assert!(!is_safe_manifest_segment("bad\nfile.yml"));
         assert!(!is_safe_manifest_segment("bad%0afile.yml"));
+    }
+
+    #[test]
+    fn trash_language_except_language_xors_negate_and_maps_radarr_sonarr_tables() {
+        let not_english_json = r#"{
+            "trash_id": "lang-not-en",
+            "name": "Language: Not English",
+            "trash_scores": { "default": -10000 },
+            "specifications": [
+                {
+                    "name": "Not English Language",
+                    "implementation": "LanguageSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": { "value": 1, "exceptLanguage": true }
+                },
+                {
+                    "name": "Double Negated",
+                    "implementation": "LanguageSpecification",
+                    "negate": true,
+                    "required": false,
+                    "fields": { "value": 2, "exceptLanguage": true }
+                }
+            ]
+        }"#;
+        let ParsedRawPayload::CustomFormat(cf) =
+            QualitySyncClient::parse_raw_payload("trash", "movie", not_english_json).unwrap()
+        else {
+            panic!("expected CustomFormat");
+        };
+        assert_eq!(cf.conditions[0].condition_type, "language");
+        assert_eq!(cf.conditions[0].pattern, "English");
+        assert!(cf.conditions[0].negate, "exceptLanguage=true with negate=false must negate");
+        assert!(
+            !cf.conditions[1].negate,
+            "exceptLanguage=true with negate=true must XOR to false"
+        );
+        assert_eq!(cf.trash_scores.get("default"), Some(&-10000));
+
+        // Radarr vs Sonarr numeric language mapping table
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(13), false),
+            Some("Vietnamese".to_string())
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(20), false),
+            Some("Greek".to_string())
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(27), false),
+            Some("Romanian".to_string())
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(27), true),
+            Some("Hindi".to_string())
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(35), true),
+            Some("Romanian".to_string())
+        );
+        assert_eq!(
+            map_arr_numeric_field("LanguageSpecification", &serde_json::Number::from(44), false),
+            Some("Indonesian".to_string())
+        );
+    }
+
+    #[test]
+    fn real_dictionarry_profilarr_yaml_cf_and_profile_parse_faithfully() {
+        let cf_yaml = r#"
+name: 2160p Remux Freeleech
+description: Real Dictionarry-Hub typed conditions fixture
+include_when_renaming: false
+conditions:
+  - name: 2160p
+    type: resolution
+    resolution: 2160p
+    negate: false
+    required: true
+  - name: BluRay
+    type: source
+    source: bluray
+    negate: false
+    required: true
+  - name: Remux
+    type: quality_modifier
+    quality_modifier: remux
+    negate: false
+    required: true
+  - name: Not French
+    type: language
+    language: French
+    exceptLanguage: true
+    negate: false
+    required: true
+  - name: Freeleech
+    type: indexer_flag
+    flag: G_Freeleech
+    negate: false
+    required: false
+  - name: Size Bounds
+    type: size
+    min: 20
+    max: 120
+    negate: false
+    required: false
+"#;
+        let ParsedRawPayload::CustomFormat(cf) =
+            QualitySyncClient::parse_raw_payload("profilarr", "movie", cf_yaml).unwrap()
+        else {
+            panic!("expected CustomFormat");
+        };
+        assert_eq!(cf.conditions.len(), 6);
+        assert_eq!(cf.conditions[0].condition_type, "resolution");
+        assert_eq!(cf.conditions[0].pattern, "2160p");
+        assert_eq!(cf.conditions[1].condition_type, "source");
+        assert_eq!(cf.conditions[1].pattern, "BluRay");
+        assert_eq!(cf.conditions[2].condition_type, "quality_modifier");
+        assert_eq!(cf.conditions[2].pattern, "REMUX");
+        assert_eq!(cf.conditions[3].condition_type, "language");
+        assert_eq!(cf.conditions[3].pattern, "French");
+        assert!(cf.conditions[3].negate);
+        assert_eq!(cf.conditions[4].condition_type, "indexer_flag");
+        assert_eq!(cf.conditions[4].pattern, "G_Freeleech");
+        assert_eq!(cf.conditions[5].condition_type, "size");
+        assert_eq!(cf.conditions[5].pattern, "20..120");
+
+        let prof_yaml = r#"
+name: 1080p Balanced
+upgrades_allowed: true
+min_custom_format_score: -500
+upgrade_until_score: 2500
+min_score_increment: 10
+upgrade_until:
+  id: 7
+  name: Bluray-1080p
+qualities:
+  - id: 7
+    name: Bluray-1080p
+    allowed: true
+  - id: -1
+    name: WEB 1080p
+    allowed: true
+    qualities:
+      - id: 3
+        name: WEBDL-1080p
+      - id: 12
+        name: WEBRip-1080p
+custom_formats:
+  - name: Shared HDR
+    score: 500
+custom_formats_radarr:
+  - name: IMAX Enhanced
+    score: 800
+custom_formats_sonarr:
+  - name: Season Pack
+    score: 600
+"#;
+        let ParsedRawPayload::QualityProfile(movie_prof) =
+            QualitySyncClient::parse_raw_payload("profilarr", "movie", prof_yaml).unwrap()
+        else {
+            panic!("expected QualityProfile");
+        };
+        assert!(movie_prof.upgrade_allowed);
+        assert_eq!(movie_prof.cutoff_quality, "Bluray-1080p");
+        assert_eq!(movie_prof.min_format_score, -500);
+        assert_eq!(movie_prof.cutoff_format_score, 2500);
+        assert_eq!(movie_prof.min_upgrade_increment, 10);
+        assert_eq!(
+            movie_prof.format_scores.get("profilarr:shared-hdr"),
+            Some(&500)
+        );
+        assert_eq!(
+            movie_prof.format_scores.get("profilarr:imax-enhanced"),
+            Some(&800)
+        );
+        assert!(!movie_prof.format_scores.contains_key("profilarr:season-pack"));
+
+        let ParsedRawPayload::QualityProfile(tv_prof) =
+            QualitySyncClient::parse_raw_payload("profilarr", "series", prof_yaml).unwrap()
+        else {
+            panic!("expected QualityProfile");
+        };
+        assert_eq!(
+            tv_prof.format_scores.get("profilarr:season-pack"),
+            Some(&600)
+        );
+        assert!(!tv_prof.format_scores.contains_key("profilarr:imax-enhanced"));
     }
 }

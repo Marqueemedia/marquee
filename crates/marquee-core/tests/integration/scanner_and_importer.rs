@@ -1776,6 +1776,11 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
             })
             .collect::<Vec<_>>()
     };
+    let make_simple_tiers = |allowed: &[&str]| {
+        let mut tiers = make_tiers(allowed);
+        marquee_domain::quality::apply_simple_stage_groups("movie", &mut tiers);
+        tiers
+    };
 
     let prof_1080_web = rt
         .quality
@@ -1788,7 +1793,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
-            qualities: make_tiers(&["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"]),
+            qualities: make_simple_tiers(&["WEBDL-1080p", "WEBRip-1080p", "WEBDL-720p"]),
             format_scores: BTreeMap::new(),
             simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
                 enabled: true,
@@ -1809,7 +1814,12 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
             min_format_score: 0,
             cutoff_format_score: 0,
             min_upgrade_increment: 1,
-            qualities: make_tiers(&["Remux-2160p", "Bluray-2160p", "WEBDL-2160p", "WEBDL-1080p"]),
+            qualities: make_simple_tiers(&[
+                "Remux-2160p",
+                "Bluray-2160p",
+                "WEBDL-2160p",
+                "WEBDL-1080p",
+            ]),
             format_scores: BTreeMap::new(),
             simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
                 enabled: true,

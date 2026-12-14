@@ -2,7 +2,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { i18n } from '@/i18n';
 import QualityProfileEditor from '@/components/quality/QualityProfileEditor.vue';
+import CreateProfileModal from '@/components/quality/editor/CreateProfileModal.vue';
+import FileSizeLimitsTab from '@/components/quality/FileSizeLimitsTab.vue';
+import { TIER_META } from '@/components/quality/size-limits/tierMeta';
+import { CONDITION_TYPE_OPTIONS } from '@/lib/quality';
 import {
+  ANIME_PRESETS_FALLBACK,
+  MOVIE_STAGES,
+  SIZE_STRATEGY_PRESETS,
   detectActiveSizeStrategy,
   profileTargetLabel,
   toDraft,
@@ -20,6 +27,7 @@ const mockDeleteProfile = vi.fn();
 const mockCreateProfile = vi.fn();
 const mockGetBadGroups = vi.fn();
 const mockListAnimePresets = vi.fn();
+const mockGetSimpleCatalog = vi.fn();
 
 vi.mock('@/api/quality', () => ({
   simulateQualityProfile: (...args: unknown[]) => mockSimulate(...(args as [])),
@@ -27,6 +35,7 @@ vi.mock('@/api/quality', () => ({
   deleteQualityProfile: (...args: unknown[]) => mockDeleteProfile(...args),
   createQualityProfile: (...args: unknown[]) => mockCreateProfile(...args),
   applyQualitySizePreset: vi.fn().mockResolvedValue([]),
+  updateQualityDefinition: vi.fn(),
   getBadGroupsFeed: (...args: unknown[]) => mockGetBadGroups(...args),
   refreshBadGroupsFeed: vi.fn().mockResolvedValue({
     source: 'trash',
@@ -43,6 +52,7 @@ vi.mock('@/api/quality', () => ({
     last_error: null,
   }),
   listAnimePresets: (...args: unknown[]) => mockListAnimePresets(...args),
+  getSimpleCatalog: (...args: unknown[]) => mockGetSimpleCatalog(...args),
   createCustomFormat: vi.fn(),
   updateCustomFormat: vi.fn(),
 }));
@@ -134,38 +144,60 @@ const sampleFormats: CustomFormatResponse[] = [
     id: 'cf-1',
     name: 'DV HDR10',
     description: 'Dolby Vision with HDR10 fallback',
-    category: 'hdr',
+    category: 'video_hdr',
     source: 'trash',
     include_when_renaming: false,
     conditions: [
       { name: 'DV', condition_type: 'hdr', pattern: 'DV', negate: false, required: true },
     ],
+    compile_warnings: [
+      { source: 'custom_format:DV HDR10', pattern: '[invalid', error: 'unclosed group' },
+    ],
   } as CustomFormatResponse,
 ];
 
-const sampleDefinitions: QualityDefinitionResponse[] = [
-  { id: '1', quality_name: 'Remux-2160p', min_mb_per_min: 150, preferred_mb_per_min: 300, max_mb_per_min: 400 },
-  { id: '2', quality_name: 'Bluray-1080p', min_mb_per_min: 15, preferred_mb_per_min: 50, max_mb_per_min: 85 },
-  { id: '3', quality_name: 'WEBDL-1080p', min_mb_per_min: 10, preferred_mb_per_min: 50, max_mb_per_min: 120 },
-] as QualityDefinitionResponse[];
+const compactAllDefinitions: QualityDefinitionResponse[] = SIZE_STRATEGY_PRESETS.find(
+  (p) => p.key === 'compact',
+)!.tiers.map((t, i) => ({
+  id: String(i + 1),
+  quality_name: t.name,
+  title: t.name,
+  min_mb_per_min: t.min_mb_per_min,
+  preferred_mb_per_min: null,
+  max_mb_per_min: t.max_mb_per_min,
+}));
 
 describe('QualityProfileEditor presets helpers', () => {
-  it('propagates stage groups and enables sibling tiers in simple mode toDraft', () => {
+  it('preserves DB-owned per-tier allowed flags in simple mode toDraft without forcing siblings', () => {
     const draft = toDraft(makeSimpleProfile());
     const webdl = draft.qualities.find((q) => q.name === 'WEBDL-1080p');
     const webrip = draft.qualities.find((q) => q.name === 'WEBRip-1080p');
     expect(webdl?.group).toBe('WEB 1080p');
     expect(webrip?.group).toBe('WEB 1080p');
-    expect(webrip?.allowed).toBe(true);
+    expect(webdl?.allowed).toBe(true);
+    expect(webrip?.allowed).toBe(false);
   });
 
-  it('detects compact size strategy and custom overrides', () => {
-    expect(detectActiveSizeStrategy(sampleDefinitions)).toBe('compact');
-    const customDefs = [
-      { ...sampleDefinitions[0], max_mb_per_min: 999 },
-      sampleDefinitions[1],
-    ];
-    expect(detectActiveSizeStrategy(customDefs)).toBe('custom');
+  it('excludes HDTV-720p from Movie 720p HD stage and checks all 16 tiers in detectActiveSizeStrategy', () => {
+    const movie720 = MOVIE_STAGES.find((s) => s.id === '720p');
+    expect(movie720?.tiers).not.toContain('HDTV-720p');
+
+    expect(detectActiveSizeStrategy(compactAllDefinitions)).toBe('compact');
+    // Modifying even CAM (tier #16) must flip detection to 'custom'
+    const modifiedCam = compactAllDefinitions.map((d) =>
+      d.quality_name === 'CAM' ? { ...d, max_mb_per_min: 99 } : d,
+    );
+    expect(detectActiveSizeStrategy(modifiedCam)).toBe('custom');
+  });
+
+  it('exposes all 12 ConditionKind options and includes Telesync and CAM in TIER_META', () => {
+    expect(CONDITION_TYPE_OPTIONS).toHaveLength(12);
+    const values = CONDITION_TYPE_OPTIONS.map((o) => o.value);
+    expect(values).toEqual(
+      expect.arrayContaining(['quality_modifier', 'language', 'size', 'indexer_flag']),
+    );
+    const metaIds = TIER_META.map((m) => m.id);
+    expect(metaIds).toEqual(expect.arrayContaining(['Telesync', 'CAM']));
   });
 
   it('formats profileTargetLabel from cutoff_quality', () => {
@@ -179,6 +211,7 @@ describe('QualityProfileEditor component', () => {
     vi.clearAllMocks();
     mockSimulate.mockResolvedValue(sampleSimulation);
     mockUpdateProfile.mockResolvedValue({});
+    mockCreateProfile.mockResolvedValue({ id: 'prof-new', name: 'New Anime' });
     mockGetBadGroups.mockResolvedValue({
       source: 'trash',
       custom_url: null,
@@ -186,22 +219,24 @@ describe('QualityProfileEditor component', () => {
       last_synced_at: null,
       last_error: null,
     });
-    mockListAnimePresets.mockResolvedValue([]);
+    mockListAnimePresets.mockResolvedValue(ANIME_PRESETS_FALLBACK);
+    mockGetSimpleCatalog.mockRejectedValue(new Error('offline fallback'));
   });
 
-  it('prevents disabling the last allowed stage in simple mode and forces cutoff_format_score=0 on save', async () => {
+  it('prevents disabling the last allowed stage in simple mode, badges global controls, and forces cutoff_format_score=0 on save', async () => {
     const wrapper = mount(QualityProfileEditor, {
       global: { plugins: [i18n] },
       props: {
         mode: 'simple',
         profiles: [makeSimpleProfile()],
         formats: sampleFormats,
-        definitions: sampleDefinitions,
+        definitions: compactAllDefinitions,
       },
     });
     await flushPromises();
 
     expect(mockSimulate).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('GLOBAL · SAVES IMMEDIATELY');
 
     // Disable 1080p Disc (the current target) -> cutoff falls back to 1080p WEB
     const blurayBtn = wrapper
@@ -218,7 +253,7 @@ describe('QualityProfileEditor component', () => {
     await webBtn!.trigger('click');
     expect(webBtn!.text()).toContain('ONLY');
 
-    // Save profile -> simple mode forces cutoff_format_score: 0 and includes simple_config
+    // Save profile -> simple mode forces cutoff_format_score: 0 and preserves WEBRip-1080p=false
     const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Profile'));
     expect(saveBtn).toBeDefined();
     await saveBtn!.trigger('click');
@@ -230,44 +265,168 @@ describe('QualityProfileEditor component', () => {
     expect(payload.cutoff_format_score).toBe(0);
     expect(payload.cutoff_quality).toBe('WEBDL-1080p');
     expect(payload.simple_config).toBeTruthy();
+    const savedWebrip = payload.qualities.find((q: { name: string }) => q.name === 'WEBRip-1080p');
+    expect(savedWebrip.allowed).toBe(false);
   });
 
-  it('guards against disabling the last allowed tier in advanced mode and sends simple_config=null on save', async () => {
+  it('cleans hidden tiers and anime fields on media_type switch and allows clearing anime_preset', async () => {
+    const animeProfile = makeSimpleProfile({
+      id: 'prof-anime-1',
+      media_type: 'anime',
+      qualities: [
+        { name: 'HDTV-1080p', allowed: true, group: null, min_mb_per_min: null, max_mb_per_min: null },
+        { name: 'WEBDL-1080p', allowed: true, group: 'WEB 1080p', min_mb_per_min: null, max_mb_per_min: null },
+      ],
+      cutoff_quality: 'WEBDL-1080p',
+      simple_config: {
+        ...ANIME_PRESETS_FALLBACK[1].config,
+      },
+    });
     const wrapper = mount(QualityProfileEditor, {
       global: { plugins: [i18n] },
       props: {
-        mode: 'advanced',
-        profiles: [makeAdvancedProfile()],
+        mode: 'simple',
+        profiles: [animeProfile],
         formats: sampleFormats,
-        definitions: sampleDefinitions,
+        definitions: compactAllDefinitions,
       },
     });
     await flushPromises();
 
-    // Unchecking the only allowed tier (4K Remux) emits an error and keeps it allowed
-    const remuxRow = wrapper
-      .findAll('div')
-      .find((d) => d.text().includes('4K Remux') && d.text().includes('TARGET') && d.findAll('input[type="checkbox"]').length === 1);
-    expect(remuxRow).toBeDefined();
-    const remuxCheckbox = remuxRow!.find('input[type="checkbox"]');
-    await remuxCheckbox.trigger('change');
-    expect(wrapper.emitted('error')?.[0]?.[0]).toContain('At least one quality tier must remain allowed');
+    // Clicking "Clear anime preset" clears anime_preset back to null
+    const clearBtn = wrapper.findAll('button').find((b) => b.text().includes('Clear anime preset'));
+    expect(clearBtn).toBeDefined();
+    await clearBtn!.trigger('click');
 
-    // Click "Top Priority" stance on DV HDR10 custom format
+    // Re-apply anime preset, then switch media_type from anime -> movie -> must clear anime fields & HDTV-1080p
+    const dualBtn = wrapper.findAll('button').find((b) => b.text().includes('Dual Audio Upgrade'));
+    await dualBtn!.trigger('click');
+    const mtSelect = wrapper.find('select[aria-label="Media type"]');
+    await mtSelect.setValue('movie');
+    await mtSelect.trigger('change');
+
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Profile'));
+    await saveBtn!.trigger('click');
+    await flushPromises();
+
+    const [, payload] = mockUpdateProfile.mock.calls[0];
+    expect(payload.media_type).toBe('movie');
+    expect(payload.simple_config.anime_preset).toBeNull();
+    expect(payload.simple_config.prefer_seadex).toBe(false);
+    const hdtv = payload.qualities.find((q: { name: string }) => q.name === 'HDTV-1080p');
+    expect(hdtv.allowed).toBe(false);
+  });
+
+  it('defaults Advanced Mode to raw scores, supports group TARGET badge, tier reordering, compile warnings, and non-destructive stance clicks', async () => {
+    const groupProfile = makeAdvancedProfile({
+      cutoff_quality: 'WEB 1080p',
+      qualities: [
+        { name: 'Remux-2160p', allowed: true, group: null, min_mb_per_min: null, max_mb_per_min: null },
+        { name: 'WEBDL-1080p', allowed: true, group: 'WEB 1080p', min_mb_per_min: null, max_mb_per_min: null },
+        { name: 'WEBRip-1080p', allowed: true, group: 'WEB 1080p', min_mb_per_min: null, max_mb_per_min: null },
+      ],
+      format_scores: { 'cf-1': 1500 },
+    });
+
+    const wrapper = mount(QualityProfileEditor, {
+      global: { plugins: [i18n] },
+      props: {
+        mode: 'advanced',
+        profiles: [groupProfile],
+        formats: sampleFormats,
+        definitions: compactAllDefinitions,
+      },
+    });
+    await flushPromises();
+
+    // Group cutoff 'WEB 1080p' displays TARGET badge on grouped tiers & warning badge on CF
+    expect(wrapper.text()).toContain('TARGET');
+    expect(wrapper.text()).toContain('1 warning');
+
+    // Default showRawScores = true exposes exact numeric input with precision score 1500
+    const scoreInput = wrapper.find('input[aria-label="Custom format score"]');
+    expect(scoreInput.exists()).toBe(true);
+    expect((scoreInput.element as HTMLInputElement).value).toBe('1500');
+
+    // Toggle off Show Raw Scores -> clicking already-active "Top Priority" must NOT overwrite 1500 -> 1800
+    const rawCheckbox = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Show Raw Scores'))!
+      .find('input[type="checkbox"]');
+    await rawCheckbox.setValue(false);
+
     const topPickBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Top Priority');
     expect(topPickBtn).toBeDefined();
     await topPickBtn!.trigger('click');
 
-    // Save profile -> advanced mode sends simple_config: null and preserves cutoff_format_score
+    // Reorder tier: move WEBDL-1080p up
+    const moveUpBtn = wrapper.find('button[aria-label="Move WEBDL-1080p up"]');
+    expect(moveUpBtn.exists()).toBe(true);
+    await moveUpBtn.trigger('click');
+
     const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('Save Profile'));
     await saveBtn!.trigger('click');
     await flushPromises();
 
     expect(mockUpdateProfile).toHaveBeenCalledTimes(1);
-    const [id, payload] = mockUpdateProfile.mock.calls[0];
-    expect(id).toBe('prof-adv-1');
+    const [, payload] = mockUpdateProfile.mock.calls[0];
     expect(payload.simple_config).toBeNull();
-    expect(payload.cutoff_format_score).toBe(10000);
-    expect(payload.format_scores['cf-1']).toBeGreaterThan(0);
+    expect(payload.format_scores['cf-1']).toBe(1500);
+    expect(payload.qualities[0].name).toBe('WEBDL-1080p');
+  });
+
+  it('shows curated Anime presets in CreateProfileModal when media_type is anime', async () => {
+    const wrapper = mount(CreateProfileModal, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+      props: { open: true, mode: 'simple' },
+    });
+    await flushPromises();
+
+    const nameInput = wrapper.find('input[placeholder*="4K Living Room"]');
+    await nameInput.setValue('My Anime');
+    const selects = wrapper.findAll('select');
+    await selects[0].setValue('anime');
+    await flushPromises();
+
+    // Starting preset select should offer the 3 curated anime presets
+    const presetTexts = wrapper.findAll('select')[1].findAll('option').map((o) => o.text());
+    expect(presetTexts.join(' | ')).toContain('Subbed Fast');
+    expect(presetTexts.join(' | ')).toContain('Dual Audio');
+    expect(presetTexts.join(' | ')).toContain('Archival');
+
+    await wrapper.findAll('select')[1].setValue('dual_audio');
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(mockCreateProfile).toHaveBeenCalledTimes(1);
+    const createdPayload = mockCreateProfile.mock.calls[0][0];
+    expect(createdPayload.media_type).toBe('anime');
+    expect(createdPayload.simple_config.anime_preset).toBe('dual_audio');
+    expect(createdPayload.simple_config.prefer_seadex).toBe(true);
+  });
+
+  it('re-detects activePreset inside FileSizeLimitsTab discardCustomChanges', async () => {
+    const wrapper = mount(FileSizeLimitsTab, {
+      global: { plugins: [i18n] },
+      props: { definitions: compactAllDefinitions },
+    });
+    await flushPromises();
+
+    // Modify exact min -> becomes dirty and activePreset becomes 'custom'
+    const customBtn = wrapper.findAll('button').find((b) => b.text().includes('Custom'));
+    expect(customBtn).toBeDefined();
+    await customBtn!.trigger('click');
+
+    const minInputs = wrapper.findAll('input[type="number"]');
+    await minInputs[0].setValue('99');
+    await minInputs[0].trigger('input');
+
+    // Discard restores activePreset back to 'Compact' (detected from props.definitions)
+    const discardBtn = wrapper.findAll('button').find((b) => b.text().includes('Discard'));
+    expect(discardBtn).toBeDefined();
+    await discardBtn!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Compact');
   });
 });

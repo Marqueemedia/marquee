@@ -23,6 +23,7 @@ const loading = ref(false);
 const importing = ref(false);
 const entries = ref<CatalogProfileEntryResponse[]>([]);
 const selectedUrls = ref<string[]>([]);
+const importWarnings = ref<string[]>([]);
 
 function selectEcosystem(next: 'profilarr' | 'trash'): void {
   kind.value = next;
@@ -69,6 +70,7 @@ function toggleUrl(url: string): void {
 async function importSelected(): Promise<void> {
   if (!selectedUrls.value.length) return;
   importing.value = true;
+  importWarnings.value = [];
   try {
     const res = await importQualityCatalog({
       kind: kind.value,
@@ -77,9 +79,13 @@ async function importSelected(): Promise<void> {
       media_type: mediaType.value,
       selected_urls: selectedUrls.value,
     });
+    importWarnings.value = res.warnings ?? [];
+    const warnSuffix = importWarnings.value.length
+      ? ` (${importWarnings.value.length} warning${importWarnings.value.length === 1 ? '' : 's'})`
+      : '';
     emit(
       'notify',
-      `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} custom format(s) from ${res.kind}.`,
+      `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} custom format(s) from ${res.kind}${warnSuffix}.`,
     );
     selectedUrls.value = [];
     emit('reload');
@@ -194,6 +200,15 @@ async function importSelected(): Promise<void> {
           <span v-if="entry.already_imported" class="chip text-ok text-[10px] shrink-0">IMPORTED</span>
         </label>
       </div>
+      <ul
+        v-if="importWarnings.length"
+        class="rounded-ui border border-warn/40 bg-warn-soft p-2.5 space-y-1 text-[11px] font-mono text-warn"
+        role="status"
+      >
+        <li v-for="(w, idx) in importWarnings" :key="idx" class="break-words">
+          {{ w }}
+        </li>
+      </ul>
     </div>
   </div>
 </template>

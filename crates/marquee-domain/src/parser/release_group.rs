@@ -55,14 +55,29 @@ fn is_tech_or_tracker_paren(inner: &str) -> bool {
         || matches!(up.as_str(), "TGX" | "EZTV" | "RARTV" | "RARBG" | "REQ")
 }
 
-/// Known hyphenated release groups whose names contain an internal `-` (e.g., `-D-Z0N3`, `-E-N-D`).
+/// Known hyphenated and special release groups whose names contain an internal `-`
+/// (e.g., `-Hi-Fi`, `-Erai-raws`, `-Tsundere-Raws`, `-DON-HD`, `-WiKi-HD`, `-D-Z0N3`, `-E-N-D`).
 const KNOWN_HYPHENATED_GROUPS: &[&str] = &[
+    "Hi-Fi",
+    "Erai-raws",
+    "Tsundere-Raws",
+    "Ohys-Raws",
+    "Leopard-Raws",
+    "Beatrice-Raws",
+    "LowPower-Raws",
+    "Snow-Raws",
+    "VCB-Studio",
+    "DON-HD",
+    "WiKi-HD",
     "D-Z0N3",
     "E-N-D",
-    "KRaLiMaRKo",
     "HONE-HDR",
-    "BLUTONiUM",
     "BMF-HD",
+    "SubsPlease",
+    "KRaLiMaRKo",
+    "BLUTONiUM",
+    "HD-MaNiAcS",
+    "B-Global",
 ];
 
 /// Compound technical tokens ending in `-<suffix>` that must NEVER be split as a `-GROUP`.
@@ -167,7 +182,8 @@ pub(super) fn extract_release_group(
     }
     cleaned = cleaned.trim_end_matches([']', ')']);
 
-    // Check known hyphenated groups first (e.g. `...-D-Z0N3`)
+    // Check known hyphenated groups first (e.g. `...-D-Z0N3`, `...-Hi-Fi`, `...-Erai-raws`),
+    // still requiring release context before the leading `-` so ordinary titles never false-match.
     let cleaned_no_rev = strip_trailing_revision_suffixes(cleaned);
     for known in KNOWN_HYPHENATED_GROUPS {
         let needle_len = known.len() + 1;
@@ -176,8 +192,17 @@ pub(super) fn extract_release_group(
             && cleaned_no_rev.as_bytes()[cleaned_no_rev.len() - known.len()..]
                 .eq_ignore_ascii_case(known.as_bytes())
         {
-            let start = cleaned_no_rev.len() - known.len();
-            return Some(cleaned_no_rev[start..].to_string());
+            let prefix_len = cleaned_no_rev.len() - needle_len;
+            let prefix = &cleaned_no_rev[..prefix_len];
+            let has_release_context = prefix.ends_with(']')
+                || first_tech_idx.is_some_and(|idx| idx < prefix_len)
+                || tokens.iter().any(|t| {
+                    t.start < prefix_len && matches!(t.text, "WEB" | "BD" | "DVD" | "SD")
+                });
+            if has_release_context {
+                let start = cleaned_no_rev.len() - known.len();
+                return Some(cleaned_no_rev[start..].to_string());
+            }
         }
     }
 

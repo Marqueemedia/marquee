@@ -26,6 +26,8 @@ pub struct EvaluateReleaseBody {
     pub size_bytes: Option<u64>,
     pub runtime_mins: Option<i32>,
     pub indexer_flags: Option<Vec<String>>,
+    #[serde(default)]
+    pub original_language: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -97,6 +99,7 @@ async fn evaluate_release(
         size_bytes: body.size_bytes,
         runtime_mins: body.runtime_mins,
         indexer_flags: &flags,
+        original_language: body.original_language.as_deref(),
         ..Default::default()
     };
     let eval = state

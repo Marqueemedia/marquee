@@ -1,12 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{
-    Json,
-    extract::{Query, State},
-    http::StatusCode,
-};
-use serde::Deserialize;
+use axum::{Json, extract::State, http::StatusCode};
 use serde_json::Value;
 
 use marquee_core::AppRuntime;
@@ -14,22 +9,15 @@ use marquee_domain::{MediaFileId, MediaType, VersionTargetId};
 
 use super::{
     episode_file_to_arr_json, join_abs_path, list_scoped_targets, load_scoped_target_and_item,
-    movie_file_to_arr_json, parse_csv_i64_set, root_folder_path_map,
+    movie_file_to_arr_json, root_folder_path_map,
 };
-use crate::{ArrError, ArrId, ArrPrincipal, ArrScopeExt};
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MovieFileListQuery {
-    pub movie_id: Option<i64>,
-    pub movie_file_ids: Option<String>,
-}
+use crate::{ArrError, ArrId, ArrPrincipal, ArrQuery, ArrScopeExt};
 
 pub async fn list_movie_files(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<MovieFileListQuery>,
+    q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     if !scope.allows_media_type(MediaType::Movie) {
@@ -37,10 +25,11 @@ pub async fn list_movie_files(
     }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    let file_id_filter = parse_csv_i64_set(q.movie_file_ids.as_deref());
+    let movie_id = q.get_i64("movieId");
+    let file_id_filter = q.get_i64_set("movieFileIds");
 
     let mut out = Vec::new();
-    if let Some(mid) = q.movie_id {
+    if let Some(mid) = movie_id {
         let (detail, _) =
             load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(mid), true, "Movie")
                 .await?;
@@ -154,18 +143,11 @@ pub async fn delete_movie_file(
     Ok(StatusCode::OK)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodeFileListQuery {
-    pub series_id: Option<i64>,
-    pub episode_file_ids: Option<String>,
-}
-
 pub async fn list_episode_files(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<EpisodeFileListQuery>,
+    q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     if !scope.allows_media_type(MediaType::Series) {
@@ -173,10 +155,11 @@ pub async fn list_episode_files(
     }
     let libs = runtime.libraries.list().await?;
     let rf_map = root_folder_path_map(&libs);
-    let file_id_filter = parse_csv_i64_set(q.episode_file_ids.as_deref());
+    let series_id = q.get_i64("seriesId");
+    let file_id_filter = q.get_i64_set("episodeFileIds");
 
     let mut out = Vec::new();
-    if let Some(sid) = q.series_id {
+    if let Some(sid) = series_id {
         let (detail, _) = load_scoped_target_and_item(
             &runtime,
             scope,

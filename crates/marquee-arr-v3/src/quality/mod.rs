@@ -11,6 +11,7 @@ pub use custom_formats::{
     create_custom_format, custom_format_schema, delete_custom_format, get_custom_format,
     list_custom_formats, update_custom_format,
 };
+pub(crate) use custom_formats::indexer_flag_name_to_id;
 pub use definitions::{
     bulk_update_quality_definitions, get_quality_definition, list_quality_definitions,
     update_quality_definition,

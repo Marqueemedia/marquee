@@ -197,6 +197,7 @@ function toggleUnlimited(checked: boolean): void {
 function discardCustomChanges(): void {
   draft.value = cloneDefs(props.definitions);
   dirtyIds.value = new Set();
+  activePreset.value = detectActiveSizeStrategy(props.definitions);
 }
 
 function selectStrategy(presetKey: string): void {
@@ -314,7 +315,7 @@ async function saveLimits(): Promise<void> {
         <!-- Collapsed Legacy / SD Tiers -->
         <details class="rounded-ui border border-border bg-card p-3.5">
           <summary class="text-xs font-semibold text-muted cursor-pointer select-none">
-            Legacy &amp; SD Formats (HDTV / DVD)
+            Legacy, SD &amp; Pre-Retail Formats (HDTV / DVD / TS / CAM)
           </summary>
           <div class="mt-3 space-y-2">
             <button

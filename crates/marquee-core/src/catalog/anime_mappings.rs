@@ -4,6 +4,7 @@ use chrono::Utc;
 use marquee_db::entities::anime_id_mappings;
 use marquee_domain::AnimeMappingId;
 use marquee_integrations::metadata::FribbEntry;
+use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 
 use super::{CatalogService, FRIBB_INSERT_CHUNK_SIZE};
@@ -165,26 +166,34 @@ impl CatalogService {
         &self,
         query: AnimeMappingQuery,
     ) -> Result<Vec<AnimeMappingView>, CoreError> {
-        let mut cond = Condition::any();
+        self.lookup_anime_mappings_filtered(query, None).await
+    }
+
+    pub async fn lookup_anime_mappings_filtered(
+        &self,
+        query: AnimeMappingQuery,
+        media_type: Option<&str>,
+    ) -> Result<Vec<AnimeMappingView>, CoreError> {
+        let mut id_cond = Condition::any();
         let mut has_filter = false;
         if let Some(id) = query.anilist_id {
-            cond = cond.add(anime_id_mappings::Column::AnilistId.eq(id));
+            id_cond = id_cond.add(anime_id_mappings::Column::AnilistId.eq(id));
             has_filter = true;
         }
         if let Some(id) = query.anidb_id {
-            cond = cond.add(anime_id_mappings::Column::AnidbId.eq(id));
+            id_cond = id_cond.add(anime_id_mappings::Column::AnidbId.eq(id));
             has_filter = true;
         }
         if let Some(id) = query.mal_id {
-            cond = cond.add(anime_id_mappings::Column::MalId.eq(id));
+            id_cond = id_cond.add(anime_id_mappings::Column::MalId.eq(id));
             has_filter = true;
         }
         if let Some(id) = query.tmdb_id {
-            cond = cond.add(anime_id_mappings::Column::TmdbId.eq(id));
+            id_cond = id_cond.add(anime_id_mappings::Column::TmdbId.eq(id));
             has_filter = true;
         }
         if let Some(id) = query.tvdb_id {
-            cond = cond.add(anime_id_mappings::Column::TvdbId.eq(id));
+            id_cond = id_cond.add(anime_id_mappings::Column::TvdbId.eq(id));
             has_filter = true;
         }
         if let Some(imdb) = query
@@ -193,11 +202,30 @@ impl CatalogService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            cond = cond.add(anime_id_mappings::Column::ImdbId.eq(imdb.to_string()));
+            id_cond = id_cond.add(anime_id_mappings::Column::ImdbId.eq(imdb.to_string()));
             has_filter = true;
         }
         if !has_filter {
             return Ok(Vec::new());
+        }
+
+        let mut cond = Condition::all().add(id_cond);
+        if let Some(mt) = media_type.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = mt.to_ascii_lowercase();
+            let col_lower = Expr::expr(Func::lower(Expr::col(
+                anime_id_mappings::Column::MediaType,
+            )));
+            match lower.as_str() {
+                "movie" | "movies" => {
+                    cond = cond.add(col_lower.eq("movie"));
+                }
+                "series" | "anime" => {
+                    cond = cond.add(col_lower.ne("movie"));
+                }
+                _ => {
+                    cond = cond.add(col_lower.eq(lower));
+                }
+            }
         }
 
         let rows = anime_id_mappings::Entity::find()
@@ -374,5 +402,65 @@ mod tests {
             .unwrap();
         assert_eq!(manual.len(), 1);
         assert_eq!(manual[0].source, "manual");
+    }
+
+    #[tokio::test]
+    async fn lookup_anime_mappings_filtered_separates_movie_and_series_tmdb_ids() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let svc = CatalogService::new(db, EventBus::new());
+
+        let movie_entry = FribbEntry {
+            id: "fribb:al:10".to_string(),
+            anilist_id: Some(10),
+            anidb_id: Some(100),
+            mal_id: None,
+            tmdb_id: Some(777),
+            tvdb_id: None,
+            imdb_id: None,
+            media_type: "movie".to_string(),
+            season_tmdb: None,
+            season_tvdb: None,
+        };
+        let tv_entry = FribbEntry {
+            id: "fribb:al:20".to_string(),
+            anilist_id: Some(20),
+            anidb_id: Some(200),
+            mal_id: None,
+            tmdb_id: Some(777),
+            tvdb_id: Some(888),
+            imdb_id: None,
+            media_type: "tv".to_string(),
+            season_tmdb: Some(1),
+            season_tvdb: Some(1),
+        };
+        svc.replace_fribb_mappings(&[movie_entry, tv_entry])
+            .await
+            .unwrap();
+
+        let movies_only = svc
+            .lookup_anime_mappings_filtered(
+                AnimeMappingQuery {
+                    tmdb_id: Some(777),
+                    ..Default::default()
+                },
+                Some("movie"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(movies_only.len(), 1);
+        assert_eq!(movies_only[0].anilist_id, Some(10));
+
+        let series_only = svc
+            .lookup_anime_mappings_filtered(
+                AnimeMappingQuery {
+                    tmdb_id: Some(777),
+                    ..Default::default()
+                },
+                Some("series"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(series_only.len(), 1);
+        assert_eq!(series_only[0].anilist_id, Some(20));
     }
 }

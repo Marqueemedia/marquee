@@ -21,12 +21,12 @@ pub use delay_profiles::{DelayProfileResponse, PreferredProtocolDto, SaveDelayPr
 pub use evaluation::{
     DraftProfileBody, EvaluateReleaseBody, SimulateProfileBody, SimulationResponse,
 };
-pub use profiles::{QualityProfileResponse, SaveQualityProfileBody};
+pub use profiles::{CloneAdvancedBody, QualityProfileResponse, SaveQualityProfileBody};
 pub use release_profiles::{ReleaseProfileResponse, SaveReleaseProfileBody};
 pub use sync::{
     CatalogImportBody, CatalogImportResponse, CatalogProfileEntryResponse, CatalogQueryBody,
-    DirectImportBody, ProfileSyncSourceResponse, SaveProfileSyncSourceBody,
-    UpdateBadGroupsFeedBody,
+    DirectImportBody, ProfileSyncSourceResponse, QualitySyncSettingsResponse,
+    SaveProfileSyncSourceBody, UpdateBadGroupsFeedBody, UpdateQualitySyncSettingsBody,
 };
 
 pub(super) const MAX_QUALITIES: usize = 64;

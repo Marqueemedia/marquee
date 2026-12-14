@@ -8262,6 +8262,75 @@
         ]
       }
     },
+    "/api/v1/quality/profiles/{id}/clone-advanced": {
+      "post": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "clone_profile_to_advanced",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Simple quality profile ID to clone into Advanced Mode",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/QualityProfileId"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Optional custom name for the cloned Advanced profile",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CloneAdvancedBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Cloned Advanced profile created with translated Custom Formats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityProfileResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/quality/release-profiles": {
       "get": {
         "tags": [
@@ -8460,6 +8529,37 @@
         ]
       }
     },
+    "/api/v1/quality/simple-catalog": {
+      "get": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "get_simple_catalog",
+        "responses": {
+          "200": {
+            "description": "Embedded Simple Lifecycle Mode catalog (stages, presets, size strategies)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SimpleCatalog"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/quality/simulate": {
       "post": {
         "tags": [
@@ -8483,6 +8583,76 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SimulationResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/quality/sync-settings": {
+      "get": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "get_sync_settings",
+        "responses": {
+          "200": {
+            "description": "Quality sync settings (e.g. GitHub token configured status)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualitySyncSettingsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Quality"
+        ],
+        "operationId": "update_sync_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateQualitySyncSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated quality sync settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualitySyncSettingsResponse"
                 }
               }
             }
@@ -13641,6 +13811,17 @@
           }
         }
       },
+      "CloneAdvancedBody": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CollectionDetailResponse": {
         "type": "object",
         "required": [
@@ -15123,6 +15304,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "original_language": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "quality_profile_id": {
             "$ref": "#/components/schemas/QualityProfileId"
@@ -20004,6 +20191,8 @@
           "branch",
           "media_type",
           "enabled",
+          "selected_profiles",
+          "sync_policy",
           "created_at",
           "updated_at"
         ],
@@ -20030,6 +20219,12 @@
               "null"
             ]
           },
+          "last_etag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_status": {
             "type": [
               "string",
@@ -20050,6 +20245,15 @@
             "type": "string"
           },
           "repo_url": {
+            "type": "string"
+          },
+          "selected_profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sync_policy": {
             "type": "string"
           },
           "updated_at": {
@@ -20323,6 +20527,12 @@
               "null"
             ]
           },
+          "external_slug": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "format_scores": {
             "type": "object",
             "additionalProperties": {
@@ -20377,6 +20587,17 @@
             "format": "date-time"
           },
           "upgrade_allowed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "QualitySyncSettingsResponse": {
+        "type": "object",
+        "required": [
+          "github_token_configured"
+        ],
+        "properties": {
+          "github_token_configured": {
             "type": "boolean"
           }
         }
@@ -21939,6 +22160,15 @@
           },
           "repo_url": {
             "type": "string"
+          },
+          "selected_profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sync_policy": {
+            "type": "string"
           }
         }
       },
@@ -22436,6 +22666,103 @@
           }
         }
       },
+      "SimpleAnimePresetDef": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "recommended_cutoff",
+          "start_stage",
+          "target_stage",
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/SimpleProfileConfig"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "recommended_cutoff": {
+            "type": "string"
+          },
+          "start_stage": {
+            "type": "string"
+          },
+          "target_stage": {
+            "type": "string"
+          }
+        }
+      },
+      "SimpleCatalog": {
+        "type": "object",
+        "required": [
+          "version",
+          "movie_stages",
+          "tv_stages",
+          "movie_presets",
+          "tv_presets",
+          "quick_fill_templates",
+          "anime_presets",
+          "size_strategies"
+        ],
+        "properties": {
+          "anime_presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleAnimePresetDef"
+            }
+          },
+          "movie_presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleStarterPreset"
+            }
+          },
+          "movie_stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleStageDef"
+            }
+          },
+          "quick_fill_templates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleQuickFillTemplate"
+            }
+          },
+          "size_strategies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleSizeStrategyDef"
+            }
+          },
+          "tv_presets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleStarterPreset"
+            }
+          },
+          "tv_stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SimpleStageDef"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "SimpleProfileConfig": {
         "type": "object",
         "description": "Plain-English profile preferences used when a QualityProfile runs in Simple Lifecycle Mode\n(bypassing external TRaSH/Profilarr Custom Format score math).",
@@ -22490,6 +22817,122 @@
           },
           "prefer_surround": {
             "type": "boolean"
+          }
+        }
+      },
+      "SimpleQuickFillTemplate": {
+        "type": "object",
+        "required": [
+          "name",
+          "media",
+          "preset"
+        ],
+        "properties": {
+          "media": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          }
+        }
+      },
+      "SimpleSizeStrategyDef": {
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "badge",
+          "tagline",
+          "tiers"
+        ],
+        "properties": {
+          "badge": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tagline": {
+            "type": "string"
+          },
+          "tiers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TierSizeLimit"
+            }
+          }
+        }
+      },
+      "SimpleStageDef": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "short_label",
+          "hint",
+          "canonical",
+          "tiers"
+        ],
+        "properties": {
+          "canonical": {
+            "type": "string"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hint": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "short_label": {
+            "type": "string"
+          },
+          "tiers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SimpleStarterPreset": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "desc",
+          "start_stage",
+          "target_stage"
+        ],
+        "properties": {
+          "desc": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "start_stage": {
+            "type": "string"
+          },
+          "target_stage": {
+            "type": "string"
           }
         }
       },
@@ -23100,6 +23543,29 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "TierSizeLimit": {
+        "type": "object",
+        "required": [
+          "name",
+          "min_mb_per_min"
+        ],
+        "properties": {
+          "max_mb_per_min": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_mb_per_min": {
+            "type": "number",
+            "format": "double"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -24182,6 +24648,20 @@
             "format": "double"
           },
           "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateQualitySyncSettingsBody": {
+        "type": "object",
+        "properties": {
+          "clear_github_token": {
+            "type": "boolean"
+          },
+          "github_token": {
             "type": [
               "string",
               "null"

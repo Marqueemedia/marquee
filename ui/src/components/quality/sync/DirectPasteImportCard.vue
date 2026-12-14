@@ -14,10 +14,12 @@ const importKind = ref<'profilarr' | 'trash'>('profilarr');
 const importMediaType = ref('movie');
 const importPayload = ref('');
 const importing = ref(false);
+const importWarnings = ref<string[]>([]);
 
 async function handleImportRaw(): Promise<void> {
   if (!importPayload.value.trim()) return;
   importing.value = true;
+  importWarnings.value = [];
   try {
     const res = await importRawQualityPayload({
       kind: importKind.value,
@@ -25,9 +27,13 @@ async function handleImportRaw(): Promise<void> {
       payload: importPayload.value,
     });
     importPayload.value = '';
+    importWarnings.value = res.warnings ?? [];
+    const warnSuffix = importWarnings.value.length
+      ? ` (${importWarnings.value.length} warning${importWarnings.value.length === 1 ? '' : 's'})`
+      : '';
     emit(
       'notify',
-      `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} custom format(s).`,
+      `Imported ${res.profiles_synced} profile(s) and ${res.formats_synced} custom format(s)${warnSuffix}.`,
     );
     emit('reload');
   } catch (err) {
@@ -75,6 +81,15 @@ async function handleImportRaw(): Promise<void> {
         <Upload v-else class="h-3.5 w-3.5" />
         <span>Import Payload</span>
       </button>
+      <ul
+        v-if="importWarnings.length"
+        class="rounded-ui border border-warn/40 bg-warn-soft p-2.5 space-y-1 text-[11px] font-mono text-warn"
+        role="status"
+      >
+        <li v-for="(w, idx) in importWarnings" :key="idx" class="break-words">
+          {{ w }}
+        </li>
+      </ul>
     </div>
   </div>
 </template>

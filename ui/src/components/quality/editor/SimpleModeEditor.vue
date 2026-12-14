@@ -4,13 +4,16 @@ import { computed, onMounted, ref } from 'vue';
 import BadGroupsFeedCard from '@/components/quality/BadGroupsFeedCard.vue';
 import {
   applyQualitySizePreset,
+  getSimpleCatalog,
   listAnimePresets,
   type AnimeSimplePreset,
   type QualityDefinitionResponse,
+  type SimpleCatalog,
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
-import { formatSizeFromMbMin } from '@/lib/quality';
+import { formatSizeFromMbMin, qualityDisplayLabel } from '@/lib/quality';
 import {
+  ANIME_PRESETS_FALLBACK,
   MOVIE_STAGES,
   SIZE_STRATEGY_PRESETS,
   TV_STAGES,
@@ -37,7 +40,8 @@ const emit = defineEmits<{
 }>();
 
 const applyingSizePreset = ref<string | null>(null);
-const animePresets = ref<AnimeSimplePreset[]>([]);
+const catalog = ref<SimpleCatalog | null>(null);
+const animePresets = ref<AnimeSimplePreset[]>(ANIME_PRESETS_FALLBACK);
 const avoidGroupInput = ref('');
 const preferGroupInput = ref('');
 
@@ -47,7 +51,23 @@ const isTvProfile = computed(
   () => props.draft.media_type === 'series' || props.draft.media_type === 'anime',
 );
 
-const activeStages = computed(() => (isTvProfile.value ? TV_STAGES : MOVIE_STAGES));
+const activeStages = computed<LifecycleStage[]>(() => {
+  if (catalog.value) {
+    const raw = isTvProfile.value ? catalog.value.tv_stages : catalog.value.movie_stages;
+    if (raw.length > 0) {
+      return raw.map((s) => ({
+        id: s.id,
+        label: s.label,
+        shortLabel: s.short_label,
+        hint: s.hint,
+        canonical: s.canonical,
+        tiers: s.tiers,
+        group: s.group ?? null,
+      }));
+    }
+  }
+  return isTvProfile.value ? TV_STAGES : MOVIE_STAGES;
+});
 
 const lifecycleRuntimeBasis = computed(() => {
   const mt = props.draft.media_type ?? 'movie';
@@ -97,7 +117,7 @@ const currentTargetStageId = computed(() => {
   const candidate = activeStages.value[idx];
   if (candidate && isStageAllowed(candidate)) return candidate.id;
   const fallback = allowedStages.value[allowedStages.value.length - 1];
-  return fallback?.id ?? candidate?.id ?? activeStages.value[0].id;
+  return fallback?.id ?? candidate?.id ?? activeStages.value[0]?.id ?? '';
 });
 
 function applyLifecycleRange(startStageId: string, targetStageId: string): void {
@@ -128,6 +148,68 @@ function stageState(stageId: string): 'blocked' | 'allowed' | 'target' | 'single
   return 'allowed';
 }
 
+function isTierAllowed(tierName: string): boolean {
+  return props.draft.qualities.some(
+    (q) => q.allowed && q.name.toLowerCase() === tierName.toLowerCase(),
+  );
+}
+
+function toggleSubTier(stage: LifecycleStage, tierName: string): void {
+  const lower = tierName.toLowerCase();
+  const currentlyAllowed = isTierAllowed(tierName);
+  const totalAllowed = props.draft.qualities.filter((q) => q.allowed).length;
+  if (currentlyAllowed && totalAllowed <= 1) {
+    emit('error', 'At least one quality tier must remain allowed.');
+    return;
+  }
+  props.draft.qualities = props.draft.qualities.map((q) =>
+    q.name.toLowerCase() === lower
+      ? { ...q, allowed: !currentlyAllowed, group: stage.group ?? q.group ?? null }
+      : q,
+  );
+  if (currentlyAllowed && props.draft.cutoff_quality.toLowerCase() === lower) {
+    const sibling = stage.tiers.find((t) => t.toLowerCase() !== lower && isTierAllowed(t));
+    if (sibling) {
+      props.draft.cutoff_quality = sibling;
+    } else {
+      const remaining = activeStages.value.filter((s) => isStageAllowed(s));
+      const fallback = remaining[remaining.length - 1];
+      if (fallback) {
+        const firstAllowed =
+          fallback.tiers.find((t) => isTierAllowed(t)) ?? fallback.canonical;
+        props.draft.cutoff_quality = firstAllowed;
+      }
+    }
+  }
+  emit('dirty');
+}
+
+function subTierShortLabel(tierName: string): string {
+  switch (tierName) {
+    case 'WEBDL-2160p':
+    case 'WEBDL-1080p':
+    case 'WEBDL-720p':
+      return 'WEB-DL';
+    case 'WEBRip-2160p':
+    case 'WEBRip-1080p':
+    case 'WEBRip-720p':
+      return 'WEBRip';
+    case 'Remux-2160p':
+    case 'Remux-1080p':
+      return 'Remux';
+    case 'Bluray-2160p':
+    case 'Bluray-1080p':
+    case 'Bluray-720p':
+      return 'Blu-ray';
+    case 'HDTV-720p':
+      return '720p HDTV';
+    case 'SD':
+      return 'SD';
+    default:
+      return qualityDisplayLabel(tierName);
+  }
+}
+
 function onStagePillClick(stageId: string): void {
   const stages = activeStages.value;
   const idx = stages.findIndex((s) => s.id === stageId);
@@ -152,7 +234,9 @@ function onStagePillClick(stageId: string): void {
     const prevTargetIdx = stages.findIndex((s) => s.id === currentTargetStageId.value);
     const hadAnyAllowed = allowedStages.value.length > 0;
     props.draft.qualities = props.draft.qualities.map((q) =>
-      tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
+      tierSet.has(q.name.toLowerCase())
+        ? { ...q, allowed: true, group: stage.group ?? q.group ?? null }
+        : q,
     );
     if (!hadAnyAllowed || idx > prevTargetIdx) {
       props.draft.cutoff_quality = stage.canonical;
@@ -165,14 +249,27 @@ function setTargetStage(stageId: string): void {
   const stage = activeStages.value.find((s) => s.id === stageId);
   if (!stage) return;
   const tierSet = new Set(stage.tiers.map((t) => t.toLowerCase()));
-  props.draft.qualities = props.draft.qualities.map((q) =>
-    tierSet.has(q.name.toLowerCase()) ? { ...q, allowed: true } : q,
-  );
-  props.draft.cutoff_quality = stage.canonical;
+  if (!isStageAllowed(stage)) {
+    props.draft.qualities = props.draft.qualities.map((q) =>
+      tierSet.has(q.name.toLowerCase())
+        ? { ...q, allowed: true, group: stage.group ?? q.group ?? null }
+        : q,
+    );
+  }
+  const activeCanonical =
+    stage.tiers.find((t) => isTierAllowed(t) && t.toLowerCase() === stage.canonical.toLowerCase()) ??
+    stage.tiers.find((t) => isTierAllowed(t)) ??
+    stage.canonical;
+  props.draft.cutoff_quality = activeCanonical;
   emit('dirty');
 }
 
 function applyAnimePreset(preset: AnimeSimplePreset): void {
+  if (props.draft.simple_config.anime_preset === preset.id) {
+    props.draft.simple_config.anime_preset = null;
+    emit('dirty');
+    return;
+  }
   props.draft.simple_config = {
     ...defaultSimpleConfig(true),
     ...preset.config,
@@ -211,11 +308,20 @@ function removeGroupChip(listKey: 'avoid_groups' | 'prefer_groups', name: string
 }
 
 onMounted(() => {
-  void listAnimePresets()
-    .then((list) => {
-      animePresets.value = list;
+  void getSimpleCatalog()
+    .then((cat) => {
+      catalog.value = cat;
+      if (cat.anime_presets?.length) {
+        animePresets.value = cat.anime_presets;
+      }
     })
-    .catch(() => {});
+    .catch(() => {
+      void listAnimePresets()
+        .then((list) => {
+          if (list.length) animePresets.value = list;
+        })
+        .catch(() => {});
+    });
 });
 </script>
 
@@ -223,10 +329,11 @@ onMounted(() => {
   <!-- Step 1: Global Size Strategy -->
   <div class="plate">
     <div class="plate-header flex-wrap gap-2">
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <span class="chip">STEP 1</span>
         <HardDrive class="h-3.5 w-3.5 text-muted" />
         <span class="micro-label">GLOBAL SIZE STRATEGY</span>
+        <span class="chip text-info text-[10px]">GLOBAL · SAVES IMMEDIATELY</span>
         <span v-if="activeSizeStrategy === 'custom'" class="chip text-warn">CUSTOM</span>
       </div>
       <button
@@ -307,7 +414,17 @@ onMounted(() => {
     <div class="plate-body space-y-3.5">
       <!-- Curated Anime Presets when media_type === anime -->
       <div v-if="draft.media_type === 'anime' && animePresets.length" class="space-y-1.5">
-        <span class="micro-label block">CURATED ANIME PRESETS</span>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="micro-label">CURATED ANIME PRESETS</span>
+          <button
+            v-if="draft.simple_config.anime_preset"
+            type="button"
+            class="text-[11px] font-mono text-muted hover:text-fg underline-offset-2 hover:underline cursor-pointer"
+            @click="draft.simple_config.anime_preset = null; emit('dirty')"
+          >
+            Clear anime preset
+          </button>
+        </div>
         <div class="grid gap-2 sm:grid-cols-3">
           <button
             v-for="ap in animePresets"
@@ -321,7 +438,12 @@ onMounted(() => {
             "
             @click="applyAnimePreset(ap)"
           >
-            <div class="text-xs font-semibold text-fg">{{ ap.name }}</div>
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs font-semibold text-fg">{{ ap.name }}</span>
+              <span v-if="draft.simple_config.anime_preset === ap.id" class="chip text-accent text-[10px] shrink-0">
+                ACTIVE
+              </span>
+            </div>
             <div class="text-[10px] text-muted mt-0.5 leading-snug">{{ ap.description }}</div>
           </button>
         </div>
@@ -334,13 +456,12 @@ onMounted(() => {
         </span>
       </div>
 
-      <!-- Individual Quality Stage Toggles -->
+      <!-- Individual Quality Stage Toggles with per-profile sub-tier checkboxes -->
       <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        <button
+        <div
           v-for="stage in activeStages"
           :key="stage.id"
-          type="button"
-          class="rounded-ui border p-2 text-left transition-colors cursor-pointer"
+          class="rounded-ui border transition-colors flex flex-col justify-between"
           :class="
             stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
               ? 'border-ok/60 bg-ok-soft'
@@ -348,40 +469,64 @@ onMounted(() => {
                 ? 'border-accent bg-accent/10'
                 : 'border-dashed border-border bg-bg opacity-55 hover:opacity-90'
           "
-          :title="stage.hint"
-          @click="onStagePillClick(stage.id)"
         >
-          <div class="flex items-center justify-between gap-1">
-            <span class="text-xs font-semibold text-fg truncate">{{ stage.shortLabel }}</span>
-            <span
-              class="font-mono text-[10px] font-semibold shrink-0"
-              :class="
-                stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
-                  ? 'text-ok'
-                  : stageState(stage.id) === 'allowed'
-                    ? 'text-accent'
-                    : 'text-muted'
-              "
-            >
-              {{
-                stageState(stage.id) === 'single'
-                  ? 'ONLY'
-                  : stageState(stage.id) === 'target'
-                    ? 'TARGET'
-                    : stageState(stage.id) === 'allowed'
-                      ? 'ALLOWED'
-                      : 'SKIP'
-              }}
-            </span>
-          </div>
-          <div class="mt-0.5 text-[10px] text-muted truncate">{{ stage.hint }}</div>
-          <div
-            v-if="stageSizeRange(stage)"
-            class="mt-1 font-mono text-[10px] tabular-nums text-fg/80 truncate"
+          <button
+            type="button"
+            class="w-full p-2 text-left cursor-pointer"
+            :title="stage.hint"
+            @click="onStagePillClick(stage.id)"
           >
-            ≈ {{ stageSizeRange(stage) }}
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-semibold text-fg truncate">{{ stage.shortLabel }}</span>
+              <span
+                class="font-mono text-[10px] font-semibold shrink-0"
+                :class="
+                  stageState(stage.id) === 'target' || stageState(stage.id) === 'single'
+                    ? 'text-ok'
+                    : stageState(stage.id) === 'allowed'
+                      ? 'text-accent'
+                      : 'text-muted'
+                "
+              >
+                {{
+                  stageState(stage.id) === 'single'
+                    ? 'ONLY'
+                    : stageState(stage.id) === 'target'
+                      ? 'TARGET'
+                      : stageState(stage.id) === 'allowed'
+                        ? 'ALLOWED'
+                        : 'SKIP'
+                }}
+              </span>
+            </div>
+            <div class="mt-0.5 text-[10px] text-muted truncate">{{ stage.hint }}</div>
+            <div
+              v-if="stageSizeRange(stage)"
+              class="mt-1 font-mono text-[10px] tabular-nums text-fg/80 truncate"
+            >
+              ≈ {{ stageSizeRange(stage) }}
+            </div>
+          </button>
+          <div
+            v-if="stage.tiers.length > 1 && isStageAllowed(stage)"
+            class="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/60 px-2 py-1.5"
+          >
+            <label
+              v-for="tierName in stage.tiers"
+              :key="tierName"
+              class="inline-flex items-center gap-1 text-[10px] text-fg cursor-pointer select-none"
+            >
+              <input
+                type="checkbox"
+                class="accent-[var(--accent)]"
+                :checked="isTierAllowed(tierName)"
+                :aria-label="`Allow ${tierName}`"
+                @change="toggleSubTier(stage, tierName)"
+              />
+              <span>{{ subTierShortLabel(tierName) }}</span>
+            </label>
           </div>
-        </button>
+        </div>
       </div>
 
       <!-- Target Cutoff Dropdown -->

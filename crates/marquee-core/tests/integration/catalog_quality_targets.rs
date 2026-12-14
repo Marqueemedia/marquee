@@ -244,6 +244,8 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
             branch: "master".to_string(),
             media_type: "movies".to_string(),
             enabled: true,
+            selected_profiles: vec![],
+            sync_policy: "overwrite".to_string(),
         })
         .await
         .unwrap();
@@ -265,9 +267,11 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
                 required: true,
             }],
             source: "trash".to_string(),
+            trash_scores: BTreeMap::new(),
         }],
         profiles: vec![SyncedQualityProfile {
             external_id: "trash:prof-uhd".to_string(),
+            external_slug: None,
             name: "TRaSH UHD".to_string(),
             media_type: "movies".to_string(),
             upgrade_allowed: true,
@@ -283,6 +287,8 @@ async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() 
                 group: None,
             }],
             format_scores: BTreeMap::from([("trash:cf-dv".to_string(), 1500)]),
+            trash_score_set: None,
+            format_items: BTreeMap::new(),
             source: "trash".to_string(),
         }],
         warnings: vec![],
@@ -624,7 +630,7 @@ async fn catalog_service_upserts_collections_fribb_and_episode_sync() {
                 season_tvdb: None,
                 next_airing: Some(AniListNextAiring {
                     episode: 1,
-                    airing_at: 1_700_000_000,
+                    airing_at: 1_695_996_000,
                 }),
             }],
         )
@@ -1481,6 +1487,7 @@ async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_pr
                         required: true,
                     }],
                     source: "trash".to_string(),
+                    trash_scores: BTreeMap::new(),
                 }],
                 profiles: vec![],
                 warnings: vec![],

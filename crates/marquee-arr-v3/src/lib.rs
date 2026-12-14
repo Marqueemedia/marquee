@@ -3,7 +3,7 @@ mod media;
 mod quality;
 mod system;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -12,7 +12,7 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{delete, get, put},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,20 +30,6 @@ pub enum ArrScope {
 }
 
 impl ArrScope {
-    pub fn app_name(self) -> &'static str {
-        match self {
-            Self::Sonarr => "Sonarr",
-            Self::Radarr | Self::Unified | Self::Library(_) => "Radarr",
-        }
-    }
-
-    pub fn version(self) -> &'static str {
-        match self {
-            Self::Sonarr => "4.0.10.2544",
-            Self::Radarr | Self::Unified | Self::Library(_) => "5.14.0.9383",
-        }
-    }
-
     pub fn library_id(self) -> Option<LibraryId> {
         match self {
             Self::Library(id) => Some(id),
@@ -82,6 +68,142 @@ impl ArrScope {
             Self::Sonarr => "sonarr".to_string(),
             Self::Library(id) => format!("library:{}", id.as_i64()),
         }
+    }
+}
+
+/// Resolve whether an `ArrScope` speaks Sonarr wire conventions (`ArrScope::Sonarr` or a
+/// `Series`/`Anime` library-scoped endpoint) vs Radarr wire conventions.
+pub(crate) async fn scope_is_sonarr(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+) -> Result<bool, ArrError> {
+    match scope {
+        ArrScope::Sonarr => Ok(true),
+        ArrScope::Radarr | ArrScope::Unified => Ok(false),
+        ArrScope::Library(lib_id) => {
+            let lib = runtime.libraries.get(lib_id).await?;
+            Ok(matches!(lib.media_type, MediaType::Series | MediaType::Anime))
+        }
+    }
+}
+
+/// Flexible Arr v3 query parameter extractor built on `url::form_urlencoded::parse`.
+/// Supports BOTH repeated array parameters (`?episodeIds=1&episodeIds=2`, `?episodeIds[]=1`)
+/// AND comma-separated parameters (`?episodeIds=1,2`) with case-insensitive key matching.
+#[derive(Debug, Clone, Default)]
+pub struct ArrQuery {
+    pairs: Vec<(String, String)>,
+}
+
+impl ArrQuery {
+    pub fn from_raw_query(raw: Option<&str>) -> Self {
+        let pairs = raw
+            .map(|q| {
+                form_urlencoded::parse(q.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { pairs }
+    }
+
+    fn key_matches(actual: &str, expected: &str) -> bool {
+        let clean = actual.strip_suffix("[]").unwrap_or(actual);
+        clean.eq_ignore_ascii_case(expected)
+    }
+
+    pub fn has_key(&self, key: &str) -> bool {
+        self.pairs.iter().any(|(k, _)| Self::key_matches(k, key))
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(k, _)| Self::key_matches(k, key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn get_non_empty_str(&self, key: &str) -> Option<&str> {
+        self.get_str(key).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get_non_empty_str(key)?.parse::<i64>().ok()
+    }
+
+    pub fn get_i32(&self, key: &str) -> Option<i32> {
+        self.get_non_empty_str(key)?.parse::<i32>().ok()
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.get_non_empty_str(key)?.parse::<u64>().ok()
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        let raw = self.get_non_empty_str(key)?;
+        if raw.eq_ignore_ascii_case("true") || raw == "1" {
+            Some(true)
+        } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_strings(&self, key: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (k, v) in &self.pairs {
+            if Self::key_matches(k, key) {
+                for part in v.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_i64_set(&self, key: &str) -> Option<HashSet<i64>> {
+        let mut set = HashSet::new();
+        for (k, v) in &self.pairs {
+            if Self::key_matches(k, key) {
+                for part in v.split(',') {
+                    if let Ok(n) = part.trim().parse::<i64>() {
+                        set.insert(n);
+                    }
+                }
+            }
+        }
+        (!set.is_empty()).then_some(set)
+    }
+
+    pub fn page(&self) -> Option<u64> {
+        self.get_u64("page")
+    }
+
+    pub fn page_size(&self) -> Option<u64> {
+        self.get_u64("pageSize")
+    }
+
+    pub fn sort_key(&self) -> Option<String> {
+        self.get_non_empty_str("sortKey").map(str::to_string)
+    }
+
+    pub fn sort_direction(&self) -> Option<String> {
+        self.get_non_empty_str("sortDirection").map(str::to_string)
+    }
+}
+
+impl<S> FromRequestParts<S> for ArrQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = ArrError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self::from_raw_query(parts.uri.query()))
     }
 }
 
@@ -193,6 +315,13 @@ impl ArrError {
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            message: msg.into(),
+        }
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
             message: msg.into(),
         }
     }
@@ -389,8 +518,17 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
             get(system::get_naming_config).put(system::update_naming_config),
         )
         .route(
+            "/config/naming/{id}",
+            get(system::get_naming_config_by_id).put(system::update_naming_config_by_id),
+        )
+        .route(
             "/config/mediamanagement",
             get(system::get_media_management_config).put(system::update_media_management_config),
+        )
+        .route(
+            "/config/mediamanagement/{id}",
+            get(system::get_media_management_config_by_id)
+                .put(system::update_media_management_config_by_id),
         )
         .route("/parse", get(system::parse_release))
         // Quality profiles, definitions, custom formats, delay & release profiles
@@ -462,6 +600,10 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
                 .put(media::update_movie_from_body),
         )
         .route(
+            "/movie/editor",
+            put(media::bulk_edit_movies).delete(media::bulk_delete_movies),
+        )
+        .route(
             "/movie/{id}",
             get(media::get_movie)
                 .put(media::update_movie_by_path)
@@ -480,6 +622,10 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
                 .put(media::update_series_from_body),
         )
         .route(
+            "/series/editor",
+            put(media::bulk_edit_series).delete(media::bulk_delete_series),
+        )
+        .route(
             "/series/{id}",
             get(media::get_series)
                 .put(media::update_series_by_path)
@@ -487,24 +633,38 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
         )
         .route("/episode", get(media::list_episodes))
         .route("/episode/monitor", put(media::monitor_episodes))
+        .route(
+            "/episode/{id}",
+            get(media::get_episode).put(media::update_episode),
+        )
         .route("/episodefile", get(media::list_episode_files))
         .route(
             "/episodefile/{id}",
             get(media::get_episode_file).delete(media::delete_episode_file),
         )
-        // Commands, Queue, Calendar, History, Wanted
+        // Commands, Queue, Blocklist, Releases, Calendar, History, Wanted
         .route(
             "/command",
             get(activity::list_commands).post(activity::run_command),
         )
         .route("/command/{id}", get(activity::get_command))
         .route("/queue", get(activity::list_queue))
-        .route("/queue/{id}", axum::routing::delete(activity::delete_queue_item))
-        .route("/queue/bulk", axum::routing::delete(activity::delete_queue_bulk))
+        .route("/queue/bulk", delete(activity::delete_queue_bulk))
         .route("/queue/details", get(activity::queue_details))
         .route("/queue/status", get(activity::queue_status))
+        .route("/queue/{id}", delete(activity::delete_queue_item))
+        .route("/blocklist", get(activity::list_blocklist))
+        .route("/blocklist/bulk", delete(activity::delete_blocklist_bulk))
+        .route("/blocklist/{id}", delete(activity::delete_blocklist_item))
+        .route(
+            "/release",
+            get(activity::list_releases).post(activity::grab_release),
+        )
         .route("/calendar", get(activity::list_calendar))
         .route("/history", get(activity::list_history))
+        .route("/history/since", get(activity::list_history_since))
+        .route("/history/movie", get(activity::list_history_movie))
+        .route("/history/series", get(activity::list_history_series))
         .route("/wanted/missing", get(activity::list_wanted_missing))
         .route("/wanted/cutoff", get(activity::list_wanted_cutoff))
         .fallback(arr_v3_not_found)
@@ -529,4 +689,22 @@ pub fn library_scoped_router(runtime: Arc<AppRuntime>) -> Router<Arc<AppRuntime>
             runtime,
             arr_v3_auth_middleware,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arr_query_parses_repeated_csv_and_bracket_params() {
+        let q = ArrQuery::from_raw_query(Some(
+            "episodeIds=1&episodeIds=2,3&episodeIds[]=4&includeEpisodeFile=true&page=2&pageSize=50",
+        ));
+        let set = q.get_i64_set("episodeIds").unwrap();
+        assert_eq!(set, HashSet::from([1, 2, 3, 4]));
+        assert_eq!(q.get_bool("includeEpisodeFile"), Some(true));
+        assert_eq!(q.page(), Some(2));
+        assert_eq!(q.page_size(), Some(50));
+        assert!(q.has_key("EPISODEIDS"));
+    }
 }

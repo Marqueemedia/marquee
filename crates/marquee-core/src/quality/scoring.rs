@@ -1,8 +1,8 @@
 use marquee_domain::QualityProfileId;
 use marquee_domain::quality::{
     BadGroupsFeed, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile, ReleaseEvaluation,
-    ScoreContext, SimulationResponse as DomainSimulationResponse, apply_simple_stage_groups,
-    score_release_with_context, simulate_profile_with_ruleset,
+    ScoreContext, SimulationResponse as DomainSimulationResponse, score_release_with_context,
+    simulate_profile_with_ruleset,
 };
 
 use super::{BAD_GROUPS_SCHEMA_VERSION, CONFIG_KEY_BAD_GROUPS_FEED, QualityService};
@@ -17,7 +17,22 @@ impl QualityService {
     ) -> Result<ReleaseEvaluation, CoreError> {
         let profile = self.get_effective_domain_profile(profile_id).await?;
         let ruleset = self.compiled_ruleset().await?;
-        Ok(score_release_with_context(raw_title, &profile, &ruleset, ctx))
+        let loaded_bad_groups;
+        let effective_ctx = if ctx.community_bad_groups.is_empty() {
+            loaded_bad_groups = self.active_bad_groups().await;
+            ScoreContext {
+                community_bad_groups: &loaded_bad_groups,
+                ..ctx.clone()
+            }
+        } else {
+            ctx.clone()
+        };
+        Ok(score_release_with_context(
+            raw_title,
+            &profile,
+            &ruleset,
+            &effective_ctx,
+        ))
     }
 
     /// Load the persisted Community Bad Release Groups feed (falling back to the built-in seed).
@@ -106,31 +121,18 @@ impl QualityService {
         let ruleset = self.compiled_ruleset().await?;
         let global_limits = self.global_size_limits().await?;
         let bad_groups = self.active_bad_groups().await;
-        let is_tv = matches!(
-            draft.media_type.to_ascii_lowercase().as_str(),
-            "series" | "tv" | "anime"
-        );
-        let runtime = runtime_mins
-            .unwrap_or(if is_tv { 50 } else { 120 })
-            .clamp(1, 10_000);
+        let default_runtime = match draft.media_type.to_ascii_lowercase().as_str() {
+            "anime" => 24,
+            "series" | "tv" => 45,
+            _ => 120,
+        };
+        let runtime = runtime_mins.unwrap_or(default_runtime).clamp(1, 10_000);
         let safe_size_gb = custom_size_gb
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(100_000.0));
 
-        let mut normalized_draft = draft.clone();
-        if normalized_draft
-            .simple_config
-            .as_ref()
-            .is_some_and(|c| c.enabled)
-        {
-            apply_simple_stage_groups(
-                &normalized_draft.media_type,
-                &mut normalized_draft.qualities,
-            );
-        }
-
         Ok(simulate_profile_with_ruleset(
-            &normalized_draft,
+            draft,
             &formats,
             &ruleset,
             &global_limits,
@@ -139,5 +141,82 @@ impl QualityService {
             runtime,
             &bad_groups,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use marquee_db::DbPools;
+    use marquee_domain::quality::{SimpleProfileConfig, default_all_tiers};
+    use marquee_domain::{ProfileMode, VirtualMediaType};
+
+    use super::*;
+    use crate::config_store::ConfigStore;
+    use crate::crypto::SecretKey;
+    use crate::quality::SaveQualityProfileInput;
+    use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
+
+    #[tokio::test]
+    async fn score_release_for_profile_hydrates_active_bad_groups_and_respects_toggle() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let quality = QualityService::new(db).with_config_store(store.clone());
+
+        let prof = quality
+            .create_profile(SaveQualityProfileInput {
+                name: "Simple Eval Parity".to_string(),
+                media_type: VirtualMediaType::Movie,
+                mode: ProfileMode::Simple,
+                upgrade_allowed: true,
+                cutoff_quality: "WEBDL-1080p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: default_all_tiers(true),
+                format_scores: BTreeMap::new(),
+                simple_config: Some(SimpleProfileConfig::default()),
+            })
+            .await
+            .unwrap();
+
+        let eval_blocked = quality
+            .score_release_for_profile(
+                prof.id,
+                "Dune.Part.Two.2024.1080p.WEB-DL.x264-YTS",
+                &ScoreContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !eval_blocked.accepted,
+            "evaluate must hydrate active_bad_groups and reject YTS when enabled"
+        );
+
+        // Disable bad_groups_enabled globally -> YTS should now be accepted
+        let auto = AutomationSettings {
+            bad_groups_enabled: false,
+            ..AutomationSettings::default()
+        };
+        store
+            .set_json(CONFIG_KEY_AUTOMATION, &auto, 1)
+            .await
+            .unwrap();
+
+        let eval_allowed = quality
+            .score_release_for_profile(
+                prof.id,
+                "Dune.Part.Two.2024.1080p.WEB-DL.x264-YTS",
+                &ScoreContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            eval_allowed.accepted,
+            "evaluate must honor bad_groups_enabled=false: {:?}",
+            eval_allowed.rejection_reasons
+        );
     }
 }

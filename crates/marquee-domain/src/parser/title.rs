@@ -60,25 +60,28 @@ pub(super) fn extract_clean_title_fast(
         working = &working[..rel];
     }
 
-    // Truncate at ` - <num>` for anime (supporting multi-dash titles like `Bleach - TYBW - 01`)
-    let mut ep_dash_cut = None;
-    for (idx, _) in working.match_indices(" - ") {
-        let after = working[idx + 3..].trim();
-        if parse_ep_or_range_prefix(after).is_some() {
-            ep_dash_cut = Some(idx);
-            break;
+    // Truncate at ` - <num>` / `_-_<num>` only when an anime/season episode was actually detected
+    // so hyphenated movie titles (`Mission Impossible - 3`, `Dune - 2 - Part Two`) stay intact.
+    if has_anime_ep {
+        let mut ep_dash_cut = None;
+        for (idx, _) in working.match_indices(" - ") {
+            let after = working[idx + 3..].trim();
+            if parse_ep_or_range_prefix(after).is_some() {
+                ep_dash_cut = Some(idx);
+                break;
+            }
         }
-    }
-    if let Some(idx) = ep_dash_cut {
-        working = &working[..idx];
-    }
+        if let Some(idx) = ep_dash_cut {
+            working = &working[..idx];
+        }
 
-    // Also handle underscore-delimited fansubs (`One_Piece_-_1000`)
-    if !working.contains(' ')
-        && let Some(idx) = working.find("_-_")
-        && parse_ep_or_range_prefix(working[idx + 3..].trim_start_matches('_')).is_some()
-    {
-        working = &working[..idx];
+        // Also handle underscore-delimited fansubs (`One_Piece_-_1000`)
+        if !working.contains(' ')
+            && let Some(idx) = working.find("_-_")
+            && parse_ep_or_range_prefix(working[idx + 3..].trim_start_matches('_')).is_some()
+        {
+            working = &working[..idx];
+        }
     }
 
     // Truncate at first `[` or `{` (allow idx >= 1 so 1-char titles like `X[1080p]` strip `[` cleanly)

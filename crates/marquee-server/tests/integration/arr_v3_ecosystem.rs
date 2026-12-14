@@ -1484,7 +1484,7 @@ async fn arr_v3_part_5_hardening_and_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(naming["colonReplacementFormat"], "spacedash");
+    assert_eq!(naming["colonReplacementFormat"], "spaceDash");
     assert_eq!(naming["multiEpisodeStyle"], "range");
 
     let (st, _) = arr_req(
@@ -1781,5 +1781,947 @@ async fn wave_1b_arr_v3_rbac_and_scope_isolation() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn wave_3a_arr_v3_ecosystem_parity() {
+    use marquee_core::{
+        AddBlocklistInput, SaveQualityProfileInput, UpsertMediaFileInput,
+    };
+    use marquee_domain::quality::{CANONICAL_QUALITIES, QualityTierConfig, SimpleProfileConfig};
+    use marquee_domain::{
+        DownloadProtocol, ProfileMode, VirtualMediaType,
+    };
+
+    let (dir, runtime, app, admin, api_key) =
+        boot_admin_env("arr_v3_wave3a.sqlite", ProxyConfig::default()).await;
+
+    let movies_root = dir.path().join("movies_w3a");
+    let tv_root = dir.path().join("tv_w3a");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies W3A".to_string(),
+            media_type: MediaType::Movie,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV W3A".to_string(),
+            media_type: MediaType::Series,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tag = runtime.tags.create("wave3a-tag").await.unwrap();
+
+    // 1. POST /movie omitting rootFolderPath (deriving from `path`) + searchForMovie -> JOB_TARGET_SEARCH
+    let movie_path = movies_root.join("Inception (2010)");
+    let (st, m1_json) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Inception",
+            "year": 2010,
+            "tmdbId": 27205,
+            "status": "Released",
+            "path": movie_path.to_string_lossy(),
+            "monitored": true,
+            "tags": [tag.id.as_i64()],
+            "addOptions": { "searchForMovie": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let m1_id = m1_json["id"].as_i64().unwrap();
+    assert_eq!(m1_json["status"], "released");
+    assert_eq!(m1_json["isAvailable"], true);
+    assert_eq!(m1_json["titleSlug"], "inception");
+    assert_eq!(
+        m1_json["rootFolderPath"],
+        movies_root.to_string_lossy().as_ref()
+    );
+    assert_eq!(m1_json["path"], movie_path.to_string_lossy().as_ref());
+
+    // Verify addOptions.searchForMovie enqueued JOB_TARGET_SEARCH with `version_target_id` (NOT missing_upgrade_sweep / target_id).
+    let jobs_page = runtime
+        .jobs
+        .list(
+            marquee_core::PageRequest {
+                page: Some(1),
+                page_size: Some(20),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let add_movie_job = jobs_page
+        .items
+        .iter()
+        .find(|j| j.payload.get("version_target_id").and_then(Value::as_i64) == Some(m1_id))
+        .expect("add_movie should enqueue target_search with version_target_id");
+    assert_eq!(add_movie_job.kind, marquee_core::JOB_TARGET_SEARCH);
+    assert!(add_movie_job.payload.get("target_id").is_none());
+
+    // Future unreleased movie should have isAvailable == false and normalized status == "announced".
+    let (st, m2_json) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&api_key),
+        Some(json!({
+            "title": "Future SciFi",
+            "year": 2099,
+            "tmdbId": 999888,
+            "status": "Planned",
+            "rootFolderPath": movies_root.to_string_lossy(),
+            "monitored": true,
+            "minimumAvailability": "released"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let m2_id = m2_json["id"].as_i64().unwrap();
+    assert_eq!(m2_json["status"], "announced");
+    assert_eq!(m2_json["isAvailable"], false);
+
+    // 2. Lookup enrichment: added movie in scope returns full movie JSON (id, path, added, statistics).
+    let (st, lookup_arr) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/movie/lookup?term=tmdb:27205",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lookup_arr[0]["id"], m1_id);
+    assert_eq!(lookup_arr[0]["path"], movie_path.to_string_lossy().as_ref());
+    assert!(lookup_arr[0].get("added").is_some());
+    assert!(lookup_arr[0].get("statistics").is_some());
+
+    let (st, lookup_tmdb) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/movie/lookup/tmdb?tmdbId=27205",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lookup_tmdb["id"], m1_id);
+
+    // 3. Series with Season 0 + Season 1 + Season 2, path fallback, and statistics.seasonCount excluding Season 0.
+    let series_path = tv_root.join("Andor");
+    let (st, s1_json) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&api_key),
+        Some(json!({
+            "title": "Andor",
+            "year": 2022,
+            "tvdbId": 393189,
+            "status": "Returning Series",
+            "path": series_path.to_string_lossy(),
+            "monitored": true,
+            "tags": [tag.id.as_i64()],
+            "addOptions": { "searchForMissingEpisodes": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s1_id = s1_json["id"].as_i64().unwrap();
+    assert_eq!(s1_json["status"], "continuing");
+    assert_eq!(s1_json["ended"], false);
+    assert_eq!(s1_json["titleSlug"], "andor");
+    assert_eq!(s1_json["path"], series_path.to_string_lossy().as_ref());
+
+    let s1_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(s1_id))
+        .await
+        .unwrap();
+    runtime
+        .catalog
+        .sync_seasons_and_episodes(
+            s1_target.summary.media_item_id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 0,
+                    name: Some("Specials".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Special 1".to_string()),
+                        overview: None,
+                        air_date: Some("2022-09-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(20),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2022-09-21".to_string()),
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: Some(1),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Kassa".to_string()),
+                            overview: None,
+                            air_date: Some("2022-09-21".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(42),
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: Some(2),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("That Would Be Me".to_string()),
+                            overview: None,
+                            air_date: Some("2022-09-21".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(38),
+                        },
+                    ],
+                },
+            ],
+            Some(&runtime.quality),
+        )
+        .await
+        .unwrap();
+
+    let (st, s1_get) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/series/{s1_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Season 0 is excluded from statistics.seasonCount!
+    assert_eq!(s1_get["statistics"]["seasonCount"], 1);
+    assert_eq!(s1_get["seasons"].as_array().unwrap().len(), 2);
+
+    // 4. Commands: targeted search, multi-ID, episode search, refresh, sweep, unknown -> 400, out-of-scope -> 404.
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "TotallyBogusCommand" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "MoviesSearch", "movieIds": [s1_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, multi_msearch) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "MoviesSearch", "movieIds": [m1_id, m2_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let multi_job = runtime
+        .jobs
+        .get(JobId::new(multi_msearch["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(multi_job.kind, marquee_core::JOB_TARGET_SEARCH);
+    assert_eq!(multi_job.payload["version_target_ids"], json!([m1_id, m2_id]));
+
+    let (st, season_cmd) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "SeasonSearch", "seriesId": s1_id, "seasonNumber": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let season_job = runtime
+        .jobs
+        .get(JobId::new(season_cmd["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(season_job.kind, marquee_core::JOB_TARGET_SEARCH);
+    assert_eq!(season_job.payload["version_target_id"], s1_id);
+    assert_eq!(season_job.payload["season"], 1);
+
+    // Get episode IDs for EpisodeSearch and repeated-param tests
+    let (st, eps_list) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/episode?seriesId={s1_id}&seasonNumber=1"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let eps_arr = eps_list.as_array().unwrap();
+    assert_eq!(eps_arr.len(), 2);
+    let ep1_id = eps_arr[0]["id"].as_i64().unwrap();
+    let ep2_id = eps_arr[1]["id"].as_i64().unwrap();
+
+    let (st, ep_cmd) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "EpisodeSearch", "episodeIds": [ep1_id, ep2_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ep_job = runtime
+        .jobs
+        .get(JobId::new(ep_cmd["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(ep_job.kind, marquee_core::JOB_TARGET_SEARCH);
+    assert_eq!(ep_job.payload["search_targets"].as_array().unwrap().len(), 2);
+
+    let (st, refresh_cmd) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "RefreshMovie", "movieId": m1_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let refresh_job = runtime
+        .jobs
+        .get(JobId::new(refresh_cmd["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(refresh_job.kind, marquee_core::JOB_LIBRARY_RESCAN);
+    assert_eq!(refresh_job.payload["version_target_id"], m1_id);
+
+    let (st, missing_cmd) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&api_key),
+        Some(json!({ "name": "MissingMoviesSearch" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let missing_job = runtime
+        .jobs
+        .get(JobId::new(missing_cmd["id"].as_i64().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(missing_job.kind, marquee_core::JOB_MISSING_UPGRADE_SWEEP);
+    assert_eq!(missing_job.payload["media_types"], json!(["movie"]));
+
+    // 5. Repeated query params (?episodeIds=1&episodeIds=2) + Bazarr file metadata + GET/PUT /episode/{id}
+    let (st, rep_eps) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/episode?episodeIds={ep1_id}&episodeIds={ep2_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep_eps.as_array().unwrap().len(), 2);
+
+    let ep_file = runtime
+        .targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: VersionTargetId::new(s1_id),
+            relative_path: "Season 01/Andor - S01E01 - Kassa.mkv".to_string(),
+            size_bytes: 2_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("x265".to_string()),
+            hdr_format: None,
+            audio_codec: Some("DDP".to_string()),
+            audio_channels: Some("5.1".to_string()),
+            audio_languages: Some("eng, jpn".to_string()),
+            subtitle_languages: Some("eng, spa".to_string()),
+            release_group: Some("NTb".to_string()),
+            quality_source: Some("WEB-DL".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(50),
+            edition: None,
+            original_filename: Some("Andor.S01E01.1080p.WEB-DL.DDP5.1-NTb.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![marquee_domain::EpisodeId::new(ep1_id)],
+        })
+        .await
+        .unwrap();
+
+    let (st, ep_by_file) = arr_req(
+        &app,
+        Method::GET,
+        &format!(
+            "/sonarr/api/v3/episode?episodeFileId={}&includeEpisodeFile=true",
+            ep_file.id.as_i64()
+        ),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ep_by_file.as_array().unwrap().len(), 1);
+    assert_eq!(ep_by_file[0]["id"], ep1_id);
+    assert_eq!(
+        ep_by_file[0]["episodeFile"]["mediaInfo"]["audioLanguages"],
+        "eng/jpn"
+    );
+    assert_eq!(
+        ep_by_file[0]["episodeFile"]["mediaInfo"]["subtitles"],
+        "eng/spa"
+    );
+    assert_eq!(
+        ep_by_file[0]["episodeFile"]["sceneName"],
+        "Andor.S01E01.1080p.WEB-DL.DDP5.1-NTb"
+    );
+    assert_eq!(
+        ep_by_file[0]["episodeFile"]["originalFilePath"],
+        "Andor.S01E01.1080p.WEB-DL.DDP5.1-NTb.mkv"
+    );
+    assert_eq!(
+        ep_by_file[0]["episodeFile"]["languages"],
+        json!([
+            { "id": 1, "name": "English" },
+            { "id": 8, "name": "Japanese" }
+        ])
+    );
+
+    let (st, ep_single) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/episode/{ep1_id}?includeEpisodeFile=true"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ep_single["id"], ep1_id);
+    assert!(ep_single["episodeFile"].is_object());
+
+    let (st, ep_put) = arr_req(
+        &app,
+        Method::PUT,
+        &format!("/sonarr/api/v3/episode/{ep1_id}"),
+        Some(&api_key),
+        Some(json!({ "monitored": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ep_put["monitored"], false);
+
+    // 6. Scope-aware Custom Formats (Sonarr vs Radarr SourceSpecification, unknown spec, exceptLanguage, IndexerFlag)
+    let (st, scf) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/customformat",
+        Some(&api_key),
+        Some(json!({
+            "name": "Sonarr Spec Parity",
+            "includeCustomFormatWhenRenaming": false,
+            "specifications": [
+                {
+                    "name": "WEB Source",
+                    "implementation": "SourceSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [{ "name": "value", "value": 3 }]
+                },
+                {
+                    "name": "Not English",
+                    "implementation": "LanguageSpecification",
+                    "negate": false,
+                    "required": true,
+                    "fields": [
+                        { "name": "value", "value": 1 },
+                        { "name": "exceptLanguage", "value": true }
+                    ]
+                },
+                {
+                    "name": "Internal Flag",
+                    "implementation": "IndexerFlagSpecification",
+                    "negate": false,
+                    "required": false,
+                    "fields": [{ "name": "value", "value": 32 }]
+                },
+                {
+                    "name": "Season Pack",
+                    "implementation": "ReleaseTypeSpecification",
+                    "negate": false,
+                    "required": false,
+                    "fields": [{ "name": "value", "value": 2 }]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let scf_id = scf["id"].as_i64().unwrap();
+    let s_specs = scf["specifications"].as_array().unwrap();
+    assert_eq!(s_specs[0]["fields"][0]["value"], 3); // Sonarr WEB = 3
+    assert_eq!(s_specs[1]["negate"], true); // exceptLanguage XOR
+    assert_eq!(s_specs[2]["fields"][0]["value"], 32); // integer bitmask
+    assert_eq!(s_specs[3]["implementation"], "ReleaseTypeSpecification");
+
+    // Reading the same CF from Radarr translates SourceSpecification to Radarr ID 7 (webdl).
+    let (st, rcf) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/customformat/{scf_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rcf["specifications"][0]["fields"][0]["value"], 7);
+
+    // 7. Scope-aware /config/naming/{id} & /config/mediamanagement/{id}
+    let (st, r_naming) = arr_req(
+        &app,
+        Method::PUT,
+        "/radarr/api/v3/config/naming/1",
+        Some(&api_key),
+        Some(json!({
+            "colonReplacementFormat": "spaceDashSpace",
+            "multiEpisodeStyle": "prefixedRange"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r_naming["colonReplacementFormat"], "spaceDashSpace");
+    assert_eq!(r_naming["multiEpisodeStyle"], "prefixedRange");
+
+    let (st, s_naming) = arr_req(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/config/naming/1",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(s_naming["colonReplacementFormat"], 3);
+    assert_eq!(s_naming["multiEpisodeStyle"], 5);
+
+    let (st, lib_tv_naming) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/arr/library/{}/api/v3/config/naming/1", tv_lib.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lib_tv_naming["colonReplacementFormat"], 3);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/config/naming/2",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/config/mediamanagement/1",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/config/mediamanagement/99",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 8. History endpoints (/history/since, /history/movie, /history/series) + camelCase eventType
+    let src_m = dir.path().join("Inception.2010.1080p.BluRay.mkv");
+    std::fs::write(&src_m, vec![1u8; 512]).unwrap();
+    runtime
+        .importer
+        .import_file(ImportFileRequest {
+            source_path: src_m,
+            version_target_id: VersionTargetId::new(m1_id),
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: Some("Inception.2010.1080p.BluRay".to_string()),
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    let (st, m_hist) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/history/movie?movieId={m1_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m_hist_arr = m_hist.as_array().unwrap();
+    assert!(!m_hist_arr.is_empty());
+    assert_eq!(m_hist_arr[0]["eventType"], "downloadFolderImported");
+
+    let (st, since_hist) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/history/since?date=2020-01-01&eventType=downloadFolderImported",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!since_hist.as_array().unwrap().is_empty());
+
+    let (st, s_hist) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/sonarr/api/v3/history/series?seriesId={s1_id}&seasonNumber=1"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(s_hist.is_array());
+
+    // 9. Blocklist endpoints + scope isolation
+    let m1_target = runtime
+        .targets
+        .get_target(VersionTargetId::new(m1_id))
+        .await
+        .unwrap();
+    let bl_movie = runtime
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: Some(m1_target.summary.media_item_id),
+            indexer_name: Some("TestIdx".to_string()),
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Inception.2010.BAD.mkv".to_string(),
+            download_id: Some("dl-m1".to_string()),
+            reason: "Failed import".to_string(),
+        })
+        .await
+        .unwrap();
+    let bl_series = runtime
+        .acquisition
+        .add_blocklist_entry(AddBlocklistInput {
+            media_item_id: Some(s1_target.summary.media_item_id),
+            indexer_name: Some("TestIdx".to_string()),
+            protocol: DownloadProtocol::Usenet,
+            release_title: "Andor.S01E01.BAD.nzb".to_string(),
+            download_id: Some("dl-s1".to_string()),
+            reason: "Missing articles".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let (st, radarr_bl) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/blocklist?protocols=torrent",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(radarr_bl["totalRecords"], 1);
+    assert_eq!(radarr_bl["records"][0]["movieId"], m1_id);
+
+    // Deleting series blocklist item from Radarr scope -> 404
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/blocklist/{}", bl_series.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/blocklist/{}", bl_movie.id.as_i64()),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/sonarr/api/v3/blocklist/bulk",
+        Some(&api_key),
+        Some(json!({ "ids": [bl_series.id.as_i64()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 10. Interactive /release + /movie/editor + /series/editor + /tag/detail
+    let (st, rels) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/release?movieId={m1_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rels.is_array());
+
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/release?movieId={s1_id}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (_, lib_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "LibOnlyW3A",
+            Some(vec!["library.view".to_string(), "library.manage".to_string()]),
+        )
+        .await
+        .unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/release",
+        Some(&lib_only_key),
+        Some(json!({ "movieId": m1_id, "guid": "x" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // /tag/detail populates movieIds & seriesIds in scope!
+    let (st, r_tag_details) = arr_req(
+        &app,
+        Method::GET,
+        "/radarr/api/v3/tag/detail",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r_tag = r_tag_details
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_i64() == Some(tag.id.as_i64()))
+        .unwrap();
+    assert!(
+        r_tag["movieIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(m1_id))
+    );
+
+    let (st, edited_movies) = arr_req(
+        &app,
+        Method::PUT,
+        "/radarr/api/v3/movie/editor",
+        Some(&api_key),
+        Some(json!({
+            "movieIds": [m1_id, m2_id],
+            "monitored": false,
+            "tags": [tag.id.as_i64()],
+            "applyTags": "add"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edited_movies.as_array().unwrap().len(), 2);
+    assert_eq!(edited_movies[0]["monitored"], false);
+    assert_eq!(edited_movies[1]["monitored"], false);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        "/radarr/api/v3/movie/editor",
+        Some(&api_key),
+        Some(json!({ "movieIds": [m2_id], "deleteFiles": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, edited_series) = arr_req(
+        &app,
+        Method::PUT,
+        "/sonarr/api/v3/series/editor",
+        Some(&api_key),
+        Some(json!({
+            "seriesIds": [s1_id],
+            "monitored": false,
+            "seasonFolder": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edited_series[0]["monitored"], false);
+    assert_eq!(edited_series[0]["seasonFolder"], false);
+
+    // 11. Audit 11 P1-2: Protect Simple quality profiles on PUT /qualityprofile/{id}
+    let simple_qualities: Vec<QualityTierConfig> = CANONICAL_QUALITIES
+        .iter()
+        .map(|q| QualityTierConfig {
+            name: (*q).to_string(),
+            allowed: true,
+            min_mb_per_min: None,
+            max_mb_per_min: None,
+            group: None,
+        })
+        .collect();
+    let simple_qp = runtime
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Simple H265 Profile".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: simple_qualities,
+            format_scores: Default::default(),
+            simple_config: Some(SimpleProfileConfig {
+                enabled: true,
+                codec: "h265".to_string(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Updating a Simple profile without CF scores preserves Simple mode & simple_config!
+    let (st, _) = arr_req(
+        &app,
+        Method::PUT,
+        &format!("/radarr/api/v3/qualityprofile/{}", simple_qp.id.as_i64()),
+        Some(&api_key),
+        Some(json!({
+            "name": "Simple H265 Renamed",
+            "upgradeAllowed": true,
+            "cutoff": 3,
+            "items": [
+                { "quality": { "id": 3, "name": "WEBDL-2160p" }, "allowed": true, "items": [] }
+            ],
+            "formatItems": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let reloaded_qp = runtime.quality.get_profile(simple_qp.id).await.unwrap();
+    assert_eq!(reloaded_qp.mode, ProfileMode::Simple);
+    assert_eq!(
+        reloaded_qp
+            .simple_config
+            .as_ref()
+            .map(|c| c.codec.as_str()),
+        Some("h265")
+    );
+
+    // Pushing Custom Format scores onto a Simple profile returns 409 Conflict!
+    let (st, _) = arr_req(
+        &app,
+        Method::PUT,
+        &format!("/radarr/api/v3/qualityprofile/{}", simple_qp.id.as_i64()),
+        Some(&api_key),
+        Some(json!({
+            "name": "Simple H265 With CF",
+            "upgradeAllowed": true,
+            "cutoff": 3,
+            "items": [
+                { "quality": { "id": 3, "name": "WEBDL-2160p" }, "allowed": true, "items": [] }
+            ],
+            "formatItems": [
+                { "format": scf_id, "name": "Sonarr Spec Parity", "score": 500 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cleanup check: movie_lib still intact
+    assert!(movie_lib.id.as_i64() > 0);
 }
 

@@ -191,17 +191,19 @@ pub struct ProfileMatchFile<'a> {
 
 /// Select the best-matching **Simple** quality profile for a scanned target's files.
 ///
-/// Only profiles matching `media_type` with an **enabled** `simple_config` are considered.
+/// Only profiles matching `media_type` (or `"any"` as a lower-specificity fallback) with an
+/// **enabled** `simple_config` are considered.
 /// Candidates must accept at least one file (allowed quality tier, within tier size bounds,
 /// and zero Simple rule rejections), and are ranked by:
 /// 1. Most accepted files
-/// 2. Most files meeting the profile's cutoff
-/// 3. Most files sitting directly at the profile's cutoff tier/group
-/// 4. Smallest total rank distance from cutoff across accepted files
-/// 5. Highest total format / Simple rule score across accepted files
-/// 6. Fewest allowed quality tiers (more specific profile preferred over catch-all)
-/// 7. Library default preference (`preferred_default_id`)
-/// 8. Lowest profile ID (deterministic tie-breaker)
+/// 2. Exact `media_type` match preferred over `"any"` fallback
+/// 3. Most files meeting the profile's cutoff
+/// 4. Most files sitting directly at the profile's cutoff tier/group
+/// 5. Smallest total rank distance from cutoff across accepted files
+/// 6. Highest total format / Simple rule score across accepted files
+/// 7. Fewest allowed quality tiers (more specific profile preferred over catch-all)
+/// 8. Library default preference (`preferred_default_id`)
+/// 9. Lowest profile ID (deterministic tie-breaker)
 ///
 /// Returns `preferred_default_id` if no files are provided or no Simple profile accepts any file.
 pub fn select_best_matching_simple_profile(
@@ -232,6 +234,7 @@ pub fn select_best_matching_simple_profile(
 
     type ProfileMatchRank = (
         usize,
+        bool,
         usize,
         usize,
         Reverse<usize>,
@@ -243,7 +246,9 @@ pub fn select_best_matching_simple_profile(
     let mut best: Option<(ProfileMatchRank, QualityProfileId)> = None;
 
     for profile in profiles {
-        if !profile.media_type.eq_ignore_ascii_case(media_type) {
+        let is_exact_media_type = profile.media_type.eq_ignore_ascii_case(media_type);
+        let is_any_media_type = profile.media_type.eq_ignore_ascii_case("any");
+        if !is_exact_media_type && !is_any_media_type {
             continue;
         }
         let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) else {
@@ -338,6 +343,7 @@ pub fn select_best_matching_simple_profile(
         let is_preferred = preferred_default_id == Some(profile.id);
         let key = (
             accepted_count,
+            is_exact_media_type,
             cutoff_met_count,
             exact_cutoff_count,
             Reverse(total_cutoff_distance),
@@ -459,5 +465,50 @@ mod tests {
             ..archival_prof
         };
         assert_eq!(archival_no_seadex.effective_cutoff_format_score(), 0);
+    }
+
+    #[test]
+    fn select_best_matching_simple_profile_supports_any_as_lower_specificity_fallback() {
+        let make = |id: i64, media_type: &str, cutoff: &str| QualityProfile {
+            id: QualityProfileId::new(id),
+            name: format!("P-{id}"),
+            media_type: media_type.to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: cutoff.to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(crate::quality::SimpleProfileConfig::default()),
+        };
+
+        let ruleset = CompiledRuleset::default();
+        let files = [ProfileMatchFile {
+            release_name: "Movie.2024.1080p.WEB-DL.x264-GRP.mkv",
+            quality_tier: Some("WEBDL-1080p"),
+            size_bytes: None,
+            runtime_mins: None,
+            original_language: None,
+        }];
+
+        // Fallback to "any" when no exact media_type profile exists
+        let any_only = vec![make(10, "any", "WEBDL-1080p")];
+        assert_eq!(
+            select_best_matching_simple_profile("movie", &files, &any_only, &ruleset, &[], None),
+            Some(QualityProfileId::new(10))
+        );
+
+        // Exact media_type wins over "any" even if "any" has a lower ID
+        let mixed = vec![
+            make(10, "any", "WEBDL-1080p"),
+            make(20, "movie", "WEBDL-1080p"),
+        ];
+        assert_eq!(
+            select_best_matching_simple_profile("movie", &files, &mixed, &ruleset, &[], None),
+            Some(QualityProfileId::new(20))
+        );
     }
 }

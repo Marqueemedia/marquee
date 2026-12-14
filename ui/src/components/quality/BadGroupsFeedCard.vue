@@ -118,6 +118,7 @@ onMounted(() => void load());
             <ShieldAlert class="h-3 w-3" />
             {{ feed.groups?.length ?? 0 }} active
           </span>
+          <span class="chip text-info text-[10px]">GLOBAL · SAVES IMMEDIATELY</span>
         </div>
         <p class="text-[11px] text-muted mt-0.5">
           Automatically blocks re-encoders &amp; known bad groups (YTS, MeGusta, EVO…) using a synced community list.

@@ -153,8 +153,9 @@ pub(super) fn find_first_technical_token(upper: &str) -> Option<usize> {
     None
 }
 
-/// Extract release year (`1888..=2099`) and its byte offset, avoiding CRC32 brackets,
-/// bitrates (`2000kbps`), decade nouns (`1990s`), resolutions (`1920x1080`), and group tags.
+/// Extract release year (`1888..=2035`) and its byte offset, avoiding CRC32 brackets,
+/// bitrates (`2000kbps`), decade nouns (`1990s`), resolutions (`1920x1080`), sci-fi future years
+/// (`2049`, `2077`), title-initial years (`1917`, `2001`), and group tags.
 pub(super) fn extract_year_with_pos(
     stem: &str,
     post_group_start: usize,
@@ -173,7 +174,7 @@ pub(super) fn extract_year_with_pos(
             && bytes[i + 1..i + 5].iter().all(|b| b.is_ascii_digit())
             && let Ok(slice) = std::str::from_utf8(&bytes[i + 1..i + 5])
             && let Ok(y) = slice.parse::<i32>()
-            && (1888..=2099).contains(&y)
+            && (1888..=2035).contains(&y)
         {
             paren_any = Some((i, y));
             if i < limit {
@@ -186,7 +187,9 @@ pub(super) fn extract_year_with_pos(
     }
 
     // Pass 2: Standalone 4-digit year strictly bounded by non-alphanumeric chars on both sides,
-    // skipping `[...]` bracketed tags (CRC32 checksums, etc.) and stopping at `limit` (first tech/season marker).
+    // requiring `start > post_group_start` so title-initial years (`1917`, `2001`) are kept as
+    // titles when no separate release year follows, skipping `[...]` bracketed tags (CRC32 checksums,
+    // etc.), and stopping at `limit` (first tech/season marker).
     let mut found = None;
     let mut i = post_group_start;
     let mut bracket_depth = 0usize;
@@ -214,12 +217,13 @@ pub(super) fn extract_year_with_pos(
                 i += 1;
             }
             if i - start == 4 && i <= limit {
-                let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                let left_ok =
+                    start > post_group_start && !bytes[start - 1].is_ascii_alphanumeric();
                 let right_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
                 if left_ok
                     && right_ok
                     && let Ok(y) = stem[start..i].parse::<i32>()
-                    && (1888..=2099).contains(&y)
+                    && (1888..=2035).contains(&y)
                 {
                     found = Some((start, y));
                 }
@@ -482,11 +486,12 @@ pub(super) fn extract_audio_channels(
     tokens: &[TokenSpan<'_>],
     metadata_start: usize,
 ) -> Option<String> {
-    if has_bounded_pattern(upper, "7.1.4") {
+    let meta_upper = upper.get(metadata_start..).unwrap_or("");
+    if has_bounded_pattern(meta_upper, "7.1.4") {
         return Some("7.1.4".to_string());
     }
     for pat in ["7.1", "6.1", "5.1", "5.0", "2.1", "2.0", "1.0"] {
-        if has_bounded_pattern(upper, pat) {
+        if has_bounded_pattern(meta_upper, pat) {
             return Some(pat.to_string());
         }
     }
@@ -527,20 +532,25 @@ pub(super) fn extract_languages_with_tokens(
         }
     };
 
-    if tokens_has(tokens, "MULTI") || tokens_has(tokens, "MULTILINGUAL") {
+    if tokens_has_since(tokens, metadata_start, "MULTI")
+        || tokens_has_since(tokens, metadata_start, "MULTILINGUAL")
+    {
         push_unique("Multi");
     }
-    if upper.contains("DUAL.AUDIO")
-        || upper.contains("DUAL AUDIO")
-        || upper.contains("DUAL-AUDIO")
-        || tokens_has(tokens, "DUALAUDIO")
+    let meta_upper = upper.get(metadata_start..).unwrap_or("");
+    if meta_upper.contains("DUAL.AUDIO")
+        || meta_upper.contains("DUAL AUDIO")
+        || meta_upper.contains("DUAL-AUDIO")
+        || tokens_has_since(tokens, metadata_start, "DUALAUDIO")
     {
         push_unique("Dual Audio");
     }
 
-    // Long unambiguous words can match anywhere in the title/metadata;
-    // short 3-letter ISO codes (e.g. CHI, DAN, FIN, NOR) must appear in the metadata region
-    // so show titles like `The.Chi` do not false-positive as Chinese.
+    // Match all language words, scene tags, and 3-letter ISO codes strictly in the metadata region
+    // (`metadata_start..`) so nationality words in media titles (`The French Dispatch`,
+    // `The Italian Job`, `The Danish Girl`, `My Big Fat Greek Wedding`, `The Spanish Prisoner`,
+    // `The Chi`) never trigger false non-English detection. Direct `extract_languages(upper)` calls
+    // pass `metadata_start = 0` so metadata-only inputs continue to match.
     const LANG_ENTRIES: &[(&[&str], &[&str], &str)] = &[
         (&["ENGLISH"], &["ENG"], "English"),
         (
@@ -579,7 +589,9 @@ pub(super) fn extract_languages_with_tokens(
     ];
 
     for (long_toks, short_iso, label) in LANG_ENTRIES {
-        if long_toks.iter().any(|t| tokens_has(tokens, t))
+        if long_toks
+            .iter()
+            .any(|t| tokens_has_since(tokens, metadata_start, t))
             || short_iso
                 .iter()
                 .any(|t| tokens_has_since(tokens, metadata_start, t))

@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use marquee_db::entities::{custom_formats, tags};
 use marquee_domain::quality::{
-    QualityTierConfig, SimpleProfileConfig, apply_simple_stage_groups, effective_quality_rank,
-    release_profiles as rp_domain,
+    QualityTierConfig, SimpleProfileConfig, effective_quality_rank, release_profiles as rp_domain,
 };
 use marquee_domain::{CustomFormatId, ProfileMode, TagId};
 use marquee_integrations::http::validate_base_url;
@@ -101,6 +100,8 @@ pub(super) fn validate_profile_input(
     }
     input.qualities = clean_qualities;
 
+    validate_contiguous_groups(&input.qualities)?;
+
     if effective_quality_rank(&input.qualities, &input.cutoff_quality).is_none() {
         return Err(CoreError::validation(
             "cutoff_quality must match one of the configured quality tiers or groups",
@@ -109,10 +110,9 @@ pub(super) fn validate_profile_input(
     }
 
     if input.mode == ProfileMode::Simple {
-        apply_simple_stage_groups(input.media_type.as_str(), &mut input.qualities);
         let cfg = input.simple_config.get_or_insert_with(SimpleProfileConfig::default);
         cfg.enabled = true;
-        validate_simple_config(cfg)?;
+        validate_and_normalize_simple_config(cfg)?;
     } else {
         input.simple_config = None;
     }
@@ -120,9 +120,82 @@ pub(super) fn validate_profile_input(
     Ok(input)
 }
 
-pub(super) fn validate_simple_config(cfg: &SimpleProfileConfig) -> Result<(), CoreError> {
+fn validate_contiguous_groups(qualities: &[QualityTierConfig]) -> Result<(), CoreError> {
+    let mut closed_groups: BTreeSet<String> = BTreeSet::new();
+    let mut current_group: Option<String> = None;
+
+    for tier in qualities {
+        match tier
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        {
+            Some(group_raw) => {
+                let norm = group_raw.to_ascii_lowercase();
+                if current_group.as_deref() != Some(norm.as_str()) {
+                    if closed_groups.contains(&norm) {
+                        return Err(CoreError::validation(
+                            format!(
+                                "Quality group '{group_raw}' must only contain adjacent/contiguous tiers"
+                            ),
+                            Some("qualities"),
+                        ));
+                    }
+                    if let Some(prev) = current_group.take() {
+                        closed_groups.insert(prev);
+                    }
+                    current_group = Some(norm);
+                }
+            }
+            None => {
+                if let Some(prev) = current_group.take() {
+                    closed_groups.insert(prev);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const MAX_SIMPLE_GROUP_CHIPS: usize = 64;
+const MAX_SIMPLE_GROUP_CHIP_LEN: usize = 64;
+
+fn normalize_group_chips(raw: Vec<String>, field: &str) -> Result<Vec<String>, CoreError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_SIMPLE_GROUP_CHIP_LEN {
+            return Err(CoreError::validation(
+                format!(
+                    "{field} entry '{trimmed}' exceeds maximum length of {MAX_SIMPLE_GROUP_CHIP_LEN} characters"
+                ),
+                Some(field),
+            ));
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+        if out.len() > MAX_SIMPLE_GROUP_CHIPS {
+            return Err(CoreError::validation(
+                format!("{field} must contain at most {MAX_SIMPLE_GROUP_CHIPS} entries"),
+                Some(field),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn validate_and_normalize_simple_config(
+    cfg: &mut SimpleProfileConfig,
+) -> Result<(), CoreError> {
+    cfg.codec = cfg.codec.trim().to_ascii_lowercase();
     if !matches!(
-        cfg.codec.trim().to_ascii_lowercase().as_str(),
+        cfg.codec.as_str(),
         "any" | "h264" | "h265" | "h264_only"
     ) {
         return Err(CoreError::validation(
@@ -130,8 +203,9 @@ pub(super) fn validate_simple_config(cfg: &SimpleProfileConfig) -> Result<(), Co
             Some("simple_config.codec"),
         ));
     }
+    cfg.language = cfg.language.trim().to_ascii_lowercase();
     if !matches!(
-        cfg.language.trim().to_ascii_lowercase().as_str(),
+        cfg.language.as_str(),
         "english_prefer" | "english_only" | "original" | "any"
     ) {
         return Err(CoreError::validation(
@@ -139,18 +213,28 @@ pub(super) fn validate_simple_config(cfg: &SimpleProfileConfig) -> Result<(), Co
             Some("simple_config.language"),
         ));
     }
+    cfg.anime_preset = cfg
+        .anime_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     if let Some(ref preset) = cfg.anime_preset
-        && !preset.trim().is_empty()
-        && !matches!(
-            preset.trim().to_ascii_lowercase().as_str(),
-            "subbed_fast" | "dual_audio" | "archival_bd"
-        )
+        && !matches!(preset.as_str(), "subbed_fast" | "dual_audio" | "archival_bd")
     {
         return Err(CoreError::validation(
             "simple_config.anime_preset must be 'subbed_fast', 'dual_audio', or 'archival_bd'",
             Some("simple_config.anime_preset"),
         ));
     }
+    cfg.prefer_groups = normalize_group_chips(
+        std::mem::take(&mut cfg.prefer_groups),
+        "simple_config.prefer_groups",
+    )?;
+    cfg.avoid_groups = normalize_group_chips(
+        std::mem::take(&mut cfg.avoid_groups),
+        "simple_config.avoid_groups",
+    )?;
     Ok(())
 }
 
@@ -357,6 +441,47 @@ pub(super) fn validate_sync_source_input(
         }
     };
     input.media_type = media.to_string();
+
+    let policy = input.sync_policy.trim().to_ascii_lowercase();
+    input.sync_policy = if policy.is_empty() {
+        "overwrite".to_string()
+    } else if matches!(
+        policy.as_str(),
+        "overwrite" | "custom_formats_only" | "preserve_local_scores"
+    ) {
+        policy
+    } else {
+        return Err(CoreError::validation(
+            "sync_policy must be 'overwrite', 'custom_formats_only', or 'preserve_local_scores'",
+            Some("sync_policy"),
+        ));
+    };
+
+    let mut seen_sel = BTreeSet::new();
+    let mut clean_selected = Vec::new();
+    for entry in input.selected_profiles {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > 256 {
+            return Err(CoreError::validation(
+                "selected_profiles entries must not exceed 256 characters",
+                Some("selected_profiles"),
+            ));
+        }
+        if seen_sel.insert(trimmed.to_ascii_lowercase()) {
+            clean_selected.push(trimmed.to_string());
+        }
+        if clean_selected.len() > 200 {
+            return Err(CoreError::validation(
+                "selected_profiles must contain at most 200 entries",
+                Some("selected_profiles"),
+            ));
+        }
+    }
+    input.selected_profiles = clean_selected;
+
     Ok(input)
 }
 
@@ -408,5 +533,84 @@ pub(super) async fn verify_custom_formats_exist(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marquee_domain::VirtualMediaType;
+
+    fn tier(name: &str, allowed: bool, group: Option<&str>) -> QualityTierConfig {
+        QualityTierConfig {
+            name: name.to_string(),
+            allowed,
+            min_mb_per_min: None,
+            max_mb_per_min: None,
+            group: group.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn simple_profile_preserves_per_tier_toggles_and_normalizes_group_chips() {
+        let input = SaveQualityProfileInput {
+            name: "WEBDL Only".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                tier("WEBDL-1080p", true, Some("WEB 1080p")),
+                tier("WEBRip-1080p", false, Some("WEB 1080p")),
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: Some(SimpleProfileConfig {
+                prefer_groups: vec![
+                    "  FLUX ".to_string(),
+                    "flux".to_string(),
+                    "".to_string(),
+                    "NTb".to_string(),
+                ],
+                avoid_groups: vec![" YTS ".to_string(), "yts".to_string()],
+                anime_preset: Some("   ".to_string()),
+                ..SimpleProfileConfig::default()
+            }),
+        };
+
+        let clean = validate_profile_input(input).unwrap();
+        assert!(clean.qualities[0].allowed);
+        assert!(
+            !clean.qualities[1].allowed,
+            "validation must preserve user-unchecked WEBRip-1080p"
+        );
+        let cfg = clean.simple_config.unwrap();
+        assert_eq!(cfg.prefer_groups, vec!["FLUX", "NTb"]);
+        assert_eq!(cfg.avoid_groups, vec!["YTS"]);
+        assert_eq!(cfg.anime_preset, None);
+    }
+
+    #[test]
+    fn rejects_non_contiguous_quality_groups() {
+        let input = SaveQualityProfileInput {
+            name: "Split Group".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                tier("Bluray-2160p", true, Some("Disc")),
+                tier("WEBDL-2160p", true, None),
+                tier("Bluray-1080p", true, Some("Disc")),
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        };
+        assert!(validate_profile_input(input).is_err());
+    }
 }
 

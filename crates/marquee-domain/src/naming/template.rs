@@ -96,6 +96,44 @@ pub fn render_template(
     out
 }
 
+fn find_closing_brace(bytes: &[u8], open_idx: usize) -> Option<(usize, bool)> {
+    let mut depth = 1usize;
+    let mut j = open_idx + 1;
+    let mut has_nested = false;
+    while j < bytes.len() && depth > 0 {
+        if bytes[j] == b'{' {
+            depth += 1;
+            has_nested = true;
+        } else if bytes[j] == b'}' {
+            depth -= 1;
+        }
+        if depth > 0 {
+            j += 1;
+        }
+    }
+    (depth == 0).then_some((j, has_nested))
+}
+
+/// Splits standard Arr conditional wrappers and separators from a token interior:
+/// - Paired wrappers: `{(Release Year)}`, `{[Quality Full]}`, `{([Custom Formats])}`
+/// - Conditional separators: `{-Release Group}`, `{ MediaInfo AudioChannels}`, `{.Token}`,
+///   `{_Token}`, `{Token-}`
+/// - Split-bracket halves used by TRaSH Guides: `{[Mediainfo AudioCodec}`, `{ Mediainfo AudioChannels]}`
+fn split_token_wrappers(inner: &str) -> (&str, &str, &str) {
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len()
+        && matches!(bytes[start], b'(' | b'[' | b'-' | b' ' | b'.' | b'_')
+    {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && matches!(bytes[end - 1], b')' | b']' | b'-' | b' ' | b'.' | b'_') {
+        end -= 1;
+    }
+    (&inner[..start], &inner[start..end], &inner[end..])
+}
+
 /// Expands `{...}` and conditional `[...{Token}...]` blocks in a single structural pass.
 /// Returns `(expanded_text, any_token_non_empty)`.
 fn expand_tokens_inner(
@@ -115,21 +153,7 @@ fn expand_tokens_inner(
 
     while i < bytes.len() {
         if bytes[i] == b'{' {
-            let mut depth = 1usize;
-            let mut j = i + 1;
-            let mut has_nested = false;
-            while j < bytes.len() && depth > 0 {
-                if bytes[j] == b'{' {
-                    depth += 1;
-                    has_nested = true;
-                } else if bytes[j] == b'}' {
-                    depth -= 1;
-                }
-                if depth > 0 {
-                    j += 1;
-                }
-            }
-            if depth == 0 {
+            if let Some((j, has_nested)) = find_closing_brace(bytes, i) {
                 let inner = &input[i + 1..j];
                 if has_nested {
                     let (expanded_inner, inner_non_empty) =
@@ -142,20 +166,84 @@ fn expand_tokens_inner(
                         any_non_empty = true;
                     }
                 } else {
-                    let raw = inner.trim();
-                    if let Some(val) = resolve_token(raw, ctx, ep_list, parsed_orig) {
+                    let (prefix1, core1, suffix1) = split_token_wrappers(inner);
+                    // Handle TRaSH Guides adjacent split-bracket pairs such as
+                    // `{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}` cleanly even when one
+                    // of the two halves resolves empty.
+                    let open_pair = if prefix1.starts_with('[') && !suffix1.ends_with(']') {
+                        Some(('[', ']'))
+                    } else if prefix1.starts_with('(') && !suffix1.ends_with(')') {
+                        Some(('(', ')'))
+                    } else {
+                        None
+                    };
+                    if let Some((open_ch, close_ch)) = open_pair
+                        && j + 1 < bytes.len()
+                        && bytes[j + 1] == b'{'
+                        && let Some((next_j, false)) = find_closing_brace(bytes, j + 1)
+                    {
+                        let next_inner = &input[j + 2..next_j];
+                        let (prefix2, core2, suffix2) = split_token_wrappers(next_inner);
+                        if !prefix2.starts_with(open_ch)
+                            && suffix2.ends_with(close_ch)
+                            && let (Some(v1), Some(v2)) = (
+                                resolve_token(core1, ctx, ep_list, parsed_orig),
+                                resolve_token(core2, ctx, ep_list, parsed_orig),
+                            )
+                        {
+                            let inner_prefix1 = &prefix1[open_ch.len_utf8()..];
+                            let inner_suffix2 = &suffix2[..suffix2.len() - close_ch.len_utf8()];
+                            let v1_ok = !v1.trim().is_empty();
+                            let v2_ok = !v2.trim().is_empty();
+                            if v1_ok && v2_ok {
+                                out.push(open_ch);
+                                out.push_str(inner_prefix1);
+                                out.push_str(&v1);
+                                out.push_str(suffix1);
+                                out.push_str(prefix2);
+                                out.push_str(&v2);
+                                out.push_str(inner_suffix2);
+                                out.push(close_ch);
+                                any_non_empty = true;
+                            } else if v1_ok {
+                                out.push(open_ch);
+                                out.push_str(inner_prefix1);
+                                out.push_str(&v1);
+                                out.push_str(suffix1);
+                                out.push(close_ch);
+                                any_non_empty = true;
+                            } else if v2_ok {
+                                out.push(open_ch);
+                                out.push_str(&v2);
+                                out.push_str(inner_suffix2);
+                                out.push(close_ch);
+                                any_non_empty = true;
+                            }
+                            i = next_j + 1;
+                            continue;
+                        }
+                    }
+
+                    if !core1.is_empty()
+                        && let Some(val) = resolve_token(core1, ctx, ep_list, parsed_orig)
+                    {
                         if !val.trim().is_empty() {
+                            out.push_str(prefix1);
+                            out.push_str(&val);
+                            out.push_str(suffix1);
                             any_non_empty = true;
                         }
-                        out.push_str(&val);
-                    } else if let Some((prefix, val)) = raw.split_once('-')
-                        && !prefix.trim().is_empty()
-                        && !val.trim().is_empty()
-                    {
-                        out.push('{');
-                        out.push_str(raw);
-                        out.push('}');
-                        any_non_empty = true;
+                    } else {
+                        let raw = inner.trim();
+                        if let Some((prefix, val)) = raw.split_once('-')
+                            && !prefix.trim().is_empty()
+                            && !val.trim().is_empty()
+                        {
+                            out.push('{');
+                            out.push_str(raw);
+                            out.push('}');
+                            any_non_empty = true;
+                        }
                     }
                 }
                 i = j + 1;
@@ -279,8 +367,17 @@ fn resolve_token(
         "movie title" | "series title" => ctx.title.clone(),
         "movie cleantitle" | "series cleantitle" => make_clean_title(&ctx.title),
         "movie titlethe" | "series titlethe" => make_title_the(&ctx.title),
+        "movie titleyear" | "series titleyear" => {
+            if ctx.title.is_empty() {
+                String::new()
+            } else if let Some(y) = ctx.year {
+                format!("{} ({y})", ctx.title)
+            } else {
+                ctx.title.clone()
+            }
+        }
         "release year" | "series year" => ctx.year.map(|y| y.to_string()).unwrap_or_default(),
-        "edition" => ctx.edition.clone().unwrap_or_default(),
+        "edition" | "edition tags" => ctx.edition.clone().unwrap_or_default(),
         "episode title" => ctx.episode_title.clone().unwrap_or_default(),
         "episode cleantitle" => {
             make_clean_title(ctx.episode_title.as_deref().unwrap_or_default())
@@ -299,7 +396,17 @@ fn resolve_token(
         "tmdbid" => ctx.tmdb_id.map(|id| id.to_string()).unwrap_or_default(),
         "tvdbid" => ctx.tvdb_id.map(|id| id.to_string()).unwrap_or_default(),
         "imdbid" => ctx.imdb_id.clone().unwrap_or_default(),
-        "quality full" | "quality title" => {
+        "quality full" => {
+            let base = format_quality_full(ctx.quality_source.as_deref(), ctx.resolution.as_deref());
+            if base.is_empty() {
+                base
+            } else if let Some(rev_label) = original_revision_title_case(ctx, parsed_orig) {
+                format!("{base} {rev_label}")
+            } else {
+                base
+            }
+        }
+        "quality title" => {
             format_quality_full(ctx.quality_source.as_deref(), ctx.resolution.as_deref())
         }
         "quality proper" => {
@@ -330,13 +437,20 @@ fn resolve_token(
         "mediainfo videodynamicrangetype" => ctx.hdr_format.clone().unwrap_or_default(),
         "mediainfo audiocodec" => ctx.audio_codec.clone().unwrap_or_default(),
         "mediainfo audiochannels" => ctx.audio_channels.clone().unwrap_or_default(),
-        "mediainfo audiolanguages" => ctx
+        "mediainfo audiolanguages" | "mediainfo audiolanguagesall" => ctx
             .audio_languages
             .iter()
             .map(|l| l.trim().to_ascii_uppercase())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("+"),
+        "mediainfo 3d" => {
+            if has_3d_metadata(ctx) {
+                "3D".to_string()
+            } else {
+                String::new()
+            }
+        }
         "mediainfo simple" => [
             ctx.video_codec.as_deref().unwrap_or(""),
             ctx.audio_codec.as_deref().unwrap_or(""),
@@ -360,11 +474,10 @@ fn resolve_token(
         .join(" "),
         "release group" => ctx.release_group.clone().unwrap_or_default(),
         "custom formats" => ctx.custom_formats.join(" "),
-        "original title" => {
+        "original title" | "original filename" => {
             let orig_name = ctx.original_filename.as_deref().unwrap_or("");
             crate::parser::strip_known_extension(orig_name).to_string()
         }
-        "original filename" => ctx.original_filename.clone().unwrap_or_default(),
         _ => {
             if let Some((name, pad)) = key.split_once(':') {
                 let pad_clean = pad.trim();
@@ -389,6 +502,54 @@ fn resolve_token(
         }
     };
     Some(val)
+}
+
+fn original_revision_title_case(
+    ctx: &NamingContext,
+    parsed_orig: &OnceCell<ParsedRelease>,
+) -> Option<&'static str> {
+    let orig = ctx.original_filename.as_deref()?;
+    if orig.is_empty() {
+        return None;
+    }
+    match parsed_orig
+        .get_or_init(|| parse_release_name(orig))
+        .revision
+        .label()
+    {
+        Some("PROPER") => Some("Proper"),
+        Some("REPACK") => Some("Repack"),
+        Some("REAL") => Some("Real"),
+        other => other,
+    }
+}
+
+fn has_3d_token(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        tok.eq_ignore_ascii_case("3D")
+            || tok.eq_ignore_ascii_case("HSBS")
+            || tok.eq_ignore_ascii_case("FSBS")
+            || tok.eq_ignore_ascii_case("SBS")
+            || tok.eq_ignore_ascii_case("HOU")
+    })
+}
+
+fn has_3d_metadata(ctx: &NamingContext) -> bool {
+    if ctx.edition.as_deref().is_some_and(has_3d_token) {
+        return true;
+    }
+    if ctx.custom_formats.iter().any(|cf| has_3d_token(cf)) {
+        return true;
+    }
+    if let Some(orig) = ctx.original_filename.as_deref() {
+        let meta_start = crate::parser::metadata_start_offset(orig);
+        if let Some(meta) = orig.get(meta_start..)
+            && has_3d_token(meta)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn format_quality_full(source: Option<&str>, resolution: Option<&str>) -> String {

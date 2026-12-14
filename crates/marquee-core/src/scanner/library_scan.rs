@@ -21,7 +21,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
+    UpsertAliasInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
 };
 use crate::error::CoreError;
 use crate::jobs::JobContext;
@@ -546,10 +546,12 @@ impl ScannerService {
         {
             match self
                 .catalog
-                .refresh_metadata_with_tmdb(
+                .refresh_metadata_with_settings(
                     MediaItemId::new(target.media_item_id),
                     client,
                     Some(tid),
+                    Some(&self.quality),
+                    Some(&self.settings),
                 )
                 .await
             {
@@ -943,6 +945,19 @@ impl ScannerService {
                     if let Some(ref imdb) = details.imdb_id {
                         external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
                     }
+                    let mut aliases = Vec::new();
+                    if let Some(orig) = details
+                        .original_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&details.title))
+                    {
+                        aliases.push(UpsertAliasInput {
+                            alias: orig.to_string(),
+                            language: details.original_language.clone(),
+                            source: "tmdb".to_string(),
+                        });
+                    }
                     let col_tmdb_id = details.collection_tmdb_id;
                     let item = self
                         .catalog
@@ -961,7 +976,7 @@ impl ScannerService {
                             digital_release_date: details.digital_release_date,
                             physical_release_date: details.physical_release_date,
                             external_ids,
-                            aliases: Vec::new(),
+                            aliases,
                             genres: details.genres,
                             synced_now: true,
                         })
@@ -1055,10 +1070,18 @@ impl ScannerService {
                     // Fetch season episodes outside any DB transaction.
                     let mut seasons_input = Vec::new();
                     for s in &details.seasons {
-                        let eps = client
-                            .tv_season_episodes(tid, s.season_number)
-                            .await
-                            .unwrap_or_default();
+                        let eps = match client.tv_season_episodes(tid, s.season_number).await {
+                            Ok(eps) => eps,
+                            Err(err) => {
+                                tracing::warn!(
+                                    tmdb_id = tid,
+                                    season = s.season_number,
+                                    error = %err,
+                                    "failed fetching TMDB season episodes during library scan"
+                                );
+                                Vec::new()
+                            }
+                        };
                         seasons_input.push(UpsertSeasonInput {
                             season_number: s.season_number,
                             name: s.name.clone(),
@@ -1091,6 +1114,28 @@ impl ScannerService {
                     if let Some(ref imdb) = details.imdb_id {
                         external_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
                     }
+                    let mut aliases = Vec::new();
+                    if let Some(orig) = details
+                        .original_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&details.title))
+                    {
+                        aliases.push(UpsertAliasInput {
+                            alias: orig.to_string(),
+                            language: details.original_language.clone(),
+                            source: "tmdb".to_string(),
+                        });
+                    }
+                    let default_ordering = self
+                        .settings
+                        .get_metadata()
+                        .await
+                        .ok()
+                        .and_then(|m| {
+                            EpisodeOrdering::from_str(&m.settings.default_episode_ordering).ok()
+                        })
+                        .unwrap_or(EpisodeOrdering::TmdbAired);
                     let item = self
                         .catalog
                         .upsert_series(UpsertSeriesInput {
@@ -1106,11 +1151,11 @@ impl ScannerService {
                             original_language: details.original_language,
                             series_type,
                             broadcast_type: None,
-                            network_name: None,
-                            episode_ordering: EpisodeOrdering::TmdbAired,
+                            network_name: details.network_name,
+                            episode_ordering: default_ordering,
                             tmdb_episode_group_id: None,
                             external_ids,
-                            aliases: Vec::new(),
+                            aliases,
                             genres: details.genres,
                             synced_now: true,
                         })

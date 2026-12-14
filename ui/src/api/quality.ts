@@ -1,6 +1,7 @@
 /**
  * Quality definitions, profiles, custom formats, release/delay profiles, sync sources.
  */
+import { apiFetch } from '@/lib/api';
 import { api, type Schema } from '@/lib/http';
 
 export type QualityDefinitionResponse = Schema<'QualityDefinitionResponse'>;
@@ -37,6 +38,85 @@ export type CatalogProfileEntryResponse = Schema<'CatalogProfileEntryResponse'>;
 export type CatalogImportBody = Schema<'CatalogImportBody'>;
 export type CatalogImportResponse = Schema<'CatalogImportResponse'>;
 export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
+
+export interface SimpleStageDef {
+  id: string;
+  label: string;
+  short_label: string;
+  hint: string;
+  canonical: string;
+  tiers: string[];
+  group?: string | null;
+}
+
+export interface SimpleStarterPreset {
+  id: string;
+  label: string;
+  desc: string;
+  start_stage: string;
+  target_stage: string;
+}
+
+export interface SimpleQuickFillTemplate {
+  name: string;
+  media: string;
+  preset: string;
+}
+
+export interface SimpleAnimePresetDef {
+  id: string;
+  name: string;
+  description: string;
+  recommended_cutoff: string;
+  start_stage: string;
+  target_stage: string;
+  config: SimpleProfileConfig;
+}
+
+export interface SimpleSizeTierDef {
+  name: string;
+  min_mb_per_min: number;
+  max_mb_per_min: number | null;
+}
+
+export interface SimpleSizeStrategyDef {
+  key: string;
+  name: string;
+  badge: string;
+  tagline: string;
+  tiers: SimpleSizeTierDef[];
+}
+
+export interface SimpleCatalog {
+  version: number;
+  movie_stages: SimpleStageDef[];
+  tv_stages: SimpleStageDef[];
+  movie_presets: SimpleStarterPreset[];
+  tv_presets: SimpleStarterPreset[];
+  quick_fill_templates: SimpleQuickFillTemplate[];
+  anime_presets: SimpleAnimePresetDef[];
+  size_strategies: SimpleSizeStrategyDef[];
+}
+
+export interface QualitySyncSettingsResponse {
+  github_token_configured: boolean;
+}
+
+export interface UpdateQualitySyncSettingsBody {
+  github_token?: string | null;
+  clear_github_token?: boolean;
+}
+
+export type SyncSourceWithPolicy = ProfileSyncSourceResponse & {
+  selected_profiles?: string[];
+  last_etag?: string | null;
+  sync_policy?: string;
+};
+
+export type SaveSyncSourceWithPolicy = SaveProfileSyncSourceBody & {
+  selected_profiles?: string[];
+  sync_policy?: 'overwrite' | 'custom_formats_only' | 'preserve_local_scores';
+};
 
 // ── Definitions ──────────────────────────────────────────────────────────
 
@@ -76,6 +156,23 @@ export function updateQualityProfile(id: string, body: SaveQualityProfileBody): 
 
 export async function deleteQualityProfile(id: string): Promise<void> {
   await api.delete('/api/v1/quality/profiles/{id}', { path: { id } });
+}
+
+export function cloneProfileToAdvanced(
+  id: string,
+  name?: string,
+): Promise<QualityProfileResponse> {
+  return apiFetch<QualityProfileResponse>(
+    `/api/v1/quality/profiles/${encodeURIComponent(id)}/clone-advanced`,
+    {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    },
+  );
+}
+
+export function getSimpleCatalog(): Promise<SimpleCatalog> {
+  return apiFetch<SimpleCatalog>('/api/v1/quality/simple-catalog');
 }
 
 // ── Custom formats ───────────────────────────────────────────────────────
@@ -146,16 +243,41 @@ export async function deleteDelayProfile(id: string): Promise<void> {
 
 // ── Profile sync sources (TRaSH / remote) ────────────────────────────────
 
-export function listSyncSources(): Promise<ProfileSyncSourceResponse[]> {
+export function listSyncSources(): Promise<SyncSourceWithPolicy[]> {
   return api.get('/api/v1/quality/sync-sources');
 }
 
-export function createSyncSource(body: SaveProfileSyncSourceBody): Promise<ProfileSyncSourceResponse> {
-  return api.post('/api/v1/quality/sync-sources', { body });
+export function createSyncSource(body: SaveSyncSourceWithPolicy): Promise<SyncSourceWithPolicy> {
+  return apiFetch<SyncSourceWithPolicy>('/api/v1/quality/sync-sources', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
-export function updateSyncSource(id: string, body: SaveProfileSyncSourceBody): Promise<ProfileSyncSourceResponse> {
-  return api.patch('/api/v1/quality/sync-sources/{id}', { path: { id }, body });
+export function updateSyncSource(
+  id: string,
+  body: SaveSyncSourceWithPolicy,
+): Promise<SyncSourceWithPolicy> {
+  return apiFetch<SyncSourceWithPolicy>(
+    `/api/v1/quality/sync-sources/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function getQualitySyncSettings(): Promise<QualitySyncSettingsResponse> {
+  return apiFetch<QualitySyncSettingsResponse>('/api/v1/quality/sync-settings');
+}
+
+export function updateQualitySyncSettings(
+  body: UpdateQualitySyncSettingsBody,
+): Promise<QualitySyncSettingsResponse> {
+  return apiFetch<QualitySyncSettingsResponse>('/api/v1/quality/sync-settings', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
 }
 
 export async function deleteSyncSource(id: string): Promise<void> {

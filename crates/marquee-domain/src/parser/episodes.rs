@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::metadata::{TECH_TOKENS, extract_crc32, find_first_technical_token};
 use super::types::strip_known_extension;
 
 pub(super) fn extract_season_episodes_with_pos(
@@ -13,7 +14,7 @@ pub(super) fn extract_season_episodes_with_pos(
     if let Some((rel, s, eps)) = find_nxnn(slice) {
         return Some((start_offset + rel, s, eps));
     }
-    if let Some((rel, s)) = find_season_pack(slice) {
+    if let Some((rel, s)) = find_season_pack_inner(slice, false, start_offset > 0) {
         return Some((start_offset + rel, s, Vec::new()));
     }
     None
@@ -26,7 +27,7 @@ pub fn extract_season_from_folder(folder_name: &str) -> Option<i32> {
         return Some(0);
     }
     let upper = trimmed.to_ascii_uppercase();
-    find_season_pack(&upper).map(|(_, s)| s)
+    find_season_pack_inner(&upper, true, false).map(|(_, s)| s)
 }
 
 /// Extract a bare episode number from a filename inside a season folder when no `SxxExx`
@@ -74,8 +75,8 @@ pub fn extract_bare_episode_number(raw_name: &str) -> Option<i32> {
         }
     }
 
-    // Form 3: ` - 01` or anime style
-    if let (Some(num), None) = extract_anime_episode_or_range(stem) {
+    // Form 3: ` - 01` or anime style (inside a known season folder, allow bare `Show - 01`)
+    if let (Some(num), None) = extract_anime_episode_or_range_inner(stem, true) {
         return Some(num);
     }
 
@@ -96,8 +97,165 @@ fn immediately_followed_by_year(upper: &str, idx: usize) -> bool {
         let boundary_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if boundary_ok
             && let Ok(y) = upper[p..end].parse::<i32>()
-            && (1888..=2099).contains(&y)
+            && (1888..=2035).contains(&y)
         {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check if the token immediately preceding `idx` is a standalone 4-digit release year
+/// (e.g. `Show.2022.S2.1080p` or `Show (2022) S2 1080p`).
+fn preceded_by_year(upper: &str, idx: usize) -> bool {
+    let bytes = upper.as_bytes();
+    let mut end = idx;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'.' | b'_' | b'-' | b')') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if end - start == 4
+        && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+        && let Ok(y) = upper[start..end].parse::<i32>()
+        && (1888..=2035).contains(&y)
+    {
+        return true;
+    }
+    false
+}
+
+fn prev_token_before(upper: &str, idx: usize) -> Option<&str> {
+    let bytes = upper.as_bytes();
+    let mut end = idx;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'.' | b'_' | b'-' | b')' | b']') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        start -= 1;
+    }
+    (start < end).then(|| &upper[start..end])
+}
+
+fn next_token_after(upper: &str, idx: usize) -> (Option<&str>, &str) {
+    let bytes = upper.as_bytes();
+    let mut p = idx;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'.' | b'_' | b'-' | b'(' | b'[') {
+        p += 1;
+    }
+    let rest = &upper[p..];
+    let mut q = p;
+    while q < bytes.len() && bytes[q].is_ascii_alphanumeric() {
+        q += 1;
+    }
+    if q > p {
+        (Some(&upper[p..q]), rest)
+    } else {
+        (None, rest)
+    }
+}
+
+fn followed_by_anime_ep(upper: &str, idx: usize) -> bool {
+    let tail = &upper[idx..];
+    let after_dash = tail
+        .strip_prefix(" - ")
+        .or_else(|| tail.strip_prefix("_-_"));
+    after_dash
+        .map(str::trim)
+        .is_some_and(|rest| parse_ep_or_range_prefix(rest).is_some())
+}
+
+fn is_season_pack_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "COMPLETE"
+            | "PACK"
+            | "BATCH"
+            | "REPACK"
+            | "REPACK2"
+            | "REPACK3"
+            | "PROPER"
+            | "PROPER2"
+            | "REAL"
+            | "RERIP"
+            | "PART"
+            | "VOL"
+            | "VOLUME"
+            | "DISC"
+    )
+}
+
+fn is_season_meta_boundary(rest: &str, tok: &str) -> bool {
+    if is_season_pack_keyword(tok) || TECH_TOKENS.contains(&tok) {
+        return true;
+    }
+    if matches!(
+        tok,
+        "WEB"
+            | "BD"
+            | "DVD"
+            | "SD"
+            | "NF"
+            | "AMZN"
+            | "DSNP"
+            | "ATVP"
+            | "HMAX"
+            | "MAX"
+            | "HULU"
+            | "PCOK"
+            | "PMTP"
+            | "CR"
+            | "FUNI"
+            | "ADN"
+            | "BGLOBAL"
+            | "IT"
+            | "STAN"
+            | "CRAV"
+            | "INTERNAL"
+            | "EXTENDED"
+            | "UNRATED"
+            | "HYBRID"
+            | "DUAL"
+            | "FRENCH"
+            | "TRUEFRENCH"
+            | "GERMAN"
+            | "SPANISH"
+            | "ITALIAN"
+            | "JAPANESE"
+            | "KOREAN"
+            | "ENGLISH"
+            | "SUB"
+            | "SUBBED"
+            | "DUB"
+            | "DUBBED"
+            | "VOSTFR"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "WEB-DL",
+        "WEB-RIP",
+        "BLU-RAY",
+        "H.264",
+        "H-264",
+        "H.265",
+        "H-265",
+        "DTS-HD",
+        "DTS:X",
+        "DTS-X",
+        "AC-3",
+        "E-AC-3",
+        "E-AC3",
+        "BR-DISK",
+        "RAW-HD",
+        "DUAL-AUDIO",
+        "DUAL.AUDIO",
+        "DUAL AUDIO",
+    ] {
+        if rest.starts_with(prefix) {
             return true;
         }
     }
@@ -106,7 +264,11 @@ fn immediately_followed_by_year(upper: &str, idx: usize) -> bool {
 
 /// Matches season-only pack markers like `S01`, `S1`, `Season.1`, or `Season 01`
 /// (never matching `S01E01`, which `find_sxxexx` handles first).
-pub(super) fn find_season_pack(upper: &str) -> Option<(usize, i32)> {
+fn find_season_pack_inner(
+    upper: &str,
+    allow_at_start: bool,
+    has_leading_group: bool,
+) -> Option<(usize, i32)> {
     let bytes = upper.as_bytes();
     for i in 0..bytes.len() {
         if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
@@ -124,7 +286,49 @@ pub(super) fn find_season_pack(upper: &str) -> Option<(usize, i32)> {
                 && !immediately_followed_by_year(upper, j)
                 && let Ok(s) = upper[i + 1..j].parse::<i32>()
             {
-                return Some((i, s));
+                if allow_at_start {
+                    return Some((i, s));
+                }
+                // In release names, require non-title-start (`i > 0`) plus genuine season/pack
+                // boundary context so product/vehicle model names like `Audi.S4.Documentary.1080p`
+                // and `Tesla.Model.S3.1080p` do not falsely match as season packs.
+                if i == 0 {
+                    continue;
+                }
+                let (next_tok, rest_after_sep) = next_token_after(upper, j);
+                let is_end_of_stem = next_tok.is_none();
+                let prev_year = preceded_by_year(upper, i);
+                let anime_ep = followed_by_anime_ep(upper, j);
+                let valid_context = if len == 2 {
+                    is_end_of_stem
+                        || anime_ep
+                        || prev_year
+                        || next_tok.is_some_and(|t| is_season_meta_boundary(rest_after_sep, t))
+                } else {
+                    let prev_tok = prev_token_before(upper, i);
+                    let is_model_prefix = matches!(
+                        prev_tok,
+                        Some(
+                            "MODEL"
+                                | "AUDI"
+                                | "GALAXY"
+                                | "IPHONE"
+                                | "PIXEL"
+                                | "SURFACE"
+                                | "BMW"
+                                | "MERCEDES"
+                        )
+                    );
+                    anime_ep
+                        || prev_year
+                        || next_tok.is_some_and(is_season_pack_keyword)
+                        || (has_leading_group
+                            && next_tok.is_some_and(|t| is_season_meta_boundary(rest_after_sep, t)))
+                        || (is_end_of_stem && !is_model_prefix)
+                };
+                if valid_context {
+                    return Some((i, s));
+                }
             }
         }
         // Form 2: SEASON 1 / SEASON.01 / SEASON_1
@@ -558,7 +762,61 @@ fn is_pure_episode_segment(part: &str) -> bool {
     rest.is_empty() || matches!(rest.as_bytes()[0], b'(' | b'[' | b'{')
 }
 
+/// Returns `true` when `part` starts with an episode number immediately followed by a
+/// parenthesized release year (e.g. `3 (2006) 1080p` in `Mission Impossible - 3 (2006) 1080p`).
+fn starts_with_ep_then_year(part: &str) -> bool {
+    let trimmed = part.trim().trim_start_matches(['#', 'E', 'e']);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    if i + 1 < bytes.len() && matches!(bytes[i], b'v' | b'V') && bytes[i + 1].is_ascii_digit() {
+        i += 2;
+    }
+    let rest = trimmed[i..].trim_start();
+    let rb = rest.as_bytes();
+    rb.len() >= 6
+        && rb[0] == b'('
+        && rb[5] == b')'
+        && rb[1..5].iter().all(|b| b.is_ascii_digit())
+        && rest[1..5]
+            .parse::<i32>()
+            .is_ok_and(|y| (1888..=2035).contains(&y))
+}
+
+/// Returns `true` when `work` contains bracketed or parenthesized technical tags typical of
+/// anime/fansub releases (e.g. `(1080p)`, `[1080p]`, `(BD 1080p)`, `[HEVC]`).
+fn has_bracketed_tech_marker(work: &str) -> bool {
+    let bytes = work.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' || bytes[i] == b'[' {
+            let close = if bytes[i] == b'(' { ')' } else { ']' };
+            if let Some(rel_end) = work[i + 1..].find(close) {
+                let inner = work[i + 1..i + 1 + rel_end].trim();
+                if !inner.is_empty()
+                    && find_first_technical_token(&inner.to_ascii_uppercase()).is_some()
+                {
+                    return true;
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(super) fn extract_anime_episode_or_range(stem: &str) -> (Option<i32>, Option<i32>) {
+    extract_anime_episode_or_range_inner(stem, false)
+}
+
+fn extract_anime_episode_or_range_inner(stem: &str, allow_bare: bool) -> (Option<i32>, Option<i32>) {
     // Support underscore-delimited fansub names like `[HorribleSubs]_One_Piece_-_1000_[1080p]`.
     let normalized: Cow<'_, str> = if !stem.contains(' ') && stem.contains('_') {
         Cow::Owned(stem.replace('_', " "))
@@ -567,22 +825,53 @@ pub(super) fn extract_anime_episode_or_range(stem: &str) -> (Option<i32>, Option
     };
     let work = normalized.as_ref();
 
+    let has_leading_group = work.starts_with('[') && work.contains(']');
+    let has_crc32 = extract_crc32(work).is_some();
+    let has_fansub_markers =
+        has_leading_group || has_crc32 || has_bracketed_tech_marker(work);
+
     // Pattern 1: `[SubsPlease] Title - 01 (1080p)` or multi-dash
     // `[SubsPlease] Bleach - Thousand-Year Blood War - 01 (1080p)` or
     // `[SubsPlease] Show - 05 - 100 Years Ago (1080p)` (prefer pure episode segment over title prose).
+    // Gate hyphenated numbers so movie sequel titles (`Mission Impossible - 3 (2006) 1080p`,
+    // `Dune - 2 - Part Two.1080p`) do not falsely set `absolute_episode`.
     let parts: Vec<&str> = work.split(" - ").collect();
     if parts.len() >= 2 {
-        for part in parts.iter().skip(1) {
+        for (idx, part) in parts.iter().enumerate().skip(1) {
             let trimmed = part.trim();
+            if starts_with_ep_then_year(trimmed) {
+                continue;
+            }
             if is_pure_episode_segment(trimmed)
                 && let Some((start, end)) = parse_ep_or_range_prefix(trimmed)
             {
-                return (Some(start), end);
+                let has_explicit_prefix = trimmed.starts_with(['#', 'E', 'e']);
+                let digit_count = trimmed
+                    .trim_start_matches(['#', 'E', 'e'])
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                let has_following_segment = idx + 1 < parts.len();
+                let fansub_ok = has_fansub_markers
+                    && (!has_following_segment
+                        || has_leading_group
+                        || end.is_some()
+                        || has_explicit_prefix
+                        || digit_count >= 2);
+                if allow_bare || fansub_ok || end.is_some() || has_explicit_prefix {
+                    return (Some(start), end);
+                }
             }
         }
-        for part in parts.iter().skip(1).rev() {
-            if let Some((start, end)) = parse_ep_or_range_prefix(part.trim()) {
-                return (Some(start), end);
+        if allow_bare || has_leading_group || has_crc32 {
+            for part in parts.iter().skip(1).rev() {
+                let trimmed = part.trim();
+                if starts_with_ep_then_year(trimmed) {
+                    continue;
+                }
+                if let Some((start, end)) = parse_ep_or_range_prefix(trimmed) {
+                    return (Some(start), end);
+                }
             }
         }
     }
@@ -630,7 +919,7 @@ pub(super) fn find_season_marker(upper: &str) -> Option<usize> {
     if let Some((idx, _, _)) = find_nxnn(upper) {
         return Some(idx);
     }
-    if let Some((idx, _)) = find_season_pack(upper) {
+    if let Some((idx, _)) = find_season_pack_inner(upper, false, false) {
         return Some(idx);
     }
     None

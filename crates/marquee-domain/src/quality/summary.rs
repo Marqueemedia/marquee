@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::categories::quality_display_label;
-use super::types::{CustomFormat, QualityProfile, QualityTierConfig};
+use super::types::{CustomFormat, QualityProfile, QualityTierConfig, effective_quality_rank};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ProfileOutcomeSummary {
@@ -154,6 +154,8 @@ pub fn build_profile_summary(
     let upgrade_story = if !profile.upgrade_allowed || allowed.is_empty() {
         "Downloads the first acceptable release and never upgrades.".to_string()
     } else {
+        let is_simple = profile.simple_config.as_ref().is_some_and(|c| c.enabled);
+        let eff_cf_cutoff = profile.effective_cutoff_format_score();
         let highest = quality_display_label(&allowed[0].name);
         let entry = quality_display_label(&allowed[allowed.len() - 1].name);
         let target = allowed
@@ -174,13 +176,29 @@ pub fn build_profile_summary(
                     .unwrap_or_else(|| quality_display_label(&q.name))
             })
             .unwrap_or_else(|| highest.clone());
-        if entry == target && allowed.len() > 1 && profile.effective_cutoff_format_score() > 0 {
+        let entry_rank = effective_quality_rank(&profile.qualities, &allowed[allowed.len() - 1].name);
+        let target_rank = effective_quality_rank(&profile.qualities, &profile.cutoff_quality);
+        let single_stage = entry == target || (entry_rank.is_some() && entry_rank == target_rank);
+
+        if single_stage && is_simple && eff_cf_cutoff <= 0 {
+            format!(
+                "Grabs {target}. Your preferences rank competing releases during search/grab; once {target} is met, only PROPER/REPACK upgrades fire."
+            )
+        } else if single_stage && allowed.len() > 1 && !is_simple && eff_cf_cutoff > 0 {
             format!(
                 "Score-driven upgrades: accepts releases up to {highest} and automatically upgrades whenever a better-matching release appears."
             )
-        } else if entry == target {
+        } else if single_stage && eff_cf_cutoff > 0 {
             format!(
-                "Grabs {target} and upgrades if a better-matching release (e.g. better audio, HDR, or trusted group) appears."
+                "Grabs {target} and upgrades if a higher-scoring release appears (up to score {eff_cf_cutoff})."
+            )
+        } else if single_stage {
+            format!(
+                "Grabs {target}. Format scores rank competing releases during search/grab; once met, only PROPER/REPACK upgrades fire."
+            )
+        } else if is_simple && eff_cf_cutoff <= 0 {
+            format!(
+                "Grabs {entry} as soon as it's available, then automatically upgrades up to {target}. Preferences rank competing releases during search/grab, and once {target} is met only PROPER/REPACK upgrades fire."
             )
         } else {
             format!(
@@ -194,5 +212,53 @@ pub fn build_profile_summary(
         will_download,
         will_block,
         upgrade_story,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::QualityProfileId;
+    use crate::quality::{SimpleProfileConfig, apply_simple_stage_groups, default_all_tiers};
+
+    #[test]
+    fn single_stage_simple_profile_upgrade_story_reflects_proper_repack_only_behavior() {
+        let mut tiers = default_all_tiers(false);
+        for t in &mut tiers {
+            if matches!(t.name.as_str(), "WEBDL-1080p" | "WEBRip-1080p") {
+                t.allowed = true;
+            }
+        }
+        apply_simple_stage_groups("movie", &mut tiers);
+
+        let profile = QualityProfile {
+            id: QualityProfileId::new(1),
+            name: "1080p WEB Only".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: tiers,
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig::default()),
+        };
+
+        let summary = build_profile_summary(&profile, &[]);
+        assert!(
+            summary.upgrade_story.contains("PROPER/REPACK"),
+            "single-stage Simple profile must explain PROPER/REPACK-only behavior: {}",
+            summary.upgrade_story
+        );
+        assert!(
+            summary.upgrade_story.contains("rank competing releases"),
+            "single-stage Simple profile must explain search/grab ranking: {}",
+            summary.upgrade_story
+        );
     }
 }

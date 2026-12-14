@@ -408,7 +408,20 @@ pub async fn update_quality_profile(
     }
     // Preserve the profile's existing media_type so updating a shared `Any` profile via
     // `/radarr/api/v3/qualityprofile/{id}` does not silently narrow it to `Movie` only.
-    let input = parse_quality_profile_input(&body, existing.media_type)?;
+    let mut input = parse_quality_profile_input(&body, existing.media_type)?;
+
+    // Audit 11 P1-2: Protect Simple profiles from silent conversion to Advanced mode.
+    if existing.mode == ProfileMode::Simple {
+        if !input.format_scores.is_empty() && input.format_scores != existing.format_scores {
+            return Err(ArrError::conflict(
+                "Cannot assign Custom Format scores to a Simple quality profile via Arr v3; convert the profile to Advanced mode in Marquee first",
+            ));
+        }
+        input.mode = ProfileMode::Simple;
+        input.simple_config = existing.simple_config.clone();
+        input.format_scores = existing.format_scores.clone();
+    }
+
     let updated = runtime
         .quality
         .update_profile(QualityProfileId::new(id), input)

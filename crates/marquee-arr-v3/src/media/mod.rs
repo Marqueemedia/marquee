@@ -7,6 +7,7 @@ mod series;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
 
+use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -14,26 +15,29 @@ use marquee_core::{
     AppRuntime, EvaluateRoutingInput, LibraryView, MediaFileView, MediaItemDetail, PageRequest,
     TargetListFilter, VersionTargetDetail,
 };
+use marquee_domain::parser::strip_known_extension;
+use marquee_domain::quality::normalize_language_code_or_name;
 use marquee_domain::{
-    ExternalIdProvider, LibraryId, MediaType, MinimumAvailability, QualityProfileId, RootFolderId,
-    RoutingMode, RoutingRuleId, RoutingStage, TagId, VersionTargetId,
+    EpisodeId, ExternalIdProvider, LibraryId, MediaType, MinimumAvailability, QualityProfileId,
+    RootFolderId, RoutingMode, RoutingRuleId, RoutingStage, TagId, VersionTargetId,
 };
 
 use crate::quality::canonical_quality_id;
 use crate::{ArrError, ArrScope};
 
-pub use episodes::{list_episodes, monitor_episodes};
+pub use episodes::{get_episode, list_episodes, monitor_episodes, update_episode};
 pub use files::{
     delete_episode_file, delete_movie_file, get_episode_file, get_movie_file, list_episode_files,
     list_movie_files,
 };
 pub use lookup::{lookup_movie_by_imdb, lookup_movie_by_tmdb, lookup_movies, lookup_series};
 pub use movies::{
-    add_movie, delete_movie, get_movie, list_movies, update_movie_by_path, update_movie_from_body,
+    add_movie, bulk_delete_movies, bulk_edit_movies, delete_movie, get_movie, list_movies,
+    update_movie_by_path, update_movie_from_body,
 };
 pub use series::{
-    add_series, delete_series, get_series, list_series, update_series_by_path,
-    update_series_from_body,
+    add_series, bulk_delete_series, bulk_edit_series, delete_series, get_series, list_series,
+    update_series_by_path, update_series_from_body,
 };
 
 #[derive(Debug, Deserialize)]
@@ -100,12 +104,151 @@ pub(crate) fn arr_quality_payload(tier: Option<&str>) -> Value {
     })
 }
 
+pub(crate) fn make_title_slug(title: &str) -> String {
+    let mut slug = String::with_capacity(title.len());
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+pub(crate) fn normalize_radarr_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "released" => "released",
+        "in cinemas" | "in_cinemas" | "incinemas" | "in production" => "inCinemas",
+        "announced" | "planned" | "rumored" | "post production" | "upcoming" => "announced",
+        "deleted" | "canceled" | "cancelled" => "deleted",
+        _ => "tba",
+    }
+}
+
+pub(crate) fn normalize_sonarr_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ended" | "canceled" | "cancelled" => "ended",
+        "upcoming" | "planned" | "announced" | "rumored" | "tba" => "upcoming",
+        "deleted" => "deleted",
+        _ => "continuing",
+    }
+}
+
+fn parse_iso_date(raw: Option<&str>) -> Option<NaiveDate> {
+    let s = raw?.trim();
+    let date_part = s.get(..10)?;
+    NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+}
+
+fn compute_movie_is_available(
+    target: &VersionTargetDetail,
+    item: &MediaItemDetail,
+    normalized_status: &str,
+) -> bool {
+    if target.summary.file_count > 0 {
+        return true;
+    }
+    let today = Utc::now().date_naive();
+    let in_cinemas = parse_iso_date(
+        item.movie_details
+            .as_ref()
+            .and_then(|d| d.in_cinemas_date.as_deref()),
+    );
+    let digital = parse_iso_date(
+        item.movie_details
+            .as_ref()
+            .and_then(|d| d.digital_release_date.as_deref()),
+    );
+    let physical = parse_iso_date(
+        item.movie_details
+            .as_ref()
+            .and_then(|d| d.physical_release_date.as_deref()),
+    );
+    let earliest_release = match (digital, physical) {
+        (Some(d), Some(p)) => Some(d.min(p)),
+        (Some(d), None) => Some(d),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+
+    match target.summary.minimum_availability {
+        MinimumAvailability::Announced => true,
+        MinimumAvailability::InCinemas => {
+            if let Some(dt) = in_cinemas.or(earliest_release) {
+                dt <= today
+            } else {
+                matches!(normalized_status, "inCinemas" | "released")
+            }
+        }
+        MinimumAvailability::Released => {
+            if let Some(dt) = earliest_release {
+                dt <= today
+            } else {
+                normalized_status == "released"
+            }
+        }
+    }
+}
+
+fn split_language_tokens(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for part in s.split([',', '/', ';', '|']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn arr_languages_from_audio(raw: Option<&str>) -> Vec<Value> {
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::new();
+    for token in split_language_tokens(raw) {
+        let canonical = normalize_language_code_or_name(&token).unwrap_or(token.as_str());
+        if let Some((id, name)) = crate::system::LANGUAGES
+            .iter()
+            .find(|(_, lname)| lname.eq_ignore_ascii_case(canonical))
+            && seen_ids.insert(*id)
+        {
+            out.push(json!({ "id": id, "name": name }));
+        }
+    }
+    if out.is_empty() {
+        out.push(json!({ "id": 1, "name": "English" }));
+    }
+    out
+}
+
+pub(crate) fn format_media_info_languages(raw: Option<&str>) -> String {
+    split_language_tokens(raw).join("/")
+}
+
 pub(crate) fn movie_file_to_arr_json(
     file: &MediaFileView,
     target_id: i64,
     folder_abs: &str,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
+    let original_path = file.original_filename.clone().unwrap_or_default();
+    let scene_name = file
+        .original_filename
+        .as_deref()
+        .map(strip_known_extension)
+        .unwrap_or_default()
+        .to_string();
     json!({
         "id": file.id.as_i64(),
         "movieId": target_id,
@@ -113,15 +256,19 @@ pub(crate) fn movie_file_to_arr_json(
         "path": full_path,
         "size": file.size_bytes,
         "dateAdded": file.discovered_at,
+        "sceneName": scene_name,
+        "originalFilePath": original_path,
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "edition": file.edition.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
         "customFormatScore": file.custom_format_score.unwrap_or(0),
-        "languages": [{ "id": 1, "name": "English" }],
+        "languages": arr_languages_from_audio(file.audio_languages.as_deref()),
         "mediaInfo": {
             "videoCodec": file.video_codec.clone().unwrap_or_default(),
             "audioCodec": file.audio_codec.clone().unwrap_or_default(),
             "audioChannels": file.audio_channels.clone().unwrap_or_default(),
+            "audioLanguages": format_media_info_languages(file.audio_languages.as_deref()),
+            "subtitles": format_media_info_languages(file.subtitle_languages.as_deref()),
             "videoDynamicRange": file.hdr_format.clone().unwrap_or_default(),
             "resolution": file.resolution.clone().unwrap_or_default(),
         }
@@ -135,6 +282,13 @@ pub(crate) fn episode_file_to_arr_json(
     folder_abs: &str,
 ) -> Value {
     let full_path = join_abs_path(folder_abs, &file.relative_path);
+    let original_path = file.original_filename.clone().unwrap_or_default();
+    let scene_name = file
+        .original_filename
+        .as_deref()
+        .map(strip_known_extension)
+        .unwrap_or_default()
+        .to_string();
     json!({
         "id": file.id.as_i64(),
         "seriesId": target_id,
@@ -143,14 +297,18 @@ pub(crate) fn episode_file_to_arr_json(
         "path": full_path,
         "size": file.size_bytes,
         "dateAdded": file.discovered_at,
+        "sceneName": scene_name,
+        "originalFilePath": original_path,
         "releaseGroup": file.release_group.clone().unwrap_or_default(),
         "quality": arr_quality_payload(file.quality_tier.as_deref()),
         "customFormatScore": file.custom_format_score.unwrap_or(0),
-        "languages": [{ "id": 1, "name": "English" }],
+        "languages": arr_languages_from_audio(file.audio_languages.as_deref()),
         "mediaInfo": {
             "videoCodec": file.video_codec.clone().unwrap_or_default(),
             "audioCodec": file.audio_codec.clone().unwrap_or_default(),
             "audioChannels": file.audio_channels.clone().unwrap_or_default(),
+            "audioLanguages": format_media_info_languages(file.audio_languages.as_deref()),
+            "subtitles": format_media_info_languages(file.subtitle_languages.as_deref()),
             "videoDynamicRange": file.hdr_format.clone().unwrap_or_default(),
             "resolution": file.resolution.clone().unwrap_or_default(),
         }
@@ -182,13 +340,16 @@ pub(crate) fn movie_to_arr_json(
         .as_ref()
         .map(|u| vec![json!({ "coverType": "poster", "remoteUrl": u, "url": u })])
         .unwrap_or_default();
+    let norm_status = normalize_radarr_status(&item.status);
+    let is_available = compute_movie_is_available(target, item, norm_status);
 
     json!({
         "id": s.id.as_i64(),
         "title": item.title,
         "sortTitle": item.sort_title,
+        "titleSlug": make_title_slug(&item.title),
         "sizeOnDisk": s.total_size_bytes,
-        "status": item.status,
+        "status": norm_status,
         "overview": item.overview.clone().unwrap_or_default(),
         "inCinemas": item.movie_details.as_ref().and_then(|d| d.in_cinemas_date.clone()),
         "digitalRelease": item.movie_details.as_ref().and_then(|d| d.digital_release_date.clone()),
@@ -203,7 +364,7 @@ pub(crate) fn movie_to_arr_json(
         "qualityProfileId": s.quality_profile_id.map(|p| p.as_i64()).unwrap_or(0),
         "monitored": s.monitored,
         "minimumAvailability": min_avail,
-        "isAvailable": true,
+        "isAvailable": is_available,
         "runtime": item.runtime_mins.unwrap_or(0),
         "imdbId": ext_id_str(item, ExternalIdProvider::Imdb),
         "tmdbId": ext_id_int(item, ExternalIdProvider::TmdbMovie).unwrap_or(0),
@@ -257,6 +418,7 @@ pub(crate) fn series_to_arr_json(
         }
     }
 
+    let regular_season_count = season_stats.keys().filter(|&&sn| sn > 0).count();
     let seasons: Vec<Value> = season_stats
         .into_iter()
         .map(|(sn, (total, mon, files, any_mon, size_bytes))| {
@@ -295,13 +457,15 @@ pub(crate) fn series_to_arr_json(
     } else {
         0.0
     };
+    let norm_status = normalize_sonarr_status(&item.status);
 
     json!({
         "id": s.id.as_i64(),
         "title": item.title,
         "sortTitle": item.sort_title,
-        "status": item.status,
-        "ended": item.status.eq_ignore_ascii_case("ended"),
+        "titleSlug": make_title_slug(&item.title),
+        "status": norm_status,
+        "ended": norm_status == "ended",
         "overview": item.overview.clone().unwrap_or_default(),
         "network": item.series_details.as_ref().and_then(|d| d.network_name.clone()).unwrap_or_default(),
         "images": images,
@@ -323,7 +487,7 @@ pub(crate) fn series_to_arr_json(
         "tags": s.tag_ids.iter().map(|t| t.as_i64()).collect::<Vec<_>>(),
         "added": s.created_at,
         "statistics": {
-            "seasonCount": seasons.len(),
+            "seasonCount": regular_season_count,
             "episodeFileCount": s.available_episode_count,
             "episodeCount": s.monitored_episode_count,
             "totalEpisodeCount": total_eps,
@@ -515,16 +679,116 @@ pub(crate) async fn list_targets_with_filter(
     Ok(all)
 }
 
-pub(crate) fn parse_csv_i64_set(raw: Option<&str>) -> Option<HashSet<i64>> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
+/// Match the longest configured root folder prefix in `scope` against an Arr `path` field
+/// (used when `rootFolderPath` is omitted on `POST /movie` or `POST /series`).
+pub(crate) async fn derive_root_and_folder_from_path(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    wanted_media_type: MediaType,
+    raw_path: &str,
+) -> Result<Option<(String, String)>, ArrError> {
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-    let set: HashSet<i64> = s
-        .split(',')
-        .filter_map(|p| p.trim().parse::<i64>().ok())
+    let libs = runtime.libraries.list().await?;
+    let mut best: Option<(usize, String, String)> = None;
+    for l in &libs {
+        let type_matches = match wanted_media_type {
+            MediaType::Movie => l.media_type == MediaType::Movie,
+            MediaType::Series | MediaType::Anime => {
+                matches!(l.media_type, MediaType::Series | MediaType::Anime)
+            }
+        };
+        if !type_matches || !scope.allows_library(l.id, l.media_type) {
+            continue;
+        }
+        for rf in &l.root_folders {
+            let norm_root = rf.path.trim().trim_end_matches('/');
+            if norm_root.is_empty() {
+                continue;
+            }
+            let remainder = if trimmed == norm_root {
+                Some("")
+            } else if let Some(rest) = trimmed.strip_prefix(norm_root) {
+                rest.strip_prefix('/')
+            } else {
+                None
+            };
+            if let Some(rel) = remainder {
+                let len = norm_root.len();
+                if best.as_ref().is_none_or(|(best_len, _, _)| len > *best_len) {
+                    best = Some((len, rf.path.clone(), rel.trim_matches('/').to_string()));
+                }
+            }
+        }
+    }
+    Ok(best.map(|(_, root, folder)| (root, folder)))
+}
+
+pub(crate) async fn resolve_exact_scoped_root_folder(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    wanted_media_type: MediaType,
+    requested_root_path: &str,
+) -> Result<Option<(LibraryId, RootFolderId, String)>, ArrError> {
+    let norm_req = requested_root_path.trim().trim_end_matches('/');
+    if norm_req.is_empty() {
+        return Ok(None);
+    }
+    let libs = runtime.libraries.list().await?;
+    for l in libs {
+        let type_matches = match wanted_media_type {
+            MediaType::Movie => l.media_type == MediaType::Movie,
+            MediaType::Series | MediaType::Anime => {
+                matches!(l.media_type, MediaType::Series | MediaType::Anime)
+            }
+        };
+        if !type_matches || !scope.allows_library(l.id, l.media_type) {
+            continue;
+        }
+        for rf in l.root_folders {
+            if rf.path.trim().trim_end_matches('/') == norm_req {
+                return Ok(Some((l.id, rf.id, rf.path)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn find_scoped_episode_target(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    episode_id: EpisodeId,
+) -> Result<Option<(VersionTargetDetail, MediaItemDetail, i32, i32)>, ArrError> {
+    if !scope.allows_media_type(MediaType::Series) {
+        return Ok(None);
+    }
+    let libs = runtime.libraries.list().await?;
+    let episodic_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| {
+            matches!(l.media_type, MediaType::Series | MediaType::Anime)
+                && scope.allows_library(l.id, l.media_type)
+        })
+        .map(|l| l.id.as_i64())
         .collect();
-    (!set.is_empty()).then_some(set)
+    for s in list_scoped_targets(runtime, scope).await? {
+        if !episodic_lib_ids.contains(&s.library_id.as_i64()) {
+            continue;
+        }
+        let detail = runtime.targets.get_target(s.id).await?;
+        if let Some((sn, en)) = detail
+            .episodes
+            .iter()
+            .find(|e| e.episode_id == episode_id)
+            .map(|tep| (tep.season_number, tep.episode_number))
+        {
+            let item = runtime.catalog.get_item(detail.summary.media_item_id).await?;
+            return Ok(Some((detail, item, sn, en)));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn load_scoped_target_and_item(
@@ -548,4 +812,50 @@ pub(crate) async fn load_scoped_target_and_item(
         )));
     }
     Ok((detail, item))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_normalization_matches_radarr_and_sonarr_enums() {
+        assert_eq!(normalize_radarr_status("Released"), "released");
+        assert_eq!(normalize_radarr_status("In Production"), "inCinemas");
+        assert_eq!(normalize_radarr_status("Post Production"), "announced");
+        assert_eq!(normalize_radarr_status("Planned"), "announced");
+        assert_eq!(normalize_radarr_status("Canceled"), "deleted");
+        assert_eq!(normalize_radarr_status("unknown"), "tba");
+
+        assert_eq!(normalize_sonarr_status("Returning Series"), "continuing");
+        assert_eq!(normalize_sonarr_status("Ended"), "ended");
+        assert_eq!(normalize_sonarr_status("Canceled"), "ended");
+        assert_eq!(normalize_sonarr_status("Planned"), "upcoming");
+        assert_eq!(normalize_sonarr_status("Deleted"), "deleted");
+    }
+
+    #[test]
+    fn audio_and_subtitle_languages_format_for_bazarr() {
+        let langs = arr_languages_from_audio(Some("eng, jpn"));
+        assert_eq!(
+            langs,
+            vec![
+                json!({ "id": 1, "name": "English" }),
+                json!({ "id": 8, "name": "Japanese" }),
+            ]
+        );
+        assert_eq!(
+            arr_languages_from_audio(None),
+            vec![json!({ "id": 1, "name": "English" })]
+        );
+        assert_eq!(format_media_info_languages(Some("eng, jpn")), "eng/jpn");
+        assert_eq!(format_media_info_languages(Some("eng/spa, fre")), "eng/spa/fre");
+        assert_eq!(format_media_info_languages(None), "");
+    }
+
+    #[test]
+    fn title_slug_generation_is_clean() {
+        assert_eq!(make_title_slug("Dune: Part Two"), "dune-part-two");
+        assert_eq!(make_title_slug("  Severance!  "), "severance");
+    }
 }

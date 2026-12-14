@@ -30,21 +30,44 @@ pub(crate) fn match_release_to_item_episodes(
         };
 
         if !ep_nums.is_empty() {
-            for ep_num in ep_nums {
+            // Strict scene-first precedence: if ANY episode matches via
+            // (scene_season_number, scene_episode_number), use ONLY scene matches
+            // so offset shows never double-match canonical & scene episodes.
+            let mut scene_matched = BTreeSet::new();
+            for &ep_num in &ep_nums {
                 for ep in item_episodes {
-                    if (ep.season_number == s && ep.episode_number == ep_num)
-                        || (ep.scene_season_number == Some(s)
-                            && ep.scene_episode_number == Some(ep_num))
+                    if ep.scene_season_number == Some(s) && ep.scene_episode_number == Some(ep_num)
                     {
-                        matched.insert(ep.id);
+                        scene_matched.insert(ep.id);
+                    }
+                }
+            }
+            if !scene_matched.is_empty() {
+                matched = scene_matched;
+            } else {
+                for &ep_num in &ep_nums {
+                    for ep in item_episodes {
+                        if ep.season_number == s && ep.episode_number == ep_num {
+                            matched.insert(ep.id);
+                        }
                     }
                 }
             }
         } else if parsed.is_batch {
-            // Season pack matching all episodes in season `s`
+            // Strict scene-first precedence for season packs
+            let mut scene_matched = BTreeSet::new();
             for ep in item_episodes {
-                if ep.season_number == s || ep.scene_season_number == Some(s) {
-                    matched.insert(ep.id);
+                if ep.scene_season_number == Some(s) {
+                    scene_matched.insert(ep.id);
+                }
+            }
+            if !scene_matched.is_empty() {
+                matched = scene_matched;
+            } else {
+                for ep in item_episodes {
+                    if ep.season_number == s {
+                        matched.insert(ep.id);
+                    }
                 }
             }
             if !matched.is_empty() {
@@ -74,11 +97,22 @@ pub(crate) fn match_release_to_item_episodes(
         if abs_end > abs_start || parsed.is_batch {
             is_season_pack = true;
         }
+        let mut scene_matched = BTreeSet::new();
         for abs_num in abs_start..=abs_end {
             for ep in item_episodes {
-                if ep.absolute_number == Some(abs_num) || ep.scene_absolute_number == Some(abs_num)
-                {
-                    matched.insert(ep.id);
+                if ep.scene_absolute_number == Some(abs_num) {
+                    scene_matched.insert(ep.id);
+                }
+            }
+        }
+        if !scene_matched.is_empty() {
+            matched = scene_matched;
+        } else {
+            for abs_num in abs_start..=abs_end {
+                for ep in item_episodes {
+                    if ep.absolute_number == Some(abs_num) {
+                        matched.insert(ep.id);
+                    }
                 }
             }
         }
@@ -634,5 +668,67 @@ mod tests {
             ok && is_upg,
             "existing bad-group YTS file must be rejected symmetrically so good NTb release upgrades it"
         );
+    }
+
+    fn make_episode(
+        id: i64,
+        season: i32,
+        episode: i32,
+        abs: Option<i32>,
+        scene_s: Option<i32>,
+        scene_e: Option<i32>,
+        scene_abs: Option<i32>,
+    ) -> marquee_db::entities::episodes::Model {
+        marquee_db::entities::episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: season as i64,
+            season_number: season,
+            episode_number: episode,
+            absolute_number: abs,
+            scene_season_number: scene_s,
+            scene_episode_number: scene_e,
+            scene_absolute_number: scene_abs,
+            title: None,
+            overview: None,
+            air_date: None,
+            air_timestamp: None,
+            runtime_mins: None,
+        }
+    }
+
+    #[test]
+    fn scene_episode_matching_uses_strict_scene_first_precedence() {
+        use super::match_release_to_item_episodes;
+        use marquee_domain::EpisodeId;
+        use marquee_domain::parser::parse_release_name;
+
+        // Offset show: canonical S01E13 has scene S02E01, while canonical S02E01 also exists
+        let eps = vec![
+            make_episode(101, 1, 13, Some(13), Some(2), Some(1), Some(14)),
+            make_episode(201, 2, 1, Some(14), Some(3), Some(1), Some(26)),
+        ];
+
+        // 1. Single episode S02E01 -> MUST match ONLY scene S02E01 (id=101), NOT canonical S02E01 (id=201)
+        let parsed = parse_release_name("Offset.Show.S02E01.1080p.WEB-DL.mkv");
+        let (matched, is_pack) = match_release_to_item_episodes("series", &parsed, &eps);
+        assert_eq!(matched, vec![EpisodeId::new(101)]);
+        assert!(!is_pack);
+
+        // 2. Season pack S02 -> MUST match ONLY scene season 2 (id=101), NOT canonical season 2 (id=201)
+        let parsed_pack = parse_release_name("Offset.Show.S02.Complete.1080p.WEB-DL");
+        let (matched_pack, is_pack) = match_release_to_item_episodes("series", &parsed_pack, &eps);
+        assert_eq!(matched_pack, vec![EpisodeId::new(101)]);
+        assert!(is_pack);
+
+        // 3. Absolute #14 -> MUST match ONLY scene_absolute=14 (id=101), NOT canonical absolute=14 (id=201)
+        let parsed_abs = parse_release_name("[SubsPlease] Offset Show - 14 (1080p).mkv");
+        let (matched_abs, _) = match_release_to_item_episodes("anime", &parsed_abs, &eps);
+        assert_eq!(matched_abs, vec![EpisodeId::new(101)]);
+
+        // 4. Fallback to canonical when no scene match exists (S01E13 has no scene S01E13)
+        let parsed_canon = parse_release_name("Offset.Show.S01E13.1080p.WEB-DL.mkv");
+        let (matched_canon, _) = match_release_to_item_episodes("series", &parsed_canon, &eps);
+        assert_eq!(matched_canon, vec![EpisodeId::new(101)]);
     }
 }

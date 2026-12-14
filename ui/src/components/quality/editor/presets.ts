@@ -1,64 +1,122 @@
 import type {
+  AnimeSimplePreset,
   QualityDefinitionResponse,
   QualityProfileResponse,
   QualityTierConfig,
   SimpleProfileConfig,
+  SimpleSizeTierDef,
 } from '@/api/quality';
 import type { VirtualMediaType } from '@/api/libraries';
 import { qualityDisplayLabel } from '@/lib/quality';
 
 export type SizeStrategyKey = 'trash' | 'balanced' | 'compact' | 'relaxed';
 
-export const SIZE_STRATEGY_PRESETS = [
+export interface SizeStrategyPresetDef {
+  key: SizeStrategyKey;
+  name: string;
+  badge: string;
+  tagline: string;
+  tiers: readonly SimpleSizeTierDef[];
+}
+
+export const SIZE_STRATEGY_PRESETS: SizeStrategyPresetDef[] = [
   {
-    key: 'trash' as const,
+    key: 'trash',
     name: 'TRaSH Guides',
     badge: 'Recommended',
     tagline:
       'Community-tested floors & ceilings that block micro-encodes without clipping high-bitrate discs.',
-    signature: {
-      remuxMin: 187.4,
-      remuxMax: null as number | null,
-      bluray1080Min: 50.8,
-      bluray1080Max: 255.0,
-    },
+    tiers: [
+      { name: 'Remux-2160p', min_mb_per_min: 187.4, max_mb_per_min: null },
+      { name: 'Bluray-2160p', min_mb_per_min: 102.0, max_mb_per_min: null },
+      { name: 'WEBDL-2160p', min_mb_per_min: 34.5, max_mb_per_min: null },
+      { name: 'WEBRip-2160p', min_mb_per_min: 34.5, max_mb_per_min: null },
+      { name: 'Remux-1080p', min_mb_per_min: 102.0, max_mb_per_min: null },
+      { name: 'Bluray-1080p', min_mb_per_min: 50.8, max_mb_per_min: 255.0 },
+      { name: 'WEBDL-1080p', min_mb_per_min: 12.5, max_mb_per_min: 137.3 },
+      { name: 'WEBRip-1080p', min_mb_per_min: 12.5, max_mb_per_min: 137.3 },
+      { name: 'Bluray-720p', min_mb_per_min: 25.7, max_mb_per_min: 137.3 },
+      { name: 'WEBDL-720p', min_mb_per_min: 12.5, max_mb_per_min: 137.3 },
+      { name: 'WEBRip-720p', min_mb_per_min: 12.5, max_mb_per_min: 137.3 },
+      { name: 'HDTV-1080p', min_mb_per_min: 15.0, max_mb_per_min: 137.3 },
+      { name: 'HDTV-720p', min_mb_per_min: 10.0, max_mb_per_min: 68.0 },
+      { name: 'SD', min_mb_per_min: 2.0, max_mb_per_min: 40.0 },
+      { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: 30.0 },
+      { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: 25.0 },
+    ],
   },
   {
-    key: 'balanced' as const,
+    key: 'balanced',
     name: 'Balanced',
     badge: 'Everyday',
     tagline: 'Moderate caps for mixed 1080p/4K libraries with predictable disk usage.',
-    signature: {
-      remuxMin: 180.0,
-      remuxMax: 520.0 as number | null,
-      bluray1080Min: 35.0,
-      bluray1080Max: 150.0,
-    },
+    tiers: [
+      { name: 'Remux-2160p', min_mb_per_min: 180.0, max_mb_per_min: 520.0 },
+      { name: 'Bluray-2160p', min_mb_per_min: 80.0, max_mb_per_min: 260.0 },
+      { name: 'WEBDL-2160p', min_mb_per_min: 30.0, max_mb_per_min: 180.0 },
+      { name: 'WEBRip-2160p', min_mb_per_min: 25.0, max_mb_per_min: 160.0 },
+      { name: 'Remux-1080p', min_mb_per_min: 90.0, max_mb_per_min: 260.0 },
+      { name: 'Bluray-1080p', min_mb_per_min: 35.0, max_mb_per_min: 150.0 },
+      { name: 'WEBDL-1080p', min_mb_per_min: 12.0, max_mb_per_min: 95.0 },
+      { name: 'WEBRip-1080p', min_mb_per_min: 12.0, max_mb_per_min: 85.0 },
+      { name: 'Bluray-720p', min_mb_per_min: 18.0, max_mb_per_min: 80.0 },
+      { name: 'WEBDL-720p', min_mb_per_min: 10.0, max_mb_per_min: 60.0 },
+      { name: 'WEBRip-720p', min_mb_per_min: 10.0, max_mb_per_min: 55.0 },
+      { name: 'HDTV-1080p', min_mb_per_min: 10.0, max_mb_per_min: 80.0 },
+      { name: 'HDTV-720p', min_mb_per_min: 8.0, max_mb_per_min: 50.0 },
+      { name: 'SD', min_mb_per_min: 2.0, max_mb_per_min: 30.0 },
+      { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: 30.0 },
+      { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: 25.0 },
+    ],
   },
   {
-    key: 'compact' as const,
+    key: 'compact',
     name: 'Compact',
     badge: 'Space Saver',
     tagline: 'Tighter ceilings tuned for x265 / smaller NAS pools.',
-    signature: {
-      remuxMin: 150.0,
-      remuxMax: 400.0 as number | null,
-      bluray1080Min: 15.0,
-      bluray1080Max: 85.0,
-    },
+    tiers: [
+      { name: 'Remux-2160p', min_mb_per_min: 150.0, max_mb_per_min: 400.0 },
+      { name: 'Bluray-2160p', min_mb_per_min: 40.0, max_mb_per_min: 160.0 },
+      { name: 'WEBDL-2160p', min_mb_per_min: 20.0, max_mb_per_min: 110.0 },
+      { name: 'WEBRip-2160p', min_mb_per_min: 18.0, max_mb_per_min: 100.0 },
+      { name: 'Remux-1080p', min_mb_per_min: 70.0, max_mb_per_min: 180.0 },
+      { name: 'Bluray-1080p', min_mb_per_min: 15.0, max_mb_per_min: 85.0 },
+      { name: 'WEBDL-1080p', min_mb_per_min: 8.0, max_mb_per_min: 55.0 },
+      { name: 'WEBRip-1080p', min_mb_per_min: 8.0, max_mb_per_min: 45.0 },
+      { name: 'Bluray-720p', min_mb_per_min: 10.0, max_mb_per_min: 45.0 },
+      { name: 'WEBDL-720p', min_mb_per_min: 6.0, max_mb_per_min: 35.0 },
+      { name: 'WEBRip-720p', min_mb_per_min: 6.0, max_mb_per_min: 30.0 },
+      { name: 'HDTV-1080p', min_mb_per_min: 8.0, max_mb_per_min: 50.0 },
+      { name: 'HDTV-720p', min_mb_per_min: 5.0, max_mb_per_min: 30.0 },
+      { name: 'SD', min_mb_per_min: 1.5, max_mb_per_min: 20.0 },
+      { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: 25.0 },
+      { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: 20.0 },
+    ],
   },
   {
-    key: 'relaxed' as const,
+    key: 'relaxed',
     name: 'Relaxed',
     badge: 'Permissive',
     tagline:
       'Safety floors only — unlimited maximums so Remux & IMAX releases never get rejected.',
-    signature: {
-      remuxMin: 60.0,
-      remuxMax: null as number | null,
-      bluray1080Min: 5.0,
-      bluray1080Max: null as number | null,
-    },
+    tiers: [
+      { name: 'Remux-2160p', min_mb_per_min: 60.0, max_mb_per_min: null },
+      { name: 'Bluray-2160p', min_mb_per_min: 10.0, max_mb_per_min: null },
+      { name: 'WEBDL-2160p', min_mb_per_min: 8.0, max_mb_per_min: null },
+      { name: 'WEBRip-2160p', min_mb_per_min: 8.0, max_mb_per_min: null },
+      { name: 'Remux-1080p', min_mb_per_min: 40.0, max_mb_per_min: null },
+      { name: 'Bluray-1080p', min_mb_per_min: 5.0, max_mb_per_min: null },
+      { name: 'WEBDL-1080p', min_mb_per_min: 4.0, max_mb_per_min: null },
+      { name: 'WEBRip-1080p', min_mb_per_min: 4.0, max_mb_per_min: null },
+      { name: 'Bluray-720p', min_mb_per_min: 3.0, max_mb_per_min: null },
+      { name: 'WEBDL-720p', min_mb_per_min: 2.0, max_mb_per_min: null },
+      { name: 'WEBRip-720p', min_mb_per_min: 2.0, max_mb_per_min: null },
+      { name: 'HDTV-1080p', min_mb_per_min: 3.0, max_mb_per_min: null },
+      { name: 'HDTV-720p', min_mb_per_min: 2.0, max_mb_per_min: null },
+      { name: 'SD', min_mb_per_min: 1.0, max_mb_per_min: null },
+      { name: 'Telesync', min_mb_per_min: 0.5, max_mb_per_min: null },
+      { name: 'CAM', min_mb_per_min: 0.5, max_mb_per_min: null },
+    ],
   },
 ];
 
@@ -71,16 +129,27 @@ function approxEq(a: number | null | undefined, b: number | null | undefined): b
 export function detectActiveSizeStrategy(
   definitions: QualityDefinitionResponse[],
 ): SizeStrategyKey | 'custom' {
-  const remux = definitions.find((d) => d.quality_name.toLowerCase() === 'remux-2160p');
-  const bd1080 = definitions.find((d) => d.quality_name.toLowerCase() === 'bluray-1080p');
-  if (!remux || !bd1080) return 'custom';
+  if (!definitions.length) return 'custom';
+  const defByTier = new Map<string, QualityDefinitionResponse>();
+  for (const d of definitions) {
+    defByTier.set(d.quality_name.toLowerCase(), d);
+  }
   for (const preset of SIZE_STRATEGY_PRESETS) {
-    if (
-      approxEq(remux.min_mb_per_min, preset.signature.remuxMin) &&
-      approxEq(remux.max_mb_per_min, preset.signature.remuxMax) &&
-      approxEq(bd1080.min_mb_per_min, preset.signature.bluray1080Min) &&
-      approxEq(bd1080.max_mb_per_min, preset.signature.bluray1080Max)
-    ) {
+    let checked = 0;
+    let allMatch = true;
+    for (const tier of preset.tiers) {
+      const def = defByTier.get(tier.name.toLowerCase());
+      if (!def) continue;
+      checked++;
+      if (
+        !approxEq(def.min_mb_per_min, tier.min_mb_per_min) ||
+        !approxEq(def.max_mb_per_min, tier.max_mb_per_min)
+      ) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch && checked > 0) {
       return preset.key;
     }
   }
@@ -120,9 +189,9 @@ export const MOVIE_STAGES: LifecycleStage[] = [
   { id: 'cam', label: 'CAM / Workprint', shortLabel: 'CAM / WP', hint: 'Rough theater / workprint rips', canonical: 'CAM', tiers: ['CAM'] },
   { id: 'telesync', label: 'Telesync / Screener', shortLabel: 'TS / Screener', hint: 'TS, TC, DVDSCR early leaks', canonical: 'Telesync', tiers: ['Telesync'] },
   { id: 'sd', label: 'SD / DVD', shortLabel: 'SD / DVD', hint: '480p / DVD releases', canonical: 'SD', tiers: ['SD'] },
-  { id: '720p', label: '720p HD', shortLabel: '720p', hint: '720p WEB / Blu-ray / HDTV', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p', 'HDTV-720p'], group: '720p HD' },
+  { id: '720p', label: '720p HD', shortLabel: '720p', hint: '720p WEB / Blu-ray', canonical: 'WEBDL-720p', tiers: ['Bluray-720p', 'WEBDL-720p', 'WEBRip-720p'], group: '720p HD' },
   { id: '1080p_web', label: '1080p WEB-DL', shortLabel: '1080p WEB', hint: 'Streaming release (Netflix, Apple, Amazon)', canonical: 'WEBDL-1080p', tiers: ['WEBDL-1080p', 'WEBRip-1080p'], group: 'WEB 1080p' },
-  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Physical disc encode', canonical: 'Bluray-1080p', tiers: ['Bluray-1080p', 'Remux-1080p'], group: 'Bluray 1080p' },
+  { id: '1080p_bluray', label: '1080p Blu-ray', shortLabel: '1080p Disc', hint: 'Physical disc encode & remux', canonical: 'Bluray-1080p', tiers: ['Remux-1080p', 'Bluray-1080p'], group: 'Bluray 1080p' },
   { id: '4k_web', label: '4K WEB-DL', shortLabel: '4K WEB', hint: '4K HDR streaming release', canonical: 'WEBDL-2160p', tiers: ['WEBDL-2160p', 'WEBRip-2160p'], group: 'WEB 2160p' },
   { id: '4k_bluray', label: '4K Blu-ray', shortLabel: '4K Disc', hint: 'UHD Blu-ray encode', canonical: 'Bluray-2160p', tiers: ['Bluray-2160p'] },
   { id: '4k_remux', label: '4K Remux', shortLabel: '4K Remux', hint: 'Lossless untouched UHD disc', canonical: 'Remux-2160p', tiers: ['Remux-2160p'] },
@@ -168,6 +237,92 @@ export const QUICK_FILL_TEMPLATES = [
   { name: '4K Living Room', media: 'movie' as VirtualMediaType, preset: 'movie_4k_living' },
   { name: 'TV Air-Night', media: 'series' as VirtualMediaType, preset: 'tv_airnight' },
   { name: '4K Prestige TV', media: 'series' as VirtualMediaType, preset: 'tv_4k_prestige' },
+  { name: 'Anime Subbed Fast', media: 'anime' as VirtualMediaType, preset: 'subbed_fast' },
+  { name: 'Anime Dual Audio', media: 'anime' as VirtualMediaType, preset: 'dual_audio' },
+];
+
+export const ANIME_PRESETS_FALLBACK: AnimeSimplePreset[] = [
+  {
+    id: 'subbed_fast',
+    name: 'Anime — Subbed Fast (Weekly)',
+    description:
+      'Grabs trusted weekly simulcast groups (SubsPlease, Erai-raws, EMBER, Judas) immediately on air and blocks raw/low-quality uploads.',
+    recommended_cutoff: 'WEBDL-1080p',
+    config: {
+      enabled: true,
+      codec: 'any',
+      language: 'any',
+      prefer_hdr: false,
+      avoid_incompatible: true,
+      prefer_surround: false,
+      block_junk: true,
+      block_known_bad_groups: true,
+      avoid_groups: [],
+      prefer_groups: [
+        'SubsPlease',
+        'Erai-raws',
+        'ASW',
+        'EMBER',
+        'VARYG',
+        'Judas',
+        'DKB',
+        'Tsundere-Raws',
+      ],
+      anime_preset: 'subbed_fast',
+      prefer_seadex: false,
+    },
+  },
+  {
+    id: 'dual_audio',
+    name: 'Anime — Subbed → Dual Audio Upgrade',
+    description:
+      'Grabs weekly subbed releases on air day, then automatically upgrades when a Dual Audio or Blu-ray release drops (+2000 Dual Audio boost).',
+    recommended_cutoff: 'Bluray-1080p',
+    config: {
+      enabled: true,
+      codec: 'any',
+      language: 'any',
+      prefer_hdr: false,
+      avoid_incompatible: true,
+      prefer_surround: false,
+      block_junk: true,
+      block_known_bad_groups: true,
+      avoid_groups: [],
+      prefer_groups: [
+        'SubsPlease',
+        'Erai-raws',
+        'ASW',
+        'EMBER',
+        'VARYG',
+        'Judas',
+        'DKB',
+        'Tsundere-Raws',
+      ],
+      anime_preset: 'dual_audio',
+      prefer_seadex: true,
+    },
+  },
+  {
+    id: 'archival_bd',
+    name: 'Anime — Archival / SeaDex Best',
+    description:
+      'Prioritizes SeaDex-verified Best Blu-ray releases (+3000), 10-bit encodes, FLAC audio, and Uncensored cuts.',
+    recommended_cutoff: 'Bluray-1080p',
+    config: {
+      enabled: true,
+      codec: 'any',
+      language: 'any',
+      prefer_hdr: false,
+      avoid_incompatible: true,
+      prefer_surround: false,
+      block_junk: true,
+      block_known_bad_groups: true,
+      avoid_groups: [],
+      prefer_groups: [],
+      anime_preset: 'archival_bd',
+      prefer_seadex: true,
+    },
+  },
 ];
 
 export interface DraftState {
@@ -236,16 +391,8 @@ export function toDraft(p: QualityProfileResponse): DraftState {
   }
   if (p.mode === 'simple') {
     for (const q of existingQualities) {
-      q.group = stageGroupForTier(stages, q.name);
-    }
-    const allowedGroups = new Set(
-      existingQualities
-        .filter((q) => q.allowed && q.group)
-        .map((q) => q.group!.toLowerCase()),
-    );
-    for (const q of existingQualities) {
-      if (q.group && allowedGroups.has(q.group.toLowerCase())) {
-        q.allowed = true;
+      if (!q.group) {
+        q.group = stageGroupForTier(stages, q.name);
       }
     }
   }

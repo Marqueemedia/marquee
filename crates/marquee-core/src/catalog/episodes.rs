@@ -3,17 +3,21 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use marquee_db::entities::{
-    episodes, media_file_episodes, media_files, media_items, seasons, version_target_episodes,
-    version_targets,
+    episodes, media_file_episodes, media_files, media_items, seasons, series_details,
+    version_target_episodes, version_targets,
 };
-use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
+use marquee_db::rollups::{
+    load_domain_quality_profile_in_tx, recompute_target_rollups,
+    recompute_target_rollups_with_options,
+};
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{
-    EpisodeId, MediaFileId, MediaItemId, MediaType, MonitorPreset, QualityProfileId,
-    VersionTargetId,
+    EpisodeId, EpisodeOrdering, MediaFileId, MediaItemId, MediaType, MonitorPreset,
+    QualityProfileId, VersionTargetId,
 };
 use marquee_integrations::metadata::{
-    AnimeCourAiring, ShowEpisodeKey, XemEpisodeMapping, correlate_anime_episodes,
+    AnimeCourAiring, AnimeCourContext, ShowEpisodeContext, XemEpisodeMapping,
+    correlate_anime_episodes_detailed,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
@@ -24,7 +28,9 @@ use super::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
 use super::types::{
     EpisodeSyncSummary, UpsertEpisodeInput, UpsertSeasonInput, evaluate_monitor_preset,
 };
-use super::validation::{MAX_DATE_CHARS, MAX_TITLE_CHARS, clean_opt_len};
+use super::validation::{
+    MAX_DATE_CHARS, MAX_IMAGE_URL_CHARS, MAX_TITLE_CHARS, clean_opt_len, clean_opt_text,
+};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::quality::{QualityService, load_compiled_ruleset_from_db};
@@ -57,6 +63,8 @@ impl CatalogService {
                         seasons_in,
                         preloaded_ruleset,
                         now_utc,
+                        false,
+                        false,
                     )
                     .await
                 })
@@ -77,87 +85,50 @@ impl CatalogService {
         xem_mappings: &[XemEpisodeMapping],
         cours: &[AnimeCourAiring],
     ) -> Result<usize, CoreError> {
+        let single_seasonless = cours.len() == 1
+            && cours[0].season_tmdb.is_none()
+            && cours[0].season_tvdb.is_none();
+        let cour_contexts: Vec<AnimeCourContext> = cours
+            .iter()
+            .map(|c| AnimeCourContext {
+                anilist_id: c.anilist_id,
+                season_tmdb: c.season_tmdb,
+                season_tvdb: c.season_tvdb,
+                episode_count: None,
+                next_airing: c.next_airing.clone(),
+                verified_season_one: single_seasonless,
+            })
+            .collect();
+        self.apply_anime_episode_correlation_detailed(
+            media_item_id,
+            xem_mappings,
+            &cour_contexts,
+            None,
+        )
+        .await
+    }
+
+    pub async fn apply_anime_episode_correlation_detailed(
+        &self,
+        media_item_id: MediaItemId,
+        xem_mappings: &[XemEpisodeMapping],
+        cours: &[AnimeCourContext],
+        ordering_override: Option<EpisodeOrdering>,
+    ) -> Result<usize, CoreError> {
         let updated_count = self
             .db
             .write_tx(|tx| {
                 let xem_mappings = xem_mappings.to_vec();
                 let cours = cours.to_vec();
                 Box::pin(async move {
-                    let Some(_item) = media_items::Entity::find_by_id(media_item_id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Media item {} not found",
-                            media_item_id.as_i64()
-                        )));
-                    };
-                    let ep_rows = episodes::Entity::find()
-                        .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
-                        .order_by_asc(episodes::Column::SeasonNumber)
-                        .order_by_asc(episodes::Column::EpisodeNumber)
-                        .all(tx)
-                        .await?;
-                    if ep_rows.is_empty() {
-                        return Ok(0usize);
-                    }
-
-                    let keys: Vec<ShowEpisodeKey> = ep_rows
-                        .iter()
-                        .map(|e| ShowEpisodeKey {
-                            season_number: e.season_number,
-                            episode_number: e.episode_number,
-                            existing_absolute: e.absolute_number,
-                            has_air_timestamp: e.air_timestamp.is_some(),
-                        })
-                        .collect();
-
-                    let correlated = correlate_anime_episodes(&keys, &xem_mappings, &cours);
-                    let mut by_pair: HashMap<(i32, i32), &episodes::Model> =
-                        HashMap::with_capacity(ep_rows.len());
-                    for row in &ep_rows {
-                        by_pair.insert((row.season_number, row.episode_number), row);
-                    }
-
-                    let mut updates = 0usize;
-                    for upd in correlated {
-                        let Some(&orig) = by_pair.get(&(upd.season_number, upd.episode_number))
-                        else {
-                            continue;
-                        };
-                        let next_abs = upd.absolute_number.or(orig.absolute_number);
-                        let next_scene_s = upd.scene_season.or(orig.scene_season_number);
-                        let next_scene_e = upd.scene_episode.or(orig.scene_episode_number);
-                        let next_scene_abs = upd.scene_absolute.or(orig.scene_absolute_number);
-                        let next_air = upd
-                            .air_timestamp
-                            .map(|ts| ts.fixed_offset())
-                            .or(orig.air_timestamp);
-
-                        if (
-                            orig.absolute_number,
-                            orig.scene_season_number,
-                            orig.scene_episode_number,
-                            orig.scene_absolute_number,
-                            orig.air_timestamp,
-                        ) != (
-                            next_abs,
-                            next_scene_s,
-                            next_scene_e,
-                            next_scene_abs,
-                            next_air,
-                        ) {
-                            let mut active: episodes::ActiveModel = orig.clone().into();
-                            active.absolute_number = Set(next_abs);
-                            active.scene_season_number = Set(next_scene_s);
-                            active.scene_episode_number = Set(next_scene_e);
-                            active.scene_absolute_number = Set(next_scene_abs);
-                            active.air_timestamp = Set(next_air);
-                            active.update(tx).await?;
-                            updates += 1;
-                        }
-                    }
-
+                    let (updates, _) = apply_anime_episode_correlation_in_tx(
+                        tx,
+                        media_item_id,
+                        &xem_mappings,
+                        &cours,
+                        ordering_override,
+                    )
+                    .await?;
                     Ok::<_, CoreError>(updates)
                 })
             })
@@ -294,6 +265,137 @@ impl CatalogService {
     }
 }
 
+/// Shared transactional anime episode correlation used by both standalone calls and
+/// atomic metadata refresh. Returns `(episodes_updated, air_timestamps_changed)`.
+pub(super) async fn apply_anime_episode_correlation_in_tx(
+    tx: &DatabaseTransaction,
+    media_item_id: MediaItemId,
+    xem_mappings: &[XemEpisodeMapping],
+    cours: &[AnimeCourContext],
+    ordering_override: Option<EpisodeOrdering>,
+) -> Result<(usize, usize), CoreError> {
+    let Some(_item) = media_items::Entity::find_by_id(media_item_id.as_i64())
+        .one(tx)
+        .await?
+    else {
+        return Err(CoreError::NotFound(format!(
+            "Media item {} not found",
+            media_item_id.as_i64()
+        )));
+    };
+    let ep_rows = episodes::Entity::find()
+        .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+        .order_by_asc(episodes::Column::SeasonNumber)
+        .order_by_asc(episodes::Column::EpisodeNumber)
+        .all(tx)
+        .await?;
+    if ep_rows.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let ordering = match ordering_override {
+        Some(ord) => ord,
+        None => series_details::Entity::find_by_id(media_item_id.as_i64())
+            .one(tx)
+            .await?
+            .and_then(|sd| sd.episode_ordering.parse::<EpisodeOrdering>().ok())
+            .unwrap_or(EpisodeOrdering::TmdbAired),
+    };
+
+    let regular_seasons: BTreeSet<i32> = ep_rows
+        .iter()
+        .map(|e| e.season_number)
+        .filter(|&s| s > 0)
+        .collect();
+    let adjusted_cours: Vec<AnimeCourContext> = cours
+        .iter()
+        .map(|c| {
+            let mut cloned = c.clone();
+            if cloned.verified_season_one && regular_seasons.len() > 1 {
+                cloned.verified_season_one = false;
+            }
+            cloned
+        })
+        .collect();
+
+    let contexts: Vec<ShowEpisodeContext> = ep_rows
+        .iter()
+        .map(|e| ShowEpisodeContext {
+            season_number: e.season_number,
+            episode_number: e.episode_number,
+            existing_absolute: e.absolute_number,
+            air_date: e.air_date.clone(),
+            existing_air_timestamp: e.air_timestamp.map(|ts| ts.with_timezone(&Utc)),
+        })
+        .collect();
+
+    let correlated =
+        correlate_anime_episodes_detailed(&contexts, xem_mappings, &adjusted_cours, ordering);
+    let mut by_pair: HashMap<(i32, i32), &episodes::Model> =
+        HashMap::with_capacity(ep_rows.len());
+    for row in &ep_rows {
+        by_pair.insert((row.season_number, row.episode_number), row);
+    }
+
+    // Clear stale scene_* fields whenever a fresh non-empty XEM mapping set is applied.
+    let replace_scene = !xem_mappings.is_empty();
+    let mut updates = 0usize;
+    let mut air_ts_changed = 0usize;
+    for upd in correlated {
+        let Some(&orig) = by_pair.get(&(upd.season_number, upd.episode_number)) else {
+            continue;
+        };
+        let next_abs = upd.absolute_number.or(orig.absolute_number);
+        let next_scene_s = if replace_scene {
+            upd.scene_season
+        } else {
+            upd.scene_season.or(orig.scene_season_number)
+        };
+        let next_scene_e = if replace_scene {
+            upd.scene_episode
+        } else {
+            upd.scene_episode.or(orig.scene_episode_number)
+        };
+        let next_scene_abs = if replace_scene {
+            upd.scene_absolute
+        } else {
+            upd.scene_absolute.or(orig.scene_absolute_number)
+        };
+        let next_air = upd
+            .air_timestamp
+            .map(|ts| ts.fixed_offset())
+            .or(orig.air_timestamp);
+
+        if (
+            orig.absolute_number,
+            orig.scene_season_number,
+            orig.scene_episode_number,
+            orig.scene_absolute_number,
+            orig.air_timestamp,
+        ) != (
+            next_abs,
+            next_scene_s,
+            next_scene_e,
+            next_scene_abs,
+            next_air,
+        ) {
+            if orig.air_timestamp != next_air {
+                air_ts_changed += 1;
+            }
+            let mut active: episodes::ActiveModel = orig.clone().into();
+            active.absolute_number = Set(next_abs);
+            active.scene_season_number = Set(next_scene_s);
+            active.scene_episode_number = Set(next_scene_e);
+            active.scene_absolute_number = Set(next_scene_abs);
+            active.air_timestamp = Set(next_air);
+            active.update(tx).await?;
+            updates += 1;
+        }
+    }
+
+    Ok((updates, air_ts_changed))
+}
+
 /// Shared transactional implementation used by both `sync_seasons_and_episodes` and atomic
 /// series metadata refresh / rematch.
 pub(super) async fn sync_seasons_and_episodes_in_tx(
@@ -302,6 +404,8 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
     seasons_in: Vec<UpsertSeasonInput>,
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
+    prune_missing: bool,
+    rescore_files: bool,
 ) -> Result<EpisodeSyncSummary, CoreError> {
     let Some(item) = media_items::Entity::find_by_id(media_item_id.as_i64())
         .one(tx)
@@ -376,20 +480,25 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
     let mut seasons_upserted = 0usize;
     let mut episodes_upserted = 0usize;
     let mut new_episodes: Vec<episodes::ActiveModel> = Vec::new();
+    let mut incoming_season_nums: BTreeSet<i32> = BTreeSet::new();
+    let mut incoming_ep_keys: BTreeSet<(i32, i32)> = BTreeSet::new();
 
     for season_in in deduped_seasons.into_values() {
+        incoming_season_nums.insert(season_in.season_number);
         let next_name = clean_opt_len(season_in.name, MAX_TITLE_CHARS);
+        let next_overview = clean_opt_text(season_in.overview);
+        let next_poster = clean_opt_len(season_in.poster_url, MAX_IMAGE_URL_CHARS);
         let next_air_date = clean_opt_len(season_in.air_date, MAX_DATE_CHARS);
         let season_row = if let Some(existing_s) = season_by_num.remove(&season_in.season_number) {
             let changed = existing_s.name != next_name
-                || existing_s.overview != season_in.overview
-                || existing_s.poster_url != season_in.poster_url
+                || existing_s.overview != next_overview
+                || existing_s.poster_url != next_poster
                 || existing_s.air_date != next_air_date;
             let current = if changed {
                 let mut active: seasons::ActiveModel = existing_s.into();
                 active.name = Set(next_name);
-                active.overview = Set(season_in.overview);
-                active.poster_url = Set(season_in.poster_url);
+                active.overview = Set(next_overview);
+                active.poster_url = Set(next_poster);
                 active.air_date = Set(next_air_date);
                 active.update(tx).await?
             } else {
@@ -402,8 +511,8 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
                 media_item_id: Set(media_item_id.as_i64()),
                 season_number: Set(season_in.season_number),
                 name: Set(next_name),
-                overview: Set(season_in.overview),
-                poster_url: Set(season_in.poster_url),
+                overview: Set(next_overview),
+                poster_url: Set(next_poster),
                 air_date: Set(next_air_date),
                 ..Default::default()
             }
@@ -417,14 +526,22 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
         for ep_in in season_in.episodes {
             let air_ts = ep_in.air_timestamp.map(|ts| ts.fixed_offset());
             let next_title = clean_opt_len(ep_in.title, MAX_TITLE_CHARS);
+            let next_ep_overview = clean_opt_text(ep_in.overview);
             let next_air_date = clean_opt_len(ep_in.air_date, MAX_DATE_CHARS);
             let ep_key = (season_in.season_number, ep_in.episode_number);
+            incoming_ep_keys.insert(ep_key);
             if let Some(ep) = episode_by_key.remove(&ep_key) {
                 let next_abs = ep_in.absolute_number.or(ep.absolute_number);
                 let next_scene_s = ep_in.scene_season_number.or(ep.scene_season_number);
                 let next_scene_e = ep_in.scene_episode_number.or(ep.scene_episode_number);
                 let next_scene_abs = ep_in.scene_absolute_number.or(ep.scene_absolute_number);
-                let next_air_ts = air_ts.or(ep.air_timestamp);
+                // Clear stale air_timestamp when an episode's air_date was rescheduled and
+                // no fresh timestamp was provided.
+                let next_air_ts = match air_ts {
+                    Some(ts) => Some(ts),
+                    None if next_air_date != ep.air_date => None,
+                    None => ep.air_timestamp,
+                };
 
                 let changed = ep.season_id != season_row.id
                     || ep.absolute_number != next_abs
@@ -432,7 +549,7 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
                     || ep.scene_episode_number != next_scene_e
                     || ep.scene_absolute_number != next_scene_abs
                     || ep.title != next_title
-                    || ep.overview != ep_in.overview
+                    || ep.overview != next_ep_overview
                     || ep.air_date != next_air_date
                     || ep.air_timestamp != next_air_ts
                     || ep.runtime_mins != ep_in.runtime_mins;
@@ -445,7 +562,7 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
                     active.scene_episode_number = Set(next_scene_e);
                     active.scene_absolute_number = Set(next_scene_abs);
                     active.title = Set(next_title);
-                    active.overview = Set(ep_in.overview);
+                    active.overview = Set(next_ep_overview);
                     active.air_date = Set(next_air_date);
                     active.air_timestamp = Set(next_air_ts);
                     active.runtime_mins = Set(ep_in.runtime_mins);
@@ -466,7 +583,7 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
                     scene_episode_number: Set(ep_in.scene_episode_number),
                     scene_absolute_number: Set(ep_in.scene_absolute_number),
                     title: Set(next_title),
-                    overview: Set(ep_in.overview),
+                    overview: Set(next_ep_overview),
                     air_date: Set(next_air_date),
                     air_timestamp: Set(air_ts),
                     runtime_mins: Set(ep_in.runtime_mins),
@@ -480,6 +597,67 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
     if !new_episodes.is_empty() {
         for chunk in new_episodes.chunks(CATALOG_BATCH_CHUNK_SIZE) {
             episodes::Entity::insert_many(chunk.to_vec())
+                .exec(tx)
+                .await?;
+        }
+    }
+
+    // Opt-in ghost episode & empty season pruning on error-free full season syncs:
+    // never delete episodes that have linked media_file_episodes rows.
+    if prune_missing {
+        let stale_ep_ids: Vec<i64> = episode_by_key
+            .iter()
+            .filter(|(key, _)| !incoming_ep_keys.contains(key))
+            .map(|(_, ep)| ep.id)
+            .collect();
+        if !stale_ep_ids.is_empty() {
+            let mut linked_ep_ids: BTreeSet<i64> = BTreeSet::new();
+            for chunk in stale_ep_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                let rows: Vec<i64> = media_file_episodes::Entity::find()
+                    .select_only()
+                    .column(media_file_episodes::Column::EpisodeId)
+                    .filter(media_file_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
+                    .into_tuple()
+                    .all(tx)
+                    .await?;
+                linked_ep_ids.extend(rows);
+            }
+            let deletable_ep_ids: Vec<i64> = stale_ep_ids
+                .into_iter()
+                .filter(|eid| !linked_ep_ids.contains(eid))
+                .collect();
+            for chunk in deletable_ep_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+                version_target_episodes::Entity::delete_many()
+                    .filter(version_target_episodes::Column::EpisodeId.is_in(chunk.to_vec()))
+                    .exec(tx)
+                    .await?;
+                episodes::Entity::delete_many()
+                    .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+                    .exec(tx)
+                    .await?;
+            }
+        }
+
+        let remaining_season_ids: BTreeSet<i64> = episodes::Entity::find()
+            .select_only()
+            .column(episodes::Column::SeasonId)
+            .filter(episodes::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .into_tuple()
+            .all(tx)
+            .await?
+            .into_iter()
+            .collect();
+        let deletable_season_ids: Vec<i64> = season_by_num
+            .values()
+            .filter(|s| {
+                !incoming_season_nums.contains(&s.season_number)
+                    && !remaining_season_ids.contains(&s.id)
+            })
+            .map(|s| s.id)
+            .collect();
+        for chunk in deletable_season_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            seasons::Entity::delete_many()
+                .filter(seasons::Column::Id.is_in(chunk.to_vec()))
                 .exec(tx)
                 .await?;
         }
@@ -617,11 +795,12 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
         } else {
             None
         };
-        recompute_target_rollups(
+        recompute_target_rollups_with_options(
             tx,
             VersionTargetId::new(target.id),
             profile_opt,
             ruleset.as_deref(),
+            rescore_files,
         )
         .await?;
         targets_recomputed += 1;
@@ -634,4 +813,368 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
         target_episodes_added,
         targets_recomputed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use marquee_db::DbPools;
+    use marquee_db::entities::{libraries, media_file_episodes, media_files, root_folders, version_targets};
+    use marquee_domain::{EpisodeOrdering, MediaType, SeriesType};
+    use marquee_integrations::metadata::{AniListNextAiring, AnimeCourContext, XemEpisodeMapping};
+
+    use super::*;
+    use crate::catalog::UpsertSeriesInput;
+    use crate::events::EventBus;
+
+    #[tokio::test]
+    async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db.clone(), EventBus::new());
+        let show = catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type: MediaType::Series,
+                title: "Ghost Episode Show".to_string(),
+                year: Some(2025),
+                overview: None,
+                status: Some("continuing".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(45),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                series_type: SeriesType::Standard,
+                broadcast_type: None,
+                network_name: None,
+                episode_ordering: EpisodeOrdering::TmdbAired,
+                tmdb_episode_group_id: None,
+                external_ids: Vec::new(),
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let old_ts = Utc.with_ymd_and_hms(2025, 5, 1, 20, 0, 0).unwrap();
+        catalog
+            .sync_seasons_and_episodes(
+                show.id,
+                vec![
+                    UpsertSeasonInput {
+                        season_number: 1,
+                        name: Some("Season 1".to_string()),
+                        overview: None,
+                        poster_url: None,
+                        air_date: Some("2025-05-01".to_string()),
+                        episodes: vec![
+                            UpsertEpisodeInput {
+                                episode_number: 1,
+                                absolute_number: Some(1),
+                                scene_season_number: None,
+                                scene_episode_number: None,
+                                scene_absolute_number: None,
+                                title: Some("Ep 1".to_string()),
+                                overview: None,
+                                air_date: Some("2025-05-01".to_string()),
+                                air_timestamp: Some(old_ts),
+                                runtime_mins: Some(45),
+                            },
+                            UpsertEpisodeInput {
+                                episode_number: 2,
+                                absolute_number: Some(2),
+                                scene_season_number: None,
+                                scene_episode_number: None,
+                                scene_absolute_number: None,
+                                title: Some("Ghost Unlinked".to_string()),
+                                overview: None,
+                                air_date: Some("2025-05-08".to_string()),
+                                air_timestamp: None,
+                                runtime_mins: Some(45),
+                            },
+                            UpsertEpisodeInput {
+                                episode_number: 3,
+                                absolute_number: Some(3),
+                                scene_season_number: None,
+                                scene_episode_number: None,
+                                scene_absolute_number: None,
+                                title: Some("Linked Protected".to_string()),
+                                overview: None,
+                                air_date: Some("2025-05-15".to_string()),
+                                air_timestamp: None,
+                                runtime_mins: Some(45),
+                            },
+                        ],
+                    },
+                    UpsertSeasonInput {
+                        season_number: 2,
+                        name: Some("Ghost Season 2".to_string()),
+                        overview: None,
+                        poster_url: None,
+                        air_date: None,
+                        episodes: vec![UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: Some(4),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Ghost S2E1".to_string()),
+                            overview: None,
+                            air_date: None,
+                            air_timestamp: None,
+                            runtime_mins: None,
+                        }],
+                    },
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Link S01E03 to a media_file so pruning MUST keep it.
+        let detail_before = catalog.get_item(show.id).await.unwrap();
+        let ep3_id = detail_before.seasons[0].episodes[2].id.as_i64();
+        let now = Utc::now().fixed_offset();
+        db.write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("TV".to_string()),
+                    media_type: Set("series".to_string()),
+                    default_quality_profile_id: Set(None),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    default_use_season_folders: Set(true),
+                    monitor_on_scan: Set(true),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    scan_quality_profile_id: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/tv".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(show.id.as_i64()),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Ghost Episode Show".to_string()),
+                    quality_profile_id: Set(None),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    edition: Set(None),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(true),
+                    source_kind: Set("manual".to_string()),
+                    routing_mode: Set("auto".to_string()),
+                    routed_by_rule_id: Set(None),
+                    file_count: Set(1),
+                    total_size_bytes: Set(1000),
+                    monitored_episode_count: Set(0),
+                    available_episode_count: Set(0),
+                    missing_monitored_count: Set(0),
+                    best_resolution: Set(None),
+                    best_hdr: Set(None),
+                    cutoff_met: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("Season 01/S01E03.mkv".to_string()),
+                    size_bytes: Set(1000),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_file_episodes::ActiveModel {
+                    media_file_id: Set(mf.id),
+                    episode_id: Set(ep3_id),
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+        // Resync with prune_missing = true: S01E01 rescheduled (air_date changed, air_ts = None),
+        // S01E02 & S02 removed upstream.
+        db.write_tx(|tx| {
+            Box::pin(async move {
+                sync_seasons_and_episodes_in_tx(
+                    tx,
+                    show.id,
+                    vec![UpsertSeasonInput {
+                        season_number: 1,
+                        name: Some("Season 1".to_string()),
+                        overview: None,
+                        poster_url: None,
+                        air_date: Some("2025-05-01".to_string()),
+                        episodes: vec![UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: Some(1),
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Ep 1".to_string()),
+                            overview: None,
+                            air_date: Some("2025-05-10".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(45),
+                        }],
+                    }],
+                    None,
+                    Utc::now(),
+                    true,
+                    false,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+
+        let after = catalog.get_item(show.id).await.unwrap();
+        // Empty stale Season 2 was pruned
+        assert_eq!(after.seasons.len(), 1);
+        assert_eq!(after.seasons[0].season_number, 1);
+        // S01E02 was pruned; S01E01 + file-linked S01E03 remain
+        let ep_nums: Vec<i32> = after.seasons[0]
+            .episodes
+            .iter()
+            .map(|e| e.episode_number)
+            .collect();
+        assert_eq!(ep_nums, vec![1, 3]);
+        // S01E01 stale air_timestamp was cleared on reschedule
+        assert_eq!(after.seasons[0].episodes[0].air_date.as_deref(), Some("2025-05-10"));
+        assert!(after.seasons[0].episodes[0].air_timestamp.is_none());
+    }
+
+    #[tokio::test]
+    async fn anime_correlation_clears_stale_xem_scene_fields_and_updates_delayed_air_time() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db, EventBus::new());
+        let anime = catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type: MediaType::Anime,
+                title: "Delayed Anime".to_string(),
+                year: Some(2025),
+                overview: None,
+                status: Some("continuing".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(24),
+                content_rating: None,
+                original_language: Some("ja".to_string()),
+                series_type: SeriesType::Anime,
+                broadcast_type: None,
+                network_name: None,
+                episode_ordering: EpisodeOrdering::TvdbAired,
+                tmdb_episode_group_id: None,
+                external_ids: Vec::new(),
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let initial_ts = Utc.with_ymd_and_hms(2025, 4, 6, 14, 0, 0).unwrap();
+        catalog
+            .sync_seasons_and_episodes(
+                anime.id,
+                vec![UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-04-06".to_string()),
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: Some(1),
+                            scene_season_number: Some(2),
+                            scene_episode_number: Some(99),
+                            scene_absolute_number: Some(99),
+                            title: Some("Ep 1".to_string()),
+                            overview: None,
+                            air_date: Some("2025-04-06".to_string()),
+                            air_timestamp: Some(initial_ts),
+                            runtime_mins: Some(24),
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: Some(2),
+                            scene_season_number: Some(2),
+                            scene_episode_number: Some(100),
+                            scene_absolute_number: Some(100),
+                            title: Some("Ep 2".to_string()),
+                            overview: None,
+                            air_date: Some("2025-04-13".to_string()),
+                            air_timestamp: None,
+                            runtime_mins: Some(24),
+                        },
+                    ],
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Fresh non-empty XEM set maps ONLY S01E02 -> scene S01E02 (so S01E01's stale scene_99 MUST clear!)
+        let delayed_ts = Utc.with_ymd_and_hms(2025, 4, 7, 16, 30, 0).unwrap();
+        catalog
+            .apply_anime_episode_correlation_detailed(
+                anime.id,
+                &[XemEpisodeMapping {
+                    tvdb_season: Some(1),
+                    tvdb_episode: Some(2),
+                    tvdb_absolute: Some(2),
+                    scene_season: Some(1),
+                    scene_episode: Some(2),
+                    scene_absolute: Some(2),
+                    anidb_season: None,
+                    anidb_episode: None,
+                    anidb_absolute: None,
+                }],
+                &[AnimeCourContext {
+                    anilist_id: 12345,
+                    season_tmdb: Some(1),
+                    season_tvdb: Some(1),
+                    episode_count: Some(12),
+                    next_airing: Some(AniListNextAiring {
+                        episode: 1,
+                        airing_at: delayed_ts.timestamp(),
+                    }),
+                    verified_season_one: true,
+                }],
+                Some(EpisodeOrdering::TvdbAired),
+            )
+            .await
+            .unwrap();
+
+        let after = catalog.get_item(anime.id).await.unwrap();
+        let ep1 = &after.seasons[0].episodes[0];
+        let ep2 = &after.seasons[0].episodes[1];
+        assert_eq!(ep1.scene_season_number, None);
+        assert_eq!(ep1.scene_episode_number, None);
+        assert_eq!(ep1.scene_absolute_number, None);
+        assert_eq!(ep1.air_timestamp, Some(delayed_ts));
+        assert_eq!(ep2.scene_season_number, Some(1));
+        assert_eq!(ep2.scene_episode_number, Some(2));
+    }
 }

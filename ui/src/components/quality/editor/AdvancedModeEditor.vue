@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, Plus, Search } from 'lucide-vue-next';
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, ChevronRight, Plus, Search } from 'lucide-vue-next';
 import { computed, reactive, ref, watch } from 'vue';
 import {
   createCustomFormat,
@@ -12,10 +12,13 @@ import { ApiClientError } from '@/lib/api';
 import {
   CATEGORY_LABELS,
   CATEGORY_ORDER,
+  CONDITION_TYPE_OPTIONS,
   STANCES,
+  conditionPatternPlaceholder,
   formatSizeFromMbMin,
   qualityDisplayLabel,
   scoreToStance,
+  type StanceOption,
 } from '@/lib/quality';
 import type { DraftState } from './presets';
 
@@ -74,6 +77,24 @@ watch(
   { immediate: true },
 );
 
+function isTargetTier(tier: QualityTierConfig): boolean {
+  const cutoff = props.draft.cutoff_quality.trim().toLowerCase();
+  if (!cutoff) return false;
+  if (tier.name.toLowerCase() === cutoff) return true;
+  if (tier.group && tier.group.trim().toLowerCase() === cutoff) return true;
+  return false;
+}
+
+function moveTier(idx: number, delta: -1 | 1): void {
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= props.draft.qualities.length) return;
+  const copy = [...props.draft.qualities];
+  const [item] = copy.splice(idx, 1);
+  copy.splice(nextIdx, 0, item);
+  props.draft.qualities = copy;
+  emit('dirty');
+}
+
 function toggleTierAllowed(idx: number): void {
   const tier = props.draft.qualities[idx];
   if (tier.allowed) {
@@ -83,8 +104,8 @@ function toggleTierAllowed(idx: number): void {
       return;
     }
     tier.allowed = false;
-    if (props.draft.cutoff_quality === tier.name) {
-      props.draft.cutoff_quality = others[0].name;
+    if (isTargetTier(tier) && !others.some((q) => isTargetTier(q))) {
+      props.draft.cutoff_quality = others[0].group?.trim() || others[0].name;
     }
   } else {
     tier.allowed = true;
@@ -92,10 +113,9 @@ function toggleTierAllowed(idx: number): void {
   emit('dirty');
 }
 
-function setCutoff(name: string): void {
-  const tier = props.draft.qualities.find((q) => q.name === name);
-  if (tier && !tier.allowed) tier.allowed = true;
-  props.draft.cutoff_quality = name;
+function setCutoff(tier: QualityTierConfig): void {
+  if (!tier.allowed) tier.allowed = true;
+  props.draft.cutoff_quality = tier.group?.trim() || tier.name;
   emit('dirty');
 }
 
@@ -155,6 +175,19 @@ function setFormatScore(cfId: string, score: number): void {
     props.draft.format_scores[cfId] = Math.round(score);
   }
   emit('dirty');
+}
+
+function applyStance(cfId: string, st: StanceOption): void {
+  const current = getFormatScore(cfId);
+  // No-op when clicking the already-active stance so precision TRaSH scores aren't overwritten.
+  if (scoreToStance(current) === st.key) return;
+  setFormatScore(cfId, st.score);
+}
+
+function formatCompileWarningsTooltip(cf: CustomFormatResponse): string {
+  return (cf.compile_warnings ?? [])
+    .map((w) => `${w.pattern}: ${w.error}`)
+    .join('\n');
 }
 
 const activeFormatCount = computed(() =>
@@ -322,6 +355,28 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <div class="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                class="btn btn-sm px-1.5"
+                :disabled="idx === 0"
+                :aria-label="`Move ${tier.name} up`"
+                title="Move tier up (higher priority)"
+                @click="moveTier(idx, -1)"
+              >
+                <ArrowUp class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm px-1.5"
+                :disabled="idx === draft.qualities.length - 1"
+                :aria-label="`Move ${tier.name} down`"
+                title="Move tier down (lower priority)"
+                @click="moveTier(idx, 1)"
+              >
+                <ArrowDown class="h-3 w-3" />
+              </button>
+            </div>
             <input
               type="checkbox"
               :checked="tier.allowed"
@@ -330,7 +385,7 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
             />
             <span class="text-xs font-semibold text-fg">{{ qualityDisplayLabel(tier.name) }}</span>
             <span v-if="showRawScores" class="font-mono text-[11px] text-muted">{{ tier.name }}</span>
-            <span v-if="tier.allowed && tier.name === draft.cutoff_quality" class="chip text-accent text-[10px]">
+            <span v-if="tier.allowed && isTargetTier(tier)" class="chip text-accent text-[10px]">
               TARGET
             </span>
             <span v-if="tier.group" class="chip text-info text-[10px]">
@@ -353,10 +408,10 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
               {{ editingLimitsTier === tier.name ? 'Hide' : 'Limits & Group' }}
             </button>
             <button
-              v-if="tier.allowed && tier.name !== draft.cutoff_quality"
+              v-if="tier.allowed && !isTargetTier(tier)"
               type="button"
               class="btn btn-sm text-[11px]"
-              @click="setCutoff(tier.name)"
+              @click="setCutoff(tier)"
             >
               Set Target
             </button>
@@ -480,18 +535,19 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
         <div class="grid gap-2 sm:grid-cols-2">
           <input v-model="newFormat.name" type="text" placeholder="Format name" class="field text-base sm:text-xs" />
           <select v-model="newFormat.condition_type" class="field text-base sm:text-xs">
-            <option value="release_title">Release Title (Regex)</option>
-            <option value="release_group">Release Group</option>
-            <option value="hdr">HDR Format</option>
-            <option value="audio_codec">Audio Codec</option>
-            <option value="video_codec">Video Codec</option>
-            <option value="edition">Edition</option>
+            <option
+              v-for="opt in CONDITION_TYPE_OPTIONS"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
           </select>
         </div>
         <input
           v-model="newFormat.pattern"
           type="text"
-          placeholder="Regex or token (e.g. DV|DoVi)"
+          :placeholder="conditionPatternPlaceholder(newFormat.condition_type)"
           class="field font-mono text-base sm:text-xs"
         />
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -598,6 +654,14 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-medium text-fg">{{ cf.name }}</span>
                   <span v-if="cf.include_when_renaming" class="chip text-[10px]">RENAME TAG</span>
+                  <span
+                    v-if="cf.compile_warnings?.length"
+                    class="chip text-warn text-[10px]"
+                    :title="formatCompileWarningsTooltip(cf)"
+                  >
+                    <AlertTriangle class="h-3 w-3" />
+                    {{ cf.compile_warnings.length }} warning{{ cf.compile_warnings.length === 1 ? '' : 's' }}
+                  </span>
                 </div>
                 <div v-if="cf.description && !showRawScores" class="text-[11px] text-muted truncate">
                   {{ cf.description }}
@@ -646,7 +710,7 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
                                 : 'border-border-strong bg-card text-fg font-semibold'
                         : 'border-border text-muted hover:text-fg'
                     "
-                    @click="setFormatScore(String(cf.id), st.score)"
+                    @click="applyStance(String(cf.id), st)"
                   >
                     {{ st.label }}
                   </button>

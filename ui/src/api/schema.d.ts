@@ -2084,6 +2084,22 @@ export interface paths {
         patch: operations["update_profile"];
         trace?: never;
     };
+    "/api/v1/quality/profiles/{id}/clone-advanced": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["clone_profile_to_advanced"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality/release-profiles": {
         parameters: {
             query?: never;
@@ -2116,6 +2132,22 @@ export interface paths {
         patch: operations["update_release_profile"];
         trace?: never;
     };
+    "/api/v1/quality/simple-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_simple_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/quality/simulate": {
         parameters: {
             query?: never;
@@ -2126,6 +2158,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["simulate_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quality/sync-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_sync_settings"];
+        put: operations["update_sync_settings"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3432,6 +3480,9 @@ export interface components {
             ok: boolean;
             version?: string | null;
         };
+        CloneAdvancedBody: {
+            name?: string | null;
+        };
         CollectionDetailResponse: {
             parts: components["schemas"]["CollectionPartResponse"][];
             summary: components["schemas"]["CollectionSummaryResponse"];
@@ -3799,6 +3850,7 @@ export interface components {
         };
         EvaluateReleaseBody: {
             indexer_flags?: string[] | null;
+            original_language?: string | null;
             quality_profile_id: components["schemas"]["QualityProfileId"];
             release_title: string;
             /** Format: int32 */
@@ -5072,12 +5124,15 @@ export interface components {
             id: components["schemas"]["ProfileSyncSourceId"];
             kind: string;
             last_error?: string | null;
+            last_etag?: string | null;
             last_status?: string | null;
             /** Format: date-time */
             last_synced_at?: string | null;
             media_type: string;
             name: string;
             repo_url: string;
+            selected_profiles: string[];
+            sync_policy: string;
             /** Format: date-time */
             updated_at: string;
         };
@@ -5144,6 +5199,7 @@ export interface components {
             cutoff_format_score: number;
             cutoff_quality: string;
             external_id?: string | null;
+            external_slug?: string | null;
             format_scores: {
                 [key: string]: number;
             };
@@ -5161,6 +5217,9 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             upgrade_allowed: boolean;
+        };
+        QualitySyncSettingsResponse: {
+            github_token_configured: boolean;
         };
         QualityTierConfig: {
             allowed: boolean;
@@ -5564,6 +5623,8 @@ export interface components {
             media_type?: string;
             name: string;
             repo_url: string;
+            selected_profiles?: string[];
+            sync_policy?: string;
         };
         SaveProwlarrConfigBody: {
             api_key?: string | null;
@@ -5693,6 +5754,26 @@ export interface components {
             root_folder_id: components["schemas"]["RootFolderId"];
             version_target_id: components["schemas"]["VersionTargetId"];
         };
+        SimpleAnimePresetDef: {
+            config: components["schemas"]["SimpleProfileConfig"];
+            description: string;
+            id: string;
+            name: string;
+            recommended_cutoff: string;
+            start_stage: string;
+            target_stage: string;
+        };
+        SimpleCatalog: {
+            anime_presets: components["schemas"]["SimpleAnimePresetDef"][];
+            movie_presets: components["schemas"]["SimpleStarterPreset"][];
+            movie_stages: components["schemas"]["SimpleStageDef"][];
+            quick_fill_templates: components["schemas"]["SimpleQuickFillTemplate"][];
+            size_strategies: components["schemas"]["SimpleSizeStrategyDef"][];
+            tv_presets: components["schemas"]["SimpleStarterPreset"][];
+            tv_stages: components["schemas"]["SimpleStageDef"][];
+            /** Format: int32 */
+            version: number;
+        };
         /**
          * @description Plain-English profile preferences used when a QualityProfile runs in Simple Lifecycle Mode
          *     (bypassing external TRaSH/Profilarr Custom Format score math).
@@ -5719,6 +5800,34 @@ export interface components {
             /** @description Boost SeaDex-verified Best (+3000) / Alt (+1500) releases when AniList ID is linked. */
             prefer_seadex?: boolean;
             prefer_surround?: boolean;
+        };
+        SimpleQuickFillTemplate: {
+            media: string;
+            name: string;
+            preset: string;
+        };
+        SimpleSizeStrategyDef: {
+            badge: string;
+            key: string;
+            name: string;
+            tagline: string;
+            tiers: components["schemas"]["TierSizeLimit"][];
+        };
+        SimpleStageDef: {
+            canonical: string;
+            group?: string | null;
+            hint: string;
+            id: string;
+            label: string;
+            short_label: string;
+            tiers: string[];
+        };
+        SimpleStarterPreset: {
+            desc: string;
+            id: string;
+            label: string;
+            start_stage: string;
+            target_stage: string;
         };
         SimulateProfileBody: {
             custom_release_title?: string | null;
@@ -5876,6 +5985,13 @@ export interface components {
             api_key?: string | null;
             base_url?: string | null;
             pin?: string | null;
+        };
+        TierSizeLimit: {
+            /** Format: double */
+            max_mb_per_min?: number | null;
+            /** Format: double */
+            min_mb_per_min: number;
+            name: string;
         };
         TmdbDiscoverEntry: {
             backdrop_url?: string | null;
@@ -6129,6 +6245,10 @@ export interface components {
             /** Format: double */
             preferred_mb_per_min?: number | null;
             title?: string | null;
+        };
+        UpdateQualitySyncSettingsBody: {
+            clear_github_token?: boolean;
+            github_token?: string | null;
         };
         UpdateRoutingRuleBody: {
             apply_to_unified_arr?: boolean | null;
@@ -11092,6 +11212,43 @@ export interface operations {
             };
         };
     };
+    clone_profile_to_advanced: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Simple quality profile ID to clone into Advanced Mode */
+                id: components["schemas"]["QualityProfileId"];
+            };
+            cookie?: never;
+        };
+        /** @description Optional custom name for the cloned Advanced profile */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CloneAdvancedBody"] | null;
+            };
+        };
+        responses: {
+            /** @description Cloned Advanced profile created with translated Custom Formats */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualityProfileResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_release_profiles: {
         parameters: {
             query?: never;
@@ -11207,6 +11364,26 @@ export interface operations {
             };
         };
     };
+    get_simple_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Embedded Simple Lifecycle Mode catalog (stages, presets, size strategies) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimpleCatalog"];
+                };
+            };
+        };
+    };
     simulate_profile: {
         parameters: {
             query?: never;
@@ -11227,6 +11404,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SimulationResponse"];
+                };
+            };
+        };
+    };
+    get_sync_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Quality sync settings (e.g. GitHub token configured status) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualitySyncSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_sync_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateQualitySyncSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Updated quality sync settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QualitySyncSettingsResponse"];
                 };
             };
         };

@@ -13,6 +13,7 @@ pub struct Model {
     pub conditions_json: String,
     pub source: String,
     pub external_id: Option<String>,
+    pub trash_scores_json: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

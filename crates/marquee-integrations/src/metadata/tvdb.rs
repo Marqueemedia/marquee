@@ -494,6 +494,16 @@ impl TvdbClient {
         tvdb_id: i32,
         season_type: &str,
     ) -> Result<Vec<TvdbEpisode>> {
+        self.series_episodes_in_language(tvdb_id, season_type, None)
+            .await
+    }
+
+    pub async fn series_episodes_in_language(
+        &self,
+        tvdb_id: i32,
+        season_type: &str,
+        lang: Option<&str>,
+    ) -> Result<Vec<TvdbEpisode>> {
         if tvdb_id <= 0 {
             return Ok(Vec::new());
         }
@@ -509,14 +519,35 @@ impl TvdbClient {
             bail!("Invalid TVDB season_type");
         };
 
-        let path = format!("/series/{tvdb_id}/episodes/{clean_type}");
+        let clean_lang = match lang.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(l)
+                if l.len() <= 16
+                    && l.chars()
+                        .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') =>
+            {
+                Some(l.to_ascii_lowercase())
+            }
+            Some(_) => bail!("Invalid TVDB translation language"),
+            None => None,
+        };
+
+        let fallback_path = format!("/series/{tvdb_id}/episodes/{clean_type}");
+        let mut active_path = match &clean_lang {
+            Some(l) => format!("{fallback_path}/{l}"),
+            None => fallback_path.clone(),
+        };
+
         let mut episodes = Vec::new();
         let mut seen_ids = HashSet::new();
         for page in 0..MAX_EPISODE_PAGES {
             let query = [("page", page.to_string())];
-            let Some(resp): Option<TvdbEpisodesResponse> =
-                self.authorized_get(&path, &query).await?
-            else {
+            let mut resp_opt: Option<TvdbEpisodesResponse> =
+                self.authorized_get(&active_path, &query).await?;
+            if resp_opt.is_none() && page == 0 && active_path != fallback_path {
+                active_path = fallback_path.clone();
+                resp_opt = self.authorized_get(&active_path, &query).await?;
+            }
+            let Some(resp) = resp_opt else {
                 break;
             };
             let raw_eps = resp.data.map(|d| d.episodes).unwrap_or_default();
@@ -561,5 +592,92 @@ impl TvdbClient {
             }
         }
         Ok(episodes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn series_episodes_in_language_uses_lang_path_and_falls_back_on_404() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "token": "jwt-test-token" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/100/episodes/default/eng"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "episodes": [{
+                        "id": 1001,
+                        "name": "The Journey's End",
+                        "aired": "2023-09-29",
+                        "runtime": 25,
+                        "seasonNumber": 1,
+                        "number": 1,
+                        "absoluteNumber": 1
+                    }]
+                },
+                "links": { "next": null }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/200/episodes/default/eng"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/200/episodes/default"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "episodes": [{
+                        "id": 2001,
+                        "name": "Fallback Native Title",
+                        "aired": "2024-01-01",
+                        "seasonNumber": 1,
+                        "number": 1
+                    }]
+                },
+                "links": { "next": null }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TvdbClient::new(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            "tvdb-api-key",
+            None,
+        )
+        .unwrap();
+
+        let eng_eps = client
+            .series_episodes_in_language(100, "default", Some("eng"))
+            .await
+            .unwrap();
+        assert_eq!(eng_eps.len(), 1);
+        assert_eq!(eng_eps[0].title.as_deref(), Some("The Journey's End"));
+
+        let fallback_eps = client
+            .series_episodes_in_language(200, "default", Some("eng"))
+            .await
+            .unwrap();
+        assert_eq!(fallback_eps.len(), 1);
+        assert_eq!(
+            fallback_eps[0].title.as_deref(),
+            Some("Fallback Native Title")
+        );
     }
 }

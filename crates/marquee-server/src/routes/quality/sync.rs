@@ -37,6 +37,10 @@ fn default_any_mt() -> String {
     "any".to_string()
 }
 
+fn default_sync_policy() -> String {
+    "overwrite".to_string()
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ProfileSyncSourceResponse {
     pub id: ProfileSyncSourceId,
@@ -46,6 +50,9 @@ pub struct ProfileSyncSourceResponse {
     pub branch: String,
     pub media_type: String,
     pub enabled: bool,
+    pub selected_profiles: Vec<String>,
+    pub last_etag: Option<String>,
+    pub sync_policy: String,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
@@ -63,6 +70,9 @@ impl From<ProfileSyncSourceView> for ProfileSyncSourceResponse {
             branch: v.branch,
             media_type: v.media_type,
             enabled: v.enabled,
+            selected_profiles: v.selected_profiles,
+            last_etag: v.last_etag,
+            sync_policy: v.sync_policy,
             last_synced_at: v.last_synced_at,
             last_status: v.last_status,
             last_error: v.last_error,
@@ -83,6 +93,23 @@ pub struct SaveProfileSyncSourceBody {
     pub media_type: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub selected_profiles: Vec<String>,
+    #[serde(default = "default_sync_policy")]
+    pub sync_policy: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QualitySyncSettingsResponse {
+    pub github_token_configured: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateQualitySyncSettingsBody {
+    #[serde(default)]
+    pub github_token: Option<String>,
+    #[serde(default)]
+    pub clear_github_token: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -211,6 +238,7 @@ async fn create_sync_source(
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<(StatusCode, Json<ProfileSyncSourceResponse>), ApiError> {
     principal.require_permission("system.settings")?;
+    validate_vec_bound("selected_profiles", body.selected_profiles.len(), MAX_SELECTED_URLS)?;
     let saved = state
         .runtime
         .quality
@@ -221,6 +249,8 @@ async fn create_sync_source(
             branch: body.branch,
             media_type: body.media_type,
             enabled: body.enabled,
+            selected_profiles: body.selected_profiles,
+            sync_policy: body.sync_policy,
         })
         .await?;
     state
@@ -257,6 +287,7 @@ async fn update_sync_source(
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<Json<ProfileSyncSourceResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    validate_vec_bound("selected_profiles", body.selected_profiles.len(), MAX_SELECTED_URLS)?;
     let updated = state
         .runtime
         .quality
@@ -269,6 +300,8 @@ async fn update_sync_source(
                 branch: body.branch,
                 media_type: body.media_type,
                 enabled: body.enabled,
+                selected_profiles: body.selected_profiles,
+                sync_policy: body.sync_policy,
             },
         )
         .await?;
@@ -550,7 +583,65 @@ async fn import_raw_payload(
         kind,
         formats_synced: summary.custom_formats_upserted,
         profiles_synced: summary.profiles_upserted,
-        warnings: Vec::new(),
+        warnings: summary.warnings,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/sync-settings",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Quality sync settings (e.g. GitHub token configured status)", body = QualitySyncSettingsResponse))
+)]
+async fn get_sync_settings(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<QualitySyncSettingsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let github_token_configured = state.runtime.quality.has_quality_github_token().await?;
+    Ok(Json(QualitySyncSettingsResponse {
+        github_token_configured,
+    }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/quality/sync-settings",
+    tag = "Quality",
+    request_body = UpdateQualitySyncSettingsBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Updated quality sync settings", body = QualitySyncSettingsResponse))
+)]
+async fn update_sync_settings(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpdateQualitySyncSettingsBody>,
+) -> Result<Json<QualitySyncSettingsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let configured = if body.clear_github_token {
+        state.runtime.quality.set_quality_github_token(None).await?
+    } else if let Some(ref token) = body.github_token {
+        state
+            .runtime
+            .quality
+            .set_quality_github_token(Some(token.as_str()))
+            .await?
+    } else {
+        state.runtime.quality.has_quality_github_token().await?
+    };
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.sync_settings_updated",
+            None,
+            &ctx,
+            json!({ "github_token_configured": configured }),
+        )
+        .await;
+    Ok(Json(QualitySyncSettingsResponse {
+        github_token_configured: configured,
     }))
 }
 
@@ -568,8 +659,16 @@ async fn list_catalog(
     Json(body): Json<CatalogQueryBody>,
 ) -> Result<Json<Vec<CatalogProfileEntryResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
+    let github_token = state
+        .runtime
+        .quality
+        .get_quality_github_token()
+        .await
+        .ok()
+        .flatten();
     let client = QualitySyncClient::new(state.runtime.http_factory.clone())
-        .with_resilience(state.runtime.http_resilience.clone());
+        .with_resilience(state.runtime.http_resilience.clone())
+        .with_github_token(github_token);
     let entries = client
         .list_catalog_profiles(
             &body.kind,
@@ -589,6 +688,10 @@ async fn list_catalog(
         .iter()
         .filter_map(|p| p.external_id.as_ref().map(|s| s.to_ascii_lowercase()))
         .collect();
+    let existing_slugs: std::collections::HashSet<String> = existing
+        .iter()
+        .filter_map(|p| p.external_slug.as_ref().map(|s| s.to_ascii_lowercase()))
+        .collect();
     let existing_names: std::collections::HashSet<String> = existing
         .iter()
         .map(|p| p.name.to_ascii_lowercase())
@@ -597,9 +700,11 @@ async fn list_catalog(
     let out = entries
         .into_iter()
         .map(|e| {
-            let ext_key = format!("{}:{}", e.kind, e.slug).to_ascii_lowercase();
+            let slug_low = e.slug.to_ascii_lowercase();
+            let ext_key = format!("{}:{}", e.kind, slug_low).to_ascii_lowercase();
             let already_imported = existing_ext.contains(&ext_key)
-                || existing_ext.contains(&e.slug.to_ascii_lowercase())
+                || existing_ext.contains(&slug_low)
+                || existing_slugs.contains(&slug_low)
                 || existing_names.contains(&e.name.to_ascii_lowercase());
             CatalogProfileEntryResponse {
                 name: e.name,
@@ -636,8 +741,16 @@ async fn import_catalog(
         )));
     }
     validate_vec_bound("selected_urls", body.selected_urls.len(), MAX_SELECTED_URLS)?;
+    let github_token = state
+        .runtime
+        .quality
+        .get_quality_github_token()
+        .await
+        .ok()
+        .flatten();
     let client = QualitySyncClient::new(state.runtime.http_factory.clone())
-        .with_resilience(state.runtime.http_resilience.clone());
+        .with_resilience(state.runtime.http_resilience.clone())
+        .with_github_token(github_token);
     let bundle = client
         .fetch_sync_bundle(
             &body.kind,
@@ -678,7 +791,7 @@ async fn import_catalog(
         kind: bundle.kind,
         formats_synced: summary.custom_formats_upserted,
         profiles_synced: summary.profiles_upserted,
-        warnings: bundle.warnings,
+        warnings: summary.warnings,
     }))
 }
 
@@ -687,6 +800,7 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(list_sync_sources, create_sync_source))
         .routes(routes!(update_sync_source, delete_sync_source))
         .routes(routes!(run_sync_source))
+        .routes(routes!(get_sync_settings, update_sync_settings))
         .routes(routes!(get_bad_groups_feed, update_bad_groups_feed))
         .routes(routes!(refresh_bad_groups_feed))
         .routes(routes!(list_catalog))

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -11,8 +12,8 @@ use serde_json::{Value, json};
 
 use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
-    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_MISSING_UPGRADE_SWEEP,
-    MediaItemDetail, TargetListFilter, UpdateVersionTargetInput, UpsertSeriesInput,
+    AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_SEARCH, MediaItemDetail,
+    TargetListFilter, UpdateVersionTargetInput, UpsertSeriesInput,
 };
 use marquee_domain::{
     EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability,
@@ -20,10 +21,14 @@ use marquee_domain::{
 };
 
 use super::{
-    DeleteMediaQuery, list_scoped_targets, list_targets_with_filter, load_scoped_target_and_item,
+    DeleteMediaQuery, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
+    list_targets_with_filter, load_scoped_target_and_item, resolve_exact_scoped_root_folder,
     resolve_routed_target_placement, root_folder_path_map, series_to_arr_json,
 };
 use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
+
+const MAX_EDITOR_IDS: usize = 200;
+const METADATA_SYNC_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,33 +188,60 @@ pub async fn add_series(
         MediaType::Series
     };
 
-    let mut external_ids = Vec::new();
-    if let Some(tvdb) = body
+    let tvdb_id = body
         .get("tvdbId")
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0)
-    {
-        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
-    }
-    if let Some(tmdb) = body
+        .filter(|v| *v > 0);
+    let mut tmdb_id = body
         .get("tmdbId")
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
-        .filter(|v| *v > 0)
-    {
-        external_ids.push((ExternalIdProvider::TmdbTv, tmdb.to_string()));
-    }
-    if let Some(imdb) = body
+        .filter(|v| *v > 0);
+    let imdb_id = body
         .get("imdbId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let tmdb_client = runtime.settings.tmdb_client().await.ok();
+
+    if tmdb_id.is_none()
+        && let Some(tvdb) = tvdb_id
     {
-        external_ids.push((ExternalIdProvider::Imdb, imdb.to_string()));
+        if let Ok(Some(local)) = runtime
+            .catalog
+            .find_by_external_id(ExternalIdProvider::Tvdb, &tvdb.to_string())
+            .await
+        {
+            tmdb_id = ext_id_int(&local, ExternalIdProvider::TmdbTv).filter(|v| *v > 0);
+        }
+        if tmdb_id.is_none()
+            && let Some(ref tmdb) = tmdb_client
+            && let Ok(Ok(Some(hit))) = tokio::time::timeout(
+                Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
+                tmdb.find_tv_by_tvdb_id(tvdb),
+            )
+            .await
+            && hit.tmdb_id > 0
+        {
+            tmdb_id = Some(hit.tmdb_id);
+        }
     }
 
-    let item = runtime
+    let mut external_ids = Vec::new();
+    if let Some(tvdb) = tvdb_id {
+        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+    }
+    if let Some(tmdb) = tmdb_id {
+        external_ids.push((ExternalIdProvider::TmdbTv, tmdb.to_string()));
+    }
+    if let Some(imdb) = imdb_id {
+        external_ids.push((ExternalIdProvider::Imdb, imdb));
+    }
+
+    let mut item = runtime
         .catalog
         .upsert_series(UpsertSeriesInput {
             media_type,
@@ -247,7 +279,74 @@ pub async fn add_series(
         })
         .await?;
 
-    let req_root = body.get("rootFolderPath").and_then(Value::as_str);
+    // Sync TMDB seasons/episodes BEFORE creating the target and applying `body.seasons` monitoring
+    // so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
+    if item.last_metadata_sync_at.is_none()
+        && ext_id_int(&item, ExternalIdProvider::TmdbTv).is_some()
+        && let Some(ref tmdb) = tmdb_client
+    {
+        match tokio::time::timeout(
+            Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
+            runtime.catalog.refresh_metadata_with_tmdb_and_quality(
+                item.id,
+                tmdb,
+                None,
+                Some(&runtime.quality),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(refreshed)) => item = refreshed,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    error = %err,
+                    "arr_v3 add_series metadata sync failed; continuing with local payload"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    media_item_id = %item.id,
+                    "arr_v3 add_series metadata sync timed out; continuing with local payload"
+                );
+            }
+        }
+    }
+
+    let raw_req_root = body
+        .get("rootFolderPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (derived_root, derived_folder) = if let Some(path_str) = raw_path {
+        if raw_req_root.is_none() {
+            match derive_root_and_folder_from_path(&runtime, scope, media_type, path_str).await? {
+                Some((r, f)) => (Some(r), (!f.is_empty()).then_some(f)),
+                None => (None, None),
+            }
+        } else {
+            let root_norm = raw_req_root.as_deref().unwrap_or("").trim_end_matches('/');
+            let rel = path_str
+                .trim_end_matches('/')
+                .strip_prefix(root_norm)
+                .and_then(|s| s.strip_prefix('/'))
+                .map(|s| s.trim_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            (None, rel)
+        }
+    } else {
+        (None, None)
+    };
+
+    let effective_root = raw_req_root.or(derived_root);
+    let req_root = effective_root.as_deref();
 
     let folder_name = body
         .get("folder")
@@ -255,6 +354,7 @@ pub async fn add_series(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or(derived_folder)
         .unwrap_or_else(|| title.clone());
 
     let quality_profile_id = body
@@ -358,7 +458,7 @@ pub async fn add_series(
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {
-                kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
+                kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
                 dedup_key: Some(target_search_dedup_key(detail.summary.id.as_i64())),
                 priority: 5,
@@ -366,7 +466,7 @@ pub async fn add_series(
                     "arr_command": "SeriesSearch",
                     "arr_scope": scope.scope_tag(),
                     "library_id": lib_id.as_i64(),
-                    "target_id": detail.summary.id.as_i64(),
+                    "version_target_id": detail.summary.id.as_i64(),
                 }),
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
@@ -498,5 +598,182 @@ pub async fn delete_series(
         .targets
         .delete_target(VersionTargetId::new(id), q.delete_files, add_excl)
         .await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn bulk_edit_series(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.manage")?;
+    let series_ids: Vec<i64> = body
+        .get("seriesIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|v| *v > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    if series_ids.is_empty() {
+        return Err(ArrError::bad_request("seriesIds must be a non-empty array"));
+    }
+    if series_ids.len() > MAX_EDITOR_IDS {
+        return Err(ArrError::bad_request(format!(
+            "seriesIds cannot exceed {MAX_EDITOR_IDS} entries"
+        )));
+    }
+
+    let mut loaded = Vec::with_capacity(series_ids.len());
+    let mut seen = HashSet::with_capacity(series_ids.len());
+    for id in series_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let pair =
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+                .await?;
+        loaded.push(pair);
+    }
+
+    let monitored = body.get("monitored").and_then(Value::as_bool);
+    let quality_profile_id = body
+        .get("qualityProfileId")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| Some(QualityProfileId::new(v)));
+    let use_season_folders = body.get("seasonFolder").and_then(Value::as_bool);
+    let root_folder_id = if let Some(rf_path) = body
+        .get("rootFolderPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_, rf_id, _) =
+            resolve_exact_scoped_root_folder(&runtime, scope, MediaType::Series, rf_path)
+                .await?
+                .ok_or_else(|| {
+                    ArrError::bad_request(format!(
+                        "Root folder '{rf_path}' does not exist in this Arr scope"
+                    ))
+                })?;
+        Some(rf_id)
+    } else {
+        None
+    };
+
+    let req_tags: Option<Vec<TagId>> = body.get("tags").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_i64)
+            .filter(|v| *v > 0)
+            .map(TagId::new)
+            .collect()
+    });
+    let apply_tags = body
+        .get("applyTags")
+        .and_then(Value::as_str)
+        .unwrap_or("replace")
+        .to_ascii_lowercase();
+
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let mut out = Vec::with_capacity(loaded.len());
+
+    for (detail, item) in loaded {
+        let next_tags = req_tags.as_ref().map(|tags| match apply_tags.as_str() {
+            "add" => {
+                let mut merged = detail.summary.tag_ids.clone();
+                for t in tags {
+                    if !merged.contains(t) {
+                        merged.push(*t);
+                    }
+                }
+                merged
+            }
+            "remove" => detail
+                .summary
+                .tag_ids
+                .iter()
+                .copied()
+                .filter(|t| !tags.contains(t))
+                .collect(),
+            _ => tags.clone(),
+        });
+        let updated = runtime
+            .targets
+            .update_target(
+                detail.summary.id,
+                UpdateVersionTargetInput {
+                    root_folder_id,
+                    quality_profile_id,
+                    monitored,
+                    use_season_folders,
+                    tag_ids: next_tags,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        out.push(series_to_arr_json(&updated, &item, &rf_map));
+    }
+
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn bulk_delete_series(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ArrError> {
+    principal.require_permission("library.delete")?;
+    let series_ids: Vec<i64> = body
+        .get("seriesIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_i64)
+                .filter(|v| *v > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    if series_ids.is_empty() {
+        return Err(ArrError::bad_request("seriesIds must be a non-empty array"));
+    }
+    if series_ids.len() > MAX_EDITOR_IDS {
+        return Err(ArrError::bad_request(format!(
+            "seriesIds cannot exceed {MAX_EDITOR_IDS} entries"
+        )));
+    }
+    let delete_files = body
+        .get("deleteFiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let add_excl = body
+        .get("addImportListExclusion")
+        .or_else(|| body.get("addImportExclusion"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut validated = Vec::with_capacity(series_ids.len());
+    let mut seen = HashSet::with_capacity(series_ids.len());
+    for id in series_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let (detail, _) =
+            load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
+                .await?;
+        validated.push(detail.summary.id);
+    }
+
+    for tid in validated {
+        runtime
+            .targets
+            .delete_target(tid, delete_files, add_excl)
+            .await?;
+    }
     Ok(StatusCode::OK)
 }

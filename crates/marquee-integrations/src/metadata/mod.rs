@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use marquee_domain::MediaType;
 
 pub(crate) use crate::http::deserialize_null_default;
-use crate::resilience::HttpResilience;
+use crate::resilience::{GatedRetryError, HttpResilience};
 
 pub use anime::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
-    CorrelatedEpisodeUpdate, DEFAULT_ANILIST_URL, DEFAULT_FRIBB_URL, DEFAULT_XEM_BASE_URL,
-    FribbEntry, FribbIndex, FribbSyncResult, ShowEpisodeKey, XemEpisodeMapping,
-    collect_unique_aliases, correlate_anime_episodes, normalize_episode_ordering,
+    AnimeCourContext, CorrelatedEpisodeUpdate, DEFAULT_ANILIST_URL, DEFAULT_FRIBB_URL,
+    DEFAULT_XEM_BASE_URL, FribbEntry, FribbIndex, FribbSyncResult, ShowEpisodeContext,
+    ShowEpisodeKey, XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes,
+    correlate_anime_episodes_detailed, normalize_episode_ordering,
 };
 pub use tmdb::{
     DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, TMDB_BACKDROP_BASE,
@@ -51,7 +52,20 @@ pub trait MetadataProvider: Send + Sync {
     ) -> Result<Vec<MetadataSearchResult>>;
 }
 
-/// Send a metadata HTTP request through the instance-owned [`HttpResilience`] retry policy.
+fn metadata_provider_rps(provider_label: &str) -> u32 {
+    match provider_label {
+        "tmdb" => 25,
+        "tvdb" => 15,
+        "tvmaze" => 5,
+        "anilist" => 3,
+        "thexem" => 5,
+        "fribb" => 5,
+        _ => 10,
+    }
+}
+
+/// Send a metadata HTTP request through the instance-owned [`HttpResilience`] retry policy
+/// with proactive per-provider token-bucket pacing.
 pub(crate) async fn send_with_resilience<F>(
     resilience: &HttpResilience,
     provider_label: &str,
@@ -60,5 +74,21 @@ pub(crate) async fn send_with_resilience<F>(
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
-    resilience.send_with_retry(provider_label, make_req).await
+    let rps = metadata_provider_rps(provider_label);
+    let rate_key = format!("metadata:{provider_label}");
+    match resilience
+        .send_with_retry_gated(
+            provider_label,
+            || async {
+                resilience.acquire_rate_limit(&rate_key, rps).await;
+                Ok::<(), std::convert::Infallible>(())
+            },
+            make_req,
+        )
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(GatedRetryError::Http(err)) => Err(err),
+        Err(GatedRetryError::Gate(infallible)) => match infallible {},
+    }
 }

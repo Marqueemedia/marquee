@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -5,7 +7,80 @@ use crate::parser::ParsedRelease;
 
 use super::QualityTierConfig;
 use super::SeaDexMatch;
+use super::TierSizeLimit;
 use super::scorer::{MatchedFormat, normalize_language_code_or_name};
+
+const SIMPLE_CATALOG_JSON: &str = include_str!("../../data/simple_catalog.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct SimpleStageDef {
+    pub id: String,
+    pub label: String,
+    pub short_label: String,
+    pub hint: String,
+    pub canonical: String,
+    pub tiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct SimpleStarterPreset {
+    pub id: String,
+    pub label: String,
+    pub desc: String,
+    pub start_stage: String,
+    pub target_stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct SimpleQuickFillTemplate {
+    pub name: String,
+    pub media: String,
+    pub preset: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct SimpleAnimePresetDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub recommended_cutoff: String,
+    pub start_stage: String,
+    pub target_stage: String,
+    pub config: SimpleProfileConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct SimpleSizeStrategyDef {
+    pub key: String,
+    pub name: String,
+    pub badge: String,
+    pub tagline: String,
+    pub tiers: Vec<TierSizeLimit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct SimpleCatalog {
+    pub version: u32,
+    pub movie_stages: Vec<SimpleStageDef>,
+    pub tv_stages: Vec<SimpleStageDef>,
+    pub movie_presets: Vec<SimpleStarterPreset>,
+    pub tv_presets: Vec<SimpleStarterPreset>,
+    pub quick_fill_templates: Vec<SimpleQuickFillTemplate>,
+    pub anime_presets: Vec<SimpleAnimePresetDef>,
+    pub size_strategies: Vec<SimpleSizeStrategyDef>,
+}
+
+static EMBEDDED_SIMPLE_CATALOG: LazyLock<SimpleCatalog> = LazyLock::new(|| {
+    serde_json::from_str(SIMPLE_CATALOG_JSON)
+        .expect("embedded crates/marquee-domain/data/simple_catalog.json must be valid JSON")
+});
+
+/// Read-only embedded Simple Lifecycle Mode catalog (single source of truth for Rust & UI).
+pub fn simple_catalog() -> &'static SimpleCatalog {
+    &EMBEDDED_SIMPLE_CATALOG
+}
 
 /// Canonical Quality Group assignment for Simple Lifecycle Mode profiles.
 ///
@@ -275,12 +350,188 @@ impl Default for BadGroupsFeed {
     }
 }
 
-fn is_whitelisted_raw_group(group: Option<&str>) -> bool {
-    let Some(g) = group.map(str::trim) else {
-        return false;
-    };
-    let norm = g.to_ascii_lowercase().replace(['.', '_', ' '], "-");
-    matches!(norm.as_str(), "erai-raws" | "tsundere-raws")
+fn is_metadata_boundary_token(tok_upper: &str, token_index: usize) -> bool {
+    if matches!(
+        tok_upper,
+        "2160P"
+            | "1080P"
+            | "1080I"
+            | "720P"
+            | "576P"
+            | "480P"
+            | "4K"
+            | "UHD"
+            | "BLURAY"
+            | "BDRIP"
+            | "BRRIP"
+            | "WEBDL"
+            | "WEBRIP"
+            | "HDTV"
+            | "DVDRIP"
+            | "DVD"
+            | "REMUX"
+            | "HDCAM"
+            | "CAM"
+            | "HDTS"
+            | "TELESYNC"
+            | "DVDSCR"
+            | "SCREENER"
+            | "WORKPRINT"
+            | "X264"
+            | "X265"
+            | "H264"
+            | "H265"
+            | "HEVC"
+            | "AVC"
+            | "AV1"
+            | "XVID"
+            | "DIVX"
+            | "AMZN"
+            | "NF"
+            | "ATVP"
+            | "DSNP"
+            | "HMAX"
+    ) {
+        return true;
+    }
+
+    // Year token (e.g. 1999, 2010, 2024) after at least one title token
+    if token_index > 0
+        && tok_upper.len() == 4
+        && tok_upper.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(yr) = tok_upper.parse::<u16>()
+        && (1900..=2099).contains(&yr)
+    {
+        return true;
+    }
+
+    // Season/Episode markers: S01E01, S01, E01, 1x01
+    let bytes = tok_upper.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'S'
+        && bytes[1].is_ascii_digit()
+        && bytes[2..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'E')
+    {
+        return true;
+    }
+    if token_index > 0
+        && let Some((left, right)) = tok_upper.split_once('X')
+        && !left.is_empty()
+        && left.len() <= 2
+        && right.len() >= 2
+        && right.len() <= 3
+        && left.bytes().all(|b| b.is_ascii_digit())
+        && right.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Return the slice of `raw_title` starting at the first release metadata marker (year after title,
+/// resolution, season/episode marker, source, or codec) so ambiguous tokens like `3D`, `HC`,
+/// `ISO`, `HOU`, `SAMPLE`, or `RAW` in movie/anime titles do not cause false-positive rejections.
+pub(crate) fn post_title_metadata_region(raw_title: &str) -> &str {
+    let bytes = raw_title.as_bytes();
+    let mut i = 0usize;
+    let mut token_index = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let tok = &raw_title[start..i];
+        let tok_upper = tok.to_ascii_uppercase();
+        if is_metadata_boundary_token(&tok_upper, token_index) {
+            return &raw_title[start..];
+        }
+        token_index += 1;
+    }
+    ""
+}
+
+fn strip_whitelisted_raw_groups(raw_title: &str) -> String {
+    let mut out = String::with_capacity(raw_title.len());
+    let bytes = raw_title.as_bytes();
+    let lower = raw_title.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0usize;
+    const PATTERNS: &[&[u8]] = &[
+        b"erai-raws",
+        b"erai.raws",
+        b"erai_raws",
+        b"erai raws",
+        b"tsundere-raws",
+        b"tsundere.raws",
+        b"tsundere_raws",
+        b"tsundere raws",
+    ];
+    while i < bytes.len() {
+        let mut matched_len = 0usize;
+        for pat in PATTERNS {
+            if lower_bytes[i..].starts_with(pat) {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let end = i + pat.len();
+                let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    matched_len = pat.len();
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            i += matched_len;
+        } else {
+            let ch = raw_title[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn slice_has_anime_raw_token(upper_slice: &str) -> bool {
+    let has_token = upper_slice
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "RAW" | "RAWS" | "NOSUB"));
+    has_token
+        || upper_slice.contains("NO SUB")
+        || upper_slice.contains("NO-SUB")
+        || upper_slice.contains("NO_SUB")
+}
+
+fn has_bracketed_anime_raw_tag(cleaned: &str) -> bool {
+    let mut i = 0usize;
+    let bytes = cleaned.as_bytes();
+    while i < bytes.len() {
+        let close = match bytes[i] {
+            b'[' => b']',
+            b'(' => b')',
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == close) {
+            let inner = &cleaned[i + 1..i + 1 + rel_end];
+            if slice_has_anime_raw_token(&inner.to_ascii_uppercase()) {
+                return true;
+            }
+            i = i + 2 + rel_end;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Evaluate plain-English Simple Lifecycle Mode rules against a parsed release.
@@ -407,24 +658,26 @@ pub fn evaluate_simple_rules(
         }
     }
 
-    // 5. Junk / hardcoded subs / 3D / raw disc images (checks both hyphen-preserving and
-    //    alphanumeric-split tokens so `3D-SBS`, `BD-25`, `BD-ISO`, `HARDSUB`, `DVD5/9` are caught
-    //    while titles like "The.Isolation.2024" stay safe).
+    // 5. Junk / hardcoded subs / 3D / raw disc images:
+    //    - Unambiguous tokens (KORSUB, HARDSUB, HSBS, 3D-SBS, BR-DISK, BDMV, BD25/50/66/100,
+    //      DVD5/9, BD-ISO) match anywhere in the release title.
+    //    - Ambiguous tokens (3D, HC, ISO, HOU, SAMPLE) are restricted to the post-title metadata
+    //      region so titles like "Step.Up.3D.2010.1080p.BluRay" or "Dredd.3D.2012.1080p" are
+    //      never false-positived while "Avatar.2009.1080p.3D.HSBS" and "Movie.2024.1080p.HC"
+    //      are reliably blocked.
     if cfg.block_junk {
-        let has_junk_compound = upper
+        let has_unambiguous_junk_compound = upper
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .any(|tok| {
                 matches!(
                     tok,
-                    "HC" | "KORSUB"
+                    "KORSUB"
                         | "HARDSUB"
                         | "HARDSUBS"
-                        | "3D"
                         | "HSBS"
                         | "H-SBS"
                         | "HALF-SBS"
                         | "HALF-OU"
-                        | "HOU"
                         | "3D-SBS"
                         | "3D-OU"
                         | "BR-DISK"
@@ -441,10 +694,9 @@ pub fn evaluate_simple_rules(
                         | "DVD5"
                         | "DVD9"
                         | "BD-ISO"
-                        | "ISO"
                 )
             });
-        let has_junk_split = upper
+        let has_unambiguous_junk_split = upper
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|tok| {
                 matches!(
@@ -464,9 +716,14 @@ pub fn evaluate_simple_rules(
                         | "DVD9"
                 )
             });
+        let meta_upper = post_title_metadata_region(raw_title).to_ascii_uppercase();
+        let has_meta_ambiguous_junk = meta_upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "3D" | "HC" | "ISO" | "HOU" | "SAMPLE"));
         let has_iso_ext = upper.ends_with(".ISO");
-        if has_junk_compound
-            || has_junk_split
+        if has_unambiguous_junk_compound
+            || has_unambiguous_junk_split
+            || has_meta_ambiguous_junk
             || has_iso_ext
             || parsed
                 .quality_modifier
@@ -602,21 +859,15 @@ pub fn evaluate_simple_rules(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        // Strip a leading whitelisted `[Erai-raws]` / `[Erai.raws]` / `[Tsundere-Raws]` group tag
-        // before checking for `RAW`/`RAWS`/`NOSUB`/`NO SUB` so `[Erai.raws]` is allowed while
-        // `[Erai-raws] Show - 01 [RAW]` is still properly blocked.
-        let check_slice = if is_whitelisted_raw_group(parsed.release_group.as_deref())
-            && raw_title.starts_with('[')
-            && let Some(end) = raw_title.find(']')
-        {
-            raw_title[end + 1..].to_ascii_uppercase()
-        } else {
-            upper.clone()
-        };
-        let has_raw_token = check_slice
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| matches!(tok, "RAW" | "RAWS" | "NOSUB"));
-        let is_raw_only = has_raw_token || check_slice.contains("NO SUB");
+        // Strip whitelisted `Erai-raws` / `Tsundere-Raws` group occurrences anywhere in the title
+        // (leading `[Erai-raws]`, trailing `[Erai-raws]`, or `-Erai-raws`), then check bracketed/
+        // parenthesized tags (`[RAW]`, `(RAW)`, `[RAWS]`, `[NOSUB]`, `[NO SUB]`) and the
+        // post-title metadata region so anime titles containing "Raw" (e.g. "Raw Hero") stay safe
+        // while `[Erai-raws] Show - 01 [RAW]` and `[Leopard-Raws]` are still blocked.
+        let cleaned = strip_whitelisted_raw_groups(raw_title);
+        let meta_upper = post_title_metadata_region(&cleaned).to_ascii_uppercase();
+        let is_raw_only =
+            has_bracketed_anime_raw_tag(&cleaned) || slice_has_anime_raw_token(&meta_upper);
         if is_raw_only {
             rejections.push("Blocked: Raw anime release without subtitles".to_string());
         }
@@ -893,5 +1144,81 @@ mod tests {
             "archival_bd with prefer_seadex=false must not award SeaDex bonus"
         );
         assert!(score < 1000, "unexpected SeaDex boost: {score}");
+    }
+
+    #[test]
+    fn block_junk_allows_title_3d_and_blocks_post_title_metadata_junk() {
+        let cfg = SimpleProfileConfig::default();
+
+        for safe in [
+            "Step.Up.3D.2010.1080p.BluRay.x264-GRP",
+            "Dredd.3D.2012.1080p.BluRay.x264-GRP",
+            "HC.2024.1080p.WEB-DL.x264-GRP",
+            "The.ISO.2024.1080p.BluRay.x264-GRP",
+        ] {
+            let parsed = parse_release_name(safe);
+            let (_, _, rej) = evaluate_simple_rules(safe, &parsed, &cfg, &[], None, None);
+            assert!(rej.is_empty(), "title '{safe}' must not be blocked: {rej:?}");
+        }
+
+        for blocked in [
+            "Avatar.2009.1080p.3D.HSBS.BluRay.x264-GRP",
+            "Avatar.2009.1080p.3D.BluRay.x264-GRP",
+            "Movie.2024.1080p.HC.WEBRip.x264-GRP",
+            "Movie.2024.1080p.HOU.BluRay.x264-GRP",
+            "Movie.2024.1080p.BluRay.ISO-GRP",
+            "Movie.2024.1080p.BluRay.SAMPLE-GRP",
+        ] {
+            let parsed = parse_release_name(blocked);
+            let (_, _, rej) = evaluate_simple_rules(blocked, &parsed, &cfg, &[], None, None);
+            assert!(!rej.is_empty(), "junk release '{blocked}' must be blocked");
+        }
+    }
+
+    #[test]
+    fn anime_raw_allows_trailing_erai_and_tsundere_and_title_raw_while_blocking_true_raws() {
+        let anime_cfg = SimpleProfileConfig::for_anime_preset("subbed_fast").unwrap();
+
+        for safe in [
+            "[Erai-raws] Frieren - 01 [1080p].mkv",
+            "Frieren - 01 [1080p][Erai-raws].mkv",
+            "Frieren.S01E01.1080p.WEB-DL.AAC2.0.H.264-Erai-raws.mkv",
+            "Frieren - 01 [1080p][Tsundere-Raws].mkv",
+            "Frieren.S01E01.1080p.WEB-DL-Tsundere-Raws.mkv",
+            "[SubsPlease] Raw Hero - 01 (1080p) [12345678].mkv",
+        ] {
+            let parsed = parse_release_name(safe);
+            let (_, _, rej) = evaluate_simple_rules(safe, &parsed, &anime_cfg, &[], None, None);
+            assert!(rej.is_empty(), "anime release '{safe}' must not be blocked: {rej:?}");
+        }
+
+        for blocked in [
+            "[Erai-raws] Frieren - 01 [1080p][RAW].mkv",
+            "[Erai-raws] Frieren - 01 (1080p) (RAW).mkv",
+            "[Leopard-Raws] Frieren - 01 (MX 1280x720 x264 AAC).mp4",
+            "Frieren.S01E01.1080p.WEB-DL.NOSUB-GRP.mkv",
+            "[Group] Frieren - 01 [1080p][NO SUB].mkv",
+            "Frieren.S01E01.1080p.WEB-DL.RAW-GRP.mkv",
+        ] {
+            let parsed = parse_release_name(blocked);
+            let (_, _, rej) = evaluate_simple_rules(blocked, &parsed, &anime_cfg, &[], None, None);
+            assert!(!rej.is_empty(), "raw anime release '{blocked}' must be blocked");
+        }
+    }
+
+    #[test]
+    fn embedded_simple_catalog_parses_and_fixes_movie_720p_drift() {
+        let cat = simple_catalog();
+        assert_eq!(cat.version, 1);
+        let m720 = cat.movie_stages.iter().find(|s| s.id == "720p").unwrap();
+        assert!(
+            !m720.tiers.iter().any(|t| t.eq_ignore_ascii_case("HDTV-720p")),
+            "Movie 720p HD stage must not contain HDTV-720p"
+        );
+        assert_eq!(cat.anime_presets.len(), 3);
+        assert_eq!(cat.size_strategies.len(), 4);
+        for strat in &cat.size_strategies {
+            assert_eq!(strat.tiers.len(), 16, "size strategy '{}' must include all 16 tiers", strat.key);
+        }
     }
 }

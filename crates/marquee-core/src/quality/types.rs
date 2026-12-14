@@ -44,6 +44,7 @@ pub struct QualityProfileView {
     pub simple_config: Option<SimpleProfileConfig>,
     pub source: String,
     pub external_id: Option<String>,
+    pub external_slug: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -156,6 +157,9 @@ pub struct ProfileSyncSourceView {
     pub branch: String,
     pub media_type: String,
     pub enabled: bool,
+    pub selected_profiles: Vec<String>,
+    pub last_etag: Option<String>,
+    pub sync_policy: String,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
@@ -171,6 +175,8 @@ pub struct SaveProfileSyncSourceInput {
     pub branch: String,
     pub media_type: String,
     pub enabled: bool,
+    pub selected_profiles: Vec<String>,
+    pub sync_policy: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,5 +184,6 @@ pub struct SyncApplySummary {
     pub custom_formats_upserted: usize,
     pub profiles_upserted: usize,
     pub recompute_job_ids: Vec<JobId>,
+    pub warnings: Vec<String>,
 }
 

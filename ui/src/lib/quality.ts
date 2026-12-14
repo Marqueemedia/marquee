@@ -87,6 +87,34 @@ export function qualityProfileOptionLabel(profile: {
   return `${profile.name} (${modeLabel})`;
 }
 
+export interface ConditionTypeOption {
+  value: string;
+  label: string;
+  placeholder: string;
+}
+
+export const CONDITION_TYPE_OPTIONS: readonly ConditionTypeOption[] = [
+  { value: 'release_title', label: 'Release Title (Regex)', placeholder: 'e.g. \\bIMAX\\b' },
+  { value: 'release_group', label: 'Release Group', placeholder: 'e.g. ^FraMeSToR$' },
+  { value: 'resolution', label: 'Resolution', placeholder: 'e.g. 2160p' },
+  { value: 'source', label: 'Source', placeholder: 'e.g. BluRay|WEB-?DL' },
+  { value: 'quality_modifier', label: 'Quality Modifier', placeholder: 'e.g. REMUX|BRDISK' },
+  { value: 'hdr', label: 'HDR Format', placeholder: 'e.g. DV|HDR10\\+' },
+  { value: 'audio_codec', label: 'Audio Codec', placeholder: 'e.g. TrueHD|Atmos' },
+  { value: 'video_codec', label: 'Video Codec', placeholder: 'e.g. HEVC|x265' },
+  { value: 'edition', label: 'Edition', placeholder: 'e.g. Director.?s Cut|Extended' },
+  { value: 'language', label: 'Language', placeholder: 'e.g. English|Original' },
+  { value: 'size', label: 'Size (GB range)', placeholder: 'e.g. 10..50 or >=20' },
+  { value: 'indexer_flag', label: 'Indexer Flag', placeholder: 'e.g. G_Freeleech|G_Internal' },
+] as const;
+
+export function conditionPatternPlaceholder(conditionType: string): string {
+  return (
+    CONDITION_TYPE_OPTIONS.find((opt) => opt.value === conditionType)?.placeholder ??
+    'e.g. DV|DoVi'
+  );
+}
+
 export function formatSizeFromMbMin(mbPerMin: number | null | undefined, mins: number): string {
   if (mbPerMin === null || mbPerMin === undefined) return 'Unlimited';
   const totalMb = mbPerMin * mins;

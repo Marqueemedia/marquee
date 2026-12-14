@@ -17,6 +17,7 @@ use marquee_integrations::quality_sync::{
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
 };
+use secrecy::SecretString;
 use serde_json::json;
 
 use super::QualityService;
@@ -26,7 +27,85 @@ use super::validation::{sanitize_tiers, validate_sync_source_input};
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 
+pub const CONFIG_KEY_QUALITY_GITHUB_TOKEN: &str = "settings.quality.github_token";
+const QUALITY_GITHUB_TOKEN_SCHEMA_VERSION: i32 = 1;
+
+fn serialize_selected_profiles(selected: &[String]) -> Result<Option<String>, CoreError> {
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::to_string(selected)
+            .map(Some)
+            .map_err(|e| CoreError::Internal(e.into()))
+    }
+}
+
+fn parse_selected_profiles(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+}
+
+fn serialize_trash_scores(scores: &BTreeMap<String, i32>) -> Result<Option<String>, CoreError> {
+    if scores.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::to_string(scores)
+            .map(Some)
+            .map_err(|e| CoreError::Internal(e.into()))
+    }
+}
+
+fn parse_trash_scores(raw: Option<&str>) -> BTreeMap<String, i32> {
+    raw.and_then(|s| serde_json::from_str::<BTreeMap<String, i32>>(s).ok())
+        .unwrap_or_default()
+}
+
 impl QualityService {
+    /// Retrieve the optional encrypted GitHub Personal Access Token used for TRaSH/Profilarr syncs.
+    pub async fn get_quality_github_token(&self) -> Result<Option<SecretString>, CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Ok(None);
+        };
+        store.get_secret(CONFIG_KEY_QUALITY_GITHUB_TOKEN).await
+    }
+
+    /// Return whether an encrypted GitHub token is currently configured (never exposes plaintext).
+    pub async fn has_quality_github_token(&self) -> Result<bool, CoreError> {
+        Ok(self.get_quality_github_token().await?.is_some())
+    }
+
+    /// Save (encrypted via ChaCha20-Poly1305) or clear the GitHub Personal Access Token.
+    pub async fn set_quality_github_token(&self, token: Option<&str>) -> Result<bool, CoreError> {
+        let Some(ref store) = self.config_store else {
+            return Err(CoreError::Internal(anyhow::anyhow!(
+                "ConfigStore is not configured on QualityService"
+            )));
+        };
+        match token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                if clean.len() > 512 || clean.chars().any(char::is_control) {
+                    return Err(CoreError::validation(
+                        "github_token must be at most 512 characters and contain no control characters",
+                        Some("github_token"),
+                    ));
+                }
+                let secret = SecretString::from(clean.to_string());
+                store
+                    .set_secret(
+                        CONFIG_KEY_QUALITY_GITHUB_TOKEN,
+                        &secret,
+                        QUALITY_GITHUB_TOKEN_SCHEMA_VERSION,
+                    )
+                    .await?;
+                Ok(true)
+            }
+            None => {
+                store.delete(CONFIG_KEY_QUALITY_GITHUB_TOKEN).await?;
+                Ok(false)
+            }
+        }
+    }
+
     pub async fn list_sync_sources(&self) -> Result<Vec<ProfileSyncSourceView>, CoreError> {
         let rows = profile_sync_sources::Entity::find()
             .order_by_asc(profile_sync_sources::Column::Name)
@@ -40,12 +119,14 @@ impl QualityService {
         input: SaveProfileSyncSourceInput,
     ) -> Result<ProfileSyncSourceView, CoreError> {
         let clean = validate_sync_source_input(input)?;
+        let selected_json = serialize_selected_profiles(&clean.selected_profiles)?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
             .db
             .write_tx(|tx| {
                 let clean = clean.clone();
+                let selected_json = selected_json.clone();
                 Box::pin(async move {
                     profile_sync_sources::ActiveModel {
                         name: Set(clean.name),
@@ -54,6 +135,9 @@ impl QualityService {
                         branch: Set(clean.branch),
                         media_type: Set(clean.media_type),
                         enabled: Set(clean.enabled),
+                        selected_profiles_json: Set(selected_json),
+                        last_etag: Set(None),
+                        sync_policy: Set(clean.sync_policy),
                         last_synced_at: Set(None),
                         last_status: Set(None),
                         last_error: Set(None),
@@ -77,12 +161,14 @@ impl QualityService {
         input: SaveProfileSyncSourceInput,
     ) -> Result<ProfileSyncSourceView, CoreError> {
         let clean = validate_sync_source_input(input)?;
+        let selected_json = serialize_selected_profiles(&clean.selected_profiles)?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
             .db
             .write_tx(|tx| {
                 let clean = clean.clone();
+                let selected_json = selected_json.clone();
                 Box::pin(async move {
                     let Some(existing) = profile_sync_sources::Entity::find_by_id(id.as_i64())
                         .one(tx)
@@ -93,6 +179,12 @@ impl QualityService {
                             id.as_i64()
                         )));
                     };
+                    let invalidates_etag = existing.kind != clean.kind
+                        || existing.repo_url != clean.repo_url
+                        || existing.branch != clean.branch
+                        || existing.media_type != clean.media_type
+                        || existing.selected_profiles_json != selected_json
+                        || existing.sync_policy != clean.sync_policy;
                     let mut active: profile_sync_sources::ActiveModel = existing.into();
                     active.name = Set(clean.name);
                     active.kind = Set(clean.kind);
@@ -100,6 +192,11 @@ impl QualityService {
                     active.branch = Set(clean.branch);
                     active.media_type = Set(clean.media_type);
                     active.enabled = Set(clean.enabled);
+                    active.selected_profiles_json = Set(selected_json);
+                    active.sync_policy = Set(clean.sync_policy);
+                    if invalidates_etag {
+                        active.last_etag = Set(None);
+                    }
                     active.updated_at = Set(now);
                     active.update(tx).await.map_err(CoreError::from)
                 })
@@ -141,17 +238,71 @@ impl QualityService {
     ) -> Result<SyncApplySummary, CoreError> {
         let now = Utc::now().fixed_offset();
 
-        // 1. Pre-load existing state on ReadDb outside write_tx and filter out unchanged rows.
-        let plan = prefilter_sync_bundle_on_read(self.db.read().conn(), bundle).await?;
-
-        if plan.cf_delta.is_empty() && plan.profile_delta.is_empty() {
+        if bundle.skipped_not_modified {
             if let Some(src_id) = source_id {
                 let warnings = bundle.warnings.clone();
+                let etag = bundle.etag.clone();
                 self.db
                     .write_tx(|tx| {
                         let warnings = warnings.clone();
+                        let etag = etag.clone();
                         Box::pin(async move {
-                            record_sync_source_outcome_in_tx(tx, src_id, &warnings, now).await
+                            record_sync_source_outcome_in_tx(
+                                tx,
+                                src_id,
+                                &warnings,
+                                etag.as_deref(),
+                                true,
+                                now,
+                            )
+                            .await
+                        })
+                    })
+                    .await?;
+            }
+            return Ok(SyncApplySummary {
+                custom_formats_upserted: 0,
+                profiles_upserted: 0,
+                recompute_job_ids: Vec::new(),
+                warnings: bundle.warnings.clone(),
+            });
+        }
+
+        let sync_policy = if let Some(src_id) = source_id {
+            profile_sync_sources::Entity::find_by_id(src_id.as_i64())
+                .one(self.db.read().conn())
+                .await?
+                .map(|m| m.sync_policy)
+                .unwrap_or_else(|| "overwrite".to_string())
+        } else {
+            "overwrite".to_string()
+        };
+
+        // 1. Pre-load existing state on ReadDb outside write_tx and filter out unchanged rows.
+        let plan =
+            prefilter_sync_bundle_on_read(self.db.read().conn(), bundle, &sync_policy).await?;
+
+        let mut all_warnings = bundle.warnings.clone();
+        all_warnings.extend(plan.warnings.clone());
+
+        if plan.cf_delta.is_empty() && plan.profile_delta.is_empty() {
+            if let Some(src_id) = source_id {
+                let warnings = all_warnings.clone();
+                let etag = bundle.etag.clone();
+                self.db
+                    .write_tx(|tx| {
+                        let warnings = warnings.clone();
+                        let etag = etag.clone();
+                        Box::pin(async move {
+                            record_sync_source_outcome_in_tx(
+                                tx,
+                                src_id,
+                                &warnings,
+                                etag.as_deref(),
+                                false,
+                                now,
+                            )
+                            .await
                         })
                     })
                     .await?;
@@ -160,37 +311,64 @@ impl QualityService {
                 custom_formats_upserted: plan.unchanged_cf_count,
                 profiles_upserted: plan.unchanged_profile_count,
                 recompute_job_ids: Vec::new(),
+                warnings: all_warnings,
             });
         }
 
-        let warnings = bundle.warnings.clone();
-        let (cf_written, written_profile_ids, recompute_ids) = self
+        let base_warnings = all_warnings.clone();
+        let etag = bundle.etag.clone();
+        let (cf_written, written_profile_ids, recompute_ids, final_warnings) = self
             .db
             .write_tx(|tx| {
                 let cf_delta = plan.cf_delta.clone();
                 let profile_delta = plan.profile_delta.clone();
                 let mut ext_id_to_cf_id = plan.ext_id_to_cf_id.clone();
-                let warnings = warnings.clone();
+                let mut tx_warnings = base_warnings.clone();
+                let sync_policy = sync_policy.clone();
+                let etag = etag.clone();
                 Box::pin(async move {
                     let (cf_upserted, touched_cf_ids) = if cf_delta.is_empty() {
                         (0usize, Vec::new())
                     } else {
-                        upsert_synced_custom_formats_in_tx(tx, cf_delta, &mut ext_id_to_cf_id, now)
-                            .await?
+                        upsert_synced_custom_formats_in_tx(
+                            tx,
+                            cf_delta,
+                            &mut ext_id_to_cf_id,
+                            &mut tx_warnings,
+                            now,
+                        )
+                        .await?
                     };
-                    let profile_ids = if profile_delta.is_empty() {
+                    let profile_ids = if profile_delta.is_empty()
+                        || sync_policy.eq_ignore_ascii_case("custom_formats_only")
+                    {
                         Vec::new()
                     } else {
-                        upsert_synced_profiles_in_tx(tx, profile_delta, &ext_id_to_cf_id, now)
-                            .await?
+                        upsert_synced_profiles_in_tx(
+                            tx,
+                            profile_delta,
+                            &ext_id_to_cf_id,
+                            &sync_policy,
+                            &mut tx_warnings,
+                            now,
+                        )
+                        .await?
                     };
                     let recompute_ids =
                         collect_recompute_profile_ids_in_tx(tx, &profile_ids, &touched_cf_ids)
                             .await?;
                     if let Some(src_id) = source_id {
-                        record_sync_source_outcome_in_tx(tx, src_id, &warnings, now).await?;
+                        record_sync_source_outcome_in_tx(
+                            tx,
+                            src_id,
+                            &tx_warnings,
+                            etag.as_deref(),
+                            false,
+                            now,
+                        )
+                        .await?;
                     }
-                    Ok::<_, CoreError>((cf_upserted, profile_ids, recompute_ids))
+                    Ok::<_, CoreError>((cf_upserted, profile_ids, recompute_ids, tx_warnings))
                 })
             })
             .await?;
@@ -207,6 +385,7 @@ impl QualityService {
             custom_formats_upserted: plan.unchanged_cf_count + cf_written,
             profiles_upserted: plan.unchanged_profile_count + written_profile_ids.len(),
             recompute_job_ids,
+            warnings: final_warnings,
         })
     }
 
@@ -233,16 +412,109 @@ impl QualityService {
                 profiles: Vec::new(),
                 warnings: Vec::new(),
             },
-            ParsedRawPayload::QualityProfile(profile) => QualitySyncResult {
-                kind: kind.trim().to_ascii_lowercase(),
-                skipped_not_modified: false,
-                etag: None,
-                custom_formats: Vec::new(),
-                profiles: vec![profile],
-                warnings: Vec::new(),
-            },
+            ParsedRawPayload::QualityProfile(mut profile) => {
+                let warnings = self
+                    .resolve_direct_paste_profile_scores(&mut profile)
+                    .await?;
+                QualitySyncResult {
+                    kind: kind.trim().to_ascii_lowercase(),
+                    skipped_not_modified: false,
+                    etag: None,
+                    custom_formats: Vec::new(),
+                    profiles: vec![profile],
+                    warnings,
+                }
+            }
         };
         self.apply_sync_bundle(None, &bundle).await
+    }
+
+    /// Resolve TRaSH `formatItems` scores against already-synced DB Custom Formats (using persisted
+    /// `trash_scores_json`) and return explicit warnings for any unresolved CFs or missing scores.
+    async fn resolve_direct_paste_profile_scores(
+        &self,
+        profile: &mut SyncedQualityProfile,
+    ) -> Result<Vec<String>, CoreError> {
+        let existing_cfs = custom_formats::Entity::find()
+            .all(self.db.read().conn())
+            .await?;
+
+        let mut cf_by_ext: HashMap<String, custom_formats::Model> = HashMap::new();
+        let mut cf_by_name: HashMap<String, custom_formats::Model> = HashMap::new();
+        for row in existing_cfs {
+            if let Some(ref ext) = row.external_id {
+                cf_by_ext.insert(format!("{}:{}", row.source, ext), row.clone());
+                cf_by_ext.entry(ext.clone()).or_insert_with(|| row.clone());
+            }
+            cf_by_name.insert(row.name.to_ascii_lowercase(), row);
+        }
+
+        let mut warnings = Vec::new();
+        let source = normalize_sync_source_col(&profile.source);
+
+        if profile.source.eq_ignore_ascii_case("trash") && !profile.format_items.is_empty() {
+            let score_set = profile
+                .trash_score_set
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+
+            for (cf_name, tid) in &profile.format_items {
+                let trash_key = format!("trash:{tid}");
+                let matched_cf = cf_by_ext
+                    .get(&format!("{source}:{trash_key}"))
+                    .or_else(|| cf_by_ext.get(&trash_key))
+                    .or_else(|| cf_by_ext.get(tid))
+                    .or_else(|| cf_by_name.get(&cf_name.to_ascii_lowercase()));
+
+                let Some(cf_row) = matched_cf else {
+                    warnings.push(format!(
+                        "Unresolved TRaSH custom format '{cf_name}' ({tid}): import or sync TRaSH Custom Formats first"
+                    ));
+                    continue;
+                };
+
+                let ext_key = cf_row
+                    .external_id
+                    .clone()
+                    .unwrap_or_else(|| trash_key.clone());
+                if profile.format_scores.contains_key(&trash_key)
+                    || profile.format_scores.contains_key(&ext_key)
+                {
+                    continue;
+                }
+
+                let scores_map = parse_trash_scores(cf_row.trash_scores_json.as_deref());
+                if let Some(&score) = scores_map
+                    .get(score_set)
+                    .or_else(|| scores_map.get("default"))
+                {
+                    profile.format_scores.insert(ext_key, score);
+                } else {
+                    warnings.push(format!(
+                        "Custom format '{cf_name}' ({tid}) has no stored TRaSH score for score set '{score_set}'"
+                    ));
+                }
+            }
+        }
+
+        // Check all explicit format_scores keys so missing DB CFs always emit warnings
+        let mut unresolved_keys = Vec::new();
+        for ext_key in profile.format_scores.keys() {
+            let found = cf_by_ext.contains_key(&format!("{source}:{ext_key}"))
+                || cf_by_ext.contains_key(ext_key);
+            if !found {
+                unresolved_keys.push(ext_key.clone());
+            }
+        }
+        for key in unresolved_keys {
+            warnings.push(format!(
+                "Unresolved custom format score reference '{key}': import matching Custom Formats first"
+            ));
+        }
+
+        Ok(warnings)
     }
 }
 
@@ -252,6 +524,7 @@ struct SyncDeltaPlan {
     profile_delta: Vec<SyncedQualityProfile>,
     unchanged_profile_count: usize,
     ext_id_to_cf_id: HashMap<String, i64>,
+    warnings: Vec<String>,
 }
 
 fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
@@ -281,6 +554,7 @@ fn tiers_match_models(
 async fn prefilter_sync_bundle_on_read(
     read_conn: &sea_orm::DatabaseConnection,
     bundle: &QualitySyncResult,
+    sync_policy: &str,
 ) -> Result<SyncDeltaPlan, CoreError> {
     let existing_cfs = custom_formats::Entity::find().all(read_conn).await?;
     let mut ext_id_to_cf_id: HashMap<String, i64> = HashMap::new();
@@ -300,6 +574,7 @@ async fn prefilter_sync_bundle_on_read(
     let mut cf_delta = Vec::new();
     let mut unchanged_cf_count = 0usize;
     let mut pending_new_cf_ext_keys: HashSet<String> = HashSet::new();
+    let mut plan_warnings: Vec<String> = Vec::new();
     let sentinel_ts = Utc::now().fixed_offset();
 
     for cf in &bundle.custom_formats {
@@ -311,6 +586,7 @@ async fn prefilter_sync_bundle_on_read(
         let source = normalize_sync_source_col(&cf.source);
         let cond_json =
             serde_json::to_string(&cf.conditions).map_err(|e| CoreError::Internal(e.into()))?;
+        let trash_scores_json = serialize_trash_scores(&cf.trash_scores)?;
         let ext_opt = (!cf.external_id.trim().is_empty())
             .then(|| truncate_chars(cf.external_id.trim(), 128));
 
@@ -331,7 +607,8 @@ async fn prefilter_sync_bundle_on_read(
                 && existing.include_when_renaming == cf.include_when_renaming
                 && existing.conditions_json == cond_json
                 && existing.source == source
-                && existing.external_id == ext_opt;
+                && existing.external_id == ext_opt
+                && existing.trash_scores_json == trash_scores_json;
 
             if is_unchanged {
                 if let Some(ref ext) = ext_opt {
@@ -354,6 +631,7 @@ async fn prefilter_sync_bundle_on_read(
                 conditions_json: cond_json,
                 source: source.clone(),
                 external_id: ext_opt.clone(),
+                trash_scores_json,
                 created_at: existing.created_at,
                 updated_at: sentinel_ts,
             };
@@ -373,6 +651,9 @@ async fn prefilter_sync_bundle_on_read(
             let effective_name = if cf_names_in_use.contains(&name) {
                 let candidate = disambiguate_sync_name(&name, &source, 128);
                 if cf_names_in_use.contains(&candidate) {
+                    plan_warnings.push(format!(
+                        "Skipped custom format '{name}': both '{name}' and '{candidate}' already exist"
+                    ));
                     continue;
                 }
                 candidate
@@ -388,6 +669,7 @@ async fn prefilter_sync_bundle_on_read(
                 conditions_json: cond_json,
                 source: source.clone(),
                 external_id: ext_opt.clone(),
+                trash_scores_json,
                 created_at: sentinel_ts,
                 updated_at: sentinel_ts,
             };
@@ -404,15 +686,18 @@ async fn prefilter_sync_bundle_on_read(
         }
     }
 
-    if bundle.profiles.is_empty() {
+    if bundle.profiles.is_empty() || sync_policy.eq_ignore_ascii_case("custom_formats_only") {
         return Ok(SyncDeltaPlan {
             cf_delta,
             unchanged_cf_count,
             profile_delta: Vec::new(),
             unchanged_profile_count: 0,
             ext_id_to_cf_id,
+            warnings: plan_warnings,
         });
     }
+
+    let preserve_local_scores = sync_policy.eq_ignore_ascii_case("preserve_local_scores");
 
     let existing_profiles = quality_profiles::Entity::find().all(read_conn).await?;
     let existing_items = quality_profile_items::Entity::find()
@@ -465,6 +750,12 @@ async fn prefilter_sync_bundle_on_read(
         let norm_media = normalize_profile_media_type(&prof.media_type);
         let ext_opt = (!prof.external_id.trim().is_empty())
             .then(|| truncate_chars(prof.external_id.trim(), 128));
+        let slug_opt = prof
+            .external_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 128));
 
         let references_pending_new_cf = prof.format_scores.keys().any(|ext_key| {
             pending_new_cf_ext_keys.contains(&format!("{source}:{ext_key}"))
@@ -507,9 +798,10 @@ async fn prefilter_sync_bundle_on_read(
                 .unwrap_or(&[]);
             let empty_scores = BTreeMap::new();
             let existing_score_map = scores_by_prof.get(&existing.id).unwrap_or(&empty_scores);
+            let scores_unchanged = preserve_local_scores
+                || (!references_pending_new_cf && *existing_score_map == clean_scores);
 
             let is_unchanged = existing.id != 0
-                && !references_pending_new_cf
                 && existing.name == effective_name
                 && existing.media_type == norm_media.as_str()
                 && existing.mode == ProfileMode::Advanced.as_str()
@@ -521,8 +813,9 @@ async fn prefilter_sync_bundle_on_read(
                 && existing.simple_config_json.is_none()
                 && existing.source == source
                 && existing.external_id == ext_opt
+                && existing.external_slug == slug_opt
                 && tiers_match_models(existing_item_slice, &clean_qualities)
-                && *existing_score_map == clean_scores;
+                && scores_unchanged;
 
             if is_unchanged {
                 unchanged_profile_count += 1;
@@ -546,6 +839,7 @@ async fn prefilter_sync_bundle_on_read(
                 simple_config_json: None,
                 source: source.clone(),
                 external_id: ext_opt.clone(),
+                external_slug: slug_opt.clone(),
                 created_at: existing.created_at,
                 updated_at: sentinel_ts,
             };
@@ -561,6 +855,9 @@ async fn prefilter_sync_bundle_on_read(
             let effective_name = if prof_names_in_use.contains(&name) {
                 let candidate = disambiguate_sync_name(&name, &source, 128);
                 if prof_names_in_use.contains(&candidate) {
+                    plan_warnings.push(format!(
+                        "Skipped profile '{name}': both '{name}' and '{candidate}' already exist"
+                    ));
                     continue;
                 }
                 candidate
@@ -581,6 +878,7 @@ async fn prefilter_sync_bundle_on_read(
                 simple_config_json: None,
                 source: source.clone(),
                 external_id: ext_opt.clone(),
+                external_slug: slug_opt.clone(),
                 created_at: sentinel_ts,
                 updated_at: sentinel_ts,
             };
@@ -601,6 +899,7 @@ async fn prefilter_sync_bundle_on_read(
         profile_delta,
         unchanged_profile_count,
         ext_id_to_cf_id,
+        warnings: plan_warnings,
     })
 }
 
@@ -608,6 +907,7 @@ async fn upsert_synced_custom_formats_in_tx(
     tx: &DatabaseTransaction,
     incoming: Vec<SyncedCustomFormat>,
     ext_id_to_cf_id: &mut HashMap<String, i64>,
+    warnings: &mut Vec<String>,
     now: DateTime<FixedOffset>,
 ) -> Result<(usize, Vec<i64>), CoreError> {
     let existing_cfs = custom_formats::Entity::find().all(tx).await?;
@@ -635,6 +935,7 @@ async fn upsert_synced_custom_formats_in_tx(
         let source = normalize_sync_source_col(&cf.source);
         let cond_json =
             serde_json::to_string(&cf.conditions).map_err(|e| CoreError::Internal(e.into()))?;
+        let trash_scores_json = serialize_trash_scores(&cf.trash_scores)?;
         let ext_opt = (!cf.external_id.trim().is_empty())
             .then(|| truncate_chars(cf.external_id.trim(), 128));
 
@@ -659,6 +960,7 @@ async fn upsert_synced_custom_formats_in_tx(
             active.conditions_json = Set(cond_json);
             active.source = Set(source.clone());
             active.external_id = Set(ext_opt.clone());
+            active.trash_scores_json = Set(trash_scores_json);
             active.updated_at = Set(now);
             let saved = active.update(tx).await?;
             (saved.id, saved)
@@ -666,6 +968,9 @@ async fn upsert_synced_custom_formats_in_tx(
             let effective_name = if cf_names_in_use.contains(&name) {
                 let candidate = disambiguate_sync_name(&name, &source, 128);
                 if cf_names_in_use.contains(&candidate) {
+                    warnings.push(format!(
+                        "Skipped custom format '{name}': both '{name}' and '{candidate}' already exist"
+                    ));
                     continue;
                 }
                 candidate
@@ -680,6 +985,7 @@ async fn upsert_synced_custom_formats_in_tx(
                 conditions_json: Set(cond_json),
                 source: Set(source.clone()),
                 external_id: Set(ext_opt.clone()),
+                trash_scores_json: Set(trash_scores_json),
                 created_at: Set(now),
                 updated_at: Set(now),
                 ..Default::default()
@@ -706,8 +1012,11 @@ async fn upsert_synced_profiles_in_tx(
     tx: &DatabaseTransaction,
     incoming: Vec<SyncedQualityProfile>,
     ext_id_to_cf_id: &HashMap<String, i64>,
+    sync_policy: &str,
+    warnings: &mut Vec<String>,
     now: DateTime<FixedOffset>,
 ) -> Result<Vec<QualityProfileId>, CoreError> {
+    let preserve_local_scores = sync_policy.eq_ignore_ascii_case("preserve_local_scores");
     let existing_profiles = quality_profiles::Entity::find().all(tx).await?;
     let mut prof_by_source_ext: HashMap<(String, String), quality_profiles::Model> = HashMap::new();
     let mut prof_by_source_name: HashMap<(String, String), quality_profiles::Model> =
@@ -721,6 +1030,16 @@ async fn upsert_synced_profiles_in_tx(
         prof_by_source_name.insert((row.source.clone(), row.name.clone()), row);
     }
 
+    let mut existing_scores_by_prof: HashMap<i64, BTreeMap<CustomFormatId, i32>> = HashMap::new();
+    if preserve_local_scores {
+        for score in quality_profile_format_scores::Entity::find().all(tx).await? {
+            existing_scores_by_prof
+                .entry(score.quality_profile_id)
+                .or_default()
+                .insert(CustomFormatId::new(score.custom_format_id), score.score);
+        }
+    }
+
     let mut profile_ids = Vec::with_capacity(incoming.len());
     for prof in incoming {
         let raw_name = prof.name.trim();
@@ -732,6 +1051,12 @@ async fn upsert_synced_profiles_in_tx(
         let norm_media = normalize_profile_media_type(&prof.media_type);
         let ext_opt = (!prof.external_id.trim().is_empty())
             .then(|| truncate_chars(prof.external_id.trim(), 128));
+        let slug_opt = prof
+            .external_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 128));
 
         let matched = ext_opt
             .as_ref()
@@ -756,7 +1081,7 @@ async fn upsert_synced_profiles_in_tx(
             truncate_chars(prof.cutoff_quality.trim(), 64)
         };
 
-        let (profile_id, saved_prof) = if let Some(existing) = matched {
+        let (profile_id, saved_prof, scores_to_write) = if let Some(existing) = matched {
             let mut effective_name = name.clone();
             if effective_name != existing.name && prof_names_in_use.contains(&effective_name) {
                 effective_name = existing.name.clone();
@@ -765,6 +1090,7 @@ async fn upsert_synced_profiles_in_tx(
                 prof_names_in_use.remove(&existing.name);
                 prof_names_in_use.insert(effective_name.clone());
             }
+            let existing_id = existing.id;
             let mut active: quality_profiles::ActiveModel = existing.into();
             active.name = Set(effective_name);
             active.media_type = Set(norm_media.as_str().to_string());
@@ -777,13 +1103,24 @@ async fn upsert_synced_profiles_in_tx(
             active.simple_config_json = Set(None);
             active.source = Set(source.clone());
             active.external_id = Set(ext_opt.clone());
+            active.external_slug = Set(slug_opt.clone());
             active.updated_at = Set(now);
             let saved = active.update(tx).await?;
-            (saved.id, saved)
+            let final_scores = if preserve_local_scores {
+                existing_scores_by_prof
+                    .remove(&existing_id)
+                    .unwrap_or_default()
+            } else {
+                clean_scores
+            };
+            (saved.id, saved, final_scores)
         } else {
             let effective_name = if prof_names_in_use.contains(&name) {
                 let candidate = disambiguate_sync_name(&name, &source, 128);
                 if prof_names_in_use.contains(&candidate) {
+                    warnings.push(format!(
+                        "Skipped profile '{name}': both '{name}' and '{candidate}' already exist"
+                    ));
                     continue;
                 }
                 candidate
@@ -803,13 +1140,14 @@ async fn upsert_synced_profiles_in_tx(
                 simple_config_json: Set(None),
                 source: Set(source.clone()),
                 external_id: Set(ext_opt.clone()),
+                external_slug: Set(slug_opt.clone()),
                 created_at: Set(now),
                 updated_at: Set(now),
                 ..Default::default()
             }
             .insert(tx)
             .await?;
-            (saved.id, saved)
+            (saved.id, saved, clean_scores)
         };
 
         prof_by_source_name.insert((source.clone(), saved_prof.name.clone()), saved_prof.clone());
@@ -817,7 +1155,7 @@ async fn upsert_synced_profiles_in_tx(
             prof_by_source_ext.insert((source, ext), saved_prof);
         }
 
-        replace_profile_children(tx, profile_id, &clean_qualities, &clean_scores).await?;
+        replace_profile_children(tx, profile_id, &clean_qualities, &scores_to_write).await?;
         profile_ids.push(QualityProfileId::new(profile_id));
     }
 
@@ -852,6 +1190,8 @@ async fn record_sync_source_outcome_in_tx(
     tx: &DatabaseTransaction,
     src_id: ProfileSyncSourceId,
     warnings: &[String],
+    etag: Option<&str>,
+    preserve_existing_etag_when_none: bool,
     now: DateTime<FixedOffset>,
 ) -> Result<(), CoreError> {
     if let Some(src) = profile_sync_sources::Entity::find_by_id(src_id.as_i64())
@@ -868,6 +1208,11 @@ async fn record_sync_source_outcome_in_tx(
         } else {
             Some(warnings.join("; "))
         });
+        if let Some(clean_etag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
+            active.last_etag = Set(Some(truncate_chars(clean_etag, 128)));
+        } else if !preserve_existing_etag_when_none {
+            active.last_etag = Set(None);
+        }
         active.updated_at = Set(now);
         active.update(tx).await?;
     }
@@ -911,6 +1256,9 @@ fn model_to_sync_source_view(m: profile_sync_sources::Model) -> ProfileSyncSourc
         branch: m.branch,
         media_type: m.media_type,
         enabled: m.enabled,
+        selected_profiles: parse_selected_profiles(m.selected_profiles_json.as_deref()),
+        last_etag: m.last_etag,
+        sync_policy: m.sync_policy,
         last_synced_at: m.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
         last_status: m.last_status,
         last_error: m.last_error,
@@ -947,10 +1295,19 @@ impl JobHandler for ProfileSyncJobHandler {
             })));
         }
 
+        let github_token = ctx
+            .runtime
+            .quality
+            .get_quality_github_token()
+            .await
+            .ok()
+            .flatten();
         let client = QualitySyncClient::new(ctx.runtime.http_factory.clone())
-            .with_resilience(ctx.runtime.http_resilience.clone());
+            .with_resilience(ctx.runtime.http_resilience.clone())
+            .with_github_token(github_token);
         let total = i32::try_from(targets.len()).unwrap_or(i32::MAX);
         let mut synced = 0usize;
+        let mut skipped_not_modified = 0usize;
         let mut formats_total = 0usize;
         let mut profiles_total = 0usize;
         let mut errors: Vec<String> = Vec::new();
@@ -968,55 +1325,47 @@ impl JobHandler for ProfileSyncJobHandler {
                 )
                 .await;
 
-            // Fetch all catalog entries for this source, then fetch and apply the sync bundle.
-            let entries_res = client
-                .list_catalog_profiles(&src.kind, &src.repo_url, &src.branch, &src.media_type)
-                .await;
-            match entries_res {
-                Ok(entries) => {
-                    let urls: Vec<String> = entries.into_iter().map(|e| e.download_url).collect();
-                    match client
-                        .fetch_sync_bundle(
-                            &src.kind,
-                            &src.repo_url,
-                            &src.branch,
-                            &src.media_type,
-                            &urls,
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(bundle) => match ctx
-                            .runtime
-                            .quality
-                            .apply_sync_bundle(Some(src.id), &bundle)
-                            .await
-                        {
-                            Ok(summary) => {
-                                synced += 1;
-                                formats_total += summary.custom_formats_upserted;
-                                profiles_total += summary.profiles_upserted;
-                                tracing::info!(
-                                    source_id = %src.id,
-                                    source = %src.name,
-                                    formats = summary.custom_formats_upserted,
-                                    profiles = summary.profiles_upserted,
-                                    "synced profile source"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(source = %src.name, error = %err, "failed applying sync bundle");
-                                errors.push(format!("{}: {err}", src.name));
-                            }
-                        },
-                        Err(err) => {
-                            tracing::warn!(source = %src.name, error = %err, "failed fetching sync bundle");
-                            errors.push(format!("{}: {err}", src.name));
+            // Honor selected_profiles filter and ETag (304 Not Modified) directly in fetch_sync_bundle.
+            match client
+                .fetch_sync_bundle(
+                    &src.kind,
+                    &src.repo_url,
+                    &src.branch,
+                    &src.media_type,
+                    &src.selected_profiles,
+                    src.last_etag.as_deref(),
+                )
+                .await
+            {
+                Ok(bundle) => match ctx
+                    .runtime
+                    .quality
+                    .apply_sync_bundle(Some(src.id), &bundle)
+                    .await
+                {
+                    Ok(summary) => {
+                        synced += 1;
+                        if bundle.skipped_not_modified {
+                            skipped_not_modified += 1;
                         }
+                        formats_total += summary.custom_formats_upserted;
+                        profiles_total += summary.profiles_upserted;
+                        tracing::info!(
+                            source_id = %src.id,
+                            source = %src.name,
+                            skipped_not_modified = bundle.skipped_not_modified,
+                            formats = summary.custom_formats_upserted,
+                            profiles = summary.profiles_upserted,
+                            "synced profile source"
+                        );
                     }
-                }
+                    Err(err) => {
+                        tracing::warn!(source = %src.name, error = %err, "failed applying sync bundle");
+                        errors.push(format!("{}: {err}", src.name));
+                    }
+                },
                 Err(err) => {
-                    tracing::warn!(source = %src.name, error = %err, "failed listing sync source catalog");
+                    tracing::warn!(source = %src.name, error = %err, "failed fetching sync bundle");
                     errors.push(format!("{}: {err}", src.name));
                 }
             }
@@ -1038,6 +1387,7 @@ impl JobHandler for ProfileSyncJobHandler {
 
         Ok(Some(json!({
             "sources_synced": synced,
+            "skipped_not_modified": skipped_not_modified,
             "custom_formats_upserted": formats_total,
             "profiles_upserted": profiles_total,
             "errors": errors,
@@ -1072,9 +1422,11 @@ mod tests {
                     required: true,
                 }],
                 source: "trash".to_string(),
+                trash_scores: BTreeMap::from([("default".to_string(), 600), ("sqp-1".to_string(), 1200)]),
             }],
             profiles: vec![SyncedQualityProfile {
                 external_id: "trash:prof-4k".to_string(),
+                external_slug: Some("uhd-bluray-web".to_string()),
                 name: "TRaSH 4K".to_string(),
                 media_type: "movies".to_string(),
                 upgrade_allowed: true,
@@ -1091,6 +1443,8 @@ mod tests {
                 }],
                 format_scores: BTreeMap::from([("trash:cf-hdr".to_string(), score)]),
                 source: "trash".to_string(),
+                trash_score_set: None,
+                format_items: BTreeMap::new(),
             }],
             warnings: vec![],
         }
@@ -1110,9 +1464,13 @@ mod tests {
                 branch: "master".to_string(),
                 media_type: "movies".to_string(),
                 enabled: true,
+                selected_profiles: vec!["uhd-bluray-web".to_string()],
+                sync_policy: "overwrite".to_string(),
             })
             .await
             .unwrap();
+        assert_eq!(src.selected_profiles, vec!["uhd-bluray-web"]);
+        assert_eq!(src.sync_policy, "overwrite");
 
         let bundle = sample_bundle(1000, "Initial HDR10+");
         let first = quality
@@ -1204,5 +1562,132 @@ mod tests {
                 .copied(),
             Some(1500)
         );
+        assert_eq!(
+            prof_after_prof_delta.external_slug.as_deref(),
+            Some("uhd-bluray-web")
+        );
+
+        let src_after = quality
+            .list_sync_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == src.id)
+            .unwrap();
+        assert_eq!(src_after.last_etag.as_deref(), Some("\"v1\""));
+    }
+
+    #[tokio::test]
+    async fn sync_policies_etag_304_direct_paste_format_items_and_github_token_work() {
+        use std::sync::Arc;
+        use secrecy::ExposeSecret;
+        use crate::config_store::ConfigStore;
+        use crate::crypto::SecretKey;
+
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let quality = QualityService::new(db).with_config_store(store);
+
+        // 1. Encrypted GitHub token round-trip
+        assert!(!quality.has_quality_github_token().await.unwrap());
+        assert!(quality.set_quality_github_token(Some("ghp_secret_123")).await.unwrap());
+        assert!(quality.has_quality_github_token().await.unwrap());
+        assert_eq!(
+            quality.get_quality_github_token().await.unwrap().unwrap().expose_secret(),
+            "ghp_secret_123"
+        );
+        assert!(!quality.set_quality_github_token(None).await.unwrap());
+        assert!(!quality.has_quality_github_token().await.unwrap());
+
+        // 2. Sync policy `preserve_local_scores` keeps local scores on existing profiles
+        let src = quality
+            .create_sync_source(SaveProfileSyncSourceInput {
+                name: "TRaSH Preserve".to_string(),
+                kind: "trash".to_string(),
+                repo_url: "https://github.com/TRaSH-Guides/Guides".to_string(),
+                branch: "master".to_string(),
+                media_type: "movie".to_string(),
+                enabled: true,
+                selected_profiles: vec![],
+                sync_policy: "preserve_local_scores".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let initial = sample_bundle(1000, "HDR10+");
+        quality.apply_sync_bundle(Some(src.id), &initial).await.unwrap();
+
+        let cf_id = quality
+            .list_custom_formats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.external_id.as_deref() == Some("trash:cf-hdr"))
+            .unwrap()
+            .id;
+
+        // Re-apply with upstream score 2222 under `preserve_local_scores` -> stays 1000!
+        let upstream_changed = sample_bundle(2222, "HDR10+");
+        quality
+            .apply_sync_bundle(Some(src.id), &upstream_changed)
+            .await
+            .unwrap();
+        let prof = quality
+            .list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.external_id.as_deref() == Some("trash:prof-4k"))
+            .unwrap();
+        assert_eq!(prof.format_scores.get(&cf_id).copied(), Some(1000));
+
+        // 3. Direct paste TRaSH profile resolves `formatItems` via persisted `trash_scores_json`
+        //    and emits explicit warning for unresolved CFs.
+        let pasted_profile = r#"{
+            "trash_id": "pasted-sqp",
+            "name": "Pasted SQP-1",
+            "cutoff": "Bluray-2160p",
+            "trash_score_set": "sqp-1",
+            "items": [{ "name": "Bluray-2160p", "allowed": true }],
+            "formatItems": {
+                "HDR10+": "cf-hdr",
+                "Missing CF": "cf-missing"
+            }
+        }"#;
+        let pasted = quality
+            .import_raw_payload("trash", "movie", pasted_profile)
+            .await
+            .unwrap();
+        assert_eq!(pasted.profiles_upserted, 1);
+        assert!(
+            pasted.warnings.iter().any(|w| w.contains("Missing CF")),
+            "unresolved formatItems must emit explicit warnings: {:?}",
+            pasted.warnings
+        );
+        let pasted_prof = quality
+            .list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.external_id.as_deref() == Some("trash:pasted-sqp"))
+            .unwrap();
+        assert_eq!(
+            pasted_prof.format_scores.get(&cf_id).copied(),
+            Some(1200),
+            "formatItems must resolve sqp-1 score from persisted trash_scores_json"
+        );
+
+        // 4. `skipped_not_modified` (304) preserves ETag and performs 0 upserts
+        let not_mod = QualitySyncResult {
+            kind: "trash".to_string(),
+            skipped_not_modified: true,
+            etag: Some("\"v1\"".to_string()),
+            custom_formats: vec![],
+            profiles: vec![],
+            warnings: vec![],
+        };
+        let nm = quality.apply_sync_bundle(Some(src.id), &not_mod).await.unwrap();
+        assert_eq!(nm.custom_formats_upserted, 0);
+        assert_eq!(nm.profiles_upserted, 0);
     }
 }

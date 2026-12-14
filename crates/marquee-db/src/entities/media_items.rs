@@ -19,6 +19,7 @@ pub struct Model {
     pub original_language: Option<String>,
     pub collection_id: Option<i64>,
     pub last_metadata_sync_at: Option<DateTimeWithTimeZone>,
+    pub metadata_refresh_failed_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

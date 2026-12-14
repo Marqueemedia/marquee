@@ -1,4 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -7,10 +9,16 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use marquee_core::AppRuntime;
+use marquee_core::{AppRuntime, LookupResultView, TargetListFilter};
 use marquee_domain::MediaType;
 
-use crate::{ArrError, ArrPrincipal};
+use super::{
+    list_targets_with_filter, make_title_slug, movie_to_arr_json, normalize_sonarr_status,
+    root_folder_path_map, series_to_arr_json,
+};
+use crate::{ArrError, ArrPrincipal, ArrScope, ArrScopeExt};
+
+const LOOKUP_TMDB_DETAIL_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,8 +90,64 @@ fn parse_lookup_term(term: Option<&str>) -> ParsedLookupTerm {
     }
 }
 
+async fn try_enrich_local_hit(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    allowed_lib_ids: &HashSet<i64>,
+    rf_map: &HashMap<i64, String>,
+    hit: &LookupResultView,
+    expect_movie: bool,
+) -> Result<Option<Value>, ArrError> {
+    let Some(item_id) = hit.local_media_item_id else {
+        return Ok(None);
+    };
+    if allowed_lib_ids.is_empty() {
+        return Ok(None);
+    }
+    let summaries = list_targets_with_filter(
+        runtime,
+        TargetListFilter {
+            library_id: scope.library_id(),
+            media_item_id: Some(item_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let Some(summary) = summaries
+        .into_iter()
+        .find(|s| allowed_lib_ids.contains(&s.library_id.as_i64()))
+    else {
+        return Ok(None);
+    };
+    let detail = runtime.targets.get_target(summary.id).await?;
+    let item = runtime.catalog.get_item(item_id).await?;
+    let json_val = if expect_movie {
+        movie_to_arr_json(&detail, &item, rf_map)
+    } else {
+        series_to_arr_json(&detail, &item, rf_map)
+    };
+    Ok(Some(json_val))
+}
+
+fn unadded_movie_lookup_json(h: LookupResultView, fallback_tmdb: Option<i32>, fallback_imdb: Option<&str>) -> Value {
+    let images = h
+        .poster_url
+        .map(|u| vec![json!({ "coverType": "poster", "remoteUrl": u, "url": u })])
+        .unwrap_or_default();
+    json!({
+        "title": h.title,
+        "titleSlug": make_title_slug(&h.title),
+        "year": h.year.unwrap_or(0),
+        "overview": h.overview.unwrap_or_default(),
+        "tmdbId": h.tmdb_id.or(fallback_tmdb).unwrap_or(0),
+        "imdbId": h.imdb_id.or_else(|| fallback_imdb.map(str::to_string)),
+        "images": images,
+    })
+}
+
 pub async fn lookup_movies(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<Value>, ArrError> {
@@ -97,24 +161,31 @@ pub async fn lookup_movies(
             q.imdb_id.as_deref().or(parsed.imdb_id.as_deref()),
         )
         .await?;
-    let out: Vec<Value> = hits
-        .into_iter()
-        .map(|h| {
-            json!({
-                "title": h.title,
-                "year": h.year.unwrap_or(0),
-                "overview": h.overview.unwrap_or_default(),
-                "tmdbId": h.tmdb_id.unwrap_or(0),
-                "imdbId": h.imdb_id,
-                "images": h.poster_url.map(|u| vec![json!({ "coverType": "poster", "remoteUrl": u })]).unwrap_or_default(),
-            })
-        })
+
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let movie_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| l.media_type == MediaType::Movie && scope.allows_library(l.id, l.media_type))
+        .map(|l| l.id.as_i64())
         .collect();
+
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        if let Some(enriched) =
+            try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &h, true).await?
+        {
+            out.push(enriched);
+        } else {
+            out.push(unadded_movie_lookup_json(h, None, None));
+        }
+    }
     Ok(Json(Value::Array(out)))
 }
 
 pub async fn lookup_movie_by_tmdb(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<Value>, ArrError> {
@@ -131,17 +202,26 @@ pub async fn lookup_movie_by_tmdb(
         .into_iter()
         .next()
         .ok_or_else(|| ArrError::not_found(format!("Movie with tmdbId={tid} not found")))?;
-    Ok(Json(json!({
-        "title": first.title,
-        "year": first.year.unwrap_or(0),
-        "overview": first.overview.unwrap_or_default(),
-        "tmdbId": first.tmdb_id.unwrap_or(tid),
-        "imdbId": first.imdb_id,
-    })))
+
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let movie_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| l.media_type == MediaType::Movie && scope.allows_library(l.id, l.media_type))
+        .map(|l| l.id.as_i64())
+        .collect();
+
+    if let Some(enriched) =
+        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &first, true).await?
+    {
+        return Ok(Json(enriched));
+    }
+    Ok(Json(unadded_movie_lookup_json(first, Some(tid), None)))
 }
 
 pub async fn lookup_movie_by_imdb(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<Value>, ArrError> {
@@ -160,46 +240,155 @@ pub async fn lookup_movie_by_imdb(
         .into_iter()
         .next()
         .ok_or_else(|| ArrError::not_found(format!("Movie with imdbId={imdb} not found")))?;
-    Ok(Json(json!({
-        "title": first.title,
-        "year": first.year.unwrap_or(0),
-        "overview": first.overview.unwrap_or_default(),
-        "tmdbId": first.tmdb_id.unwrap_or(0),
-        "imdbId": first.imdb_id.unwrap_or_else(|| imdb.to_string()),
-    })))
+
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let movie_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| l.media_type == MediaType::Movie && scope.allows_library(l.id, l.media_type))
+        .map(|l| l.id.as_i64())
+        .collect();
+
+    if let Some(enriched) =
+        try_enrich_local_hit(&runtime, scope, &movie_lib_ids, &rf_map, &first, true).await?
+    {
+        return Ok(Json(enriched));
+    }
+    Ok(Json(unadded_movie_lookup_json(first, None, Some(imdb))))
 }
 
 pub async fn lookup_series(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let parsed = parse_lookup_term(q.term.as_deref());
+    let req_tvdb = q.tvdb_id.filter(|v| *v > 0).or(parsed.tvdb_id);
+    let req_tmdb = q.tmdb_id.filter(|v| *v > 0).or(parsed.tmdb_id);
+    let req_imdb = q.imdb_id.as_deref().or(parsed.imdb_id.as_deref());
+    let is_id_lookup = req_tvdb.is_some() || req_tmdb.is_some() || req_imdb.is_some();
+
     let hits = runtime
         .read_models
-        .lookup_series(
-            parsed.term.as_deref(),
-            q.tvdb_id.filter(|v| *v > 0).or(parsed.tvdb_id),
-            q.tmdb_id.filter(|v| *v > 0).or(parsed.tmdb_id),
-            q.imdb_id.as_deref().or(parsed.imdb_id.as_deref()),
-        )
+        .lookup_series(parsed.term.as_deref(), req_tvdb, req_tmdb, req_imdb)
         .await?;
-    let out: Vec<Value> = hits
-        .into_iter()
-        .map(|h| {
-            json!({
-                "title": h.title,
-                "year": h.year.unwrap_or(0),
-                "overview": h.overview.unwrap_or_default(),
-                "tvdbId": h.tvdb_id.unwrap_or(0),
-                "tmdbId": h.tmdb_id.unwrap_or(0),
-                "imdbId": h.imdb_id,
-                "seriesType": if h.media_type == MediaType::Anime { "anime" } else { "standard" },
-                "images": h.poster_url.map(|u| vec![json!({ "coverType": "poster", "remoteUrl": u })]).unwrap_or_default(),
-            })
+
+    let libs = runtime.libraries.list().await?;
+    let rf_map = root_folder_path_map(&libs);
+    let episodic_lib_ids: HashSet<i64> = libs
+        .iter()
+        .filter(|l| {
+            matches!(l.media_type, MediaType::Series | MediaType::Anime)
+                && scope.allows_library(l.id, l.media_type)
         })
+        .map(|l| l.id.as_i64())
         .collect();
+
+    let enrich_tmdb_details = is_id_lookup || hits.len() == 1;
+    let tmdb_client = if enrich_tmdb_details {
+        runtime.settings.tmdb_client().await.ok()
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        if let Some(enriched) =
+            try_enrich_local_hit(&runtime, scope, &episodic_lib_ids, &rf_map, &h, false).await?
+        {
+            out.push(enriched);
+            continue;
+        }
+
+        let mut tvdb_id = h.tvdb_id.unwrap_or(0);
+        let tmdb_id = h.tmdb_id.unwrap_or(0);
+        let mut imdb_id = h.imdb_id.clone();
+        let mut status = "continuing".to_string();
+        let mut network = String::new();
+        let mut runtime_mins = 0i32;
+        let mut genres: Vec<String> = Vec::new();
+        let mut seasons: Vec<Value> = Vec::new();
+
+        // Populate seasons from local catalog item if it exists outside this scope.
+        if let Some(item_id) = h.local_media_item_id
+            && let Ok(local_item) = runtime.catalog.get_item(item_id).await
+        {
+            status = normalize_sonarr_status(&local_item.status).to_string();
+            network = local_item
+                .series_details
+                .as_ref()
+                .and_then(|d| d.network_name.clone())
+                .unwrap_or_default();
+            runtime_mins = local_item.runtime_mins.unwrap_or(0);
+            genres = local_item.genres.iter().map(|g| g.name.clone()).collect();
+            seasons = local_item
+                .seasons
+                .iter()
+                .map(|s| {
+                    json!({
+                        "seasonNumber": s.season_number,
+                        "monitored": s.season_number > 0,
+                    })
+                })
+                .collect();
+        } else if enrich_tmdb_details
+            && tmdb_id > 0
+            && let Some(ref tmdb) = tmdb_client
+            && let Ok(Ok(details)) = tokio::time::timeout(
+                Duration::from_secs(LOOKUP_TMDB_DETAIL_TIMEOUT_SECS),
+                tmdb.tv_details(tmdb_id),
+            )
+            .await
+        {
+            if tvdb_id == 0
+                && let Some(ext_tvdb) = details.tvdb_id
+            {
+                tvdb_id = ext_tvdb;
+            }
+            if imdb_id.is_none() {
+                imdb_id = details.imdb_id;
+            }
+            status = normalize_sonarr_status(&details.status).to_string();
+            network = details.network_name.unwrap_or_default();
+            runtime_mins = details.runtime_mins.unwrap_or(0);
+            genres = details.genres;
+            seasons = details
+                .seasons
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "seasonNumber": s.season_number,
+                        "monitored": s.season_number > 0,
+                    })
+                })
+                .collect();
+        }
+
+        let images = h
+            .poster_url
+            .map(|u| vec![json!({ "coverType": "poster", "remoteUrl": u, "url": u })])
+            .unwrap_or_default();
+
+        out.push(json!({
+            "title": h.title,
+            "titleSlug": make_title_slug(&h.title),
+            "year": h.year.unwrap_or(0),
+            "status": status,
+            "ended": status == "ended",
+            "overview": h.overview.unwrap_or_default(),
+            "network": network,
+            "runtime": runtime_mins,
+            "genres": genres,
+            "tvdbId": tvdb_id,
+            "tmdbId": tmdb_id,
+            "imdbId": imdb_id,
+            "seriesType": if h.media_type == MediaType::Anime { "anime" } else { "standard" },
+            "seasons": seasons,
+            "images": images,
+        }));
+    }
     Ok(Json(Value::Array(out)))
 }
 

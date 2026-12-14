@@ -158,6 +158,24 @@ export const TIER_META: TierMeta[] = [
       { label: 'Standard DVD / 480p', mbMin: 12 },
     ],
   },
+  {
+    id: 'Telesync',
+    group: 'Legacy / SD',
+    scaleMaxMbMin: 60,
+    samples: [
+      { label: 'Tiny low-bitrate TS', mbMin: 0.4 },
+      { label: 'Standard HDTS / Screener', mbMin: 14 },
+    ],
+  },
+  {
+    id: 'CAM',
+    group: 'Legacy / SD',
+    scaleMaxMbMin: 60,
+    samples: [
+      { label: 'Broken tiny CAM rip', mbMin: 0.3 },
+      { label: 'Standard HDCAM / Workprint', mbMin: 10 },
+    ],
+  },
 ];
 
 export const RUNTIME_OPTIONS: RuntimeOption[] = [

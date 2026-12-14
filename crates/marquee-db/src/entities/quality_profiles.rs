@@ -18,6 +18,7 @@ pub struct Model {
     pub simple_config_json: Option<String>,
     pub source: String,
     pub external_id: Option<String>,
+    pub external_slug: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

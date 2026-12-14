@@ -13,6 +13,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{QualityProfileView, SaveQualityProfileInput};
+use marquee_domain::quality::simple::{SimpleCatalog, simple_catalog};
 use marquee_domain::quality::{QualityTierConfig, SimpleProfileConfig};
 use marquee_domain::{CustomFormatId, ProfileMode, QualityProfileId, VirtualMediaType};
 
@@ -49,6 +50,7 @@ pub struct QualityProfileResponse {
     pub simple_config: Option<SimpleProfileConfig>,
     pub source: String,
     pub external_id: Option<String>,
+    pub external_slug: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -74,6 +76,7 @@ impl From<QualityProfileView> for QualityProfileResponse {
             simple_config: v.simple_config,
             source: v.source,
             external_id: v.external_id,
+            external_slug: v.external_slug,
             created_at: v.created_at,
             updated_at: v.updated_at,
         }
@@ -101,6 +104,12 @@ pub struct SaveQualityProfileBody {
     #[serde(default)]
     pub format_scores: BTreeMap<String, i32>,
     pub simple_config: Option<SimpleProfileConfig>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct CloneAdvancedBody {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn parse_format_scores(
@@ -267,8 +276,66 @@ async fn delete_profile(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/quality/simple-catalog",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Embedded Simple Lifecycle Mode catalog (stages, presets, size strategies)", body = SimpleCatalog))
+)]
+async fn get_simple_catalog(
+    AuthUser(principal): AuthUser,
+) -> Result<Json<SimpleCatalog>, ApiError> {
+    principal.require_permission("library.view")?;
+    Ok(Json(simple_catalog().clone()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/profiles/{id}/clone-advanced",
+    tag = "Quality",
+    params(("id" = QualityProfileId, Path, description = "Simple quality profile ID to clone into Advanced Mode")),
+    request_body(content = Option<CloneAdvancedBody>, description = "Optional custom name for the cloned Advanced profile"),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Cloned Advanced profile created with translated Custom Formats", body = QualityProfileResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn clone_profile_to_advanced(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    body: Option<Json<CloneAdvancedBody>>,
+) -> Result<(StatusCode, Json<QualityProfileResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let name = body.and_then(|Json(b)| b.name);
+    let cloned = state
+        .runtime
+        .quality
+        .clone_simple_to_advanced(QualityProfileId::new(id), name)
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.profile_cloned_to_advanced",
+            None,
+            &ctx,
+            json!({
+                "source_profile_id": id,
+                "cloned_profile_id": cloned.id.as_i64(),
+                "name": cloned.name,
+            }),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(cloned.into())))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
+        .routes(routes!(get_simple_catalog))
         .routes(routes!(list_profiles, create_profile))
         .routes(routes!(get_profile, update_profile, delete_profile))
+        .routes(routes!(clone_profile_to_advanced))
 }

@@ -118,6 +118,7 @@ impl ReadModelService {
     ) -> Result<Vec<LookupResultView>, CoreError> {
         let mut results: Vec<LookupResultView> = Vec::new();
         let mut seen_tmdb: HashSet<i32> = HashSet::new();
+        let mut seen_imdb: HashSet<String> = HashSet::new();
         let conn = self.db.read().conn();
 
         // 1. Check local catalog first (indexed SQL lookups, never full-table scans)
@@ -181,6 +182,9 @@ impl ReadModelService {
                 if let Some(t) = tid {
                     seen_tmdb.insert(t);
                 }
+                if let Some(ref i) = imdb {
+                    seen_imdb.insert(i.trim().to_ascii_lowercase());
+                }
                 results.push(LookupResultView {
                     media_type: MediaType::Movie,
                     title: item.title,
@@ -197,55 +201,106 @@ impl ReadModelService {
 
         // 2. Optionally enrich from TMDB if API key is configured (respects custom tmdb_base_url)
         if let Ok(client) = self.settings.tmdb_client().await {
+            let mut resolved_remote = false;
             if let Some(tid) = tmdb_id {
-                if !seen_tmdb.contains(&tid)
-                    && let Ok(details) = client.movie_details(tid).await
-                {
-                    seen_tmdb.insert(tid);
-                    results.push(LookupResultView {
-                        media_type: MediaType::Movie,
-                        title: details.title,
-                        year: details.year,
-                        overview: details.overview,
-                        poster_url: details.poster_url,
-                        tmdb_id: Some(details.tmdb_id),
-                        tvdb_id: None,
-                        imdb_id: details.imdb_id,
-                        local_media_item_id: None,
-                    });
+                if seen_tmdb.contains(&tid) {
+                    resolved_remote = true;
+                } else {
+                    match client.movie_details(tid).await {
+                        Ok(details) => {
+                            resolved_remote = true;
+                            let imdb_dup = details.imdb_id.as_deref().is_some_and(|i| {
+                                seen_imdb.contains(&i.trim().to_ascii_lowercase())
+                            });
+                            if !imdb_dup && seen_tmdb.insert(details.tmdb_id) {
+                                if let Some(ref i) = details.imdb_id {
+                                    seen_imdb.insert(i.trim().to_ascii_lowercase());
+                                }
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Movie,
+                                    title: details.title,
+                                    year: details.year,
+                                    overview: details.overview,
+                                    poster_url: details.poster_url,
+                                    tmdb_id: Some(details.tmdb_id),
+                                    tvdb_id: None,
+                                    imdb_id: details.imdb_id,
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                tmdb_id = tid,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "TMDB movie_details lookup failed"
+                            );
+                        }
+                    }
                 }
-            } else if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(Some(hit)) = client.find_movie_by_imdb_id(imdb).await
-                    && seen_tmdb.insert(hit.tmdb_id)
-                {
-                    results.push(LookupResultView {
-                        media_type: MediaType::Movie,
-                        title: hit.title,
-                        year: hit.year,
-                        overview: hit.overview,
-                        poster_url: hit.poster_url,
-                        tmdb_id: Some(hit.tmdb_id),
-                        tvdb_id: None,
-                        imdb_id: Some(imdb.to_string()),
-                        local_media_item_id: None,
-                    });
-                }
-            } else if let Some(q) = term.map(str::trim).filter(|s| !s.is_empty())
-                && let Ok(hits) = client.search_movie(q, None).await
+            }
+            if !resolved_remote
+                && let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty())
             {
-                for h in hits {
-                    if seen_tmdb.insert(h.tmdb_id) {
-                        results.push(LookupResultView {
-                            media_type: MediaType::Movie,
-                            title: h.title,
-                            year: h.year,
-                            overview: h.overview,
-                            poster_url: h.poster_url,
-                            tmdb_id: Some(h.tmdb_id),
-                            tvdb_id: None,
-                            imdb_id: None,
-                            local_media_item_id: None,
-                        });
+                let norm_imdb = imdb.to_ascii_lowercase();
+                if seen_imdb.contains(&norm_imdb) {
+                    resolved_remote = true;
+                } else {
+                    match client.find_movie_by_imdb_id(imdb).await {
+                        Ok(Some(hit)) => {
+                            resolved_remote = true;
+                            if seen_tmdb.insert(hit.tmdb_id) && seen_imdb.insert(norm_imdb) {
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Movie,
+                                    title: hit.title,
+                                    year: hit.year,
+                                    overview: hit.overview,
+                                    poster_url: hit.poster_url,
+                                    tmdb_id: Some(hit.tmdb_id),
+                                    tvdb_id: None,
+                                    imdb_id: Some(imdb.to_string()),
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                imdb_id = imdb,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "TMDB find_movie_by_imdb_id lookup failed"
+                            );
+                        }
+                    }
+                }
+            }
+            if !resolved_remote
+                && let Some(q) = term.map(str::trim).filter(|s| !s.is_empty())
+            {
+                match client.search_movie(q, None).await {
+                    Ok(hits) => {
+                        for h in hits {
+                            if seen_tmdb.insert(h.tmdb_id) {
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Movie,
+                                    title: h.title,
+                                    year: h.year,
+                                    overview: h.overview,
+                                    poster_url: h.poster_url,
+                                    tmdb_id: Some(h.tmdb_id),
+                                    tvdb_id: None,
+                                    imdb_id: None,
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            term = q,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "TMDB search_movie lookup failed"
+                        );
                     }
                 }
             }
@@ -265,6 +320,8 @@ impl ReadModelService {
     ) -> Result<Vec<LookupResultView>, CoreError> {
         let mut results: Vec<LookupResultView> = Vec::new();
         let mut seen_tmdb: HashSet<i32> = HashSet::new();
+        let mut seen_tvdb: HashSet<i32> = HashSet::new();
+        let mut seen_imdb: HashSet<String> = HashSet::new();
         let conn = self.db.read().conn();
 
         let mut local_ids: BTreeSet<i64> = BTreeSet::new();
@@ -340,6 +397,12 @@ impl ReadModelService {
                 if let Some(t) = tid {
                     seen_tmdb.insert(t);
                 }
+                if let Some(tv) = tvdb {
+                    seen_tvdb.insert(tv);
+                }
+                if let Some(ref i) = imdb {
+                    seen_imdb.insert(i.trim().to_ascii_lowercase());
+                }
                 let mt = MediaType::from_str(&item.media_type).unwrap_or(MediaType::Series);
                 results.push(LookupResultView {
                     media_type: mt,
@@ -356,71 +419,147 @@ impl ReadModelService {
         }
 
         if let Ok(client) = self.settings.tmdb_client().await {
+            let mut resolved_remote = false;
             if let Some(tvdb) = tvdb_id {
-                if let Ok(Some(hit)) = client.find_tv_by_tvdb_id(tvdb).await
-                    && seen_tmdb.insert(hit.tmdb_id)
-                {
-                    results.push(LookupResultView {
-                        media_type: MediaType::Series,
-                        title: hit.title,
-                        year: hit.year,
-                        overview: hit.overview,
-                        poster_url: hit.poster_url,
-                        tmdb_id: Some(hit.tmdb_id),
-                        tvdb_id: Some(tvdb),
-                        imdb_id: None,
-                        local_media_item_id: None,
-                    });
+                if seen_tvdb.contains(&tvdb) {
+                    resolved_remote = true;
+                } else {
+                    match client.find_tv_by_tvdb_id(tvdb).await {
+                        Ok(Some(hit)) => {
+                            resolved_remote = true;
+                            if seen_tmdb.insert(hit.tmdb_id) && seen_tvdb.insert(tvdb) {
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Series,
+                                    title: hit.title,
+                                    year: hit.year,
+                                    overview: hit.overview,
+                                    poster_url: hit.poster_url,
+                                    tmdb_id: Some(hit.tmdb_id),
+                                    tvdb_id: Some(tvdb),
+                                    imdb_id: None,
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            // Fall through to imdb_id / tmdb_id / term when TVDB ID is absent on TMDB.
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                tvdb_id = tvdb,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "TMDB find_tv_by_tvdb_id lookup failed"
+                            );
+                        }
+                    }
                 }
-            } else if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(Some(hit)) = client.find_tv_by_imdb_id(imdb).await
-                    && seen_tmdb.insert(hit.tmdb_id)
-                {
-                    results.push(LookupResultView {
-                        media_type: MediaType::Series,
-                        title: hit.title,
-                        year: hit.year,
-                        overview: hit.overview,
-                        poster_url: hit.poster_url,
-                        tmdb_id: Some(hit.tmdb_id),
-                        tvdb_id: None,
-                        imdb_id: Some(imdb.to_string()),
-                        local_media_item_id: None,
-                    });
-                }
-            } else if let Some(tid) = tmdb_id {
-                if !seen_tmdb.contains(&tid)
-                    && let Ok(details) = client.tv_details(tid).await
-                {
-                    seen_tmdb.insert(tid);
-                    results.push(LookupResultView {
-                        media_type: MediaType::Series,
-                        title: details.title,
-                        year: details.year,
-                        overview: details.overview,
-                        poster_url: details.poster_url,
-                        tmdb_id: Some(details.tmdb_id),
-                        tvdb_id: details.tvdb_id,
-                        imdb_id: details.imdb_id,
-                        local_media_item_id: None,
-                    });
-                }
-            } else if let Some(q) = term.map(str::trim).filter(|s| !s.is_empty())
-                && let Ok(hits) = client.search_tv(q, None).await
+            }
+            if !resolved_remote
+                && let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty())
             {
-                for h in hits {
-                    if seen_tmdb.insert(h.tmdb_id) {
-                        results.push(LookupResultView {
-                            media_type: MediaType::Series,
-                            title: h.title,
-                            year: h.year,
-                            overview: h.overview,
-                            poster_url: h.poster_url,
-                            tmdb_id: Some(h.tmdb_id),
-                            tvdb_id: None,
-                            imdb_id: None,
-                            local_media_item_id: None,
-                        });
+                let norm_imdb = imdb.to_ascii_lowercase();
+                if seen_imdb.contains(&norm_imdb) {
+                    resolved_remote = true;
+                } else {
+                    match client.find_tv_by_imdb_id(imdb).await {
+                        Ok(Some(hit)) => {
+                            resolved_remote = true;
+                            if seen_tmdb.insert(hit.tmdb_id) && seen_imdb.insert(norm_imdb) {
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Series,
+                                    title: hit.title,
+                                    year: hit.year,
+                                    overview: hit.overview,
+                                    poster_url: hit.poster_url,
+                                    tmdb_id: Some(hit.tmdb_id),
+                                    tvdb_id: None,
+                                    imdb_id: Some(imdb.to_string()),
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                imdb_id = imdb,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "TMDB find_tv_by_imdb_id lookup failed"
+                            );
+                        }
+                    }
+                }
+            }
+            if !resolved_remote
+                && let Some(tid) = tmdb_id
+            {
+                if seen_tmdb.contains(&tid) {
+                    resolved_remote = true;
+                } else {
+                    match client.tv_details(tid).await {
+                        Ok(details) => {
+                            resolved_remote = true;
+                            let tvdb_dup =
+                                details.tvdb_id.is_some_and(|v| seen_tvdb.contains(&v));
+                            let imdb_dup = details.imdb_id.as_deref().is_some_and(|i| {
+                                seen_imdb.contains(&i.trim().to_ascii_lowercase())
+                            });
+                            if !tvdb_dup && !imdb_dup && seen_tmdb.insert(details.tmdb_id) {
+                                if let Some(v) = details.tvdb_id {
+                                    seen_tvdb.insert(v);
+                                }
+                                if let Some(ref i) = details.imdb_id {
+                                    seen_imdb.insert(i.trim().to_ascii_lowercase());
+                                }
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Series,
+                                    title: details.title,
+                                    year: details.year,
+                                    overview: details.overview,
+                                    poster_url: details.poster_url,
+                                    tmdb_id: Some(details.tmdb_id),
+                                    tvdb_id: details.tvdb_id,
+                                    imdb_id: details.imdb_id,
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                tmdb_id = tid,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "TMDB tv_details lookup failed"
+                            );
+                        }
+                    }
+                }
+            }
+            if !resolved_remote
+                && let Some(q) = term.map(str::trim).filter(|s| !s.is_empty())
+            {
+                match client.search_tv(q, None).await {
+                    Ok(hits) => {
+                        for h in hits {
+                            if seen_tmdb.insert(h.tmdb_id) {
+                                results.push(LookupResultView {
+                                    media_type: MediaType::Series,
+                                    title: h.title,
+                                    year: h.year,
+                                    overview: h.overview,
+                                    poster_url: h.poster_url,
+                                    tmdb_id: Some(h.tmdb_id),
+                                    tvdb_id: None,
+                                    imdb_id: None,
+                                    local_media_item_id: None,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            term = q,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "TMDB search_tv lookup failed"
+                        );
                     }
                 }
             }
@@ -468,4 +607,171 @@ async fn search_local_media_items(
         .all(conn)
         .await?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use marquee_db::DbPools;
+    use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaType, SeriesType};
+    use marquee_integrations::http::HttpClientFactory;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::catalog::{CatalogService, UpsertMovieInput, UpsertSeriesInput};
+    use crate::config_store::ConfigStore;
+    use crate::crypto::SecretKey;
+    use crate::events::EventBus;
+    use crate::settings::{MetadataSettings, SettingsService, UpdateMetadataSettingsInput};
+
+    #[tokio::test]
+    async fn lookup_falls_through_on_tvdb_none_and_deduplicates_by_tvdb_and_imdb() {
+        let server = MockServer::start().await;
+
+        // TVDB 99999 returns empty tv_results -> should fall through to term search!
+        Mock::given(method("GET"))
+            .and(path("/find/99999"))
+            .and(query_param("external_source", "tvdb_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "movie_results": [],
+                "tv_results": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/search/tv"))
+            .and(query_param("query", "Fallback Show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": 4444,
+                    "name": "Fallback Show",
+                    "first_air_date": "2024-01-01"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // Local TVDB-only show (tvdb=12345, no tmdb_id): TMDB must NOT return a duplicate
+        Mock::given(method("GET"))
+            .and(path("/find/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "movie_results": [],
+                "tv_results": [{
+                    "id": 7777,
+                    "name": "Local Tvdb Show",
+                    "first_air_date": "2022-05-01"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        // Local IMDb-only movie (imdb=tt1111111, no tmdb_id): TMDB must NOT return a duplicate
+        Mock::given(method("GET"))
+            .and(path("/find/tt1111111"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "movie_results": [{
+                    "id": 8888,
+                    "title": "Local Imdb Movie",
+                    "release_date": "2021-03-01"
+                }],
+                "tv_results": []
+            })))
+            .mount(&server)
+            .await;
+
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let config = ConfigStore::new(db.clone(), key);
+        let http = HttpClientFactory::new_default();
+        let settings = SettingsService::new(config, http.clone());
+        settings
+            .update_metadata(UpdateMetadataSettingsInput {
+                settings: MetadataSettings {
+                    tmdb_base_url: server.uri(),
+                    ..Default::default()
+                },
+                tmdb_api_key: Some("test-key".to_string()),
+                tvdb_api_key: None,
+                tvdb_pin: None,
+            })
+            .await
+            .unwrap();
+
+        let catalog = CatalogService::new(db.clone(), EventBus::new());
+        let local_show = catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type: MediaType::Series,
+                title: "Local Tvdb Show".to_string(),
+                year: Some(2022),
+                overview: None,
+                status: Some("continuing".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                series_type: SeriesType::Standard,
+                broadcast_type: None,
+                network_name: None,
+                episode_ordering: EpisodeOrdering::TmdbAired,
+                tmdb_episode_group_id: None,
+                external_ids: vec![(ExternalIdProvider::Tvdb, "12345".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+        let local_movie = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Local Imdb Movie".to_string(),
+                year: Some(2021),
+                overview: None,
+                status: Some("released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![(ExternalIdProvider::Imdb, "tt1111111".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let rm = ReadModelService::new(db, settings, http);
+
+        // 1. Fall through from Ok(None) on find_tv_by_tvdb_id to term search
+        let fell_through = rm
+            .lookup_series(Some("Fallback Show"), Some(99999), None, None)
+            .await
+            .unwrap();
+        assert_eq!(fell_through.len(), 1);
+        assert_eq!(fell_through[0].tmdb_id, Some(4444));
+
+        // 2. Local TVDB-only series is NOT duplicated with a remote TMDB entry
+        let tvdb_dedup = rm
+            .lookup_series(None, Some(12345), None, None)
+            .await
+            .unwrap();
+        assert_eq!(tvdb_dedup.len(), 1);
+        assert_eq!(tvdb_dedup[0].local_media_item_id, Some(local_show.id));
+
+        // 3. Local IMDb-only movie is NOT duplicated with a remote TMDB entry
+        let imdb_dedup = rm
+            .lookup_movies(None, None, Some("tt1111111"))
+            .await
+            .unwrap();
+        assert_eq!(imdb_dedup.len(), 1);
+        assert_eq!(imdb_dedup[0].local_media_item_id, Some(local_movie.id));
+    }
 }

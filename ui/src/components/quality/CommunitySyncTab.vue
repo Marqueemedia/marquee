@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import type { ProfileSyncSourceResponse } from '@/api/quality';
+import type { SyncSourceWithPolicy } from '@/api/quality';
 import BadGroupsFeedCard from '@/components/quality/BadGroupsFeedCard.vue';
 import ExternalPushEndpointsCard from '@/components/quality/sync/ExternalPushEndpointsCard.vue';
 import CommunityCatalogBrowserCard from '@/components/quality/sync/CommunityCatalogBrowserCard.vue';
@@ -9,7 +9,7 @@ import DirectPasteImportCard from '@/components/quality/sync/DirectPasteImportCa
 import SeadexScoringCard from '@/components/quality/sync/SeadexScoringCard.vue';
 
 defineProps<{
-  syncSources: ProfileSyncSourceResponse[];
+  syncSources: SyncSourceWithPolicy[];
 }>();
 
 const emit = defineEmits<{

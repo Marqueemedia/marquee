@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::Utc;
 use marquee_db::entities::{
     collection_parts, collections, import_exclusions, libraries, media_external_ids, media_items,
-    quality_profiles, root_folders, version_targets,
+    movie_details, quality_profiles, root_folders, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
@@ -11,7 +11,7 @@ use marquee_domain::{
     QualityProfileId, RootFolderId,
 };
 use marquee_integrations::metadata::TmdbClient;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect, Set,
@@ -317,21 +317,42 @@ impl CatalogService {
         Ok(ids)
     }
 
-    /// Returns TMDB IDs of movies in the library that are not yet linked to a collection.
-    pub async fn list_unlinked_movie_tmdb_ids(&self) -> Result<Vec<i32>, CoreError> {
+    /// Returns `(media_item_id, tmdb_movie_id)` pairs for movies not yet linked to a collection
+    /// AND not yet probed for collection membership (`movie_details.collection_checked_at IS NULL`).
+    pub async fn list_unlinked_unchecked_movies(
+        &self,
+    ) -> Result<Vec<(MediaItemId, i32)>, CoreError> {
         let conn = self.db.read().conn();
+        let mut checked_exists = Query::select();
+        checked_exists
+            .expr(Expr::val(1))
+            .from(movie_details::Entity)
+            .and_where(
+                Expr::col((movie_details::Entity, movie_details::Column::MediaItemId))
+                    .equals((media_items::Entity, media_items::Column::Id)),
+            )
+            .and_where(
+                Expr::col((
+                    movie_details::Entity,
+                    movie_details::Column::CollectionCheckedAt,
+                ))
+                .is_not_null(),
+            );
+
         let unlinked_ids: Vec<i64> = media_items::Entity::find()
             .select_only()
             .column(media_items::Column::Id)
             .filter(media_items::Column::MediaType.eq(MediaType::Movie.as_str()))
             .filter(media_items::Column::CollectionId.is_null())
+            .filter(Expr::exists(checked_exists).not())
+            .order_by_asc(media_items::Column::Id)
             .into_tuple()
             .all(conn)
             .await?;
         if unlinked_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tmdb_ids = BTreeSet::new();
+        let mut pairs = Vec::new();
         for chunk in unlinked_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
             let rows = media_external_ids::Entity::find()
                 .filter(
@@ -339,17 +360,74 @@ impl CatalogService {
                         .eq(ExternalIdProvider::TmdbMovie.as_str()),
                 )
                 .filter(media_external_ids::Column::MediaItemId.is_in(chunk.to_vec()))
+                .order_by_asc(media_external_ids::Column::MediaItemId)
                 .all(conn)
                 .await?;
             for row in rows {
                 if let Ok(tid) = row.external_id.parse::<i32>()
                     && tid > 0
                 {
-                    tmdb_ids.insert(tid);
+                    pairs.push((MediaItemId::new(row.media_item_id), tid));
                 }
             }
         }
+        Ok(pairs)
+    }
+
+    /// Returns TMDB IDs of movies in the library that are not yet linked to a collection
+    /// and have not yet had `movie_details.collection_checked_at` stamped.
+    pub async fn list_unlinked_movie_tmdb_ids(&self) -> Result<Vec<i32>, CoreError> {
+        let pairs = self.list_unlinked_unchecked_movies().await?;
+        let tmdb_ids: BTreeSet<i32> = pairs.into_iter().map(|(_, tid)| tid).collect();
         Ok(tmdb_ids.into_iter().collect())
+    }
+
+    /// Stamps `movie_details.collection_checked_at = Some(now)` for probed movies so standalone
+    /// movies are not re-polled against TMDB on subsequent `collection_sync` runs.
+    pub async fn mark_movies_collection_checked(
+        &self,
+        media_item_ids: &[MediaItemId],
+    ) -> Result<(), CoreError> {
+        if media_item_ids.is_empty() {
+            return Ok(());
+        }
+        let unique_ids: Vec<i64> = media_item_ids
+            .iter()
+            .map(|id| id.as_i64())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let now = Utc::now().fixed_offset();
+        for chunk in unique_ids.chunks(CATALOG_BATCH_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            self.db
+                .write_tx(|tx| {
+                    let chunk_vec = chunk_vec.clone();
+                    Box::pin(async move {
+                        let models: Vec<movie_details::ActiveModel> = chunk_vec
+                            .into_iter()
+                            .map(|mid| movie_details::ActiveModel {
+                                media_item_id: Set(mid),
+                                in_cinemas_date: Set(None),
+                                digital_release_date: Set(None),
+                                physical_release_date: Set(None),
+                                collection_checked_at: Set(Some(now)),
+                            })
+                            .collect();
+                        movie_details::Entity::insert_many(models)
+                            .on_conflict(
+                                OnConflict::column(movie_details::Column::MediaItemId)
+                                    .update_column(movie_details::Column::CollectionCheckedAt)
+                                    .to_owned(),
+                            )
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(())
+                    })
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn list_collections(
@@ -633,5 +711,84 @@ fn build_collection_summary(
         last_synced_at: row.last_synced_at.map(|ts| ts.with_timezone(&Utc)),
         created_at: row.created_at.with_timezone(&Utc),
         updated_at: row.updated_at.with_timezone(&Utc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use marquee_db::DbPools;
+
+    use super::*;
+    use crate::catalog::UpsertMovieInput;
+    use crate::events::EventBus;
+
+    #[tokio::test]
+    async fn collection_checked_at_stops_repolling_standalone_movies() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db, EventBus::new());
+
+        let m1 = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Standalone Movie A".to_string(),
+                year: Some(2022),
+                overview: None,
+                status: Some("released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(110),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, "5001".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+        let m2 = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Standalone Movie B".to_string(),
+                year: Some(2023),
+                overview: None,
+                status: Some("released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(105),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, "5002".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let before = catalog.list_unlinked_movie_tmdb_ids().await.unwrap();
+        assert_eq!(before, vec![5001, 5002]);
+
+        // Stamp m1 as checked (even though collection_id remains NULL)
+        catalog
+            .mark_movies_collection_checked(&[m1.id])
+            .await
+            .unwrap();
+
+        let after = catalog.list_unlinked_movie_tmdb_ids().await.unwrap();
+        assert_eq!(after, vec![5002]);
+
+        // Stamp m2 as checked -> zero unchecked movies left
+        catalog
+            .mark_movies_collection_checked(&[m2.id])
+            .await
+            .unwrap();
+        assert!(catalog.list_unlinked_movie_tmdb_ids().await.unwrap().is_empty());
     }
 }

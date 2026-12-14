@@ -78,17 +78,34 @@ impl CatalogService {
                                     CoreError::NotFound("Media item vanished".to_string())
                                 })?;
                             let eff_col = requested_collection_id.or(existing.collection_id);
+                            let eff_year = input.year.or(existing.year);
+                            let eff_overview = overview.or(existing.overview.clone());
+                            let eff_status = if input
+                                .status
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty())
+                            {
+                                status
+                            } else {
+                                existing.status.clone()
+                            };
+                            let eff_poster = poster_url.or(existing.poster_url.clone());
+                            let eff_backdrop = backdrop_url.or(existing.backdrop_url.clone());
+                            let eff_runtime = runtime_mins.or(existing.runtime_mins);
+                            let eff_rating = content_rating.or(existing.content_rating.clone());
+                            let eff_lang = original_language.or(existing.original_language.clone());
                             let mut active: media_items::ActiveModel = existing.into();
                             active.title = Set(title);
                             active.sort_title = Set(sort_title);
-                            active.year = Set(input.year);
-                            active.overview = Set(overview);
-                            active.status = Set(status);
-                            active.poster_url = Set(poster_url);
-                            active.backdrop_url = Set(backdrop_url);
-                            active.runtime_mins = Set(runtime_mins);
-                            active.content_rating = Set(content_rating);
-                            active.original_language = Set(original_language);
+                            active.year = Set(eff_year);
+                            active.overview = Set(eff_overview);
+                            active.status = Set(eff_status);
+                            active.poster_url = Set(eff_poster);
+                            active.backdrop_url = Set(eff_backdrop);
+                            active.runtime_mins = Set(eff_runtime);
+                            active.content_rating = Set(eff_rating);
+                            active.original_language = Set(eff_lang);
                             if requested_collection_id.is_some() {
                                 active.collection_id = Set(requested_collection_id);
                             }
@@ -126,10 +143,16 @@ impl CatalogService {
                     if let Some(existing_md) =
                         movie_details::Entity::find_by_id(item_id).one(tx).await?
                     {
+                        let eff_cinemas =
+                            in_cinemas_date.or(existing_md.in_cinemas_date.clone());
+                        let eff_digital =
+                            digital_release_date.or(existing_md.digital_release_date.clone());
+                        let eff_physical =
+                            physical_release_date.or(existing_md.physical_release_date.clone());
                         let mut active: movie_details::ActiveModel = existing_md.into();
-                        active.in_cinemas_date = Set(in_cinemas_date);
-                        active.digital_release_date = Set(digital_release_date);
-                        active.physical_release_date = Set(physical_release_date);
+                        active.in_cinemas_date = Set(eff_cinemas);
+                        active.digital_release_date = Set(eff_digital);
+                        active.physical_release_date = Set(eff_physical);
                         active.update(tx).await?;
                     } else {
                         movie_details::ActiveModel {
@@ -137,6 +160,7 @@ impl CatalogService {
                             in_cinemas_date: Set(in_cinemas_date),
                             digital_release_date: Set(digital_release_date),
                             physical_release_date: Set(physical_release_date),
+                            collection_checked_at: Set(None),
                         }
                         .insert(tx)
                         .await?;
@@ -144,7 +168,9 @@ impl CatalogService {
 
                     upsert_external_ids(tx, item_id, &ext_ids, false).await?;
                     sync_aliases(tx, item_id, &aliases).await?;
-                    sync_genres(tx, item_id, &genre_names).await?;
+                    if created || !genre_names.is_empty() {
+                        sync_genres(tx, item_id, &genre_names).await?;
+                    }
 
                     // Link matching collection_parts by TMDB movie ID if present.
                     let mut linked_collection_id: Option<i64> = None;
@@ -265,18 +291,35 @@ impl CatalogService {
                                 )));
                             }
                         }
+                        let eff_year = input.year.or(existing.year);
+                        let eff_overview = overview.or(existing.overview.clone());
+                        let eff_status = if input
+                            .status
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            status
+                        } else {
+                            existing.status.clone()
+                        };
+                        let eff_poster = poster_url.or(existing.poster_url.clone());
+                        let eff_backdrop = backdrop_url.or(existing.backdrop_url.clone());
+                        let eff_runtime = runtime_mins.or(existing.runtime_mins);
+                        let eff_rating = content_rating.or(existing.content_rating.clone());
+                        let eff_lang = original_language.or(existing.original_language.clone());
                         let mut active: media_items::ActiveModel = existing.into();
                         active.media_type = Set(input.media_type.as_str().to_string());
                         active.title = Set(title);
                         active.sort_title = Set(sort_title);
-                        active.year = Set(input.year);
-                        active.overview = Set(overview);
-                        active.status = Set(status);
-                        active.poster_url = Set(poster_url);
-                        active.backdrop_url = Set(backdrop_url);
-                        active.runtime_mins = Set(runtime_mins);
-                        active.content_rating = Set(content_rating);
-                        active.original_language = Set(original_language);
+                        active.year = Set(eff_year);
+                        active.overview = Set(eff_overview);
+                        active.status = Set(eff_status);
+                        active.poster_url = Set(eff_poster);
+                        active.backdrop_url = Set(eff_backdrop);
+                        active.runtime_mins = Set(eff_runtime);
+                        active.content_rating = Set(eff_rating);
+                        active.original_language = Set(eff_lang);
                         if input.synced_now {
                             active.last_metadata_sync_at = Set(Some(now));
                         }
@@ -311,12 +354,31 @@ impl CatalogService {
                     if let Some(existing_sd) =
                         series_details::Entity::find_by_id(item_id).one(tx).await?
                     {
+                        let eff_series_type = if input.series_type == SeriesType::Standard
+                            && existing_sd.series_type != SeriesType::Standard.as_str()
+                        {
+                            existing_sd.series_type.clone()
+                        } else {
+                            input.series_type.as_str().to_string()
+                        };
+                        let eff_broadcast =
+                            broadcast_type.or(existing_sd.broadcast_type.clone());
+                        let eff_network = network_name.or(existing_sd.network_name.clone());
+                        let eff_ordering = if input.episode_ordering == EpisodeOrdering::TmdbAired
+                            && existing_sd.episode_ordering != EpisodeOrdering::TmdbAired.as_str()
+                        {
+                            existing_sd.episode_ordering.clone()
+                        } else {
+                            input.episode_ordering.as_str().to_string()
+                        };
+                        let eff_group =
+                            tmdb_episode_group_id.or(existing_sd.tmdb_episode_group_id.clone());
                         let mut active: series_details::ActiveModel = existing_sd.into();
-                        active.series_type = Set(input.series_type.as_str().to_string());
-                        active.broadcast_type = Set(broadcast_type);
-                        active.network_name = Set(network_name);
-                        active.episode_ordering = Set(input.episode_ordering.as_str().to_string());
-                        active.tmdb_episode_group_id = Set(tmdb_episode_group_id);
+                        active.series_type = Set(eff_series_type);
+                        active.broadcast_type = Set(eff_broadcast);
+                        active.network_name = Set(eff_network);
+                        active.episode_ordering = Set(eff_ordering);
+                        active.tmdb_episode_group_id = Set(eff_group);
                         active.update(tx).await?;
                     } else {
                         series_details::ActiveModel {
@@ -333,7 +395,9 @@ impl CatalogService {
 
                     upsert_external_ids(tx, item_id, &ext_ids, false).await?;
                     sync_aliases(tx, item_id, &aliases).await?;
-                    sync_genres(tx, item_id, &genre_names).await?;
+                    if created || !genre_names.is_empty() {
+                        sync_genres(tx, item_id, &genre_names).await?;
+                    }
 
                     Ok::<_, CoreError>((item_id, created))
                 })
@@ -497,6 +561,7 @@ impl CatalogService {
                                         input.physical_release_date.flatten(),
                                         MAX_DATE_CHARS,
                                     )),
+                                    collection_checked_at: Set(None),
                                 }
                                 .insert(tx)
                                 .await?;
@@ -907,4 +972,139 @@ async fn hydrate_media_item_detail(
         created_at: row.created_at.with_timezone(&Utc),
         updated_at: row.updated_at.with_timezone(&Utc),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use marquee_db::DbPools;
+
+    use super::*;
+    use crate::events::EventBus;
+
+    #[tokio::test]
+    async fn upsert_movie_and_series_merge_non_destructively_on_secondary_updates() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db, EventBus::new());
+
+        // 1. Movie: initial rich upsert, followed by sparse secondary upsert (e.g., Arr v3 / scanner)
+        let m1 = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Spirited Away".to_string(),
+                year: Some(2001),
+                overview: Some("A magical bathhouse".to_string()),
+                status: Some("released".to_string()),
+                poster_url: Some("https://img/p.jpg".to_string()),
+                backdrop_url: Some("https://img/b.jpg".to_string()),
+                runtime_mins: Some(125),
+                content_rating: Some("PG".to_string()),
+                original_language: Some("ja".to_string()),
+                collection_id: None,
+                in_cinemas_date: Some("2001-07-20".to_string()),
+                digital_release_date: Some("2002-01-01".to_string()),
+                physical_release_date: Some("2002-07-19".to_string()),
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, "129".to_string())],
+                aliases: Vec::new(),
+                genres: vec!["Animation".to_string(), "Fantasy".to_string()],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+
+        let m2 = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Spirited Away".to_string(),
+                year: None,
+                overview: None,
+                status: None,
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![(ExternalIdProvider::TmdbMovie, "129".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(m1.id, m2.id);
+        assert_eq!(m2.original_language.as_deref(), Some("ja"));
+        assert_eq!(m2.poster_url.as_deref(), Some("https://img/p.jpg"));
+        assert_eq!(m2.backdrop_url.as_deref(), Some("https://img/b.jpg"));
+        assert_eq!(m2.runtime_mins, Some(125));
+        assert_eq!(m2.content_rating.as_deref(), Some("PG"));
+        assert_eq!(m2.status, "released");
+        assert_eq!(m2.genres.len(), 2);
+        let md = m2.movie_details.unwrap();
+        assert_eq!(md.in_cinemas_date.as_deref(), Some("2001-07-20"));
+        assert_eq!(md.digital_release_date.as_deref(), Some("2002-01-01"));
+        assert_eq!(md.physical_release_date.as_deref(), Some("2002-07-19"));
+
+        // 2. Series: initial rich upsert with custom ordering & episode group, followed by sparse upsert
+        let s1 = catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type: MediaType::Anime,
+                title: "Frieren".to_string(),
+                year: Some(2023),
+                overview: Some("Elf mage journey".to_string()),
+                status: Some("continuing".to_string()),
+                poster_url: Some("https://img/f.jpg".to_string()),
+                backdrop_url: None,
+                runtime_mins: Some(24),
+                content_rating: Some("TV-14".to_string()),
+                original_language: Some("ja".to_string()),
+                series_type: SeriesType::Anime,
+                broadcast_type: Some("broadcast".to_string()),
+                network_name: Some("Nippon TV".to_string()),
+                episode_ordering: EpisodeOrdering::TmdbEpisodeGroup,
+                tmdb_episode_group_id: Some("grp123".to_string()),
+                external_ids: vec![(ExternalIdProvider::TmdbTv, "209867".to_string())],
+                aliases: Vec::new(),
+                genres: vec!["Animation".to_string(), "Adventure".to_string()],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+
+        let s2 = catalog
+            .upsert_series(UpsertSeriesInput {
+                media_type: MediaType::Anime,
+                title: "Frieren".to_string(),
+                year: None,
+                overview: None,
+                status: None,
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                series_type: SeriesType::Standard,
+                broadcast_type: None,
+                network_name: None,
+                episode_ordering: EpisodeOrdering::TmdbAired,
+                tmdb_episode_group_id: None,
+                external_ids: vec![(ExternalIdProvider::TmdbTv, "209867".to_string())],
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(s1.id, s2.id);
+        assert_eq!(s2.original_language.as_deref(), Some("ja"));
+        assert_eq!(s2.genres.len(), 2);
+        let sd = s2.series_details.unwrap();
+        assert_eq!(sd.series_type, SeriesType::Anime);
+        assert_eq!(sd.broadcast_type.as_deref(), Some("broadcast"));
+        assert_eq!(sd.network_name.as_deref(), Some("Nippon TV"));
+        assert_eq!(sd.episode_ordering, EpisodeOrdering::TmdbEpisodeGroup);
+        assert_eq!(sd.tmdb_episode_group_id.as_deref(), Some("grp123"));
+    }
 }

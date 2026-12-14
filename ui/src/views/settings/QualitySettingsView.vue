@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
+  Copy,
   Pencil,
   Plus,
   RefreshCw,
@@ -22,6 +23,7 @@ const FileSizeLimitsTab = defineAsyncComponent(
   () => import('@/components/quality/FileSizeLimitsTab.vue'),
 );
 import {
+  cloneProfileToAdvanced,
   createCustomFormat,
   deleteCustomFormat,
   deleteQualityProfile,
@@ -33,12 +35,17 @@ import {
   updateQualityProfile,
   type CustomFormatResponse,
   type FormatCondition,
-  type ProfileSyncSourceResponse,
   type QualityDefinitionResponse,
   type QualityProfileResponse,
+  type SyncSourceWithPolicy,
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
-import { CATEGORY_LABELS, qualityDisplayLabel } from '@/lib/quality';
+import {
+  CATEGORY_LABELS,
+  CONDITION_TYPE_OPTIONS,
+  conditionPatternPlaceholder,
+  qualityDisplayLabel,
+} from '@/lib/quality';
 
 type QualityTabId = 'simple' | 'advanced' | 'saved' | 'formats' | 'definitions' | 'sync';
 
@@ -51,12 +58,13 @@ const feedback = ref('');
 const profiles = ref<QualityProfileResponse[]>([]);
 const formats = ref<CustomFormatResponse[]>([]);
 const definitions = ref<QualityDefinitionResponse[]>([]);
-const syncSources = ref<ProfileSyncSourceResponse[]>([]);
+const syncSources = ref<SyncSourceWithPolicy[]>([]);
 
 // Saved profiles tab filter
 const savedSearch = ref('');
 const savedModeFilter = ref<'all' | 'simple' | 'advanced'>('all');
 const togglingModeId = ref<string | null>(null);
+const cloningProfileId = ref<string | null>(null);
 const pendingModeToggle = ref<QualityProfileResponse | null>(null);
 const cfModalError = ref('');
 const expandedWarningIds = ref<Record<string, boolean>>({});
@@ -187,6 +195,26 @@ async function loadAll(): Promise<void> {
 
 function requestToggleProfileMode(p: QualityProfileResponse): void {
   pendingModeToggle.value = p;
+}
+
+async function handleCloneToAdvanced(p: QualityProfileResponse): Promise<void> {
+  cloningProfileId.value = String(p.id);
+  error.value = '';
+  feedback.value = '';
+  try {
+    const cloned = await cloneProfileToAdvanced(String(p.id));
+    showNotice(
+      `Cloned "${p.name}" to Advanced profile "${cloned.name}" with translated Custom Formats.`,
+    );
+    await loadAll();
+    openProfileInTab(cloned);
+  } catch (err) {
+    showError(
+      err instanceof ApiClientError ? err.message : 'Failed to clone profile to Advanced Mode.',
+    );
+  } finally {
+    cloningProfileId.value = null;
+  }
 }
 
 async function confirmToggleProfileMode(): Promise<void> {
@@ -453,6 +481,16 @@ onMounted(() => void loadAll());
               <span>Edit</span>
             </button>
             <button
+              v-if="p.mode === 'simple'"
+              type="button"
+              class="btn btn-sm"
+              :disabled="cloningProfileId === String(p.id)"
+              @click="handleCloneToAdvanced(p)"
+            >
+              <Copy class="h-3.5 w-3.5" />
+              <span>Clone to Advanced</span>
+            </button>
+            <button
               type="button"
               class="btn btn-sm"
               :disabled="togglingModeId === String(p.id)"
@@ -639,14 +677,13 @@ onMounted(() => void loadAll());
               <label class="block space-y-1">
                 <span class="micro-label">Type</span>
                 <select v-model="cond.condition_type" class="field text-base sm:text-xs">
-                  <option value="release_title">Release Title (Regex)</option>
-                  <option value="release_group">Release Group</option>
-                  <option value="hdr">HDR Format</option>
-                  <option value="audio_codec">Audio Codec</option>
-                  <option value="video_codec">Video Codec</option>
-                  <option value="resolution">Resolution</option>
-                  <option value="source">Source</option>
-                  <option value="edition">Edition</option>
+                  <option
+                    v-for="opt in CONDITION_TYPE_OPTIONS"
+                    :key="opt.value"
+                    :value="opt.value"
+                  >
+                    {{ opt.label }}
+                  </option>
                 </select>
               </label>
               <label class="block space-y-1">
@@ -654,7 +691,7 @@ onMounted(() => void loadAll());
                 <input
                   v-model="cond.pattern"
                   type="text"
-                  placeholder="e.g. DV|DoVi"
+                  :placeholder="conditionPatternPlaceholder(cond.condition_type)"
                   class="field font-mono text-base sm:text-xs"
                 />
               </label>
@@ -694,8 +731,8 @@ onMounted(() => void loadAll());
       :title="pendingModeToggle?.mode === 'simple' ? 'Convert Profile to Advanced Mode?' : 'Convert Profile to Simple Mode?'"
       :message="
         pendingModeToggle?.mode === 'simple'
-          ? `Convert '${pendingModeToggle?.name ?? ''}' from Simple Lifecycle Mode to Advanced (TRaSH / Profilarr) Mode? Simple mode preferences will be cleared.`
-          : `Switch '${pendingModeToggle?.name ?? ''}' to Simple Lifecycle Mode?`
+          ? `Convert '${pendingModeToggle?.name ?? ''}' from Simple Lifecycle Mode to Advanced (TRaSH / Profilarr) Mode? Simple mode preferences will be cleared. Tip: use 'Clone to Advanced' to keep the original Simple profile and translate its rules into Custom Formats.`
+          : `Switch '${pendingModeToggle?.name ?? ''}' to Simple Lifecycle Mode? Custom Format scores on this profile will remain dormant while Simple Mode rules drive scoring.`
       "
       :confirm-label="pendingModeToggle?.mode === 'simple' ? 'Convert to Advanced' : 'Convert to Simple'"
       :danger="pendingModeToggle?.mode === 'simple'"

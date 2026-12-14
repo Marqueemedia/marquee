@@ -24,6 +24,21 @@ pub fn render_movie_folder(config: &MediaManagementConfig, ctx: &NamingContext) 
     }
 }
 
+fn append_extension(stem: String, ext: &str) -> String {
+    if ext.is_empty() {
+        return stem;
+    }
+    let suffix_len = ext.len() + 1;
+    if stem.len() > suffix_len
+        && stem.as_bytes()[stem.len() - suffix_len] == b'.'
+        && stem.as_bytes()[stem.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    }
+}
+
 /// Render a movie file name (including `.ext`).
 pub fn render_movie_filename(
     config: &MediaManagementConfig,
@@ -48,11 +63,7 @@ pub fn render_movie_filename(
             .unwrap_or_else(|| fallback_title_year(&ctx.title, ctx.year, config))
     };
 
-    if ext.is_empty() {
-        stem
-    } else {
-        format!("{stem}.{ext}")
-    }
+    append_extension(stem, &ext)
 }
 
 /// Render a series root folder name.
@@ -127,11 +138,7 @@ pub fn render_episode_filename(
             .unwrap_or_else(|| fallback_episode_name(ctx, config))
     };
 
-    if ext.is_empty() {
-        stem
-    } else {
-        format!("{stem}.{ext}")
-    }
+    append_extension(stem, &ext)
 }
 
 #[cfg(test)]
@@ -396,6 +403,213 @@ mod tests {
         assert_eq!(
             render_template("{Original Title}", &cfg, &win_ep_ctx),
             "Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-NTb"
+        );
+    }
+
+    #[test]
+    fn supports_trash_radarr_and_sonarr_conditional_token_wrappers_and_separators() {
+        let cfg = MediaManagementConfig::preset_trash();
+        let full_ctx = NamingContext {
+            title: "Dune: Part Two".into(),
+            year: Some(2024),
+            tmdb_id: Some(693134),
+            imdb_id: Some("tt15239678".into()),
+            edition: Some("IMAX".into()),
+            quality_source: Some("REMUX".into()),
+            resolution: Some("2160p".into()),
+            video_codec: Some("HEVC".into()),
+            video_bit_depth: Some(10),
+            hdr_format: Some("DV HDR10".into()),
+            audio_codec: Some("TrueHD Atmos".into()),
+            audio_channels: Some("7.1".into()),
+            audio_languages: vec!["en".into(), "fr".into()],
+            release_group: Some("FraMeSToR".into()),
+            custom_formats: vec!["IMAX Enhanced".into()],
+            ..Default::default()
+        };
+
+        // Full TRaSH Guides Radarr Plex format
+        let trash_radarr = "{Movie CleanTitle} {(Release Year)} {imdb-{ImdbId}} {edition-{Edition Tags}} {[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}{-Release Group}";
+        assert_eq!(
+            render_template(trash_radarr, &cfg, &full_ctx),
+            "Dune Part Two (2024) {imdb-tt15239678} {edition-IMAX} [IMAX Enhanced][Remux-2160p][DV HDR10][TrueHD Atmos 7.1][HEVC]-FraMeSToR"
+        );
+
+        // When optional fields are empty, paired wrappers & separators disappear cleanly
+        let minimal_ctx = NamingContext {
+            title: "Inception".into(),
+            year: None,
+            quality_source: Some("BluRay".into()),
+            resolution: Some("1080p".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_template(trash_radarr, &cfg, &minimal_ctx),
+            "Inception [BluRay-1080p]"
+        );
+
+        // Split-bracket audio pair degrades cleanly if only codec or only channels exist
+        let codec_only = NamingContext {
+            audio_codec: Some("AAC".into()),
+            ..minimal_ctx.clone()
+        };
+        assert_eq!(
+            render_template(
+                "{Movie Title} {[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}",
+                &cfg,
+                &codec_only
+            ),
+            "Inception [AAC]"
+        );
+        let channels_only = NamingContext {
+            audio_channels: Some("5.1".into()),
+            ..minimal_ctx.clone()
+        };
+        assert_eq!(
+            render_template(
+                "{Movie Title} {[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}",
+                &cfg,
+                &channels_only
+            ),
+            "Inception [5.1]"
+        );
+
+        // Leading & trailing conditional separators: `{-Token}`, `{ Token}`, `{.Token}`, `{_Token}`, `{Token-}`
+        assert_eq!(
+            render_template(
+                "{Movie Title}{ Release Year}{.Quality Title}{_MediaInfo VideoCodec}{-Release Group}",
+                &cfg,
+                &full_ctx
+            ),
+            "Dune: Part Two 2024.Remux-2160p_HEVC-FraMeSToR"
+        );
+        assert_eq!(
+            render_template(
+                "{Movie Title}{ Release Year}{.Quality Title}{_MediaInfo VideoCodec}{-Release Group}",
+                &cfg,
+                &minimal_ctx
+            ),
+            "Inception.BluRay-1080p"
+        );
+        assert_eq!(
+            render_template("{Movie Title} {Release Year-}{Quality Title}", &cfg, &full_ctx),
+            "Dune: Part Two 2024-Remux-2160p"
+        );
+        assert_eq!(
+            render_template("{Movie Title} {Release Year-}{Quality Title}", &cfg, &minimal_ctx),
+            "Inception BluRay-1080p"
+        );
+
+        // Literal `{prefix-value}` (e.g. `{tmdb-12345}`) and nested `{prefix-{Token}}` preserved
+        assert_eq!(
+            render_template("{Movie Title} {tmdb-12345} [tmdbid-{TmdbId}]", &cfg, &full_ctx),
+            "Dune: Part Two {tmdb-12345} [tmdbid-693134]"
+        );
+
+        // New tokens: TitleYear, Edition Tags, AudioLanguagesAll, 3D
+        assert_eq!(
+            render_template("{Movie TitleYear}", &cfg, &full_ctx),
+            "Dune: Part Two (2024)"
+        );
+        assert_eq!(
+            render_template("{Movie TitleYear}", &cfg, &minimal_ctx),
+            "Inception"
+        );
+        assert_eq!(
+            render_template(
+                "{Series TitleYear} - S{Season:00}E{Episode:00} {[MediaInfo AudioLanguagesAll]}",
+                &cfg,
+                &NamingContext {
+                    title: "Breaking Bad".into(),
+                    year: Some(2008),
+                    season: Some(1),
+                    episode: Some(1),
+                    audio_languages: vec!["en".into(), "ja".into()],
+                    ..Default::default()
+                }
+            ),
+            "Breaking Bad (2008) - S01E01 [EN+JA]"
+        );
+
+        // MediaInfo 3D returns empty on 2D movies, emits `[3D]` when 3D metadata is present
+        assert_eq!(render_template("{[MediaInfo 3D]}", &cfg, &full_ctx), "");
+        let ctx_3d = NamingContext {
+            title: "Avatar".into(),
+            year: Some(2009),
+            original_filename: Some("Avatar.2009.3D.HSBS.1080p.BluRay.x264-GRP.mkv".into()),
+            ..Default::default()
+        };
+        assert_eq!(render_template("{[MediaInfo 3D]}", &cfg, &ctx_3d), "[3D]");
+        let step_up_2d = NamingContext {
+            title: "Step Up 3D".into(),
+            year: Some(2010),
+            original_filename: Some("Step.Up.3D.2010.1080p.BluRay.x264-GRP.mkv".into()),
+            ..Default::default()
+        };
+        assert_eq!(render_template("{[MediaInfo 3D]}", &cfg, &step_up_2d), "");
+    }
+
+    #[test]
+    fn original_filename_strips_paths_and_prevents_double_extension_and_quality_full_includes_revision() {
+        let mut cfg = MediaManagementConfig::preset_trash();
+        cfg.movie_file_format = "{Original Filename}".into();
+        cfg.standard_episode_format = "{Original Filename}".into();
+
+        let win_movie = NamingContext {
+            title: "Movie".into(),
+            original_filename: Some(r"C:\Downloads\Movie.mkv".into()),
+            ..Default::default()
+        };
+        assert_eq!(render_template("{Original Filename}", &cfg, &win_movie), "Movie");
+        assert_eq!(render_movie_filename(&cfg, &win_movie, "mkv"), "Movie.mkv");
+
+        let unix_ep = NamingContext {
+            title: "Show".into(),
+            season: Some(1),
+            episode: Some(1),
+            original_filename: Some("/downloads/tv/Show.S01E01.1080p.WEB-DL-NTb.MKV".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_episode_filename(&cfg, &unix_ep, EpisodeFormatKind::Standard, "mkv"),
+            "Show.S01E01.1080p.WEB-DL-NTb.mkv"
+        );
+
+        // Even if a template explicitly embeds `.mkv`, render_*_filename must not double-append `.mkv.mkv`.
+        cfg.movie_file_format = "{Movie Title}.mkv".into();
+        assert_eq!(
+            render_movie_filename(&cfg, &win_movie, "mkv"),
+            "Movie.mkv"
+        );
+
+        // `{Quality Full}` includes Proper / Repack revision; `{Quality Title}` always omits it.
+        let proper_ctx = NamingContext {
+            title: "Show".into(),
+            quality_source: Some("WEB-DL".into()),
+            resolution: Some("1080p".into()),
+            original_filename: Some("Show.S01E01.PROPER.1080p.WEB-DL-NTb.mkv".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_template("{Quality Full}", &cfg, &proper_ctx),
+            "WEB-DL-1080p Proper"
+        );
+        assert_eq!(
+            render_template("{Quality Title}", &cfg, &proper_ctx),
+            "WEB-DL-1080p"
+        );
+
+        let repack_ctx = NamingContext {
+            original_filename: Some("Show.S01E01.REPACK.1080p.WEB-DL-NTb.mkv".into()),
+            ..proper_ctx.clone()
+        };
+        assert_eq!(
+            render_template("{Quality Full}", &cfg, &repack_ctx),
+            "WEB-DL-1080p Repack"
+        );
+        assert_eq!(
+            render_template("{Quality Title}", &cfg, &repack_ctx),
+            "WEB-DL-1080p"
         );
     }
 }

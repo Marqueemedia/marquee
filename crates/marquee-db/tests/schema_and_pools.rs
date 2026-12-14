@@ -1719,12 +1719,12 @@ async fn migrations_000004_and_000003_down_and_up_roundtrip_preserves_sqlite_seq
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(3))
+    Migrator::down(&conn, Some(4))
         .await
-        .expect("down 000005 + 000004 + 000003 must succeed cleanly");
+        .expect("down 000006 + 000005 + 000004 + 000003 must succeed cleanly");
     Migrator::up(&conn, None)
         .await
-        .expect("re-up 000003 + 000004 + 000005 must succeed cleanly");
+        .expect("re-up 000003..=000006 must succeed cleanly");
 
     // Verify kept library survived (remapped from best_match -> none by 000003::down) and
     // inserting a new library gets an ID strictly greater than deleted_lib_id (sqlite_sequence preserved!).

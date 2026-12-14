@@ -206,11 +206,12 @@ async fn refresh_media_metadata(
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_tmdb_and_quality(
+        .refresh_metadata_with_settings(
             MediaItemId::new(id),
             &tmdb,
             None,
             Some(&state.runtime.quality),
+            Some(&state.runtime.settings),
         )
         .await?;
     Ok(Json(updated.into()))
@@ -243,11 +244,12 @@ async fn rematch_media_item(
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_tmdb_and_quality(
+        .refresh_metadata_with_settings(
             mid,
             &tmdb,
             Some(body.tmdb_id),
             Some(&state.runtime.quality),
+            Some(&state.runtime.settings),
         )
         .await?;
     if updated.media_type != MediaType::Movie

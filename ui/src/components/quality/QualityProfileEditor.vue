@@ -48,7 +48,7 @@ const draft = ref<DraftState | null>(null);
 const dirty = ref(false);
 const saving = ref(false);
 const deleting = ref(false);
-const showRawScores = ref(false);
+const showRawScores = ref(true);
 const showAllProfiles = ref(false);
 const showCreateModal = ref(false);
 const pendingDelete = ref<DraftState | null>(null);
@@ -131,20 +131,31 @@ function handleMediaTypeChange(): void {
   if (draft.value && draft.value.mode === 'simple') {
     const isTv = draft.value.media_type === 'series' || draft.value.media_type === 'anime';
     const stages = isTv ? TV_STAGES : MOVIE_STAGES;
-    const allowedNames = draft.value.qualities.filter((q) => q.allowed).map((q) => q.name);
+    const validTierSet = new Set(stages.flatMap((s) => s.tiers.map((t) => t.toLowerCase())));
+    let allowedNames = draft.value.qualities
+      .filter((q) => q.allowed && validTierSet.has(q.name.toLowerCase()))
+      .map((q) => q.name);
+    if (!allowedNames.length) {
+      const fallbackStage = stages.find((s) => s.id === '1080p_web') ?? stages[0];
+      allowedNames = fallbackStage ? [...fallbackStage.tiers] : ['WEBDL-1080p'];
+    }
     draft.value.qualities = defaultTiers(allowedNames, stages);
     const matchingStage =
-      stages.find((s) =>
-        s.tiers.some((t) => t.toLowerCase() === draft.value!.cutoff_quality.toLowerCase()),
+      stages.find(
+        (s) =>
+          s.tiers.some((t) => t.toLowerCase() === draft.value!.cutoff_quality.toLowerCase()) &&
+          s.tiers.some((t) => allowedNames.some((a) => a.toLowerCase() === t.toLowerCase())),
       ) ??
       stages.find((s) =>
-        s.tiers.some((t) =>
-          allowedNames.some((a) => a.toLowerCase() === t.toLowerCase()),
-        ),
+        s.tiers.some((t) => allowedNames.some((a) => a.toLowerCase() === t.toLowerCase())),
       ) ??
       stages[0];
     if (matchingStage) {
       draft.value.cutoff_quality = matchingStage.canonical;
+    }
+    if (draft.value.media_type !== 'anime') {
+      draft.value.simple_config.anime_preset = null;
+      draft.value.simple_config.prefer_seadex = false;
     }
   }
   markDirty();
@@ -179,14 +190,14 @@ async function runSimulation(): Promise<void> {
         cutoff_quality: d.cutoff_quality,
         min_format_score: toFiniteInt(d.min_format_score, 0),
         cutoff_format_score: d.mode === 'simple' ? 0 : toFiniteInt(d.cutoff_format_score, 0),
-        min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 0 }),
+        min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 1 }),
         qualities: d.qualities,
         format_scores: d.format_scores,
         simple_config: d.mode === 'simple' ? d.simple_config : null,
       },
       custom_release_title: customTitle || null,
       custom_size_gb: customTitle ? toFiniteNumber(customSizeGb.value, 8.5, { min: 0.1 }) : null,
-      runtime_mins: d.media_type === 'series' || d.media_type === 'anime' ? 45 : 120,
+      runtime_mins: d.media_type === 'anime' ? 24 : d.media_type === 'series' ? 45 : 120,
     });
     if (seq === simRequestSeq) {
       simulation.value = result;
@@ -216,7 +227,7 @@ async function saveProfile(): Promise<void> {
       cutoff_quality: d.cutoff_quality,
       min_format_score: toFiniteInt(d.min_format_score, 0),
       cutoff_format_score: d.mode === 'simple' ? 0 : toFiniteInt(d.cutoff_format_score, 0),
-      min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 0 }),
+      min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 1 }),
       qualities: d.qualities,
       format_scores: d.format_scores,
       simple_config: d.mode === 'simple' ? d.simple_config : null,
