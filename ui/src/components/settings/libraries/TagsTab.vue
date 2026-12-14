@@ -7,6 +7,7 @@ import { ApiClientError } from '@/lib/api';
 const props = defineProps<{
   tags: TagResponse[];
   canManage: boolean;
+  canDelete: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -38,7 +39,7 @@ async function handleCreateTag(): Promise<void> {
 
 <template>
   <section class="space-y-4">
-    <form class="flex gap-2 max-w-md" @submit.prevent="handleCreateTag">
+    <form v-if="canManage" class="flex gap-2 max-w-md" @submit.prevent="handleCreateTag">
       <input
         v-model="newTagName"
         type="text"
@@ -61,9 +62,10 @@ async function handleCreateTag(): Promise<void> {
         <span class="text-fg">{{ tag.name }}</span>
         <span class="text-muted tabular-nums">({{ tag.total_usages }})</span>
         <button
+          v-if="canDelete"
           type="button"
           class="text-subtle hover:text-err cursor-pointer"
-          aria-label="Delete tag"
+          :aria-label="`Delete tag ${tag.name}`"
           @click="emit('delete', tag)"
         >
           <Trash2 class="h-3 w-3" />

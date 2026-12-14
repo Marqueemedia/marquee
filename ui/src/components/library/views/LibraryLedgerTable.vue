@@ -68,6 +68,7 @@ const emit = defineEmits<{
                   :alt="card.title"
                   loading="lazy"
                   decoding="async"
+                  referrerpolicy="no-referrer"
                   class="h-9 w-6 shrink-0 border border-border object-cover rounded-ui"
                 />
                 <div class="min-w-0">

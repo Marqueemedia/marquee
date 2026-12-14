@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
 import {
   Check,
   CheckCircle2,
@@ -96,6 +97,7 @@ const AUDIT_CATEGORIES: { id: AuditCategory; label: string }[] = [
 ];
 
 const auth = useAuthStore();
+const router = useRouter();
 const activeTab = ref<'keys' | 'sessions' | 'audit'>('keys');
 const loading = ref(true);
 const error = ref('');
@@ -120,8 +122,29 @@ const auditHasMore = ref(false);
 const AUDIT_PAGE_SIZE = 100;
 let loadSeq = 0;
 
-const deleteTarget = ref<{ kind: 'key' | 'session' | 'other_sessions'; id: string; label: string } | null>(null);
+const deleteTarget = ref<{
+  kind: 'key' | 'session' | 'other_sessions';
+  id: string;
+  label: string;
+  isCurrent?: boolean;
+} | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(target: {
+  kind: 'key' | 'session' | 'other_sessions';
+  id: string;
+  label: string;
+  isCurrent?: boolean;
+}): void {
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 const canViewAudit = computed(() => auth.hasPermission('system.audit'));
 
@@ -270,23 +293,31 @@ async function copyRevealed(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  deleteError.value = null;
   error.value = '';
   feedback.value = '';
   try {
-    if (deleteTarget.value.kind === 'key') {
-      await deleteApiKey(deleteTarget.value.id);
-      feedback.value = `Revoked API key "${deleteTarget.value.label}".`;
-    } else if (deleteTarget.value.kind === 'session') {
-      await revokeSession(deleteTarget.value.id);
+    const target = deleteTarget.value;
+    if (target.kind === 'key') {
+      await deleteApiKey(target.id);
+      feedback.value = `Revoked API key "${target.label}".`;
+    } else if (target.kind === 'session') {
+      await revokeSession(target.id);
+      if (target.isCurrent) {
+        closeDeleteModal();
+        await auth.logout();
+        if (router) await router.replace('/login');
+        return;
+      }
       feedback.value = 'Session revoked.';
     } else {
       const res = await revokeOtherSessions();
       feedback.value = `Revoked ${res.revoked} other session(s).`;
     }
-    deleteTarget.value = null;
+    closeDeleteModal();
     await loadTab();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Revocation failed.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Revocation failed.';
   } finally {
     deleting.value = false;
   }
@@ -435,7 +466,9 @@ onMounted(() => void loadTab());
           <button
             type="button"
             class="btn btn-sm text-err shrink-0"
-            @click="deleteTarget = { kind: 'key', id: String(k.id), label: k.name }"
+            :aria-label="`Revoke API key ${k.name}`"
+            title="Revoke API key"
+            @click="requestDelete({ kind: 'key', id: String(k.id), label: k.name })"
           >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
@@ -449,7 +482,7 @@ onMounted(() => void loadTab());
         <button
           type="button"
           class="btn btn-sm text-err"
-          @click="deleteTarget = { kind: 'other_sessions', id: 'others', label: `${otherSessionsCount} other session(s)` }"
+          @click="requestDelete({ kind: 'other_sessions', id: 'others', label: `${otherSessionsCount} other session(s)` })"
         >
           <LogOut class="h-3.5 w-3.5" />
           <span>Revoke All Other Sessions ({{ otherSessionsCount }})</span>
@@ -480,7 +513,7 @@ onMounted(() => void loadTab());
           <button
             type="button"
             class="btn btn-sm text-err shrink-0"
-            @click="deleteTarget = { kind: 'session', id: s.id, label: s.ip_address || s.id }"
+            @click="requestDelete({ kind: 'session', id: s.id, label: s.ip_address || s.id, isCurrent: s.is_current })"
           >
             Revoke
           </button>
@@ -593,11 +626,18 @@ onMounted(() => void loadTab());
             ? 'Revoke All Other Sessions'
             : 'Revoke Session'
       "
-      :message="deleteTarget ? `Revoke '${deleteTarget.label}'?` : null"
+      :message="
+        deleteTarget
+          ? deleteTarget.isCurrent
+            ? `Revoke your current session (${deleteTarget.label})? You will be signed out immediately.`
+            : `Revoke '${deleteTarget.label}'?`
+          : null
+      "
       confirm-label="Revoke"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

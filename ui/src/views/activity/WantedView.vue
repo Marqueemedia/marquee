@@ -17,7 +17,7 @@ import { useShellStore } from '@/stores/shell';
 
 const auth = useAuthStore();
 const shell = useShellStore();
-const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canSearchQueue = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
 
 const activeTab = ref<'missing' | 'cutoff'>('missing');
 const mediaTypeFilter = ref<'all' | 'movie' | 'series' | 'anime'>('all');
@@ -134,10 +134,11 @@ function toggleOne(item: WantedItemResponse): void {
 }
 
 async function searchSingle(item: WantedItemResponse): Promise<void> {
-  if (!canManage.value || rowSearchingKey.value || batchProgress.value) return;
+  if (!canSearchQueue.value || rowSearchingKey.value || batchProgress.value) return;
   const key = itemKey(item);
   rowSearchingKey.value = key;
   feedback.value = '';
+  error.value = '';
   try {
     const res = await automaticSearch({
       version_target_id: String(item.version_target_id),
@@ -145,7 +146,16 @@ async function searchSingle(item: WantedItemResponse): Promise<void> {
       episode: item.episode_number ?? undefined,
     });
     const accepted = res.releases.filter((r) => r.accepted).length;
-    feedback.value = `Searched "${item.title}": ${accepted} acceptable of ${res.releases.length} release(s).`;
+    const grabbed = res.grabbed ?? 0;
+    const delayed = res.delayed ?? 0;
+    const grabErrors = res.grab_errors?.length ?? 0;
+    const parts = [
+      `Searched "${item.title}": ${accepted}/${res.releases.length} acceptable`,
+      `${grabbed} grabbed`,
+      `${delayed} delayed`,
+    ];
+    if (grabErrors > 0) parts.push(`${grabErrors} grab error(s)`);
+    feedback.value = `${parts.join(', ')}.`;
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Search failed.';
   } finally {
@@ -154,7 +164,7 @@ async function searchSingle(item: WantedItemResponse): Promise<void> {
 }
 
 async function searchSelected(): Promise<void> {
-  if (!canManage.value || batchProgress.value) return;
+  if (!canSearchQueue.value || batchProgress.value) return;
   const chosen = filteredItems.value.filter((i) => selectedKeys.value.has(itemKey(i)));
   if (chosen.length === 0) return;
 
@@ -163,15 +173,21 @@ async function searchSelected(): Promise<void> {
   error.value = '';
   let ok = 0;
   let failed = 0;
+  let totalGrabbed = 0;
+  let totalDelayed = 0;
+  let totalGrabErrors = 0;
   for (const item of chosen) {
     batchProgress.value = { current: batchProgress.value.current + 1, total: chosen.length };
     try {
-      await automaticSearch({
+      const res = await automaticSearch({
         version_target_id: String(item.version_target_id),
         season: item.season_number ?? undefined,
         episode: item.episode_number ?? undefined,
       });
       ok += 1;
+      totalGrabbed += res.grabbed ?? 0;
+      totalDelayed += res.delayed ?? 0;
+      totalGrabErrors += res.grab_errors?.length ?? 0;
     } catch {
       failed += 1;
     }
@@ -181,7 +197,13 @@ async function searchSelected(): Promise<void> {
     error.value = `${failed} of ${chosen.length} search request(s) failed.`;
   }
   if (ok > 0) {
-    feedback.value = `Batch search completed for ${ok} of ${chosen.length} item(s).`;
+    const parts = [
+      `Batch search completed for ${ok}/${chosen.length} item(s)`,
+      `${totalGrabbed} grabbed`,
+      `${totalDelayed} delayed`,
+    ];
+    if (totalGrabErrors > 0) parts.push(`${totalGrabErrors} grab error(s)`);
+    feedback.value = `${parts.join(', ')}.`;
   }
 }
 </script>
@@ -191,7 +213,7 @@ async function searchSelected(): Promise<void> {
     <CommandBar :metrics="[{ label: `${total} items` }]">
       <template #actions>
         <button
-          v-if="canManage"
+          v-if="canSearchQueue"
           type="button"
           class="btn btn-primary"
           :disabled="selectedKeys.size === 0 || Boolean(batchProgress)"
@@ -242,7 +264,7 @@ async function searchSelected(): Promise<void> {
 
         <select
           v-model="libraryFilter"
-          class="field w-auto text-base sm:text-sm"
+          class="field w-auto max-w-full min-w-0 text-base sm:text-sm"
           aria-label="Filter by library"
         >
           <option value="all">All Libraries</option>
@@ -266,7 +288,7 @@ async function searchSelected(): Promise<void> {
 
     <div v-else class="border border-border rounded-ui bg-card overflow-hidden">
       <div class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 text-xs">
-        <label v-if="canManage" class="inline-flex items-center gap-2 cursor-pointer font-mono text-muted">
+        <label v-if="canSearchQueue" class="inline-flex items-center gap-2 cursor-pointer font-mono text-muted">
           <input
             type="checkbox"
             class="accent-[var(--accent)]"
@@ -289,7 +311,7 @@ async function searchSelected(): Promise<void> {
         >
           <div class="flex items-start gap-2.5 min-w-0 flex-1">
             <input
-              v-if="canManage"
+              v-if="canSearchQueue"
               type="checkbox"
               class="mt-1 accent-[var(--accent)] shrink-0"
               :aria-label="`Select ${item.title}`"
@@ -329,7 +351,7 @@ async function searchSelected(): Promise<void> {
               {{ formatDate(item.air_date) }}
             </span>
             <button
-              v-if="canManage"
+              v-if="canSearchQueue"
               type="button"
               class="btn btn-sm"
               :disabled="rowSearchingKey === itemKey(item) || Boolean(batchProgress)"

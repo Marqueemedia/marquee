@@ -50,6 +50,7 @@ pub fn matches_external_id(entry_name: &str, external_id: &str) -> bool {
 
 struct DirHealth {
     exists: bool,
+    is_symlink: bool,
     is_dir: bool,
     readable: bool,
     writable: bool,
@@ -57,17 +58,28 @@ struct DirHealth {
 
 async fn inspect_dir(path: &str) -> DirHealth {
     let dir = Path::new(path);
-    let Ok(meta) = tokio::fs::metadata(dir).await else {
+    let Ok(meta) = tokio::fs::symlink_metadata(dir).await else {
         return DirHealth {
             exists: false,
+            is_symlink: false,
             is_dir: false,
             readable: false,
             writable: false,
         };
     };
+    if meta.file_type().is_symlink() {
+        return DirHealth {
+            exists: true,
+            is_symlink: true,
+            is_dir: false,
+            readable: false,
+            writable: false,
+        };
+    }
     if !meta.is_dir() {
         return DirHealth {
             exists: true,
+            is_symlink: false,
             is_dir: false,
             readable: false,
             writable: false,
@@ -90,10 +102,24 @@ async fn inspect_dir(path: &str) -> DirHealth {
 
     DirHealth {
         exists: true,
+        is_symlink: false,
         is_dir: true,
         readable,
         writable,
     }
+}
+
+async fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<()> {
+    let meta = tokio::fs::symlink_metadata(path).await.with_context(|| {
+        format!("{label} does not exist or cannot be inspected: {}", path.display())
+    })?;
+    if meta.file_type().is_symlink() {
+        bail!("{label} must not be a symlink: {}", path.display());
+    }
+    if !meta.file_type().is_dir() {
+        bail!("{label} is not a directory: {}", path.display());
+    }
+    Ok(())
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
@@ -160,6 +186,9 @@ pub async fn test(conn: &ClientConnection) -> Result<ClientTestResult> {
         bail!("Watch folder path is required");
     }
     let watch_health = inspect_dir(watch_raw).await;
+    if watch_health.is_symlink {
+        bail!("Watch folder must not be a symlink: {watch_raw}");
+    }
     if !watch_health.exists || !watch_health.is_dir {
         bail!("Watch folder does not exist or is not a directory: {watch_raw}");
     }
@@ -174,6 +203,9 @@ pub async fn test(conn: &ClientConnection) -> Result<ClientTestResult> {
         .filter(|s| !s.is_empty())
     {
         let comp_health = inspect_dir(completed_raw).await;
+        if comp_health.is_symlink {
+            bail!("Completed folder must not be a symlink: {completed_raw}");
+        }
         if !comp_health.exists || !comp_health.is_dir {
             bail!("Completed folder does not exist or is not a directory: {completed_raw}");
         }
@@ -202,16 +234,7 @@ pub async fn add_download(
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
     let watch_dir = Path::new(conn.base_url.trim());
-    let watch_is_dir = tokio::fs::metadata(watch_dir)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if !watch_is_dir {
-        bail!(
-            "Blackhole watch folder does not exist: {}",
-            watch_dir.display()
-        );
-    }
+    ensure_non_symlink_dir(watch_dir, "Blackhole watch folder").await?;
 
     let watch_canonical = tokio::fs::canonicalize(watch_dir)
         .await
@@ -224,13 +247,38 @@ pub async fn add_download(
 
     let target_dir: PathBuf = if !add.category.trim().is_empty() {
         let cat_dir = watch_dir.join(sanitize_filename_stem(add.category.trim()));
-        let cat_inside = match tokio::fs::canonicalize(&cat_dir).await {
-            Ok(cat_canon) if cat_canon.is_dir() && cat_canon.starts_with(&watch_canonical) => {
-                Some(cat_dir)
+        match tokio::fs::symlink_metadata(&cat_dir).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Blackhole category folder must not be a symlink: {}",
+                        cat_dir.display()
+                    );
+                }
+                if meta.file_type().is_dir() {
+                    let cat_canon = tokio::fs::canonicalize(&cat_dir).await?;
+                    if cat_canon.starts_with(&watch_canonical) {
+                        cat_dir
+                    } else {
+                        bail!(
+                            "Blackhole category folder escapes watch folder: {}",
+                            cat_dir.display()
+                        );
+                    }
+                } else {
+                    watch_dir.to_path_buf()
+                }
             }
-            _ => None,
-        };
-        cat_inside.unwrap_or_else(|| watch_dir.to_path_buf())
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => watch_dir.to_path_buf(),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed inspecting Blackhole category folder {}",
+                        cat_dir.display()
+                    )
+                });
+            }
+        }
     } else {
         watch_dir.to_path_buf()
     };
@@ -273,13 +321,16 @@ pub async fn add_download(
                     bail!("Release download redirect missing Location header");
                 };
                 if conn.client_type == DownloadClientType::TorrentBlackhole && is_magnet(loc) {
+                    crate::downloads::validate_download_url(loc, true)?;
                     resolved_magnet = Some(loc.to_string());
                     break;
                 }
                 let next_url = url::Url::parse(&current_url)
                     .and_then(|base| base.join(loc))
                     .context("Invalid redirect URL during Blackhole fetch")?;
-                current_url = next_url.to_string();
+                let next_url_str = next_url.to_string();
+                crate::downloads::validate_download_url(&next_url_str, false)?;
+                current_url = next_url_str;
                 continue;
             }
 
@@ -307,6 +358,20 @@ pub async fn add_download(
     };
 
     let dest_path = target_dir.join(format!("{stem}.{ext}"));
+    if let Ok(dest_meta) = tokio::fs::symlink_metadata(&dest_path).await {
+        if dest_meta.file_type().is_symlink() {
+            bail!(
+                "Refusing to overwrite symlink at Blackhole destination {}",
+                dest_path.display()
+            );
+        }
+        if dest_meta.file_type().is_dir() {
+            bail!(
+                "Refusing to overwrite directory at Blackhole destination {}",
+                dest_path.display()
+            );
+        }
+    }
     let unique = Uuid::new_v4().simple();
     let tmp_path = target_dir.join(format!(".{stem}.{unique}.tmp"));
     let write_res: Result<()> = async {
@@ -330,6 +395,15 @@ pub async fn add_download(
     if let Err(e) = write_res {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(e);
+    }
+    if let Ok(dest_meta) = tokio::fs::symlink_metadata(&dest_path).await
+        && (dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir())
+    {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        bail!(
+            "Refusing to overwrite symlink or directory at Blackhole destination {}",
+            dest_path.display()
+        );
     }
     if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -356,13 +430,7 @@ pub async fn fetch_queue(
     };
 
     let completed_dir = Path::new(completed_raw);
-    let completed_is_dir = tokio::fs::metadata(completed_dir)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if !completed_is_dir {
-        bail!("Blackhole completed folder does not exist: {completed_raw}");
-    }
+    ensure_non_symlink_dir(completed_dir, "Blackhole completed folder").await?;
     let completed_canonical = tokio::fs::canonicalize(completed_dir)
         .await
         .with_context(|| format!("Failed to canonicalize completed folder {completed_raw}"))?;
@@ -458,7 +526,9 @@ pub async fn remove_download(
         return Ok(());
     };
 
-    let base = tokio::fs::canonicalize(completed_raw).await?;
+    let completed_dir = Path::new(completed_raw);
+    ensure_non_symlink_dir(completed_dir, "Blackhole completed folder").await?;
+    let base = tokio::fs::canonicalize(completed_dir).await?;
     // Reject path traversal components or non-filename inputs before touching the filesystem.
     let mut comps = Path::new(external_id).components();
     let is_single_normal = matches!(
@@ -591,5 +661,132 @@ mod tests {
 
         remove_download(&conn, "Movie.2025", true).await.unwrap();
         assert!(!video_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlinks_on_watch_category_completed_and_destination_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_watch = tmp.path().join("real_watch");
+        let real_comp = tmp.path().join("real_comp");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&real_watch).unwrap();
+        std::fs::create_dir_all(&real_comp).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let watch_link = tmp.path().join("watch_link");
+        let comp_link = tmp.path().join("comp_link");
+        std::os::unix::fs::symlink(&real_watch, &watch_link).unwrap();
+        std::os::unix::fs::symlink(&real_comp, &comp_link).unwrap();
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let req = AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            torrent_bytes: None,
+            title: "SafeMovie".to_string(),
+            category: String::new(),
+            tags: Vec::new(),
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        };
+
+        // Symlinked watch_dir rejected by test & add_download
+        let conn_watch_link = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: watch_link.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        assert!(test(&conn_watch_link).await.is_err());
+        assert!(add_download(&http, &conn_watch_link, &req).await.is_err());
+
+        // Symlinked completed_dir rejected by test, fetch_queue & remove_download
+        let conn_comp_link = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: real_watch.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: Some(comp_link.to_string_lossy().to_string()),
+        };
+        assert!(test(&conn_comp_link).await.is_err());
+        assert!(fetch_queue(&conn_comp_link, "1", "bh").await.is_err());
+        assert!(remove_download(&conn_comp_link, "Movie", true).await.is_err());
+
+        // Symlinked category subdir rejected by add_download
+        std::os::unix::fs::symlink(&outside, real_watch.join("movies")).unwrap();
+        let conn_real = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: real_watch.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: Some(real_comp.to_string_lossy().to_string()),
+        };
+        let req_cat = AddDownloadRequest {
+            category: "movies".to_string(),
+            ..req.clone()
+        };
+        assert!(add_download(&http, &conn_real, &req_cat).await.is_err());
+
+        // Symlinked dest_path rejected by add_download
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&victim, real_watch.join("SafeMovie.magnet")).unwrap();
+        assert!(add_download(&http, &conn_real, &req).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+    }
+
+    #[tokio::test]
+    async fn add_download_validates_magnet_redirect_location() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bad-magnet"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "magnet:?dn=NoInfohash"),
+            )
+            .mount(&srv)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let conn = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: tmp.path().to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let req = AddDownloadRequest {
+            download_url: format!("{}/bad-magnet", srv.uri()),
+            torrent_bytes: None,
+            title: "BadMagnet".to_string(),
+            category: String::new(),
+            tags: Vec::new(),
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        };
+
+        let err = add_download(&http, &conn, &req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("infohash"),
+            "expected invalid magnet infohash error, got: {err}"
+        );
     }
 }

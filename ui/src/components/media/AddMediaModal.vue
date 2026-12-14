@@ -10,6 +10,7 @@ import {
   type MediaLookupResult,
   type MediaType,
 } from '@/api/media';
+import { getAutomationSettings } from '@/api/settings';
 import {
   createTarget,
   type MinimumAvailability,
@@ -56,6 +57,7 @@ const canGrab = computed(() => auth.hasPermission('queue.manage'));
 const folderName = ref('');
 const monitored = ref(true);
 const searchOnAdd = ref(canGrab.value);
+const userToggledSearchOnAdd = ref(false);
 const monitorPreset = ref<MonitorPreset>('all');
 const minimumAvailability = ref<MinimumAvailability>('released');
 const submitting = ref(false);
@@ -286,7 +288,17 @@ watch(
     results.value = [];
     monitored.value = true;
     resetRoutingState();
+    userToggledSearchOnAdd.value = false;
     searchOnAdd.value = canGrab.value;
+    if (canGrab.value && auth.hasPermission('system.settings')) {
+      void getAutomationSettings()
+        .then((auto) => {
+          if (props.open && !userToggledSearchOnAdd.value) {
+            searchOnAdd.value = Boolean(auto.auto_search_on_add);
+          }
+        })
+        .catch(() => {});
+    }
     if (props.initialSelection) {
       const initial = props.initialSelection;
       activeType.value = props.mediaType ?? initial.media_type;
@@ -427,6 +439,7 @@ onBeforeUnmount(() => {
               :alt="selected.title"
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="h-20 w-14 shrink-0 border border-border object-cover rounded-ui"
             />
             <div class="min-w-0 space-y-1">
@@ -540,6 +553,7 @@ onBeforeUnmount(() => {
                 type="checkbox"
                 class="h-4 w-4 accent-accent"
                 :disabled="!monitored || !canGrab"
+                @change="userToggledSearchOnAdd = true"
               />
               Search for missing media immediately after adding
             </label>

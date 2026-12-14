@@ -186,6 +186,11 @@ pub trait DownloadClient: Send + Sync {
         ratio: Option<f64>,
         mins: Option<i32>,
     ) -> Result<()>;
+    /// Look up specific tracked download IDs that may have aged past the default queue/history
+    /// window (e.g. busy SABnzbd/NZBGet servers with >150 history entries).
+    async fn lookup_missing_ids(&self, _external_ids: &[String]) -> Result<Vec<QueueItem>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -536,6 +541,37 @@ impl DownloadClient for HttpDownloadClient {
             | DownloadClientType::Nzbget
             | DownloadClientType::TorrentBlackhole
             | DownloadClientType::UsenetBlackhole => Ok(()),
+        }
+    }
+
+    async fn lookup_missing_ids(&self, external_ids: &[String]) -> Result<Vec<QueueItem>> {
+        if external_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.conn.client_type {
+            DownloadClientType::Sabnzbd => {
+                let http = self.client()?;
+                sabnzbd::fetch_history_by_ids(
+                    &http,
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                    external_ids,
+                )
+                .await
+            }
+            DownloadClientType::Nzbget => {
+                let http = self.client()?;
+                nzbget::fetch_history_by_ids(
+                    &http,
+                    &self.conn,
+                    &self.client_id,
+                    &self.client_name,
+                    external_ids,
+                )
+                .await
+            }
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -932,6 +968,38 @@ fn decode_base32(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns `true` when a Remote Path Mapping `host` rule matches the given download client.
+/// Supports wildcard `"*"`, hostname (case-insensitive), `host:port`, numeric/string `client_id`,
+/// and full `client_base_url` matches.
+pub fn remote_path_mapping_matches_client(
+    mapping_host: &str,
+    client_base_url: &str,
+    client_id: &str,
+) -> bool {
+    let host_rule = mapping_host.trim();
+    if host_rule.is_empty() {
+        return false;
+    }
+    if host_rule == "*"
+        || host_rule == client_id
+        || host_rule.eq_ignore_ascii_case(client_base_url.trim())
+    {
+        return true;
+    }
+    let Some(parsed_url) = Url::parse(client_base_url.trim()).ok() else {
+        return false;
+    };
+    let Some(client_host) = parsed_url.host_str() else {
+        return false;
+    };
+    if host_rule.eq_ignore_ascii_case(client_host) {
+        return true;
+    }
+    parsed_url
+        .port()
+        .is_some_and(|p| host_rule.eq_ignore_ascii_case(&format!("{client_host}:{p}")))
+}
+
 /// Apply the most specific matching Remote Path Mapping for a client URL/host.
 pub fn apply_remote_path_mappings(
     client_base_url: &str,
@@ -939,29 +1007,12 @@ pub fn apply_remote_path_mappings(
     remote_path: &str,
     mappings: &[RemotePathMappingRule],
 ) -> String {
-    let parsed_url = Url::parse(client_base_url).ok();
-    let client_host = parsed_url
-        .as_ref()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    let client_host_port = parsed_url.as_ref().and_then(|u| {
-        let host = u.host_str()?;
-        u.port().map(|p| format!("{host}:{p}").to_ascii_lowercase())
-    });
-
     let norm_remote = normalize_slashes(remote_path);
     let is_windows_remote = is_windows_drive_path(&norm_remote);
 
     let mut best: Option<(&RemotePathMappingRule, usize, bool)> = None;
     for m in mappings {
-        let host_matches = m.host == "*"
-            || m.host.eq_ignore_ascii_case(&client_host)
-            || client_host_port
-                .as_deref()
-                .is_some_and(|hp| m.host.eq_ignore_ascii_case(hp))
-            || m.host == client_id
-            || m.host.eq_ignore_ascii_case(client_base_url);
-        if !host_matches {
+        if !remote_path_mapping_matches_client(&m.host, client_base_url, client_id) {
             continue;
         }
 
@@ -1110,5 +1161,28 @@ mod tests {
             ),
             "/mnt/dl/Movie/file.mkv"
         );
+    }
+
+    #[test]
+    fn remote_path_mapping_matches_client_supports_wildcard_host_hostport_id_and_url() {
+        assert!(remote_path_mapping_matches_client("*", "http://qbit.local:8080", "1"));
+        assert!(remote_path_mapping_matches_client("QBIT.LOCAL", "http://qbit.local:8080", "1"));
+        assert!(remote_path_mapping_matches_client("qbit.local:8080", "http://qbit.local:8080", "1"));
+        assert!(remote_path_mapping_matches_client("1", "http://qbit.local:8080", "1"));
+        assert!(remote_path_mapping_matches_client(
+            "http://qbit.local:8080",
+            "http://qbit.local:8080",
+            "1"
+        ));
+        assert!(!remote_path_mapping_matches_client(
+            "other.local",
+            "http://qbit.local:8080",
+            "1"
+        ));
+        assert!(!remote_path_mapping_matches_client(
+            "qbit.local:9091",
+            "http://qbit.local:8080",
+            "1"
+        ));
     }
 }

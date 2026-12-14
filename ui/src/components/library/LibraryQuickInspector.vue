@@ -331,6 +331,7 @@ onUnmounted(() => {
           :alt="card.title"
           loading="lazy"
           decoding="async"
+          referrerpolicy="no-referrer"
           class="h-24 w-16 shrink-0 border border-border object-cover rounded-ui"
         />
         <div class="min-w-0 flex-1 space-y-1">

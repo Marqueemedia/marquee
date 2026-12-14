@@ -34,13 +34,16 @@ pub struct RecycleBinCleanupSummary {
     pub pruned_dirs: usize,
 }
 
+const ECRYPTFS_FALLBACK_MAX_BYTES: usize = 140;
+const RENAME_LOCK_BACKOFF_MS: &[u64] = &[50, 100, 150];
+
 fn is_cross_device_error(err: &std::io::Error) -> bool {
     if err.kind() == ErrorKind::CrossesDevices {
         return true;
     }
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(18) // EXDEV
+        err.raw_os_error() == Some(libc::EXDEV)
     }
     #[cfg(windows)]
     {
@@ -49,6 +52,115 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     #[cfg(not(any(unix, windows)))]
     {
         false
+    }
+}
+
+fn is_name_too_long_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::InvalidFilename {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ENAMETOOLONG)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EACCES))
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+    for &delay_ms in RENAME_LOCK_BACKOFF_MS {
+        match std::fs::rename(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_rename_lock_error(&err) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::rename(src, dest)
+}
+
+fn format_rename_error(context: &str, src: &Path, dest: &Path, err: &std::io::Error) -> CoreError {
+    if is_transient_rename_lock_error(err) {
+        CoreError::Internal(anyhow::anyhow!(
+            "{context} '{}' -> '{}' failed after retries due to file lock/permission contention (e.g. SMB oplock or active media handle): {err}",
+            src.display(),
+            dest.display()
+        ))
+    } else {
+        CoreError::Internal(anyhow::anyhow!(
+            "{context} '{}' -> '{}': {err}",
+            src.display(),
+            dest.display()
+        ))
+    }
+}
+
+fn build_shortened_dest_on_enametoolong(dest: &Path) -> Option<PathBuf> {
+    let parent = dest.parent()?;
+    let fname = dest.file_name()?.to_str()?;
+    if fname.len() <= ECRYPTFS_FALLBACK_MAX_BYTES {
+        return None;
+    }
+    let shortened =
+        marquee_domain::naming::truncate_filename_bytes(fname, ECRYPTFS_FALLBACK_MAX_BYTES);
+    if shortened.is_empty() || shortened == fname {
+        return None;
+    }
+    let candidate = parent.join(&shortened);
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+        && (meta.file_type().is_symlink() || meta.file_type().is_dir())
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn rename_with_retry_and_fallback(
+    src: &Path,
+    dest: &Path,
+    allow_enametoolong_fallback: bool,
+    context: &str,
+) -> Result<PathBuf, CoreError> {
+    match rename_with_retry(src, dest) {
+        Ok(()) => Ok(dest.to_path_buf()),
+        Err(e) if allow_enametoolong_fallback && is_name_too_long_error(&e) => {
+            if let Some(short_dest) = build_shortened_dest_on_enametoolong(dest) {
+                tracing::warn!(
+                    original_dest = %dest.display(),
+                    shortened_dest = %short_dest.display(),
+                    "Destination filename hit ENAMETOOLONG (e.g. eCryptfs 143-byte cap); retrying with 140-byte truncated filename"
+                );
+                rename_with_retry(src, &short_dest)
+                    .map_err(|e2| format_rename_error(context, src, &short_dest, &e2))?;
+                return Ok(short_dest);
+            }
+            Err(format_rename_error(context, src, dest, &e))
+        }
+        Err(e) => Err(format_rename_error(context, src, dest, &e)),
     }
 }
 
@@ -84,6 +196,28 @@ pub fn atomic_transfer_file(
     mode: TransferMode,
     perms: Option<(&str, &str)>,
 ) -> Result<TransferOutcome, CoreError> {
+    atomic_transfer_file_inner(src, dest, mode, perms, false).map(|(outcome, _)| outcome)
+}
+
+/// Transfers `src` to `dest`, returning both the [`TransferOutcome`] and the actual final
+/// destination path (which may have been truncated to 140 UTF-8 bytes preserving its extension
+/// if the target filesystem rejected the original filename with `ENAMETOOLONG`, e.g. eCryptfs).
+pub fn atomic_transfer_file_with_fallback(
+    src: &Path,
+    dest: &Path,
+    mode: TransferMode,
+    perms: Option<(&str, &str)>,
+) -> Result<(TransferOutcome, PathBuf), CoreError> {
+    atomic_transfer_file_inner(src, dest, mode, perms, true)
+}
+
+fn atomic_transfer_file_inner(
+    src: &Path,
+    dest: &Path,
+    mode: TransferMode,
+    perms: Option<(&str, &str)>,
+    allow_enametoolong_fallback: bool,
+) -> Result<(TransferOutcome, PathBuf), CoreError> {
     ensure_regular_non_symlink_file(src, "transfer source")?;
 
     let dest_meta = std::fs::symlink_metadata(dest).ok();
@@ -117,30 +251,29 @@ pub fn atomic_transfer_file(
         );
         let casing_matches = src_c.file_name() == dest.file_name();
         if mode != TransferMode::Move || (same_parent && casing_matches) {
-            return Ok(TransferOutcome::AlreadyInPlace);
+            return Ok((TransferOutcome::AlreadyInPlace, dest.to_path_buf()));
         }
         // Handle true case-only rename safely via intermediate temp sibling.
         let parent = dest.parent().ok_or_else(|| {
             CoreError::Internal(anyhow::anyhow!("Destination path has no parent directory"))
         })?;
         let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
-        std::fs::rename(src, &tmp).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!(
-                "Failed staging case-only rename '{}' -> '{}': {e}",
-                src.display(),
-                tmp.display()
-            ))
-        })?;
-        if let Err(e) = std::fs::rename(&tmp, dest) {
-            let _ = std::fs::rename(&tmp, src);
-            return Err(CoreError::Internal(anyhow::anyhow!(
-                "Failed finishing rename '{}' -> '{}': {e}",
-                tmp.display(),
-                dest.display()
-            )));
-        }
-        apply_file_permissions(dest, perms);
-        return Ok(TransferOutcome::Moved);
+        rename_with_retry(src, &tmp)
+            .map_err(|e| format_rename_error("Failed staging case-only rename", src, &tmp, &e))?;
+        let final_dest = match rename_with_retry_and_fallback(
+            &tmp,
+            dest,
+            allow_enametoolong_fallback,
+            "Failed finishing case-only rename",
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = rename_with_retry(&tmp, src);
+                return Err(err);
+            }
+        };
+        apply_file_permissions(&final_dest, perms);
+        return Ok((TransferOutcome::Moved, final_dest));
     }
 
     let parent = dest.parent().ok_or_else(|| {
@@ -151,54 +284,78 @@ pub fn atomic_transfer_file(
     let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
     let _cleanup = TempFileGuard(&tmp);
 
-    let outcome = match mode {
+    let (outcome, final_dest) = match mode {
         TransferMode::HardlinkOrCopy => match std::fs::hard_link(src, &tmp) {
             Ok(()) => {
-                std::fs::rename(&tmp, dest).map_err(|e| {
-                    CoreError::Internal(anyhow::anyhow!(
-                        "Failed renaming hardlinked temp '{}' to '{}': {e}",
-                        tmp.display(),
-                        dest.display()
-                    ))
-                })?;
-                TransferOutcome::Hardlinked
+                let actual = rename_with_retry_and_fallback(
+                    &tmp,
+                    dest,
+                    allow_enametoolong_fallback,
+                    "Failed renaming hardlinked temp",
+                )?;
+                (TransferOutcome::Hardlinked, actual)
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                copy_to_tmp_and_rename(src, &tmp, dest)?;
-                TransferOutcome::Copied
+                let actual = copy_to_tmp_and_rename(
+                    src,
+                    &tmp,
+                    dest,
+                    false,
+                    allow_enametoolong_fallback,
+                )?;
+                (TransferOutcome::Copied, actual)
             }
         },
         TransferMode::Copy => {
-            copy_to_tmp_and_rename(src, &tmp, dest)?;
-            TransferOutcome::Copied
+            let actual =
+                copy_to_tmp_and_rename(src, &tmp, dest, false, allow_enametoolong_fallback)?;
+            (TransferOutcome::Copied, actual)
         }
-        TransferMode::Move => match std::fs::rename(src, dest) {
-            Ok(()) => TransferOutcome::Moved,
-            Err(e) if is_cross_device_error(&e) => {
-                copy_to_tmp_and_rename(src, &tmp, dest)?;
-                if let Err(rm_err) = std::fs::remove_file(src) {
-                    let _ = std::fs::remove_file(dest);
-                    return Err(CoreError::Internal(anyhow::anyhow!(
-                        "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
-                        dest.display(),
-                        src.display()
-                    )));
+        TransferMode::Move => {
+            let mut move_dest = dest.to_path_buf();
+            let first_attempt = rename_with_retry(src, &move_dest);
+            let rename_res = match first_attempt {
+                Ok(()) => Ok(()),
+                Err(e) if allow_enametoolong_fallback && is_name_too_long_error(&e) => {
+                    if let Some(short_dest) = build_shortened_dest_on_enametoolong(&move_dest) {
+                        tracing::warn!(
+                            original_dest = %move_dest.display(),
+                            shortened_dest = %short_dest.display(),
+                            "Move destination filename hit ENAMETOOLONG; retrying with 140-byte truncated filename"
+                        );
+                        move_dest = short_dest;
+                        rename_with_retry(src, &move_dest)
+                    } else {
+                        Err(e)
+                    }
                 }
-                TransferOutcome::Moved
+                Err(e) => Err(e),
+            };
+            match rename_res {
+                Ok(()) => (TransferOutcome::Moved, move_dest),
+                Err(e) if is_cross_device_error(&e) => {
+                    let actual = cross_device_copy_and_unlink(
+                        src,
+                        &tmp,
+                        &move_dest,
+                        allow_enametoolong_fallback,
+                    )?;
+                    (TransferOutcome::Moved, actual)
+                }
+                Err(e) => {
+                    return Err(format_rename_error("Failed moving", src, &move_dest, &e));
+                }
             }
-            Err(e) => {
-                return Err(CoreError::Internal(anyhow::anyhow!(
-                    "Failed moving '{}' to '{}': {e}",
-                    src.display(),
-                    dest.display()
-                )));
-            }
-        },
+        }
     };
 
-    apply_file_permissions(dest, perms);
-    Ok(outcome)
+    // Never chmod a hardlinked file: mutating its shared inode permissions can break seeding
+    // torrent clients or alter permissions on files still owned by external download clients.
+    if outcome != TransferOutcome::Hardlinked {
+        apply_file_permissions(&final_dest, perms);
+    }
+    Ok((outcome, final_dest))
 }
 
 struct TempFileGuard<'a>(&'a Path);
@@ -211,22 +368,93 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-fn copy_to_tmp_and_rename(src: &Path, tmp: &Path, dest: &Path) -> Result<(), CoreError> {
-    std::fs::copy(src, tmp).map_err(|e| {
+fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<u64, CoreError> {
+    let expected_len = std::fs::metadata(src)
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed reading source length for '{}': {e}",
+                src.display()
+            ))
+        })?
+        .len();
+    let mut src_file = std::fs::File::open(src).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed opening source '{}' for copy: {e}",
+            src.display()
+        ))
+    })?;
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed creating temp file '{}': {e}",
+                tmp.display()
+            ))
+        })?;
+    let copied = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed copying '{}' to temp '{}': {e}",
             src.display(),
             tmp.display()
         ))
     })?;
-    std::fs::rename(tmp, dest).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed renaming temp '{}' to '{}': {e}",
-            tmp.display(),
-            dest.display()
-        ))
-    })?;
+    verify_copied_length(src, expected_len, copied)?;
+    if sync_file {
+        tmp_file.sync_all().map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed syncing copied temp file '{}' before finalizing move: {e}",
+                tmp.display()
+            ))
+        })?;
+    }
+    Ok(copied)
+}
+
+fn verify_copied_length(src: &Path, expected_len: u64, copied_len: u64) -> Result<(), CoreError> {
+    if copied_len != expected_len {
+        return Err(CoreError::Internal(anyhow::anyhow!(
+            "Copied size mismatch for '{}': expected {expected_len} bytes, wrote {copied_len} bytes; refusing to finalize transfer",
+            src.display()
+        )));
+    }
     Ok(())
+}
+
+fn copy_to_tmp_and_rename(
+    src: &Path,
+    tmp: &Path,
+    dest: &Path,
+    sync_file: bool,
+    allow_enametoolong_fallback: bool,
+) -> Result<PathBuf, CoreError> {
+    copy_to_tmp_verified(src, tmp, sync_file)?;
+    rename_with_retry_and_fallback(
+        tmp,
+        dest,
+        allow_enametoolong_fallback,
+        "Failed renaming temp",
+    )
+}
+
+fn cross_device_copy_and_unlink(
+    src: &Path,
+    tmp: &Path,
+    dest: &Path,
+    allow_enametoolong_fallback: bool,
+) -> Result<PathBuf, CoreError> {
+    let actual_dest =
+        copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback)?;
+    if let Err(rm_err) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(&actual_dest);
+        return Err(CoreError::Internal(anyhow::anyhow!(
+            "Moved file copied to '{}' but failed removing source '{}': {rm_err}",
+            actual_dest.display(),
+            src.display()
+        )));
+    }
+    Ok(actual_dest)
 }
 
 pub(super) fn parse_safe_unix_mode(raw: &str) -> Option<u32> {
@@ -358,15 +586,16 @@ pub fn move_to_recycle_bin_as(
         dest = ensure_within_root(recycle_bin_path, &parent_dir.join(renamed))?;
     }
 
-    atomic_transfer_file(src_path, &dest, TransferMode::Move, None)?;
+    let (_, actual_dest) =
+        atomic_transfer_file_with_fallback(src_path, &dest, TransferMode::Move, None)?;
     // Touch mtime so recycle-bin expiration counts from deletion time even on read-only files.
     let now = SystemTime::now();
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&dest) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&actual_dest) {
         let _ = file.set_modified(now);
-    } else if let Ok(file) = std::fs::File::open(&dest) {
+    } else if let Ok(file) = std::fs::File::open(&actual_dest) {
         let _ = file.set_modified(now);
     }
-    Ok(dest)
+    Ok(actual_dest)
 }
 
 pub fn prune_empty_dirs_up_to(start_dir: &Path, stop_at_root: &Path) -> usize {
@@ -554,5 +783,90 @@ mod tests {
         // Transferring a regular file onto an existing directory must also fail.
         assert!(atomic_transfer_file(&real_file, &subdir, TransferMode::Move, None).is_err());
         assert!(real_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_skips_chmod_to_preserve_seeding_inode_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("seeding.mkv");
+        let dest_hl = tmp.path().join("linked.mkv");
+        let dest_cp = tmp.path().join("copied.mkv");
+        std::fs::write(&src, b"seeding-bytes").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let hl_outcome = atomic_transfer_file(
+            &src,
+            &dest_hl,
+            TransferMode::HardlinkOrCopy,
+            Some(("755", "644")),
+        )
+        .unwrap();
+        assert_eq!(hl_outcome, TransferOutcome::Hardlinked);
+        let src_mode = std::fs::metadata(&src).unwrap().permissions().mode() & 0o777;
+        let hl_mode = std::fs::metadata(&dest_hl).unwrap().permissions().mode() & 0o777;
+        assert_eq!(src_mode, 0o600, "hardlink must not mutate seeding source mode");
+        assert_eq!(hl_mode, 0o600, "hardlink shares inode mode without chmod");
+
+        // Regular copy still applies requested file permissions.
+        let cp_outcome =
+            atomic_transfer_file(&src, &dest_cp, TransferMode::Copy, Some(("755", "644"))).unwrap();
+        assert_eq!(cp_outcome, TransferOutcome::Copied);
+        let cp_mode = std::fs::metadata(&dest_cp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cp_mode, 0o644);
+    }
+
+    #[test]
+    fn cross_device_move_verifies_copied_length_and_syncs_before_unlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let tmp_copy = tmp.path().join(".marquee-tmp-test");
+        let dest = tmp.path().join("dest.mkv");
+        std::fs::write(&src, b"complete-video-payload-1234567890").unwrap();
+
+        // Size mismatch helper rejects before unlinking.
+        assert!(verify_copied_length(&src, 100, 99).is_err());
+        assert!(verify_copied_length(&src, 100, 100).is_ok());
+
+        // Full cross-device copy+sync+rename+unlink path succeeds and removes source.
+        let actual = cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true).unwrap();
+        assert_eq!(actual, dest);
+        assert!(!src.exists());
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"complete-video-payload-1234567890"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enametoolong_fallback_truncates_filename_preserving_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        std::fs::write(&src, b"video").unwrap();
+
+        // 280-byte filename exceeds POSIX NAME_MAX (255) -> kernel returns ENAMETOOLONG.
+        let long_name = format!("{}.mkv", "A".repeat(276));
+        let dest = tmp.path().join(&long_name);
+        let (outcome, actual_dest) =
+            atomic_transfer_file_with_fallback(&src, &dest, TransferMode::Copy, None).unwrap();
+        assert_eq!(outcome, TransferOutcome::Copied);
+        let actual_name = actual_dest.file_name().unwrap().to_str().unwrap();
+        assert!(actual_name.len() <= ECRYPTFS_FALLBACK_MAX_BYTES);
+        assert!(actual_name.ends_with(".mkv"));
+        assert!(actual_dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_rename_lock_classifier_detects_ebusy_and_eacces() {
+        let ebusy = std::io::Error::from_raw_os_error(libc::EBUSY);
+        let eacces = std::io::Error::from_raw_os_error(libc::EACCES);
+        let enoent = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert!(is_transient_rename_lock_error(&ebusy));
+        assert!(is_transient_rename_lock_error(&eacces));
+        assert!(!is_transient_rename_lock_error(&enoent));
     }
 }

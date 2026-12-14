@@ -32,10 +32,50 @@ use super::validation::{
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 
+pub(super) fn validate_opt_image_url(
+    raw: Option<String>,
+    field: &'static str,
+) -> Result<Option<String>, CoreError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            format!("{field} must not contain control characters"),
+            Some(field),
+        ));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_IMAGE_URL_CHARS {
+        return Err(CoreError::validation(
+            format!("{field} must not exceed {MAX_IMAGE_URL_CHARS} characters"),
+            Some(field),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        CoreError::validation(
+            format!("{field} must be a valid http:// or https:// URL"),
+            Some(field),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(CoreError::validation(
+            format!("{field} must use http:// or https:// with a valid host"),
+            Some(field),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl CatalogService {
     pub async fn upsert_movie(&self, input: UpsertMovieInput) -> Result<MediaItemDetail, CoreError> {
         let title = validate_title(&input.title)?;
         let runtime_mins = validate_runtime_mins(input.runtime_mins)?;
+        let poster_url = validate_opt_image_url(input.poster_url.clone(), "poster_url")?;
+        let backdrop_url = validate_opt_image_url(input.backdrop_url.clone(), "backdrop_url")?;
         let sort_title = compute_sort_title(&title);
         let ext_ids = normalize_external_ids(&input.external_ids)?;
         let aliases = normalize_aliases(&input.aliases);
@@ -48,6 +88,8 @@ impl CatalogService {
                 let input = input.clone();
                 let title = title.clone();
                 let sort_title = sort_title.clone();
+                let poster_url = poster_url.clone();
+                let backdrop_url = backdrop_url.clone();
                 let ext_ids = ext_ids.clone();
                 let aliases = aliases.clone();
                 let genre_names = genre_names.clone();
@@ -56,8 +98,6 @@ impl CatalogService {
                         resolve_existing_item_id(tx, MediaType::Movie, &ext_ids).await?;
                     let status = clean_status(input.status.as_deref());
                     let overview = clean_opt_text(input.overview);
-                    let poster_url = clean_opt_len(input.poster_url, MAX_IMAGE_URL_CHARS);
-                    let backdrop_url = clean_opt_len(input.backdrop_url, MAX_IMAGE_URL_CHARS);
                     let content_rating =
                         clean_opt_len(input.content_rating, MAX_CONTENT_RATING_CHARS);
                     let original_language =
@@ -238,6 +278,8 @@ impl CatalogService {
         }
         let title = validate_title(&input.title)?;
         let runtime_mins = validate_runtime_mins(input.runtime_mins)?;
+        let poster_url = validate_opt_image_url(input.poster_url.clone(), "poster_url")?;
+        let backdrop_url = validate_opt_image_url(input.backdrop_url.clone(), "backdrop_url")?;
         let sort_title = compute_sort_title(&title);
         let ext_ids = normalize_external_ids(&input.external_ids)?;
         let aliases = normalize_aliases(&input.aliases);
@@ -250,6 +292,8 @@ impl CatalogService {
                 let input = input.clone();
                 let title = title.clone();
                 let sort_title = sort_title.clone();
+                let poster_url = poster_url.clone();
+                let backdrop_url = backdrop_url.clone();
                 let ext_ids = ext_ids.clone();
                 let aliases = aliases.clone();
                 let genre_names = genre_names.clone();
@@ -258,8 +302,6 @@ impl CatalogService {
                         resolve_existing_item_id(tx, input.media_type, &ext_ids).await?;
                     let status = clean_status(input.status.as_deref());
                     let overview = clean_opt_text(input.overview);
-                    let poster_url = clean_opt_len(input.poster_url, MAX_IMAGE_URL_CHARS);
-                    let backdrop_url = clean_opt_len(input.backdrop_url, MAX_IMAGE_URL_CHARS);
                     let content_rating =
                         clean_opt_len(input.content_rating, MAX_CONTENT_RATING_CHARS);
                     let original_language =
@@ -431,6 +473,16 @@ impl CatalogService {
         if let Some(runtime) = input.runtime_mins {
             validate_runtime_mins(runtime)?;
         }
+        let validated_poster = input
+            .poster_url
+            .clone()
+            .map(|p| validate_opt_image_url(p, "poster_url"))
+            .transpose()?;
+        let validated_backdrop = input
+            .backdrop_url
+            .clone()
+            .map(|b| validate_opt_image_url(b, "backdrop_url"))
+            .transpose()?;
         let clean_aliases = input.aliases.as_deref().map(normalize_aliases);
         let clean_genres = input.genres.as_deref().map(normalize_genres);
         let now = Utc::now().fixed_offset();
@@ -439,6 +491,8 @@ impl CatalogService {
             .write_tx(|tx| {
                 let input = input.clone();
                 let clean_title = clean_title.clone();
+                let validated_poster = validated_poster.clone();
+                let validated_backdrop = validated_backdrop.clone();
                 let clean_aliases = clean_aliases.clone();
                 let clean_genres = clean_genres.clone();
                 Box::pin(async move {
@@ -506,11 +560,11 @@ impl CatalogService {
                     if let Some(status_opt) = input.status {
                         active.status = Set(clean_status(status_opt.as_deref()));
                     }
-                    if let Some(poster) = input.poster_url {
-                        active.poster_url = Set(clean_opt_len(poster, MAX_IMAGE_URL_CHARS));
+                    if let Some(poster) = validated_poster {
+                        active.poster_url = Set(poster);
                     }
-                    if let Some(backdrop) = input.backdrop_url {
-                        active.backdrop_url = Set(clean_opt_len(backdrop, MAX_IMAGE_URL_CHARS));
+                    if let Some(backdrop) = validated_backdrop {
+                        active.backdrop_url = Set(backdrop);
                     }
                     if let Some(runtime) = input.runtime_mins {
                         active.runtime_mins = Set(runtime);
@@ -1106,5 +1160,87 @@ mod tests {
         assert_eq!(sd.network_name.as_deref(), Some("Nippon TV"));
         assert_eq!(sd.episode_ordering, EpisodeOrdering::TmdbEpisodeGroup);
         assert_eq!(sd.tmdb_episode_group_id.as_deref(), Some("grp123"));
+    }
+
+    #[tokio::test]
+    async fn media_item_image_urls_reject_unsafe_schemes_and_control_chars() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db, EventBus::new());
+
+        for bad in [
+            "javascript:alert(1)",
+            "data:image/svg+xml,<svg/>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "//evil.example/poster.jpg",
+            "https://img.example/poster.jpg\nX-Inject: 1",
+        ] {
+            let err = catalog
+                .upsert_movie(UpsertMovieInput {
+                    title: "Bad URL Movie".to_string(),
+                    year: Some(2024),
+                    overview: None,
+                    status: None,
+                    poster_url: Some(bad.to_string()),
+                    backdrop_url: None,
+                    runtime_mins: None,
+                    content_rating: None,
+                    original_language: None,
+                    collection_id: None,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    external_ids: Vec::new(),
+                    aliases: Vec::new(),
+                    genres: Vec::new(),
+                    synced_now: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Validation { .. }),
+                "expected validation error for {bad}, got {err:?}"
+            );
+        }
+
+        let created = catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Valid URL Movie".to_string(),
+                year: Some(2024),
+                overview: None,
+                status: None,
+                poster_url: Some("https://image.tmdb.org/t/p/w500/ok.jpg".to_string()),
+                backdrop_url: Some("http://cdn.local/bg.jpg".to_string()),
+                runtime_mins: None,
+                content_rating: None,
+                original_language: None,
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: Vec::new(),
+                aliases: Vec::new(),
+                genres: Vec::new(),
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            created.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/ok.jpg")
+        );
+
+        // update_media_item also rejects javascript:/data:
+        let upd_err = catalog
+            .update_media_item(
+                created.id,
+                UpdateMediaItemInput {
+                    backdrop_url: Some(Some("data:text/html,evil".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(upd_err, CoreError::Validation { .. }));
     }
 }

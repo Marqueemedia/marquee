@@ -30,8 +30,8 @@ use crate::routing::{CONFIG_KEY_VERSIONS_SETTINGS, VersionsSettings};
 use crate::settings::{
     AuthSecrets, AuthSettings, AutomationSecrets, AutomationSettings, CONFIG_KEY_AUTH,
     CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS,
-    CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS, GeneralSettings,
-    MetadataSecrets, MetadataSettings,
+    CONFIG_KEY_CALENDAR_FEED_TOKEN, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
+    CONFIG_KEY_METADATA_SECRETS, GeneralSettings, MetadataSecrets, MetadataSettings,
 };
 
 use super::{
@@ -62,6 +62,7 @@ const ALLOWED_SETTING_KEYS: &[&str] = &[
     CONFIG_KEY_GENERAL,
     CONFIG_KEY_AUTH,
     CONFIG_KEY_AUTH_SECRETS,
+    CONFIG_KEY_CALENDAR_FEED_TOKEN,
     CONFIG_KEY_AUTOMATION,
     CONFIG_KEY_AUTOMATION_SECRETS,
     CONFIG_KEY_METADATA,
@@ -131,7 +132,9 @@ pub struct BackupRestoreSummary {
 }
 
 fn is_secret_setting_key(key: &str) -> bool {
-    key.ends_with(".secrets") || key == KEY_PROWLARR_API_KEY
+    key.ends_with(".secrets")
+        || key == KEY_PROWLARR_API_KEY
+        || key == CONFIG_KEY_CALENDAR_FEED_TOKEN
 }
 
 fn is_allowed_setting_key(key: &str) -> bool {
@@ -772,6 +775,17 @@ fn validate_known_setting_json(key: &str, json_text: &str) -> Result<(), CoreErr
                 ));
             }
         }
+        CONFIG_KEY_CALENDAR_FEED_TOKEN => {
+            if json_text.trim().is_empty()
+                || json_text.chars().any(char::is_control)
+                || json_text.len() > 256
+            {
+                return Err(CoreError::validation(
+                    "auth.calendar_feed_token in backup is invalid",
+                    Some("content"),
+                ));
+            }
+        }
         KEY_BUILTIN_QUALITY_SEEDED
         | KEY_ANIME_QUALITY_SEEDED
         | KEY_SIMPLE_STAGE_GROUPS_BACKFILLED => {
@@ -894,15 +908,25 @@ impl SystemService {
             })?;
             let final_path = dir.join(&fname_clone);
             let tmp_path = dir.join(format!(".{fname_clone}.{}.tmp", Uuid::new_v4().simple()));
-            std::fs::write(&tmp_path, &bytes).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed writing backup file: {e}"))
-            })?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
+            let mut file = opts.open(&tmp_path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed creating backup file: {e}"))
+            })?;
+            use std::io::Write;
+            if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "Failed writing backup file: {e}"
+                )));
+            }
+            drop(file);
             std::fs::rename(&tmp_path, &final_path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
                 CoreError::Internal(anyhow::anyhow!("Failed finalizing backup file: {e}"))
@@ -1331,9 +1355,43 @@ mod tests {
             .is_err()
         );
 
-        // Secret key classifier catches prowlarr.api_key in addition to *.secrets
+        // Secret key classifier catches prowlarr.api_key and auth.calendar_feed_token in addition to *.secrets
         assert!(is_secret_setting_key(KEY_PROWLARR_API_KEY));
+        assert!(is_secret_setting_key(CONFIG_KEY_CALENDAR_FEED_TOKEN));
         assert!(is_secret_setting_key(CONFIG_KEY_AUTH_SECRETS));
         assert!(!is_secret_setting_key(CONFIG_KEY_GENERAL));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_backup_creates_file_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use marquee_db::DbPools;
+        use marquee_integrations::http::HttpClientFactory;
+        use tempfile::TempDir;
+        use crate::config_store::ConfigStore;
+        use crate::crypto::{SecretKey, SecretKeySource};
+        use crate::settings::SettingsService;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("backup_perm.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());
+        let sys = SystemService::new(
+            pools,
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            dir.path().to_path_buf(),
+        );
+
+        let entry = sys.create_backup(Some("permcheck")).await.unwrap();
+        let meta = std::fs::symlink_metadata(sys.backup_dir().join(&entry.filename)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }

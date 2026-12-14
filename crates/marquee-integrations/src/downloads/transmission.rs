@@ -251,7 +251,7 @@ pub async fn fetch_queue(
                 .map(str::to_string);
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
             let pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
-            let status = if err_code >= 3 && pct < 1.0 {
+            let status = if err_code >= 3 {
                 "failed"
             } else {
                 match status_num {
@@ -535,5 +535,77 @@ mod tests {
         assert_eq!(items[0].status, "queued");
         assert_eq!(items[0].seeder_count, Some(19));
         assert_eq!(items[1].seeder_count, Some(5));
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_treats_local_error_code_3_as_failed_even_at_100_percent() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transmission/rpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "success",
+                "arguments": {
+                    "torrents": [
+                        {
+                            "id": 10,
+                            "hashString": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": "Missing.Local.Data.2025",
+                            "status": 0,
+                            "totalSize": 4000,
+                            "leftUntilDone": 0,
+                            "percentDone": 1.0,
+                            "rateDownload": 0,
+                            "eta": -1,
+                            "downloadDir": "/downloads",
+                            "error": 3,
+                            "errorString": "No data found! Ensure your drives are connected.",
+                            "labels": ["movies"]
+                        },
+                        {
+                            "id": 11,
+                            "hashString": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "name": "Tracker.Error.Seeding.2025",
+                            "status": 6,
+                            "totalSize": 4000,
+                            "leftUntilDone": 0,
+                            "percentDone": 1.0,
+                            "rateDownload": 0,
+                            "eta": -1,
+                            "downloadDir": "/downloads",
+                            "error": 2,
+                            "errorString": "Tracker returned 502 Bad Gateway",
+                            "labels": ["movies"]
+                        }
+                    ]
+                }
+            })))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Transmission,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue(&http, &factory, &conn, "1", "Transmission")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, "failed");
+        assert_eq!(
+            items[0].error_message.as_deref(),
+            Some("No data found! Ensure your drives are connected.")
+        );
+        assert_eq!(items[1].status, "seeding");
+        assert_eq!(items[1].error_message, None);
     }
 }

@@ -94,6 +94,18 @@ const cfForm = reactive({
 // Delete confirm
 const deleteTarget = ref<{ kind: 'profile' | 'format'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+const modeToggleError = ref<string | null>(null);
+
+function requestDelete(target: { kind: 'profile' | 'format'; id: string; label: string }): void {
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 const simpleCount = computed(() => profiles.value.filter((p) => p.mode === 'simple').length);
 const advancedCount = computed(() => profiles.value.filter((p) => p.mode !== 'simple').length);
@@ -194,6 +206,7 @@ async function loadAll(): Promise<void> {
 }
 
 function requestToggleProfileMode(p: QualityProfileResponse): void {
+  modeToggleError.value = null;
   pendingModeToggle.value = p;
 }
 
@@ -220,11 +233,14 @@ async function handleCloneToAdvanced(p: QualityProfileResponse): Promise<void> {
 async function confirmToggleProfileMode(): Promise<void> {
   if (!pendingModeToggle.value) return;
   const p = pendingModeToggle.value;
-  pendingModeToggle.value = null;
-  await toggleProfileMode(p);
+  modeToggleError.value = null;
+  const ok = await toggleProfileMode(p);
+  if (ok) {
+    pendingModeToggle.value = null;
+  }
 }
 
-async function toggleProfileMode(p: QualityProfileResponse): Promise<void> {
+async function toggleProfileMode(p: QualityProfileResponse): Promise<boolean> {
   togglingModeId.value = String(p.id);
   error.value = '';
   feedback.value = '';
@@ -261,8 +277,11 @@ async function toggleProfileMode(p: QualityProfileResponse): Promise<void> {
     });
     showNotice(`Switched "${p.name}" to ${nextMode === 'simple' ? 'Simple Mode' : 'Advanced (TRaSH / Profilarr)'}.`);
     await loadAll();
+    return true;
   } catch (err) {
-    showError(err instanceof ApiClientError ? err.message : 'Failed to switch profile mode.');
+    modeToggleError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to switch profile mode.';
+    return false;
   } finally {
     togglingModeId.value = null;
   }
@@ -348,16 +367,16 @@ async function saveCf(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     const { kind, id, label } = deleteTarget.value;
     if (kind === 'profile') await deleteQualityProfile(id);
     else await deleteCustomFormat(id);
-    deleteTarget.value = null;
+    closeDeleteModal();
     showNotice(`Deleted "${label}".`);
     await loadAll();
   } catch (err) {
-    showError(err instanceof ApiClientError ? err.message : 'Delete failed.');
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }
@@ -503,7 +522,7 @@ onMounted(() => void loadAll());
               type="button"
               class="btn btn-sm btn-danger"
               :aria-label="`Delete profile ${p.name}`"
-              @click="deleteTarget = { kind: 'profile', id: String(p.id), label: p.name }"
+              @click="requestDelete({ kind: 'profile', id: String(p.id), label: p.name })"
             >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
@@ -593,7 +612,7 @@ onMounted(() => void loadAll());
               type="button"
               class="btn btn-sm btn-danger"
               :aria-label="`Delete custom format ${cf.name}`"
-              @click="deleteTarget = { kind: 'format', id: String(cf.id), label: cf.name }"
+              @click="requestDelete({ kind: 'format', id: String(cf.id), label: cf.name })"
             >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
@@ -737,7 +756,8 @@ onMounted(() => void loadAll());
       :confirm-label="pendingModeToggle?.mode === 'simple' ? 'Convert to Advanced' : 'Convert to Simple'"
       :danger="pendingModeToggle?.mode === 'simple'"
       :busy="togglingModeId !== null"
-      @close="pendingModeToggle = null"
+      :error="modeToggleError"
+      @close="pendingModeToggle = null; modeToggleError = null"
       @confirm="confirmToggleProfileMode"
     />
 
@@ -748,7 +768,8 @@ onMounted(() => void loadAll());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

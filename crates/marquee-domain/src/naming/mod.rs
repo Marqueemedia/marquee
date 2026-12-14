@@ -8,7 +8,7 @@ pub use config::{
     TokenDoc, token_reference,
 };
 pub use previews::generate_previews;
-pub use sanitize::sanitize_segment;
+pub use sanitize::{sanitize_segment, truncate_filename_bytes};
 pub use template::render_template;
 
 use sanitize::{fallback_episode_name, fallback_title_year, sanitize_extension};

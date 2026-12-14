@@ -229,14 +229,23 @@ pub(crate) async fn validate_usenet_dns_target(download_url: &str) -> Result<(),
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        for addr in addrs {
-            if is_blocked_metadata_ip(addr.ip()) {
-                return Err(CoreError::validation(
-                    "Download URL resolves to blocked cloud metadata IP",
-                    Some("download_url"),
-                ));
-            }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| {
+            CoreError::External(format!("Failed resolving Usenet download host '{host}': {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(CoreError::External(format!(
+            "Usenet download host '{host}' resolved to no IP addresses"
+        )));
+    }
+    for addr in addrs {
+        if is_blocked_metadata_ip(addr.ip()) {
+            return Err(CoreError::validation(
+                "Download URL resolves to blocked cloud metadata IP",
+                Some("download_url"),
+            ));
         }
     }
     Ok(())
@@ -283,5 +292,27 @@ mod tests {
             "https://nzb.example.org/get?id=123"
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn validate_usenet_dns_target_fails_closed_on_unresolvable_host_and_blocks_metadata() {
+        // Unresolvable RFC 6761 .invalid domain must fail closed (not Ok(())).
+        let err = validate_usenet_dns_target("https://nonexistent.invalid/get.nzb")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::External(_)));
+
+        // Cloud metadata literal IP is rejected with validation error.
+        let meta_err = validate_usenet_dns_target("http://169.254.169.254/latest.nzb")
+            .await
+            .unwrap_err();
+        assert!(matches!(meta_err, CoreError::Validation { .. }));
+
+        // Loopback literal IP succeeds.
+        assert!(
+            validate_usenet_dns_target("http://127.0.0.1:8080/get.nzb")
+                .await
+                .is_ok()
+        );
     }
 }

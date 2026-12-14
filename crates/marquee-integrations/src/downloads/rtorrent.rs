@@ -469,6 +469,7 @@ pub async fn fetch_queue(
             "d.hashing=",
             "d.is_meta=",
             "d.peers_complete=",
+            "d.timestamp.finished=",
         ],
     )
     .await?;
@@ -476,6 +477,11 @@ pub async fn fetch_queue(
     let XmlVal::Array(rows) = val else {
         return Ok(Vec::new());
     };
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -504,6 +510,12 @@ pub async fn fetch_queue(
             .map(|v| v.as_i64())
             .filter(|&n| n >= 0)
             .map(|n| n as i32);
+        let finished_ts = cols.get(15).map(XmlVal::as_i64).unwrap_or(0);
+        let seed_time_secs = if complete && finished_ts > 0 && now_unix >= finished_ts {
+            Some(now_unix - finished_ts)
+        } else {
+            None
+        };
 
         let progress_pct = if size_bytes > 0 {
             (((size_bytes.saturating_sub(left_bytes)) as f64 / size_bytes as f64) * 100.0)
@@ -553,7 +565,7 @@ pub async fn fetch_queue(
             download_speed_bps: down_rate,
             eta_seconds,
             seed_ratio: (ratio_permille >= 0).then_some(ratio_permille as f64 / 1000.0),
-            seed_time_secs: None,
+            seed_time_secs,
             is_metadata_stalled: is_meta && is_active,
             is_stalled: !complete && !hashing && !is_meta && is_active && down_rate == 0,
             seeder_count,
@@ -788,5 +800,83 @@ mod tests {
         assert_eq!(resolve_output_path("", "/downloads", r"nested\dir"), None);
         assert_eq!(resolve_output_path("", "/downloads", "bad\0name"), None);
         assert_eq!(resolve_output_path("", "", "Movie.2025"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_populates_seed_time_secs_from_timestamp_finished() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let finished_ts = now_unix - 3600;
+
+        let xml_body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse><params><param><value><array><data>
+  <value><array><data>
+    <value><string>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</string></value>
+    <value><string>Completed.Movie.2025</string></value>
+    <value><string>movies</string></value>
+    <value><i8>1000</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>1250</i8></value>
+    <value><i8>1</i8></value>
+    <value><i8>1</i8></value>
+    <value><string>/downloads</string></value>
+    <value><string>/downloads/Completed.Movie.2025</string></value>
+    <value><string /></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>5</i8></value>
+    <value><i8>{finished_ts}</i8></value>
+  </data></array></value>
+  <value><array><data>
+    <value><string>BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</string></value>
+    <value><string>Downloading.Movie.2025</string></value>
+    <value><string>movies</string></value>
+    <value><i8>1000</i8></value>
+    <value><i8>500</i8></value>
+    <value><i8>100</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>1</i8></value>
+    <value><string>/downloads</string></value>
+    <value><string>/downloads/Downloading.Movie.2025</string></value>
+    <value><string /></value>
+    <value><i8>0</i8></value>
+    <value><i8>0</i8></value>
+    <value><i8>2</i8></value>
+    <value><i8>0</i8></value>
+  </data></array></value>
+</data></array></value></param></params></methodResponse>"#
+        );
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/RPC2"))
+            .and(body_string_contains("d.timestamp.finished="))
+            .respond_with(ResponseTemplate::new(200).set_body_string(xml_body))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Rtorrent,
+            base_url: format!("{}/RPC2", srv.uri()),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let items = fetch_queue(&http, &conn, "1", "rTorrent").await.unwrap();
+        assert_eq!(items.len(), 2);
+        let seed_secs = items[0].seed_time_secs.expect("seed_time_secs populated");
+        assert!((3595..=3610).contains(&seed_secs), "got {seed_secs}");
+        assert_eq!(items[1].seed_time_secs, None);
     }
 }

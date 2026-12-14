@@ -1,8 +1,17 @@
+# Marquee v2 — Unraid Docker Compose (PUID=99 nobody / PGID=100 users)
+# For standard Linux, Synology, QNAP, TrueNAS SCALE, or optional PostgreSQL, see docker-compose.yml.
+
 services:
   marquee:
+    # Version-tag guidance:
+    #   - `:latest`  -> latest stable release from `main`
+    #   - `:2.0`     -> pin minor release series for predictable production upgrades
+    #   - `:develop` -> fast-path testing builds from `develop`
     image: ghcr.io/kmartel360/marquee-v2:latest
     container_name: marquee-v2
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "9898:9898"
     environment:
@@ -11,6 +20,7 @@ services:
       - UMASK=002
       - TZ=America/New_York
       - CONFIG_DIR=/config
+      # Set MARQUEE_BIND=[::]:9898 for dual-stack IPv6 + IPv4 if IPv6 is enabled on your Docker network.
       - MARQUEE_BIND=0.0.0.0:9898
       # Uncomment when placing behind a reverse proxy or tunnel:
       # - PUBLIC_URL=https://marquee.example.com
@@ -19,6 +29,7 @@ services:
       # - DATABASE_URL=postgres://marquee:password@postgres:5432/marquee
       # - MARQUEE_SECRET_KEY=<32-byte-base64-or-64-char-hex>
     volumes:
+      # Prefer Unraid cache/pool path (e.g. /mnt/cache/appdata/marquee-v2) for SQLite WAL performance.
       - /mnt/user/appdata/marquee-v2:/config
       # Unified TRaSH-Guides data mount (enables atomic moves & hardlinks across torrents/media):
       - /mnt/user/data:/data

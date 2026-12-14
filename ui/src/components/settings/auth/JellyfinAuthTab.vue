@@ -210,11 +210,11 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
           Select a connected Jellyfin or Emby server to pull its user list, then explicitly grant Marquee access per user.
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
         <select
           v-if="jellyfinEmbyServers.length"
           v-model="selectedServerId"
-          class="field w-auto text-base sm:text-xs"
+          class="field w-auto max-w-full min-w-0 text-base sm:text-xs"
           @change="onSelectServer"
         >
           <option value="">Select server…</option>

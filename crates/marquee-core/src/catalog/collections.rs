@@ -18,13 +18,13 @@ use sea_orm::{
 };
 
 use super::{CATALOG_BATCH_CHUNK_SIZE, CatalogService};
+use super::media_items::validate_opt_image_url;
 use super::types::{
     CollectionDetail, CollectionPartView, CollectionSummary, UpdateCollectionInput,
     UpsertCollectionInput, UpsertCollectionPartInput,
 };
 use super::validation::{
-    MAX_DATE_CHARS, MAX_IMAGE_URL_CHARS, MAX_TITLE_CHARS, clean_opt_len, clean_opt_text,
-    validate_collection_title,
+    MAX_DATE_CHARS, MAX_TITLE_CHARS, clean_opt_len, clean_opt_text, validate_collection_title,
 };
 use crate::error::{CoreError, is_foreign_key_violation};
 
@@ -40,20 +40,29 @@ impl CatalogService {
                 Some("tmdb_id"),
             ));
         }
+        let poster_url = validate_opt_image_url(input.poster_url.clone(), "poster_url")?;
+        let backdrop_url = validate_opt_image_url(input.backdrop_url.clone(), "backdrop_url")?;
+        let mut validated_parts = Vec::with_capacity(input.parts.len());
+        for mut part in input.parts {
+            part.poster_url = validate_opt_image_url(part.poster_url, "parts.poster_url")?;
+            validated_parts.push(part);
+        }
         let now = Utc::now().fixed_offset();
 
         let cid = self
             .db
             .write_tx(|tx| {
-                let input = input.clone();
+                let tmdb_id = input.tmdb_id;
+                let overview_in = input.overview.clone();
+                let parts_in = validated_parts.clone();
                 let title = title.clone();
+                let poster_url = poster_url.clone();
+                let backdrop_url = backdrop_url.clone();
                 Box::pin(async move {
-                    let overview = clean_opt_text(input.overview);
-                    let poster_url = clean_opt_len(input.poster_url, MAX_IMAGE_URL_CHARS);
-                    let backdrop_url = clean_opt_len(input.backdrop_url, MAX_IMAGE_URL_CHARS);
+                    let overview = clean_opt_text(overview_in);
 
                     let existing = collections::Entity::find()
-                        .filter(collections::Column::TmdbId.eq(input.tmdb_id))
+                        .filter(collections::Column::TmdbId.eq(tmdb_id))
                         .one(tx)
                         .await?;
                     let cid = if let Some(col) = existing {
@@ -67,7 +76,7 @@ impl CatalogService {
                         active.update(tx).await?.id
                     } else {
                         collections::ActiveModel {
-                            tmdb_id: Set(input.tmdb_id),
+                            tmdb_id: Set(tmdb_id),
                             title: Set(title),
                             overview: Set(overview),
                             poster_url: Set(poster_url),
@@ -91,8 +100,7 @@ impl CatalogService {
                     };
 
                     // Resolve matching movies already in the catalog by tmdb_movie ID.
-                    let part_ids_str: Vec<String> = input
-                        .parts
+                    let part_ids_str: Vec<String> = parts_in
                         .iter()
                         .filter(|p| p.tmdb_movie_id > 0)
                         .map(|p| p.tmdb_movie_id.to_string())
@@ -124,7 +132,7 @@ impl CatalogService {
                     let mut seen_parts = BTreeSet::new();
                     let mut matched_item_ids: BTreeSet<i64> = BTreeSet::new();
                     let mut part_models: Vec<collection_parts::ActiveModel> = Vec::new();
-                    for part in input.parts {
+                    for part in parts_in {
                         if part.tmdb_movie_id <= 0 || !seen_parts.insert(part.tmdb_movie_id) {
                             continue;
                         }
@@ -141,7 +149,7 @@ impl CatalogService {
                             tmdb_movie_id: Set(part.tmdb_movie_id),
                             title: Set(part_title.chars().take(MAX_TITLE_CHARS).collect()),
                             year: Set(part.year),
-                            poster_url: Set(clean_opt_len(part.poster_url, MAX_IMAGE_URL_CHARS)),
+                            poster_url: Set(part.poster_url),
                             release_date: Set(clean_opt_len(part.release_date, MAX_DATE_CHARS)),
                             media_item_id: Set(matched_item_id),
                         });
@@ -790,5 +798,43 @@ mod tests {
             .await
             .unwrap();
         assert!(catalog.list_unlinked_movie_tmdb_ids().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upsert_collection_rejects_unsafe_image_urls() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let catalog = CatalogService::new(db, EventBus::new());
+
+        let err_poster = catalog
+            .upsert_collection(UpsertCollectionInput {
+                tmdb_id: 9001,
+                title: "Unsafe Poster Collection".to_string(),
+                overview: None,
+                poster_url: Some("javascript:alert(1)".to_string()),
+                backdrop_url: None,
+                parts: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_poster, CoreError::Validation { .. }));
+
+        let err_part = catalog
+            .upsert_collection(UpsertCollectionInput {
+                tmdb_id: 9002,
+                title: "Unsafe Part Collection".to_string(),
+                overview: None,
+                poster_url: Some("https://image.tmdb.org/t/p/w500/col.jpg".to_string()),
+                backdrop_url: None,
+                parts: vec![UpsertCollectionPartInput {
+                    tmdb_movie_id: 123,
+                    title: "Part 1".to_string(),
+                    year: Some(2024),
+                    poster_url: Some("data:image/png;base64,AAAA".to_string()),
+                    release_date: None,
+                }],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_part, CoreError::Validation { .. }));
     }
 }

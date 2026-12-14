@@ -9,6 +9,7 @@ const props = defineProps<{
   loading: boolean;
   canManage: boolean;
   canManageQueue: boolean;
+  canManualImport: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -133,7 +134,7 @@ function rowBarColor(entry: QueueEntryResponse): string {
 
           <div class="flex items-center gap-1.5 shrink-0">
             <button
-              v-if="canManage && entry.tracked_download"
+              v-if="canManualImport && entry.tracked_download"
               type="button"
               class="btn btn-sm"
               title="Manual Import"

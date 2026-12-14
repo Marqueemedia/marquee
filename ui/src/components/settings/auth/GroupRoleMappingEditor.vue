@@ -43,7 +43,7 @@ const emit = defineEmits<{
           class="field font-mono text-base sm:text-sm flex-1 min-w-[160px]"
           :placeholder="placeholder"
         />
-        <select v-model="row.role" class="field w-auto text-base sm:text-sm">
+        <select v-model="row.role" class="field w-auto max-w-full min-w-0 text-base sm:text-sm">
           <option v-for="r in roleOptions" :key="r" :value="r">{{ r }}</option>
         </select>
         <button

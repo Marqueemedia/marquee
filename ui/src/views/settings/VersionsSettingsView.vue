@@ -57,6 +57,17 @@ const reordering = ref(false);
 const togglingRuleId = ref<string | null>(null);
 const ruleToDelete = ref<RoutingRuleResponse | null>(null);
 const deletingRule = ref(false);
+const deleteRuleError = ref<string | null>(null);
+
+function requestDeleteRule(rule: RoutingRuleResponse): void {
+  deleteRuleError.value = null;
+  ruleToDelete.value = rule;
+}
+
+function closeDeleteRuleModal(): void {
+  ruleToDelete.value = null;
+  deleteRuleError.value = null;
+}
 
 const tabs = computed(() => [
   { id: 'rules', label: 'Routing Rules', count: rules.value.length },
@@ -194,14 +205,15 @@ async function moveRule(index: number, delta: -1 | 1): Promise<void> {
 async function confirmDeleteRule(): Promise<void> {
   if (!ruleToDelete.value) return;
   deletingRule.value = true;
+  deleteRuleError.value = null;
   error.value = '';
   try {
     await deleteRoutingRule(String(ruleToDelete.value.id));
-    ruleToDelete.value = null;
+    closeDeleteRuleModal();
     rules.value = await listRoutingRules();
     feedback.value = 'Deleted routing rule.';
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to delete rule.';
+    deleteRuleError.value = err instanceof ApiClientError ? err.message : 'Failed to delete rule.';
   } finally {
     deletingRule.value = false;
   }
@@ -354,7 +366,7 @@ onMounted(() => void loadAll());
       :toggling-rule-id="togglingRuleId"
       @create="openCreateRule"
       @edit="openEditRule"
-      @delete="ruleToDelete = $event"
+      @delete="requestDeleteRule"
       @toggle-enabled="toggleRuleEnabled"
       @move="moveRule"
     />
@@ -395,7 +407,8 @@ onMounted(() => void loadAll());
       confirm-label="Delete Rule"
       danger
       :busy="deletingRule"
-      @close="ruleToDelete = null"
+      :error="deleteRuleError"
+      @close="closeDeleteRuleModal"
       @confirm="confirmDeleteRule"
     />
   </div>

@@ -18,6 +18,9 @@ use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
 use crate::proxy::RequestContext;
 
+const MAX_ALLOWED_MACHINE_IDS: usize = 128;
+const MAX_GROUP_ROLE_MAP_ENTRIES: usize = 128;
+
 fn default_group_claim_dto() -> String {
     "groups".to_string()
 }
@@ -355,6 +358,30 @@ async fn update_auth(
         return Err(ApiError::Forbidden(
             "Updating authentication provider settings requires an interactive session login"
                 .to_string(),
+        ));
+    }
+    if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
+        return Err(ApiError::validation(
+            "plex.allowed_machine_ids",
+            format!(
+                "plex.allowed_machine_ids must contain at most {MAX_ALLOWED_MACHINE_IDS} entries"
+            ),
+        ));
+    }
+    if body.oidc.group_role_map.len() > MAX_GROUP_ROLE_MAP_ENTRIES {
+        return Err(ApiError::validation(
+            "oidc.group_role_map",
+            format!(
+                "oidc.group_role_map must contain at most {MAX_GROUP_ROLE_MAP_ENTRIES} entries"
+            ),
+        ));
+    }
+    if body.forward_auth.group_role_map.len() > MAX_GROUP_ROLE_MAP_ENTRIES {
+        return Err(ApiError::validation(
+            "forward_auth.group_role_map",
+            format!(
+                "forward_auth.group_role_map must contain at most {MAX_GROUP_ROLE_MAP_ENTRIES} entries"
+            ),
         ));
     }
     let oidc_secret_updated = body.oidc_client_secret.is_some();

@@ -9,11 +9,13 @@ export type DashboardRecentActivityResponse = Schema<'DashboardRecentActivityRes
 export type WantedListResponse = Schema<'WantedListResponse'>;
 export type WantedItemResponse = Schema<'WantedItemResponse'>;
 export type CalendarEntryResponse = Schema<'CalendarEntryResponse'>;
+export type CalendarFeedTokenResponse = Schema<'CalendarFeedTokenResponse'>;
 export type DiscoverEntryResponse = Schema<'DiscoverEntryResponse'>;
 export type TmdbDiscoverEntry = Schema<'TmdbDiscoverEntry'>;
 
 export type WantedQuery = NonNullable<QueryParams<Operation<'/api/v1/wanted/missing', 'get'>>>;
 export type CalendarQuery = NonNullable<QueryParams<Operation<'/api/v1/calendar', 'get'>>>;
+export type CalendarIcsQuery = NonNullable<QueryParams<Operation<'/api/v1/calendar/feed.ics', 'get'>>>;
 export type DiscoverShelvesQuery = NonNullable<QueryParams<Operation<'/api/v1/discover/shelves', 'get'>>>;
 
 export function getDashboard(signal?: AbortSignal): Promise<DashboardResponse> {
@@ -32,8 +34,16 @@ export function getCalendar(query?: CalendarQuery, signal?: AbortSignal): Promis
   return api.get('/api/v1/calendar', { query, signal });
 }
 
+export function getCalendarFeedToken(signal?: AbortSignal): Promise<CalendarFeedTokenResponse> {
+  return api.get('/api/v1/calendar/feed-token', { signal });
+}
+
+export function rotateCalendarFeedToken(): Promise<CalendarFeedTokenResponse> {
+  return api.post('/api/v1/calendar/feed-token/rotate');
+}
+
 /** Absolute-path iCal feed URL (PUBLIC_URL-aware) for subscribing in calendar apps. */
-export function calendarFeedUrl(query?: CalendarQuery): string {
+export function calendarFeedUrl(query?: CalendarIcsQuery): string {
   return apiUrl(`/api/v1/calendar/feed.ics${buildQuery(query)}`);
 }
 

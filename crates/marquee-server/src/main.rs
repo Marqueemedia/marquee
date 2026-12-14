@@ -169,6 +169,9 @@ async fn run_server() -> Result<()> {
 
     let _ = runtime.jobs.recover_all_in_flight_on_startup().await?;
     let _ = runtime.outbox.recover_all_in_flight_on_startup().await?;
+    if let Err(err) = runtime.settings.get_or_create_calendar_feed_token().await {
+        tracing::warn!(error = %err, "failed pre-seeding calendar feed token on startup");
+    }
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
 

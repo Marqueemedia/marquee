@@ -930,7 +930,19 @@ mod tests {
             "FOREIGN KEY constraint failed (code: 787)".to_string()
         )));
         assert!(!is_transient_db_err(&DbErr::Custom(
+            "CHECK constraint failed: size_bytes >= 0 (code: 275)".to_string()
+        )));
+        assert!(!is_transient_db_err(&DbErr::Custom(
             "duplicate key value violates unique constraint (23505)".to_string()
+        )));
+        assert!(!is_transient_db_err(&DbErr::Custom(
+            "insert or update on table violates foreign key constraint (23503)".to_string()
+        )));
+        assert!(!is_transient_db_err(&DbErr::Custom(
+            "null value in column violates not-null constraint (23502)".to_string()
+        )));
+        assert!(!is_transient_db_err(&DbErr::Custom(
+            "new row violates check constraint (23514)".to_string()
         )));
         assert!(!is_transient_error_text(
             "Validation { message: \"database is locked\", field: Some(\"name\") }"
@@ -939,16 +951,24 @@ mod tests {
 
     #[tokio::test]
     async fn write_tx_retry_retries_transient_errors_and_stops_on_permanent_errors() {
-        let pools = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        use sea_orm::{ConnectionTrait, Statement};
 
-        // 1. Transient error fails twice, succeeds on 3rd attempt.
+        let pools = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let backend = pools.read().conn().get_database_backend();
+
+        // 1. Transient error fails twice (rolling back partial writes each time), succeeds on 3rd attempt.
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_c = attempts.clone();
         let val: i32 = pools
-            .write_tx_retry(|_tx| {
+            .write_tx_retry(|tx| {
                 let attempts_c = attempts_c.clone();
                 Box::pin(async move {
                     let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                    tx.execute_raw(Statement::from_string(
+                        backend,
+                        "INSERT INTO tags (name, created_at) VALUES ('retry-rollback-check', '2026-01-01T00:00:00Z')",
+                    ))
+                    .await?;
                     if n < 2 {
                         Err(DbErr::Custom("SQLITE_BUSY: database is locked".to_string()))
                     } else {
@@ -997,6 +1017,27 @@ mod tests {
             .unwrap_err();
         assert!(perm_err.to_string().contains("UNIQUE"));
         assert_eq!(perm_attempts.load(Ordering::SeqCst), 1);
+
+        // 4. Real SQLite CHECK constraint violation fails immediately on attempt 1.
+        let chk_attempts = Arc::new(AtomicUsize::new(0));
+        let chk_attempts_c = chk_attempts.clone();
+        let chk_err = pools
+            .write_tx_retry::<_, (), DbErr>(|tx| {
+                let chk_attempts_c = chk_attempts_c.clone();
+                Box::pin(async move {
+                    chk_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    tx.execute_raw(Statement::from_string(
+                        backend,
+                        "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+                         VALUES ('test', '{}', 'pending', -1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    ))
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await;
+        assert!(chk_err.is_err());
+        assert_eq!(chk_attempts.load(Ordering::SeqCst), 1);
 
         pools.close_gracefully().await;
     }

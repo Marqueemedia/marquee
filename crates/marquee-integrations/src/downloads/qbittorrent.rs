@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use reqwest::header::{COOKIE, SET_COOKIE};
@@ -24,6 +26,10 @@ struct QbitTorrentFile {
 #[derive(Deserialize)]
 struct QbitTorrentInfo {
     hash: String,
+    #[serde(default)]
+    infohash_v1: String,
+    #[serde(default)]
+    infohash_v2: String,
     name: String,
     #[serde(default)]
     category: String,
@@ -312,6 +318,19 @@ pub async fn add_download(
     Ok(external_id)
 }
 
+const QBIT_QUEUE_PAGE_SIZE: usize = 500;
+const QBIT_QUEUE_MAX_PAGES: usize = 200;
+
+fn resolve_qbit_external_id(hash: &str, infohash_v1: &str, infohash_v2: &str) -> String {
+    let v1 = infohash_v1.trim();
+    let v2 = infohash_v2.trim();
+    if v1.is_empty() && v2.len() == 64 && v2.bytes().all(|b| b.is_ascii_hexdigit()) {
+        v2.to_ascii_lowercase()
+    } else {
+        hash.trim().to_string()
+    }
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -319,20 +338,60 @@ pub async fn fetch_queue(
     client_id: &str,
     client_name: &str,
 ) -> Result<Vec<QueueItem>> {
+    fetch_queue_paginated(
+        http,
+        factory,
+        conn,
+        client_id,
+        client_name,
+        QBIT_QUEUE_PAGE_SIZE,
+    )
+    .await
+}
+
+async fn fetch_queue_paginated(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    client_id: &str,
+    client_name: &str,
+    page_size: usize,
+) -> Result<Vec<QueueItem>> {
+    let page_size = page_size.max(1);
     let url = format!("{}/api/v2/torrents/info", clean_base(conn));
-    let (res, _) = send_authed(http, factory, conn, |a| apply_auth(http.get(&url), a))
+    let mut items = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for page in 0..QBIT_QUEUE_MAX_PAGES {
+        let offset = page * page_size;
+        let limit_str = page_size.to_string();
+        let offset_str = offset.to_string();
+        let (res, _) = send_authed(http, factory, conn, |a| {
+            apply_auth(
+                http.get(&url)
+                    .query(&[("limit", limit_str.as_str()), ("offset", offset_str.as_str())]),
+                a,
+            )
+        })
         .await
         .context("qBittorrent queue fetch failed")?;
-    if !res.status().is_success() {
-        bail!("qBittorrent torrents/info returned HTTP {}", res.status());
-    }
-    let rows: Vec<QbitTorrentInfo> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .context("Invalid qBittorrent JSON")?;
+        if !res.status().is_success() {
+            bail!("qBittorrent torrents/info returned HTTP {}", res.status());
+        }
+        let rows: Vec<QbitTorrentInfo> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .context("Invalid qBittorrent JSON")?;
+        let fetched_len = rows.len();
+        let mut added_on_page = 0usize;
 
-    Ok(rows
-        .into_iter()
-        .map(|t| {
+        for t in rows {
+            let external_id = resolve_qbit_external_id(&t.hash, &t.infohash_v1, &t.infohash_v2);
+            let dedup_key = external_id.to_ascii_lowercase();
+            if !seen_ids.insert(dedup_key) {
+                continue;
+            }
+            added_on_page += 1;
+
             let is_metadata_stalled = matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
             let is_stalled = t.state == "stalledDL";
             let status = map_state(&t.state, t.progress);
@@ -357,12 +416,12 @@ pub async fn fetch_queue(
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            QueueItem {
+            items.push(QueueItem {
                 client_id: client_id.to_string(),
                 client_name: client_name.to_string(),
                 client_type: DownloadClientType::Qbittorrent,
                 protocol: DownloadProtocol::Torrent,
-                external_id: t.hash,
+                external_id,
                 title: t.name,
                 category: if t.category.is_empty() {
                     None
@@ -389,9 +448,16 @@ pub async fn fetch_queue(
                 remote_output_path: output_path,
                 mapped_output_path: None,
                 error_message,
-            }
-        })
-        .collect())
+            });
+        }
+
+        // Stop if this page was partial or if the server ignored `offset` and repeated entries.
+        if fetched_len < page_size || added_on_page == 0 {
+            break;
+        }
+    }
+
+    Ok(items)
 }
 
 fn validate_qbit_hash(external_id: &str) -> Result<&str> {
@@ -403,6 +469,11 @@ fn validate_qbit_hash(external_id: &str) -> Result<&str> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         bail!("Invalid qBittorrent torrent hash; 'all' and multi-hash delimiters are not allowed")
+    }
+    // qBittorrent WebAPI expects the 40-char truncated torrent ID for BitTorrent v2-only
+    // 64-char SHA-256 infohashes.
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(&trimmed[..40]);
     }
     Ok(trimmed)
 }
@@ -673,5 +744,104 @@ mod tests {
         assert_eq!(items[0].status, "queued");
         assert_eq!(items[0].seeder_count, Some(42));
         assert_eq!(items[1].seeder_count, Some(3));
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_supports_v2_infohash_matching_and_pagination() {
+        use serde_json::json;
+        use wiremock::matchers::{body_string_contains, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let v2_full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let v2_trunc = &v2_full[..40];
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("limit", "2"))
+            .and(query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": v2_trunc,
+                    "infohash_v1": "",
+                    "infohash_v2": v2_full.to_ascii_uppercase(),
+                    "name": "V2.Only.Release.2025",
+                    "state": "uploading",
+                    "size": 2000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "content_path": "/downloads/V2.Only.Release.2025"
+                },
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "infohash_v1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "infohash_v2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "name": "Hybrid.Release.2025",
+                    "state": "uploading",
+                    "size": 3000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "content_path": "/downloads/Hybrid.Release.2025"
+                }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("limit", "2"))
+            .and(query_param("offset", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": "cccccccccccccccccccccccccccccccccccccccc",
+                    "name": "Page2.Release.2025",
+                    "state": "downloading",
+                    "size": 1000,
+                    "amount_left": 500,
+                    "progress": 0.5,
+                    "content_path": "/downloads/Page2.Release.2025"
+                }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/delete"))
+            .and(body_string_contains(format!("hashes={v2_trunc}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue_paginated(&http, &factory, &conn, "1", "qBit", 2)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        // v2-only torrent exposes full 64-char lowercase infohash_v2
+        assert_eq!(items[0].external_id, v2_full);
+        // Hybrid torrent keeps its 40-char v1 hash
+        assert_eq!(
+            items[1].external_id,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(items[2].title, "Page2.Release.2025");
+
+        // Deleting with the 64-char v2 hash truncates to qBittorrent's 40-char torrent ID.
+        remove_download(&http, &factory, &conn, v2_full, true)
+            .await
+            .unwrap();
     }
 }

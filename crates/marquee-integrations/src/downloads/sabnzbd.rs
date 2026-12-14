@@ -141,6 +141,128 @@ pub async fn add_download(
     Ok(nzo_id)
 }
 
+fn parse_sab_history_slot(s: &Value, client_id: &str, client_name: &str) -> QueueItem {
+    let nzo_id = s
+        .get("nzo_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let raw_status = s.get("status").and_then(Value::as_str).unwrap_or("");
+    let action_line = s
+        .get("action_line")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let status = map_sab_history_status(raw_status);
+    let is_post_proc = matches!(status, "verifying" | "repairing" | "unpacking" | "moving");
+    let status_detail = if is_post_proc {
+        action_line.clone().or_else(|| {
+            let trimmed = raw_status.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+    } else {
+        None
+    };
+    let progress_pct = if status == "failed" {
+        0.0
+    } else if status == "completed" {
+        100.0
+    } else {
+        action_line
+            .as_deref()
+            .and_then(parse_sab_action_progress)
+            .unwrap_or(100.0)
+    };
+    let fail_msg = s
+        .get("fail_message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let bytes = s.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+
+    QueueItem {
+        client_id: client_id.to_string(),
+        client_name: client_name.to_string(),
+        client_type: DownloadClientType::Sabnzbd,
+        protocol: DownloadProtocol::Usenet,
+        external_id: nzo_id,
+        title: s
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown")
+            .to_string(),
+        category: s
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != "*")
+            .map(str::to_string),
+        labels: Vec::new(),
+        status: status.to_string(),
+        status_detail,
+        size_bytes: bytes,
+        remaining_bytes: 0,
+        progress_pct,
+        download_speed_bps: 0,
+        eta_seconds: None,
+        seed_ratio: None,
+        seed_time_secs: None,
+        is_metadata_stalled: false,
+        is_stalled: false,
+        seeder_count: None,
+        remote_output_path: s
+            .get("storage")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+        mapped_output_path: None,
+        error_message: fail_msg,
+    }
+}
+
+/// Query SABnzbd history explicitly for specific tracked `nzo_id`s that may have aged beyond
+/// the 150-entry default history window.
+pub async fn fetch_history_by_ids(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    client_id: &str,
+    client_name: &str,
+    external_ids: &[String],
+) -> Result<Vec<QueueItem>> {
+    let valid_ids: Vec<&str> = external_ids
+        .iter()
+        .filter_map(|raw| validate_sab_nzo_id(raw).ok())
+        .collect();
+    if valid_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    for chunk in valid_ids.chunks(50) {
+        let joined = chunk.join(",");
+        let h_val = sab_get(
+            http,
+            conn,
+            &[("mode", "history".to_string()), ("nzo_ids", joined)],
+        )
+        .await?;
+        if let Some(slots) = h_val
+            .get("history")
+            .and_then(|h| h.get("slots"))
+            .and_then(Value::as_array)
+        {
+            for s in slots {
+                let item = parse_sab_history_slot(s, client_id, client_name);
+                if !item.external_id.is_empty() {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     conn: &ClientConnection,
@@ -251,87 +373,11 @@ pub async fn fetch_queue(
         .and_then(Value::as_array)
     {
         for s in slots {
-            let nzo_id = s
-                .get("nzo_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let raw_status = s.get("status").and_then(Value::as_str).unwrap_or("");
-            let action_line = s
-                .get("action_line")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string);
-            let status = map_sab_history_status(raw_status);
-            let is_post_proc = matches!(status, "verifying" | "repairing" | "unpacking" | "moving");
-            let status_detail = if is_post_proc {
-                action_line.clone().or_else(|| {
-                    let trimmed = raw_status.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                })
-            } else {
-                None
-            };
-            let progress_pct = if status == "failed" {
-                0.0
-            } else if status == "completed" {
-                100.0
-            } else {
-                action_line
-                    .as_deref()
-                    .and_then(parse_sab_action_progress)
-                    .unwrap_or(100.0)
-            };
-            let fail_msg = s
-                .get("fail_message")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string);
-            let bytes = s.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-
-            if !nzo_id.is_empty() {
-                items.retain(|existing| existing.external_id != nzo_id);
+            let item = parse_sab_history_slot(s, client_id, client_name);
+            if !item.external_id.is_empty() {
+                items.retain(|existing| existing.external_id != item.external_id);
             }
-
-            items.push(QueueItem {
-                client_id: client_id.to_string(),
-                client_name: client_name.to_string(),
-                client_type: DownloadClientType::Sabnzbd,
-                protocol: DownloadProtocol::Usenet,
-                external_id: nzo_id,
-                title: s
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown")
-                    .to_string(),
-                category: s
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty() && *c != "*")
-                    .map(str::to_string),
-                labels: Vec::new(),
-                status: status.to_string(),
-                status_detail,
-                size_bytes: bytes,
-                remaining_bytes: 0,
-                progress_pct,
-                download_speed_bps: 0,
-                eta_seconds: None,
-                seed_ratio: None,
-                seed_time_secs: None,
-                is_metadata_stalled: false,
-                is_stalled: false,
-                seeder_count: None,
-                remote_output_path: s
-                    .get("storage")
-                    .and_then(Value::as_str)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string),
-                mapped_output_path: None,
-                error_message: fail_msg,
-            });
+            items.push(item);
         }
     }
 
@@ -586,5 +632,64 @@ mod tests {
         remove_download(&http, &conn, "SABnzbd_nzo_q1", false)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_history_by_ids_queries_missing_nzo_ids_beyond_150_cap() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .and(query_param("mode", "history"))
+            .and(query_param("nzo_ids", "SABnzbd_nzo_old1,SABnzbd_nzo_old2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "history": {
+                    "slots": [
+                        {
+                            "nzo_id": "SABnzbd_nzo_old1",
+                            "name": "Old.Movie.2025.2160p",
+                            "category": "movies",
+                            "status": "Completed",
+                            "bytes": 4096,
+                            "storage": "/downloads/complete/Old.Movie.2025.2160p"
+                        }
+                    ]
+                }
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("test-api-key".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = fetch_history_by_ids(
+            &http,
+            &conn,
+            "1",
+            "SAB",
+            &[
+                "SABnzbd_nzo_old1".to_string(),
+                "SABnzbd_nzo_old2".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].external_id, "SABnzbd_nzo_old1");
+        assert_eq!(found[0].status, "completed");
+        assert_eq!(
+            found[0].remote_output_path.as_deref(),
+            Some("/downloads/complete/Old.Movie.2025.2160p")
+        );
     }
 }

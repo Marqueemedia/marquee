@@ -137,7 +137,8 @@ pub fn is_within_data_dir(candidate: &Path, data_dir: &Path) -> bool {
     false
 }
 
-fn overlaps_data_dir(candidate: &Path, data_dir: &Path) -> bool {
+/// Returns `true` if `candidate` equals, lies inside, or is an ancestor of `data_dir`.
+pub fn overlaps_data_dir(candidate: &Path, data_dir: &Path) -> bool {
     if !candidate.is_absolute() {
         return false;
     }
@@ -698,41 +699,64 @@ pub fn resolve_target_base_dir(
     }
 }
 
-fn probe_available_disk_bytes(path: &Path) -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Probes total and non-privileged available disk bytes for the filesystem backing `path`
+/// using the native Unix `statvfs(2)` syscall (walking up to the nearest existing ancestor
+/// when `path` does not yet exist on disk).
+pub fn probe_disk_usage(path: &Path) -> Option<DiskUsage> {
     #[cfg(unix)]
     {
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
+
         let mut cur = path.to_path_buf();
         while !cur.exists() {
             if !cur.pop() {
                 return None;
             }
         }
-        let output = std::process::Command::new("df")
-            .arg("-Pk")
-            .arg("--")
-            .arg(&cur)
-            .output()
-            .ok()?;
-        if !output.status.success() {
+        let c_path = CString::new(cur.as_os_str().as_bytes()).ok()?;
+        let mut st = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `st` points to writable
+        // `libc::statvfs` storage; we only read `st` if `libc::statvfs` returns 0.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) };
+        if rc != 0 {
             return None;
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let data_line = stdout.lines().nth(1)?;
-        let cols: Vec<&str> = data_line.split_whitespace().collect();
-        let cap_idx = cols
-            .iter()
-            .position(|c| c.ends_with('%') && c[..c.len() - 1].parse::<u64>().is_ok())?;
-        if cap_idx < 3 {
+        // SAFETY: `statvfs` returned 0 and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let frsize = st.f_frsize as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let bsize = st.f_bsize as u64;
+        let block_size = if frsize > 0 { frsize } else { bsize };
+        if block_size == 0 {
             return None;
         }
-        let avail_kb = cols[cap_idx - 1].parse::<u64>().ok()?;
-        Some(avail_kb.saturating_mul(1024))
+        #[allow(clippy::unnecessary_cast)]
+        let total_bytes = (st.f_blocks as u64).saturating_mul(block_size);
+        #[allow(clippy::unnecessary_cast)]
+        let available_bytes = (st.f_bavail as u64).saturating_mul(block_size);
+        Some(DiskUsage {
+            total_bytes,
+            available_bytes,
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         None
     }
+}
+
+fn probe_available_disk_bytes(path: &Path) -> Option<u64> {
+    probe_disk_usage(path).map(|u| u.available_bytes)
 }
 
 pub fn check_minimum_free_space(
@@ -1035,5 +1059,20 @@ mod tests {
                 "expected media dir '{keep}' not to be ignored"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_disk_usage_uses_statvfs_and_walks_up_missing_leaf_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage = probe_disk_usage(tmp.path()).expect("statvfs should succeed on tempdir");
+        assert!(usage.total_bytes > 0);
+        assert!(usage.available_bytes <= usage.total_bytes);
+
+        let missing_leaf = tmp.path().join("does/not/exist/yet/Movie (2025)");
+        let ancestor_usage =
+            probe_disk_usage(&missing_leaf).expect("statvfs should walk up to existing ancestor");
+        assert_eq!(ancestor_usage.total_bytes, usage.total_bytes);
+        assert!(ancestor_usage.available_bytes <= ancestor_usage.total_bytes);
     }
 }

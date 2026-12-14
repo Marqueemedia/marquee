@@ -1,14 +1,91 @@
+use std::sync::Arc;
+
 use marquee_domain::QualityProfileId;
 use marquee_domain::quality::{
-    BadGroupsFeed, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile, ReleaseEvaluation,
-    ScoreContext, SimulationResponse as DomainSimulationResponse, score_release_with_context,
-    simulate_profile_with_ruleset,
+    BadGroupsFeed, CompiledRuleset, CustomFormat, FALLBACK_BAD_GROUPS, QualityProfile,
+    ReleaseEvaluation, ScoreContext, SeaDexMatch, SimulationResponse as DomainSimulationResponse,
+    score_release_with_context, simulate_profile_with_ruleset,
 };
 
 use super::{BAD_GROUPS_SCHEMA_VERSION, CONFIG_KEY_BAD_GROUPS_FEED, QualityService};
 use crate::error::CoreError;
 
+/// Minimum candidate batch size at which bulk release regex scoring is offloaded to
+/// `tokio::task::spawn_blocking` so large indexer result sets never block async worker threads.
+pub(crate) const BULK_SCORE_BLOCKING_THRESHOLD: usize = 16;
+
+/// Owned candidate input for bulk release scoring across async/blocking boundaries.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BulkScoreCandidate {
+    pub raw_title: String,
+    pub size_bytes: Option<u64>,
+    pub runtime_mins: Option<i32>,
+    pub indexer_flags: Vec<String>,
+    pub original_language: Option<String>,
+    pub seadex_match: Option<SeaDexMatch>,
+}
+
+fn evaluate_candidates_sync(
+    profile: &QualityProfile,
+    ruleset: &CompiledRuleset,
+    community_bad_groups: &[String],
+    candidates: &[BulkScoreCandidate],
+) -> Vec<ReleaseEvaluation> {
+    candidates
+        .iter()
+        .map(|cand| {
+            let ctx = ScoreContext {
+                size_bytes: cand.size_bytes,
+                runtime_mins: cand.runtime_mins,
+                indexer_flags: &cand.indexer_flags,
+                original_language: cand.original_language.as_deref(),
+                community_bad_groups,
+                seadex_match: cand.seadex_match.as_ref(),
+            };
+            score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
+        })
+        .collect()
+}
+
 impl QualityService {
+    /// Score a batch of candidate releases against a pre-loaded profile and compiled ruleset.
+    /// Offloads regex evaluation to `tokio::task::spawn_blocking` when `candidates.len() >= 16`.
+    pub(crate) async fn score_releases_with_ruleset(
+        profile: QualityProfile,
+        ruleset: Arc<CompiledRuleset>,
+        community_bad_groups: Vec<String>,
+        candidates: Vec<BulkScoreCandidate>,
+    ) -> Result<Vec<ReleaseEvaluation>, CoreError> {
+        if candidates.len() >= BULK_SCORE_BLOCKING_THRESHOLD {
+            tokio::task::spawn_blocking(move || {
+                evaluate_candidates_sync(&profile, &ruleset, &community_bad_groups, &candidates)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Bulk scoring task panicked: {e}")))
+        } else {
+            Ok(evaluate_candidates_sync(
+                &profile,
+                &ruleset,
+                &community_bad_groups,
+                &candidates,
+            ))
+        }
+    }
+
+    /// Score a batch of candidate releases against a stored quality profile, offloading batches of
+    /// `>= 16` candidates to `tokio::task::spawn_blocking`.
+    #[allow(dead_code)] // Ready for bulk search/RSS callers
+    pub(crate) async fn score_releases_for_profile(
+        &self,
+        profile_id: QualityProfileId,
+        candidates: Vec<BulkScoreCandidate>,
+    ) -> Result<Vec<ReleaseEvaluation>, CoreError> {
+        let profile = self.get_effective_domain_profile(profile_id).await?;
+        let ruleset = self.compiled_ruleset().await?;
+        let bad_groups = self.active_bad_groups().await;
+        Self::score_releases_with_ruleset(profile, ruleset, bad_groups, candidates).await
+    }
+
     pub async fn score_release_for_profile(
         &self,
         profile_id: QualityProfileId,
@@ -131,16 +208,22 @@ impl QualityService {
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.min(100_000.0));
 
-        Ok(simulate_profile_with_ruleset(
-            draft,
-            &formats,
-            &ruleset,
-            &global_limits,
-            custom_release_title,
-            safe_size_gb,
-            runtime,
-            &bad_groups,
-        ))
+        let draft_owned = draft.clone();
+        let custom_title_owned = custom_release_title.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            simulate_profile_with_ruleset(
+                &draft_owned,
+                &formats,
+                &ruleset,
+                &global_limits,
+                custom_title_owned.as_deref(),
+                safe_size_gb,
+                runtime,
+                &bad_groups,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Profile simulation task panicked: {e}")))
     }
 }
 
@@ -218,5 +301,67 @@ mod tests {
             "evaluate must honor bad_groups_enabled=false: {:?}",
             eval_allowed.rejection_reasons
         );
+    }
+
+    #[tokio::test]
+    async fn score_releases_for_profile_handles_inline_and_spawn_blocking_batches() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let quality = QualityService::new(db).with_config_store(store);
+
+        let prof = quality
+            .create_profile(SaveQualityProfileInput {
+                name: "Bulk Scoring".to_string(),
+                media_type: VirtualMediaType::Movie,
+                mode: ProfileMode::Simple,
+                upgrade_allowed: true,
+                cutoff_quality: "WEBDL-1080p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: default_all_tiers(true),
+                format_scores: BTreeMap::new(),
+                simple_config: Some(SimpleProfileConfig::default()),
+            })
+            .await
+            .unwrap();
+
+        // Below threshold (< 16) runs inline.
+        let small: Vec<BulkScoreCandidate> = (0..4)
+            .map(|i| BulkScoreCandidate {
+                raw_title: format!("Movie.{i}.2025.1080p.WEB-DL.x264-NTb"),
+                ..Default::default()
+            })
+            .collect();
+        let small_out = quality
+            .score_releases_for_profile(prof.id, small)
+            .await
+            .unwrap();
+        assert_eq!(small_out.len(), 4);
+        assert!(small_out.iter().all(|e| e.accepted));
+
+        // At/above threshold (>= 16) offloads to spawn_blocking and preserves order/verdicts.
+        let large: Vec<BulkScoreCandidate> = (0..32)
+            .map(|i| BulkScoreCandidate {
+                raw_title: if i % 2 == 0 {
+                    format!("Movie.{i}.2025.1080p.WEB-DL.x264-NTb")
+                } else {
+                    format!("Movie.{i}.2025.1080p.WEB-DL.x264-YTS")
+                },
+                ..Default::default()
+            })
+            .collect();
+        let large_out = quality
+            .score_releases_for_profile(prof.id, large)
+            .await
+            .unwrap();
+        assert_eq!(large_out.len(), 32);
+        for (idx, eval) in large_out.iter().enumerate() {
+            if idx % 2 == 0 {
+                assert!(eval.accepted, "even candidate {idx} should be accepted");
+            } else {
+                assert!(!eval.accepted, "odd YTS candidate {idx} should be rejected");
+            }
+        }
     }
 }

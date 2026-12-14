@@ -21,6 +21,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::matching::{
     ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
@@ -29,6 +30,7 @@ use super::matching::{
 };
 use super::{
     EvaluatedReleaseView, IndexerSearchTelemetry, TargetSearchResult, indexer_matches_target_tags,
+    parse_protocol_preference,
 };
 
 struct TargetSearchContext {
@@ -155,12 +157,28 @@ impl AcquisitionService {
             interactive,
         };
 
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
+
         let mut evaluated = Vec::with_capacity(raw_hits.len());
         for (idx_row, rel) in raw_hits {
             evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
         }
 
-        sort_evaluated_releases(&mut evaluated, &prefer_freeleech_map, season, episode);
+        sort_evaluated_releases(
+            &mut evaluated,
+            &prefer_freeleech_map,
+            season,
+            episode,
+            preferred_protocol,
+        );
 
         Ok(TargetSearchResult {
             version_target_id: target_id,
@@ -663,6 +681,7 @@ fn sort_evaluated_releases(
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
     season: Option<i32>,
     episode: Option<i32>,
+    preferred_protocol: Option<DownloadProtocol>,
 ) {
     evaluated.sort_by(|a, b| {
         let pack_cmp = if season.is_some() && episode.is_none() {
@@ -679,6 +698,14 @@ fn sort_evaluated_releases(
                     .cmp(&b.quality_rank.unwrap_or(usize::MAX))
             })
             .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
+            .then_with(|| match preferred_protocol {
+                Some(pref) => {
+                    let a_pref = a.protocol == pref;
+                    let b_pref = b.protocol == pref;
+                    b_pref.cmp(&a_pref)
+                }
+                None => std::cmp::Ordering::Equal,
+            })
             .then_with(|| {
                 let a_fl = prefer_freeleech_map
                     .get(&a.indexer_id.as_i64())
@@ -696,4 +723,88 @@ fn sort_evaluated_releases(
             })
             .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_release(title: &str, protocol: DownloadProtocol, seeders: Option<i32>) -> EvaluatedReleaseView {
+        EvaluatedReleaseView {
+            indexer_id: IndexerId::new(1),
+            indexer_name: "Test".to_string(),
+            guid: title.to_string(),
+            title: title.to_string(),
+            download_url: "https://idx.example/dl".to_string(),
+            download_url_redacted: "https://idx.example/dl".to_string(),
+            info_url: None,
+            protocol,
+            size_bytes: Some(1_000_000),
+            seeders,
+            leechers: None,
+            peers: None,
+            grabs: None,
+            info_hash: None,
+            published_at: None,
+            age_hours: None,
+            is_freeleech: false,
+            flags: Vec::new(),
+            quality: "Bluray-1080p".to_string(),
+            quality_rank: Some(1),
+            matched_formats: Vec::new(),
+            custom_format_score: 100,
+            accepted: true,
+            rejection_reasons: Vec::new(),
+            is_blocklisted: false,
+            is_upgrade: false,
+            matched_episode_ids: Vec::new(),
+            is_season_pack: false,
+        }
+    }
+
+    #[test]
+    fn sort_evaluated_releases_honors_protocol_preference_on_equal_score() {
+        let fl_map = HashMap::new();
+        let mut usenet_first = vec![
+            sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(500)),
+            sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
+        ];
+        sort_evaluated_releases(
+            &mut usenet_first,
+            &fl_map,
+            None,
+            None,
+            Some(DownloadProtocol::Usenet),
+        );
+        assert_eq!(usenet_first[0].protocol, DownloadProtocol::Usenet);
+
+        let mut torrent_first = vec![
+            sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
+            sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(1)),
+        ];
+        sort_evaluated_releases(
+            &mut torrent_first,
+            &fl_map,
+            None,
+            None,
+            Some(DownloadProtocol::Torrent),
+        );
+        assert_eq!(torrent_first[0].protocol, DownloadProtocol::Torrent);
+
+        // Higher quality rank still wins over protocol preference
+        let mut quality_wins = vec![
+            sample_release("Movie.Usenet.720p", DownloadProtocol::Usenet, None),
+            sample_release("Movie.Torrent.1080p", DownloadProtocol::Torrent, Some(50)),
+        ];
+        quality_wins[0].quality_rank = Some(3);
+        quality_wins[1].quality_rank = Some(1);
+        sort_evaluated_releases(
+            &mut quality_wins,
+            &fl_map,
+            None,
+            None,
+            Some(DownloadProtocol::Usenet),
+        );
+        assert_eq!(quality_wins[0].title, "Movie.Torrent.1080p");
+    }
 }

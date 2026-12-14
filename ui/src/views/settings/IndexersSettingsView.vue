@@ -62,6 +62,17 @@ const savingProtocolPref = ref(false);
 
 const deleteTarget = ref<{ kind: 'indexer' | 'rp' | 'dp'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(target: { kind: 'indexer' | 'rp' | 'dp'; id: string; label: string }): void {
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 const automationBase = ref<AutomationSettingsDto | null>(null);
 const savingSearchAuto = ref(false);
@@ -110,7 +121,7 @@ async function loadAll(): Promise<void> {
       searchAuto.sweep_batch_size = auto.sweep_batch_size ?? 25;
       searchAuto.sweep_cooldown_hours = auto.sweep_cooldown_hours ?? 24;
       searchAuto.max_auto_grabs_per_hour = auto.max_auto_grabs_per_hour ?? 20;
-      searchAuto.protocol_preference = auto.protocol_preference ?? 'balanced';
+      searchAuto.protocol_preference = auto.protocol_preference ?? 'none';
       searchAuto.auto_search_on_add = auto.auto_search_on_add;
       searchAuto.broadcast_pre_air_guard_enabled = auto.broadcast_pre_air_guard_enabled ?? true;
     }
@@ -136,8 +147,8 @@ async function handleSaveSearchAuto(): Promise<void> {
         { min: 15, max: 10080 },
       ),
       sweep_batch_size: toFiniteInt(searchAuto.sweep_batch_size, 25, { min: 1, max: 500 }),
-      sweep_cooldown_hours: toFiniteInt(searchAuto.sweep_cooldown_hours, 24, { min: 1, max: 720 }),
-      max_auto_grabs_per_hour: toFiniteInt(searchAuto.max_auto_grabs_per_hour, 20, { min: 1, max: 1000 }),
+      sweep_cooldown_hours: toFiniteInt(searchAuto.sweep_cooldown_hours, 24, { min: 0, max: 720 }),
+      max_auto_grabs_per_hour: toFiniteInt(searchAuto.max_auto_grabs_per_hour, 20, { min: 0, max: 1000 }),
       protocol_preference: searchAuto.protocol_preference,
       auto_search_on_add: searchAuto.auto_search_on_add,
       broadcast_pre_air_guard_enabled: searchAuto.broadcast_pre_air_guard_enabled,
@@ -180,16 +191,16 @@ function onSavedWithMessage(message: string): void {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     const { kind, id } = deleteTarget.value;
     if (kind === 'indexer') await deleteIndexer(id);
     else if (kind === 'rp') await deleteReleaseProfile(id);
     else await deleteDelayProfile(id);
-    deleteTarget.value = null;
+    closeDeleteModal();
     await loadAll();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }
@@ -224,7 +235,7 @@ onMounted(() => void loadAll());
       :tag-name-map="tagNameMap"
       @add="idxEditing = null; idxModalOpen = true"
       @edit="idxEditing = $event; idxModalOpen = true"
-      @delete="deleteTarget = { kind: 'indexer', id: String($event.id), label: $event.name }"
+      @delete="requestDelete({ kind: 'indexer', id: String($event.id), label: $event.name })"
       @reload="loadAll()"
       @feedback="feedback = $event"
       @error="error = $event"
@@ -240,7 +251,7 @@ onMounted(() => void loadAll());
     <ReleaseProfilesTab
       v-else-if="activeTab === 'release'"
       :release-profiles="releaseProfiles"
-      @delete="deleteTarget = { kind: 'rp', id: String($event.id), label: $event.name }"
+      @delete="requestDelete({ kind: 'rp', id: String($event.id), label: $event.name })"
       @saved="onSavedWithMessage"
     />
 
@@ -253,7 +264,7 @@ onMounted(() => void loadAll());
       @save-protocol-preference="handleSaveProtocolPreference"
       @create="dpEditing = null; dpModalOpen = true"
       @edit="dpEditing = $event; dpModalOpen = true"
-      @delete="deleteTarget = { kind: 'dp', id: String($event.id), label: $event.name }"
+      @delete="requestDelete({ kind: 'dp', id: String($event.id), label: $event.name })"
     />
 
     <SearchAutomationTab
@@ -287,7 +298,8 @@ onMounted(() => void loadAll());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

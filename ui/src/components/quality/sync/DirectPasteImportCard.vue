@@ -53,12 +53,12 @@ async function handleImportRaw(): Promise<void> {
       <p class="text-muted">
         Paste a single Profilarr YAML or TRaSH JSON Custom Format or Quality Profile to import immediately.
       </p>
-      <div class="flex flex-wrap gap-2">
-        <select v-model="importKind" class="field w-auto text-base sm:text-xs">
+      <div class="flex flex-wrap gap-2 min-w-0">
+        <select v-model="importKind" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
           <option value="profilarr">Profilarr YAML</option>
           <option value="trash">TRaSH JSON</option>
         </select>
-        <select v-model="importMediaType" class="field w-auto text-base sm:text-xs">
+        <select v-model="importMediaType" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
           <option value="movie">Movies</option>
           <option value="series">TV Series</option>
           <option value="anime">Anime</option>

@@ -197,6 +197,7 @@ watch(
               :alt="hit.title"
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="h-12 w-8 object-cover rounded-[2px] border border-border shrink-0"
             />
             <div class="min-w-0">

@@ -13,6 +13,8 @@ const props = defineProps<{
   tags: TagResponse[];
   genres: GenreResponse[];
   togglingVlibId: string | null;
+  canManage: boolean;
+  canDelete: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -70,7 +72,7 @@ function summarizeVlibRules(v: VirtualLibraryResponse): string[] {
       <p class="text-xs text-muted">
         Smart filtered views that appear in your sidebar (e.g. "4K HDR Movies", "Unmet Cutoffs", "Anime 1080p").
       </p>
-      <button type="button" class="btn btn-primary" @click="emit('create')">
+      <button v-if="canManage" type="button" class="btn btn-primary" @click="emit('create')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Virtual Library</span>
       </button>
@@ -114,6 +116,7 @@ function summarizeVlibRules(v: VirtualLibraryResponse): string[] {
             <span>Open</span>
           </button>
           <button
+            v-if="canManage"
             type="button"
             class="btn btn-sm"
             :disabled="togglingVlibId === String(v.id)"
@@ -123,13 +126,16 @@ function summarizeVlibRules(v: VirtualLibraryResponse): string[] {
           >
             <Power class="h-3.5 w-3.5" :class="v.enabled ? 'text-ok' : 'text-muted'" />
           </button>
-          <button type="button" class="btn btn-sm" @click="emit('edit', v)">
+          <button v-if="canManage" type="button" class="btn btn-sm" @click="emit('edit', v)">
             <Pencil class="h-3.5 w-3.5" />
             <span>Edit</span>
           </button>
           <button
+            v-if="canDelete"
             type="button"
             class="btn btn-sm text-err"
+            :aria-label="`Delete virtual library ${v.name}`"
+            title="Delete virtual library"
             @click="emit('delete', v)"
           >
             <Trash2 class="h-3.5 w-3.5" />

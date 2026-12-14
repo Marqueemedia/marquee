@@ -169,10 +169,12 @@ pub(super) fn path_is_within(remote_path: &str, base_dir: &str) -> bool {
 }
 
 fn is_unpack_marker_name(name: &str) -> bool {
-    name.starts_with("_UNPACK_")
-        || name.ends_with(".part")
-        || name.ends_with(".!qB")
-        || name.ends_with(".!qb")
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("_unpack_")
+        || lower.ends_with(".part")
+        || lower.ends_with(".!qb")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".!ut")
 }
 
 pub(super) fn has_active_unpack_markers(path: &Path) -> bool {
@@ -543,5 +545,32 @@ mod tests {
         assert_eq!(map.get(&rows[0].id), Some(&vec![EpisodeId::new(ep_id)]));
         assert_eq!(map.get(&rows[549].id), Some(&vec![EpisodeId::new(ep_id)]));
         assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn unpack_marker_detection_is_case_insensitive_and_covers_tmp_and_ut() {
+        for marker in [
+            "_UNPACK_Movie.2025",
+            "_unpack_show",
+            "movie.part",
+            "MOVIE.PART",
+            "video.mkv.!qB",
+            "video.mkv.!qb",
+            "extracting.tmp",
+            "EXTRACTING.TMP",
+            "utorrent.mkv.!ut",
+            "utorrent.mkv.!UT",
+        ] {
+            assert!(
+                is_unpack_marker_name(marker),
+                "expected '{marker}' to be recognized as an active unpack marker"
+            );
+        }
+        for clean in ["Movie.2025.mkv", "Show.S01E01.mp4", "part1.mkv", "tmp_folder"] {
+            assert!(
+                !is_unpack_marker_name(clean),
+                "expected '{clean}' NOT to be recognized as an unpack marker"
+            );
+        }
     }
 }

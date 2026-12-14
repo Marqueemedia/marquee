@@ -75,14 +75,33 @@ const filteredCollections = computed(() => {
   });
 });
 
+const hasActiveFilter = computed(
+  () => filterMode.value !== 'all' || searchQuery.value.trim().length > 0,
+);
+
 const summaryStats = computed(() => {
   let monitored = 0;
   let missing = 0;
-  for (const c of collections.value) {
+  for (const c of filteredCollections.value) {
     if (c.monitored) monitored += 1;
     missing += c.missing_count;
   }
   return { monitored, missing };
+});
+
+const commandBarMetrics = computed(() => {
+  const scopeSuffix = totalPages.value > 1 ? ' on page' : '';
+  const countMetric = hasActiveFilter.value
+    ? `${filteredCollections.value.length} matching${scopeSuffix} (${total.value} total)`
+    : `${total.value} collections`;
+  return [
+    { label: countMetric },
+    { label: `${summaryStats.value.monitored} monitored${scopeSuffix}`, tone: 'ok' as const },
+    {
+      label: `${summaryStats.value.missing} missing movies${scopeSuffix}`,
+      tone: summaryStats.value.missing > 0 ? ('warn' as const) : ('ok' as const),
+    },
+  ];
 });
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
@@ -304,13 +323,7 @@ onMounted(() => {
 
 <template>
   <div class="space-y-4 min-w-0">
-    <CommandBar
-      :metrics="[
-        { label: `${total} collections` },
-        { label: `${summaryStats.monitored} monitored`, tone: 'ok' },
-        { label: `${summaryStats.missing} missing movies`, tone: summaryStats.missing > 0 ? 'warn' : 'ok' },
-      ]"
-    >
+    <CommandBar :metrics="commandBarMetrics">
       <template #filters>
         <div class="flex flex-wrap items-center gap-1">
           <button
@@ -385,10 +398,10 @@ onMounted(() => {
           v-if="canManage"
           type="button"
           class="btn btn-primary mt-2"
-          :disabled="syncingAll"
+          :disabled="isCollectionSyncRunning || loading"
           @click="handleSyncAll"
         >
-          <Loader2 v-if="syncingAll" class="h-3.5 w-3.5 animate-spin" />
+          <Loader2 v-if="isCollectionSyncRunning" class="h-3.5 w-3.5 animate-spin" />
           <RefreshCw v-else class="h-3.5 w-3.5" />
           <span>Sync Collections</span>
         </button>

@@ -19,18 +19,18 @@ pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
 
 pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
 pub use paths::{
-    check_minimum_free_space, ensure_recycle_bin_disjoint_from_root,
+    DiskUsage, check_minimum_free_space, ensure_recycle_bin_disjoint_from_root,
     ensure_recycle_bin_disjoint_from_root_async, ensure_within_root, is_forbidden_system_path,
     is_ignored_dir_name, is_within_data_dir, is_within_recycle_bin, normalize_rel_path,
-    reject_ancestor_symlinks, reject_ancestor_symlinks_for_field, resolve_target_base_dir,
-    resolve_target_dir, validate_non_root_non_system_path, validate_recycle_bin_path,
-    validate_recycle_bin_path_async,
+    overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
+    reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_dir,
+    validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
 };
 pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{
     RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    cleanup_expired_recycle_bin, move_to_recycle_bin, move_to_recycle_bin_as,
-    prune_empty_dirs_up_to,
+    atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin, move_to_recycle_bin,
+    move_to_recycle_bin_as, prune_empty_dirs_up_to,
 };
 
 use transfer::parse_safe_unix_mode;

@@ -2,6 +2,8 @@ import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import type { SseEventMap } from '@/api/events';
 import { listJobs } from '@/api/system';
+import { isApiClientError } from '@/lib/api';
+import { useAuthStore } from './auth';
 import { useShellStore } from './shell';
 
 export type TrackedJobState = 'running' | 'completed' | 'failed';
@@ -113,14 +115,21 @@ export const useJobsStore = defineStore('jobs', () => {
     });
   }
 
-  /** Hydrate currently running jobs from the server (e.g. after page reload or SSE reconnect). */
+  /** Hydrate currently running & queued jobs from the server (e.g. after page reload or SSE reconnect). */
   async function hydrateRunning(): Promise<void> {
+    const auth = useAuthStore();
+    if (!auth.isAuthenticated || auth.demoPreview || !auth.hasPermission('system.settings')) {
+      return;
+    }
     try {
-      const page = await listJobs({ state: 'running', page_size: 50 });
-      const serverRunningIds = new Set<string>();
-      for (const j of page.items) {
+      const [runningPage, queuedPage] = await Promise.all([
+        listJobs({ state: 'running', page_size: 50 }),
+        listJobs({ state: 'queued', page_size: 50 }),
+      ]);
+      const serverActiveIds = new Set<string>();
+      for (const j of [...runningPage.items, ...queuedPage.items]) {
         const id = String(j.id);
-        serverRunningIds.add(id);
+        serverActiveIds.add(id);
         const payload = (j.payload ?? {}) as Record<string, unknown>;
         const libId = payload.library_id != null ? String(payload.library_id) : null;
         upsert(id, {
@@ -128,15 +137,15 @@ export const useJobsStore = defineStore('jobs', () => {
           libraryId: libId,
           current: j.progress_current ?? 0,
           total: j.progress_total ?? 0,
-          message: j.progress_message ?? null,
+          message: j.progress_message ?? (j.state === 'queued' ? 'Queued…' : null),
           state: 'running',
         });
       }
-      // Reconcile any locally-tracked 'running' jobs that already finished while offline.
+      // Reconcile any locally-tracked 'running' jobs that are neither running nor queued on the server.
       let reconciled = false;
       const next = { ...jobs.value };
       for (const [id, job] of Object.entries(next)) {
-        if (job.state === 'running' && !serverRunningIds.has(id)) {
+        if (job.state === 'running' && !serverActiveIds.has(id)) {
           next[id] = { ...job, state: 'completed', updatedAt: Date.now() };
           reconciled = true;
         }
@@ -145,7 +154,10 @@ export const useJobsStore = defineStore('jobs', () => {
         jobs.value = next;
         prune();
       }
-    } catch {
+    } catch (err) {
+      if (isApiClientError(err, 403)) {
+        return;
+      }
       // Best-effort hydration; SSE will still stream live updates.
     }
   }

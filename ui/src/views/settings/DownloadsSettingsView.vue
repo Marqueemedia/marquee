@@ -48,6 +48,17 @@ const showMappingBrowser = ref(false);
 
 const deleteTarget = ref<{ kind: 'client' | 'mapping'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(target: { kind: 'client' | 'mapping'; id: string; label: string }): void {
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 // Completed download handling, seeding limits & queue hygiene (via /api/v1/settings/automation)
 const automationBase = ref<AutomationSettingsDto | null>(null);
@@ -170,7 +181,7 @@ async function saveHandling(): Promise<void> {
     const saved = await putAutomationSettings({
       ...current,
       cdh_interval_seconds: toFiniteInt(handling.cdh_interval_seconds, 60, { min: 15, max: 3600 }),
-      max_concurrent_downloads: toFiniteInt(handling.max_concurrent_downloads, 5, { min: 0, max: 500 }),
+      max_concurrent_downloads: toFiniteInt(handling.max_concurrent_downloads, 5, { min: 1, max: 100 }),
       default_seed_ratio_limit:
         handling.default_seed_ratio_limit != null &&
         String(handling.default_seed_ratio_limit) !== '' &&
@@ -185,8 +196,8 @@ async function saveHandling(): Promise<void> {
           : null,
       auto_blocklist_on_failure: handling.auto_blocklist_on_failure,
       stalled_cleanup_enabled: handling.stalled_cleanup_enabled,
-      max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 120, { min: 5, max: 10080 }),
-      max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 15, { min: 1, max: 1440 }),
+      max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 120, { min: 1, max: 43200 }),
+      max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 15, { min: 1, max: 10080 }),
       cross_seed_api_key: null,
     });
     automationBase.value = saved;
@@ -201,14 +212,14 @@ async function saveHandling(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     if (deleteTarget.value.kind === 'client') await deleteDownloadClient(deleteTarget.value.id);
     else await deleteRemotePathMapping(deleteTarget.value.id);
-    deleteTarget.value = null;
+    closeDeleteModal();
     await loadAll();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }
@@ -335,6 +346,8 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="btn btn-sm"
+              :aria-label="`Edit download client ${c.name}`"
+              title="Edit download client"
               @click="clientEditing = c; clientModalOpen = true"
             >
               <Pencil class="h-3.5 w-3.5" />
@@ -342,7 +355,9 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="btn btn-sm text-err"
-              @click="deleteTarget = { kind: 'client', id: String(c.id), label: c.name }"
+              :aria-label="`Delete download client ${c.name}`"
+              title="Delete download client"
+              @click="requestDelete({ kind: 'client', id: String(c.id), label: c.name })"
             >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
@@ -394,7 +409,9 @@ onMounted(() => void loadAll());
           <button
             type="button"
             class="btn btn-sm text-err shrink-0"
-            @click="deleteTarget = { kind: 'mapping', id: String(m.id), label: `${m.host}: ${m.remote_path}` }"
+            :aria-label="`Delete remote path mapping for ${m.host}`"
+            title="Delete remote path mapping"
+            @click="requestDelete({ kind: 'mapping', id: String(m.id), label: `${m.host}: ${m.remote_path}` })"
           >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
@@ -414,11 +431,11 @@ onMounted(() => void loadAll());
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">CDH Poll Interval (sec)</span>
-            <input v-model.number="handling.cdh_interval_seconds" type="number" min="15" class="field font-mono text-base sm:text-sm" />
+            <input v-model.number="handling.cdh_interval_seconds" type="number" min="15" max="3600" class="field font-mono text-base sm:text-sm" />
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Max Concurrent DLs</span>
-            <input v-model.number="handling.max_concurrent_downloads" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+            <input v-model.number="handling.max_concurrent_downloads" type="number" min="1" max="100" class="field font-mono text-base sm:text-sm" />
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Default Seed Ratio</span>
@@ -446,11 +463,11 @@ onMounted(() => void loadAll());
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Max Stalled Time (min)</span>
-            <input v-model.number="handling.max_stalled_mins" type="number" min="10" class="field font-mono text-base sm:text-sm" />
+            <input v-model.number="handling.max_stalled_mins" type="number" min="1" max="43200" class="field font-mono text-base sm:text-sm" />
           </label>
           <label class="block space-y-1">
             <span class="micro-label">Max Metadata Wait (min)</span>
-            <input v-model.number="handling.max_metadata_mins" type="number" min="5" class="field font-mono text-base sm:text-sm" />
+            <input v-model.number="handling.max_metadata_mins" type="number" min="1" max="10080" class="field font-mono text-base sm:text-sm" />
           </label>
         </div>
 
@@ -489,7 +506,8 @@ onMounted(() => void loadAll());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

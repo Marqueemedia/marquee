@@ -76,6 +76,18 @@ const pendingUpload = ref<{ filename: string; content: string } | null>(null);
 
 const busyKey = ref<string | null>(null);
 const confirmAction = ref<{ kind: 'restore' | 'delete' | 'upload_restore'; filename: string } | null>(null);
+const confirmError = ref<string | null>(null);
+
+function requestBackupAction(action: { kind: 'restore' | 'delete' | 'upload_restore'; filename: string }): void {
+  confirmError.value = null;
+  confirmAction.value = action;
+}
+
+function closeConfirmModal(): void {
+  confirmAction.value = null;
+  confirmError.value = null;
+  pendingUpload.value = null;
+}
 
 const filteredLogLines = computed(() => {
   const q = logSearch.value.trim().toLowerCase();
@@ -167,7 +179,7 @@ async function onBackupFilePicked(ev: Event): Promise<void> {
   try {
     const content = await file.text();
     pendingUpload.value = { filename: file.name, content };
-    confirmAction.value = { kind: 'upload_restore', filename: file.name };
+    requestBackupAction({ kind: 'upload_restore', filename: file.name });
   } catch {
     error.value = 'Failed to read selected backup file.';
   }
@@ -177,6 +189,7 @@ async function executeBackupAction(): Promise<void> {
   if (!confirmAction.value) return;
   const { kind, filename } = confirmAction.value;
   busyKey.value = filename;
+  confirmError.value = null;
   error.value = '';
   feedback.value = '';
   try {
@@ -191,10 +204,10 @@ async function executeBackupAction(): Promise<void> {
       await deleteBackup(filename);
       feedback.value = `Deleted backup "${filename}".`;
     }
-    confirmAction.value = null;
+    closeConfirmModal();
     await loadTab();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Backup operation failed.';
+    confirmError.value = err instanceof ApiClientError ? err.message : 'Backup operation failed.';
   } finally {
     busyKey.value = null;
   }
@@ -458,11 +471,17 @@ onUnmounted(stopLogAutoRefresh);
               <Download class="h-3.5 w-3.5" />
               <span>Download</span>
             </a>
-            <button type="button" class="btn btn-sm" @click="confirmAction = { kind: 'restore', filename: b.filename }">
+            <button type="button" class="btn btn-sm" @click="requestBackupAction({ kind: 'restore', filename: b.filename })">
               <RotateCcw class="h-3.5 w-3.5" />
               <span>Restore</span>
             </button>
-            <button type="button" class="btn btn-sm text-err" @click="confirmAction = { kind: 'delete', filename: b.filename }">
+            <button
+              type="button"
+              class="btn btn-sm text-err"
+              :aria-label="`Delete backup ${b.filename}`"
+              title="Delete backup"
+              @click="requestBackupAction({ kind: 'delete', filename: b.filename })"
+            >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
@@ -473,19 +492,19 @@ onUnmounted(stopLogAutoRefresh);
     <!-- Tab 4: Logs -->
     <section v-else class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2">
-          <select v-model="selectedLogFile" class="field w-auto font-mono text-base sm:text-sm" aria-label="Log file">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <select v-model="selectedLogFile" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Log file">
             <option v-for="lf in logFiles" :key="lf.filename" :value="lf.filename">
               {{ lf.filename }} ({{ formatBytes(lf.size_bytes) }})
             </option>
           </select>
-          <select v-model.number="logLineCount" class="field w-auto font-mono text-base sm:text-sm" aria-label="Line count">
+          <select v-model.number="logLineCount" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Line count">
             <option :value="100">100 lines</option>
             <option :value="200">200 lines</option>
             <option :value="500">500 lines</option>
             <option :value="1000">1000 lines</option>
           </select>
-          <select v-model="logLevelFilter" class="field w-auto font-mono text-base sm:text-sm" aria-label="Filter level">
+          <select v-model="logLevelFilter" class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm" aria-label="Filter level">
             <option value="">All levels</option>
             <option value="ERROR">ERROR</option>
             <option value="WARN">WARN</option>
@@ -495,12 +514,12 @@ onUnmounted(stopLogAutoRefresh);
           </select>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="flex items-center gap-1.5">
-            <span class="micro-label">LIVE LEVEL</span>
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="micro-label shrink-0">LIVE LEVEL</span>
             <select
               v-model="liveLogLevel"
-              class="field w-auto font-mono text-base sm:text-sm"
+              class="field w-auto max-w-full min-w-0 font-mono text-base sm:text-sm"
               aria-label="Live log level"
               :disabled="savingLogLevel"
               @change="updateLiveLogLevel"
@@ -570,7 +589,8 @@ onUnmounted(stopLogAutoRefresh);
       :confirm-label="confirmAction?.kind === 'delete' ? 'Delete' : 'Restore'"
       danger
       :busy="Boolean(busyKey)"
-      @close="confirmAction = null; pendingUpload = null"
+      :error="confirmError"
+      @close="closeConfirmModal"
       @confirm="executeBackupAction"
     />
   </div>

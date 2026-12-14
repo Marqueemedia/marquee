@@ -112,6 +112,67 @@ fn is_empty_claim_value(val: &Value) -> bool {
     }
 }
 
+fn validate_discovered_endpoint(
+    raw: &str,
+    field: &str,
+    require_https: bool,
+) -> Result<Url, CoreError> {
+    let trimmed = raw.trim();
+    reject_cloud_metadata_url(trimmed)
+        .map_err(|e| CoreError::External(format!("Invalid OIDC {field}: {e}")))?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| CoreError::External(format!("Invalid OIDC {field}: {e}")))?;
+    if require_https && !parsed.scheme().eq_ignore_ascii_case("https") {
+        return Err(CoreError::External(format!(
+            "OIDC {field} must use https:// when issuer_url uses https://"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn validate_oidc_discovery_doc(
+    validated_issuer: &str,
+    doc: OidcDiscoveryDoc,
+) -> Result<ValidatedOidcDiscovery, CoreError> {
+    let require_https = Url::parse(validated_issuer)
+        .is_ok_and(|u| u.scheme().eq_ignore_ascii_case("https"));
+
+    let authorization_endpoint = validate_discovered_endpoint(
+        &doc.authorization_endpoint,
+        "authorization_endpoint",
+        require_https,
+    )?;
+
+    let expected_issuer = resolve_expected_issuer(validated_issuer, doc.issuer.as_deref())?;
+
+    let token_endpoint =
+        validate_discovered_endpoint(&doc.token_endpoint, "token_endpoint", require_https)?
+            .to_string();
+
+    let raw_jwks = non_empty_trimmed(doc.jwks_uri.as_deref()).ok_or_else(|| {
+        CoreError::External(
+            "OIDC discovery document missing jwks_uri required to verify id_token".into(),
+        )
+    })?;
+    let jwks_uri =
+        validate_discovered_endpoint(raw_jwks, "jwks_uri", require_https)?.to_string();
+
+    let userinfo_endpoint = match non_empty_trimmed(doc.userinfo_endpoint.as_deref()) {
+        Some(url) => Some(
+            validate_discovered_endpoint(url, "userinfo_endpoint", require_https)?.to_string(),
+        ),
+        None => None,
+    };
+
+    Ok(ValidatedOidcDiscovery {
+        expected_issuer,
+        authorization_endpoint,
+        token_endpoint,
+        userinfo_endpoint,
+        jwks_uri,
+    })
+}
+
 impl ExternalAuthService {
     async fn fetch_oidc_discovery(
         &self,
@@ -151,48 +212,7 @@ impl ExternalAuthService {
             .await
             .map_err(|e| CoreError::External(format!("Invalid OIDC discovery document: {e}")))?;
 
-        let authorization_endpoint = Url::parse(doc.authorization_endpoint.trim()).map_err(|e| {
-            CoreError::External(format!("Invalid OIDC authorization_endpoint: {e}"))
-        })?;
-        if !matches!(authorization_endpoint.scheme(), "http" | "https") {
-            return Err(CoreError::External(
-                "OIDC authorization_endpoint must use http or https".into(),
-            ));
-        }
-
-        let expected_issuer = resolve_expected_issuer(&validated_issuer, doc.issuer.as_deref())?;
-
-        let token_endpoint = doc.token_endpoint.trim().to_string();
-        reject_cloud_metadata_url(&token_endpoint)
-            .map_err(|e| CoreError::External(format!("Invalid OIDC token_endpoint: {e}")))?;
-
-        let jwks_uri = non_empty_trimmed(doc.jwks_uri.as_deref())
-            .ok_or_else(|| {
-                CoreError::External(
-                    "OIDC discovery document missing jwks_uri required to verify id_token".into(),
-                )
-            })?
-            .to_string();
-        reject_cloud_metadata_url(&jwks_uri)
-            .map_err(|e| CoreError::External(format!("Invalid OIDC jwks_uri: {e}")))?;
-
-        let userinfo_endpoint = match non_empty_trimmed(doc.userinfo_endpoint.as_deref()) {
-            Some(url) => {
-                reject_cloud_metadata_url(url).map_err(|e| {
-                    CoreError::External(format!("Invalid OIDC userinfo_endpoint: {e}"))
-                })?;
-                Some(url.to_string())
-            }
-            None => None,
-        };
-
-        Ok(ValidatedOidcDiscovery {
-            expected_issuer,
-            authorization_endpoint,
-            token_endpoint,
-            userinfo_endpoint,
-            jwks_uri,
-        })
+        validate_oidc_discovery_doc(&validated_issuer, doc)
     }
 
     pub async fn oidc_start(&self, redirect_uri: &str) -> Result<OidcStartResponse, CoreError> {
@@ -712,5 +732,73 @@ mod tests {
         assert!(is_allowed_asymmetric_jws_alg(Algorithm::EdDSA));
         assert!(!is_allowed_asymmetric_jws_alg(Algorithm::HS256));
         assert!(!is_allowed_asymmetric_jws_alg(Algorithm::HS512));
+    }
+
+    #[test]
+    fn discovery_validation_enforces_https_and_blocks_metadata_while_allowing_cross_host_idps() {
+        // Cross-host HTTPS provider (e.g. Google) succeeds.
+        let google = OidcDiscoveryDoc {
+            issuer: Some("https://accounts.google.com".to_string()),
+            authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
+            userinfo_endpoint: Some("https://openidconnect.googleapis.com/v1/userinfo".to_string()),
+            jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
+        };
+        assert!(validate_oidc_discovery_doc("https://accounts.google.com", google).is_ok());
+
+        // Cloud metadata authorization_endpoint is rejected even under http:// issuer.
+        let meta_auth = OidcDiscoveryDoc {
+            issuer: Some("http://idp.local:8080".to_string()),
+            authorization_endpoint: "http://169.254.169.254/latest/meta-data/".to_string(),
+            token_endpoint: "http://idp.local:8080/token".to_string(),
+            userinfo_endpoint: None,
+            jwks_uri: Some("http://idp.local:8080/jwks".to_string()),
+        };
+        assert!(validate_oidc_discovery_doc("http://idp.local:8080", meta_auth).is_err());
+
+        // Downgrade to http:// on any discovered endpoint under https:// issuer is rejected.
+        let downgrade_cases = [
+            OidcDiscoveryDoc {
+                issuer: Some("https://idp.example.com".to_string()),
+                authorization_endpoint: "http://idp.example.com/auth".to_string(),
+                token_endpoint: "https://idp.example.com/token".to_string(),
+                userinfo_endpoint: None,
+                jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+            },
+            OidcDiscoveryDoc {
+                issuer: Some("https://idp.example.com".to_string()),
+                authorization_endpoint: "https://idp.example.com/auth".to_string(),
+                token_endpoint: "http://idp.example.com/token".to_string(),
+                userinfo_endpoint: None,
+                jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+            },
+            OidcDiscoveryDoc {
+                issuer: Some("https://idp.example.com".to_string()),
+                authorization_endpoint: "https://idp.example.com/auth".to_string(),
+                token_endpoint: "https://idp.example.com/token".to_string(),
+                userinfo_endpoint: Some("http://idp.example.com/userinfo".to_string()),
+                jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+            },
+            OidcDiscoveryDoc {
+                issuer: Some("https://idp.example.com".to_string()),
+                authorization_endpoint: "https://idp.example.com/auth".to_string(),
+                token_endpoint: "https://idp.example.com/token".to_string(),
+                userinfo_endpoint: None,
+                jwks_uri: Some("http://idp.example.com/jwks".to_string()),
+            },
+        ];
+        for doc in downgrade_cases {
+            assert!(validate_oidc_discovery_doc("https://idp.example.com", doc).is_err());
+        }
+
+        // Local dev HTTP issuer allows HTTP endpoints (non-metadata).
+        let local_dev = OidcDiscoveryDoc {
+            issuer: Some("http://localhost:8080".to_string()),
+            authorization_endpoint: "http://localhost:8080/auth".to_string(),
+            token_endpoint: "http://localhost:8080/token".to_string(),
+            userinfo_endpoint: Some("http://localhost:8080/userinfo".to_string()),
+            jwks_uri: Some("http://localhost:8080/jwks".to_string()),
+        };
+        assert!(validate_oidc_discovery_doc("http://localhost:8080", local_dev).is_ok());
     }
 }

@@ -72,6 +72,17 @@ const form = reactive({
 
 const deleteTarget = ref<NotificationChannelResponse | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(c: NotificationChannelResponse): void {
+  deleteError.value = null;
+  deleteTarget.value = c;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -270,10 +281,14 @@ async function toggleEnabled(c: NotificationChannelResponse): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  deleteError.value = null;
   try {
     await deleteNotificationChannel(String(deleteTarget.value.id));
-    deleteTarget.value = null;
+    closeDeleteModal();
     await load();
+  } catch (err) {
+    deleteError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to delete notification channel.';
   } finally {
     deleting.value = false;
   }
@@ -368,10 +383,22 @@ onMounted(() => void load());
             <FlaskConical v-else class="h-3.5 w-3.5" />
             <span>Test</span>
           </button>
-          <button type="button" class="btn btn-sm" @click="openEdit(c)">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :aria-label="`Edit notification channel ${c.name}`"
+            title="Edit channel"
+            @click="openEdit(c)"
+          >
             <Pencil class="h-3.5 w-3.5" />
           </button>
-          <button type="button" class="btn btn-sm text-err" @click="deleteTarget = c">
+          <button
+            type="button"
+            class="btn btn-sm text-err"
+            :aria-label="`Delete notification channel ${c.name}`"
+            title="Delete channel"
+            @click="requestDelete(c)"
+          >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -413,13 +440,14 @@ onMounted(() => void load());
           </label>
         </div>
 
-        <label v-if="form.channel_type === 'discord'" class="block space-y-1">
-          <span class="micro-label">
+        <div v-if="form.channel_type === 'discord'" class="block space-y-1">
+          <label for="notif-discord-webhook-url" class="micro-label block">
             Discord Webhook URL
             <span v-if="editId && editFlags.has_webhook_url" class="text-ok ml-1">(Configured)</span>
-          </span>
+          </label>
           <div class="relative">
             <input
+              id="notif-discord-webhook-url"
               v-model="form.webhook_url"
               :type="showSecrets ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
@@ -429,13 +457,15 @@ onMounted(() => void load());
             <button
               type="button"
               class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
+              :aria-pressed="showSecrets"
               @click="showSecrets = !showSecrets"
             >
               <EyeOff v-if="showSecrets" class="h-4 w-4" />
               <Eye v-else class="h-4 w-4" />
             </button>
           </div>
-        </label>
+        </div>
 
         <label
           v-if="form.channel_type !== 'discord'"
@@ -474,16 +504,17 @@ onMounted(() => void load());
           <input v-model="form.priority" type="number" class="field font-mono text-base sm:text-sm" />
         </label>
 
-        <label
+        <div
           v-if="form.channel_type === 'ntfy' || form.channel_type === 'gotify' || form.channel_type === 'pushover' || form.channel_type === 'telegram'"
           class="block space-y-1"
         >
-          <span class="micro-label">
+          <label for="notif-channel-token" class="micro-label block">
             Token / API Key
             <span v-if="editId && editFlags.has_token" class="text-ok ml-1">(Configured)</span>
-          </span>
+          </label>
           <div class="relative">
             <input
+              id="notif-channel-token"
               v-model="form.token"
               :type="showSecrets ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
@@ -501,15 +532,16 @@ onMounted(() => void load());
               <Eye v-else class="h-4 w-4" />
             </button>
           </div>
-        </label>
+        </div>
 
-        <label v-if="form.channel_type === 'pushover'" class="block space-y-1">
-          <span class="micro-label">
+        <div v-if="form.channel_type === 'pushover'" class="block space-y-1">
+          <label for="notif-pushover-user-key" class="micro-label block">
             User Key
             <span v-if="editId && editFlags.has_user_key" class="text-ok ml-1">(Configured)</span>
-          </span>
+          </label>
           <div class="relative">
             <input
+              id="notif-pushover-user-key"
               v-model="form.user_key"
               :type="showSecrets ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
@@ -527,20 +559,21 @@ onMounted(() => void load());
               <Eye v-else class="h-4 w-4" />
             </button>
           </div>
-        </label>
+        </div>
 
         <label v-if="form.channel_type === 'telegram'" class="block space-y-1">
           <span class="micro-label">Chat ID</span>
           <input v-model="form.chat_id" type="text" class="field font-mono text-base sm:text-sm" />
         </label>
 
-        <label v-if="form.channel_type === 'webhook'" class="block space-y-1">
-          <span class="micro-label">
+        <div v-if="form.channel_type === 'webhook'" class="block space-y-1">
+          <label for="notif-webhook-signing-secret" class="micro-label block">
             HMAC Signing Secret (optional)
             <span v-if="editId && editFlags.has_signing_secret" class="text-ok ml-1">(Configured)</span>
-          </span>
+          </label>
           <div class="relative">
             <input
+              id="notif-webhook-signing-secret"
               v-model="form.signing_secret"
               :type="showSecrets ? 'text' : 'password'"
               class="field font-mono text-base sm:text-sm pr-10"
@@ -558,7 +591,7 @@ onMounted(() => void load());
               <Eye v-else class="h-4 w-4" />
             </button>
           </div>
-        </label>
+        </div>
 
         <div class="pt-1 border-t border-border space-y-2">
           <span class="micro-label">EVENT TRIGGERS &amp; OPTIONS</span>
@@ -620,7 +653,8 @@ onMounted(() => void load());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

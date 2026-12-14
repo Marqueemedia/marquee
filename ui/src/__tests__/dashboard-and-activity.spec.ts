@@ -142,6 +142,7 @@ vi.mock('@/api/integrations', () => ({
 
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({ has_tmdb_api_key: true }),
+  getAutomationSettings: vi.fn().mockResolvedValue({ auto_search_on_add: true }),
 }));
 
 vi.mock('@/api/system', () => ({

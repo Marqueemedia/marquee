@@ -536,8 +536,41 @@ impl SystemService {
         path: Option<&str>,
         include_files: bool,
     ) -> Result<FsBrowseResult, CoreError> {
-        let target = match path.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => PathBuf::from(p),
+        let target = match path {
+            Some(raw) => {
+                if raw.chars().any(char::is_control) {
+                    return Err(CoreError::validation(
+                        "Path must not contain control characters",
+                        Some("path"),
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    if cfg!(windows) {
+                        PathBuf::from("C:\\")
+                    } else {
+                        PathBuf::from("/")
+                    }
+                } else {
+                    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+                        return Err(CoreError::validation(
+                            "Path must not contain '..' segments",
+                            Some("path"),
+                        ));
+                    }
+                    let pb = PathBuf::from(trimmed);
+                    if pb
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(CoreError::validation(
+                            "Path must not contain '..' segments",
+                            Some("path"),
+                        ));
+                    }
+                    pb
+                }
+            }
             None => {
                 if cfg!(windows) {
                     PathBuf::from("C:\\")
@@ -547,6 +580,7 @@ impl SystemService {
             }
         };
 
+        let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
             let canonical = std::fs::canonicalize(&target).map_err(|e| {
                 CoreError::validation(
@@ -560,6 +594,12 @@ impl SystemService {
                     Some("path"),
                 ));
             }
+            let canonical_data_dir = std::fs::canonicalize(&data_dir).ok();
+            let in_data_dir = canonical_data_dir
+                .as_deref()
+                .is_some_and(|dd| canonical.starts_with(dd))
+                || canonical.starts_with(&data_dir);
+
             let parent = canonical
                 .parent()
                 .map(|p| p.to_string_lossy().to_string());
@@ -572,14 +612,20 @@ impl SystemService {
             })?;
             for item in rd.flatten() {
                 let p = item.path();
-                let Ok(meta) = item.metadata() else {
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
                     continue;
                 };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 let is_dir = meta.is_dir();
                 if !is_dir && !include_files {
                     continue;
                 }
                 let name = item.file_name().to_string_lossy().to_string();
+                if !is_dir && in_data_dir && is_hidden_data_dir_file(&name) {
+                    continue;
+                }
                 let modified_at = meta.modified().ok().map(DateTime::<Utc>::from);
                 entries.push(FsEntryView {
                     name,
@@ -604,6 +650,13 @@ impl SystemService {
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("browse_fs task join failed: {e}")))?
     }
+}
+
+fn is_hidden_data_dir_file(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "secret.key" | "marquee.db" | "marquee.db-wal" | "marquee.db-shm" | "marquee.db-journal"
+    )
 }
 
 pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError> {
@@ -714,37 +767,7 @@ pub(super) fn read_confined_file_bounded(
 }
 
 fn probe_disk_usage(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        let output = std::process::Command::new("df")
-            .arg("-Pk")
-            .arg("--")
-            .arg(path)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let data_line = stdout.lines().nth(1)?;
-        let cols: Vec<&str> = data_line.split_whitespace().collect();
-        // Locate the `<N>%` capacity column so filesystem or mount paths containing spaces
-        // cannot shift the numeric 1024-blocks / Used / Available columns.
-        let cap_idx = cols
-            .iter()
-            .position(|c| c.ends_with('%') && c[..c.len() - 1].parse::<u64>().is_ok())?;
-        if cap_idx < 3 {
-            return None;
-        }
-        let total_kb = cols[cap_idx - 3].parse::<u64>().ok()?;
-        let avail_kb = cols[cap_idx - 1].parse::<u64>().ok()?;
-        Some((total_kb.saturating_mul(1024), avail_kb.saturating_mul(1024)))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    crate::media_fs::probe_disk_usage(path).map(|u| (u.total_bytes, u.available_bytes))
 }
 
 #[cfg(test)]
@@ -789,5 +812,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_after_second, 1);
+    }
+
+    #[tokio::test]
+    async fn browse_fs_rejects_traversal_control_chars_skips_symlinks_and_hides_internal_files() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Populate internal sensitive files + a normal file + a normal subdir
+        for name in [
+            "secret.key",
+            "marquee.db",
+            "marquee.db-wal",
+            "marquee.db-shm",
+            "visible.txt",
+        ] {
+            std::fs::write(data_dir.join(name), b"test").unwrap();
+        }
+        std::fs::create_dir_all(data_dir.join("media")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, data_dir.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(data_dir.join("visible.txt"), data_dir.join("file_link"))
+                .unwrap();
+        }
+
+        let db_path = dir.path().join("browse_fs.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());
+        let sys = SystemService::new(
+            pools,
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            data_dir.clone(),
+        );
+
+        // Rejects control characters and `..` segments
+        assert!(sys.browse_fs(Some("/tmp\0bad"), false).await.is_err());
+        assert!(sys.browse_fs(Some("/tmp\nbad"), false).await.is_err());
+        let traversal = format!("{}/../outside", data_dir.display());
+        assert!(sys.browse_fs(Some(&traversal), false).await.is_err());
+        assert!(sys.browse_fs(Some("..\\outside"), false).await.is_err());
+
+        // Browsing data_dir with include_files=true hides internal DB/secret files and skips symlinks
+        let res = sys
+            .browse_fs(Some(&data_dir.to_string_lossy()), true)
+            .await
+            .unwrap();
+        let names: Vec<&str> = res.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"media"), "normal subdir should be listed: {names:?}");
+        assert!(names.contains(&"visible.txt"), "normal file should be listed: {names:?}");
+        for hidden in ["secret.key", "marquee.db", "marquee.db-wal", "marquee.db-shm"] {
+            assert!(!names.contains(&hidden), "internal file {hidden} must not be exposed");
+        }
+        #[cfg(unix)]
+        {
+            assert!(!names.contains(&"escape_link"), "directory symlink must be skipped");
+            assert!(!names.contains(&"file_link"), "file symlink must be skipped");
+        }
     }
 }

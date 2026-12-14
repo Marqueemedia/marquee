@@ -420,13 +420,14 @@ impl AcquisitionService {
         &self,
         id: PendingDelayedGrabId,
     ) -> Result<TrackedDownloadView, CoreError> {
-        self.execute_delayed_grab(id, false).await
+        self.execute_delayed_grab(id, false, false).await
     }
 
     async fn execute_delayed_grab(
         &self,
         id: PendingDelayedGrabId,
         forced: bool,
+        enforce_concurrency_cap: bool,
     ) -> Result<TrackedDownloadView, CoreError> {
         if crate::media_fs::load_media_management_config(&self.config_store)
             .await?
@@ -604,6 +605,7 @@ impl AcquisitionService {
                 fallback_triggered: row.fallback_triggered,
             },
             Some(row_id),
+            enforce_concurrency_cap,
         )
         .await
     }
@@ -864,7 +866,7 @@ impl AcquisitionService {
                 continue;
             }
 
-            match self.execute_delayed_grab(id, false).await {
+            match self.execute_delayed_grab(id, false, true).await {
                 Ok(_) => summary.grabbed += 1,
                 Err(CoreError::Conflict(_)) => summary.skipped += 1,
                 Err(CoreError::Forbidden(_)) => {

@@ -68,6 +68,15 @@ impl AuthRateLimiter {
     }
 }
 
+impl marquee_arr_v3::FailedCredentialLimiter for AuthRateLimiter {
+    fn record_failure(
+        &self,
+        client_ip: Option<IpAddr>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move { self.check(client_ip).await })
+    }
+}
+
 /// Bounded per-(event_type, actor/IP) rate limiter for middleware/rejection audit events
 /// so error floods cannot overwhelm the audit log table or SQLite's single-writer pool.
 pub struct SecurityAuditLimiter {
@@ -126,6 +135,7 @@ pub struct ServerState {
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
+    pub api_key_failure_limiter: Arc<AuthRateLimiter>,
     pub security_audit_limiter: Arc<SecurityAuditLimiter>,
     pub security_audit_semaphore: Arc<Semaphore>,
     pub general_settings_lock: Arc<tokio::sync::Mutex<()>>,
@@ -667,6 +677,42 @@ fn finalize_auth(parts: &Parts, principal: AuthPrincipal) -> AuthUser {
     AuthUser(principal)
 }
 
+pub async fn check_failed_credential_rate_limit(
+    state: &ServerState,
+    req_ctx: Option<&RequestContext>,
+    auth_source: &'static str,
+    path: &str,
+    default_err: ApiError,
+) -> ApiError {
+    let client_ip = req_ctx.and_then(|c| c.client_ip);
+    if !state.api_key_failure_limiter.check(client_ip).await {
+        tracing::warn!(
+            auth_source,
+            client_ip = ?client_ip,
+            path,
+            "failed API credential rate limit exceeded"
+        );
+        let ip_str = req_ctx.and_then(RequestContext::client_ip_string);
+        let ua = req_ctx.and_then(|c| c.user_agent.clone());
+        state
+            .record_security_audit(
+                None,
+                "security.api_key_rate_limited",
+                ip_str,
+                ua,
+                json!({
+                    "auth_source": auth_source,
+                    "path": path,
+                }),
+            )
+            .await;
+        return ApiError::TooManyRequests(
+            "Too many failed authentication attempts; please try again later".to_string(),
+        );
+    }
+    default_err
+}
+
 impl FromRequestParts<Arc<ServerState>> for AuthUser {
     type Rejection = ApiError;
 
@@ -674,39 +720,74 @@ impl FromRequestParts<Arc<ServerState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<ServerState>,
     ) -> Result<Self, Self::Rejection> {
+        let req_ctx = parts.extensions.get::<RequestContext>().cloned();
+        let req_path = parts.uri.path().to_string();
+
         if parts.headers.contains_key(API_KEY_HEADER_NAME) {
-            let raw = extract_api_key_header(&parts.headers).ok_or_else(|| {
+            let Some(raw) = extract_api_key_header(&parts.headers) else {
                 tracing::warn!(
                     auth_source = "x-api-key",
                     "rejected empty or invalid API key header"
                 );
-                ApiError::Unauthorized("Invalid API key".to_string())
-            })?;
-            let principal = state
-                .runtime
-                .auth
-                .authenticate_api_key(raw)
-                .await
-                .inspect_err(|_| {
+                return Err(check_failed_credential_rate_limit(
+                    state,
+                    req_ctx.as_ref(),
+                    "x-api-key",
+                    &req_path,
+                    ApiError::Unauthorized("Invalid API key".to_string()),
+                )
+                .await);
+            };
+            match state.runtime.auth.authenticate_api_key(raw).await {
+                Ok(principal) => return Ok(finalize_auth(parts, principal)),
+                Err(marquee_core::CoreError::Unauthorized(msg)) => {
                     tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
-                })?;
-            return Ok(finalize_auth(parts, principal));
+                    return Err(check_failed_credential_rate_limit(
+                        state,
+                        req_ctx.as_ref(),
+                        "x-api-key",
+                        &req_path,
+                        ApiError::Unauthorized(msg),
+                    )
+                    .await);
+                }
+                Err(err) => {
+                    tracing::warn!(auth_source = "x-api-key", "API key authentication failed");
+                    return Err(err.into());
+                }
+            }
         }
 
         if has_bearer_authorization_header(&parts.headers) {
-            let token = extract_bearer_token(&parts.headers).ok_or_else(|| {
+            let Some(token) = extract_bearer_token(&parts.headers) else {
                 tracing::warn!(auth_source = "bearer", "rejected empty Bearer token");
-                ApiError::Unauthorized("Invalid Bearer token".to_string())
-            })?;
-            let principal = state
-                .runtime
-                .auth
-                .authenticate_api_key(token)
-                .await
-                .inspect_err(|_| {
+                return Err(check_failed_credential_rate_limit(
+                    state,
+                    req_ctx.as_ref(),
+                    "bearer",
+                    &req_path,
+                    ApiError::Unauthorized("Invalid Bearer token".to_string()),
+                )
+                .await);
+            };
+            match state.runtime.auth.authenticate_api_key(token).await {
+                Ok(principal) => return Ok(finalize_auth(parts, principal)),
+                Err(marquee_core::CoreError::Unauthorized(msg)) => {
                     tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
-                })?;
-            return Ok(finalize_auth(parts, principal));
+                    return Err(check_failed_credential_rate_limit(
+                        state,
+                        req_ctx.as_ref(),
+                        "bearer",
+                        &req_path,
+                        ApiError::Unauthorized(msg),
+                    )
+                    .await);
+                }
+                Err(err) => {
+                    tracing::warn!(auth_source = "bearer", "Bearer token authentication failed");
+                    return Err(err.into());
+                }
+            }
         }
 
         let jar = CookieJar::from_headers(&parts.headers);
@@ -793,6 +874,7 @@ mod tests {
             sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
             sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new(20, 10)),
+            api_key_failure_limiter: Arc::new(AuthRateLimiter::new(20, 10)),
             security_audit_limiter: Arc::new(SecurityAuditLimiter::new(20, 10)),
             security_audit_semaphore: Arc::new(Semaphore::new(2)),
             general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),

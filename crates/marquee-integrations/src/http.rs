@@ -27,6 +27,12 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "torrent_pass",
     "authkey",
     "rsskey",
+    "rss_key",
+    "dlkey",
+    "download_key",
+    "signature",
+    "hmac",
+    "pid",
     "token",
     "access_token",
     "client_secret",
@@ -393,8 +399,8 @@ pub fn redact_url_secrets(raw: &str) -> String {
             && segments[0].eq_ignore_ascii_case("services")
             && segments[1].len() > 1
             && segments[2].len() > 1
-            && segments[1].starts_with('T')
-            && segments[2].starts_with('B')
+            && segments[1].starts_with(['T', 't'])
+            && segments[2].starts_with(['B', 'b'])
         {
             next_segs[3] = "REDACTED".to_string();
             modified = true;
@@ -439,21 +445,36 @@ pub fn redact_url_secrets(raw: &str) -> String {
     parsed.to_string()
 }
 
-/// Redact any embedded `http://` or `https://` URLs inside free-form prose (e.g. error bodies)
-/// while preserving surrounding diagnostic text verbatim.
+/// Redact any embedded URLs (`http://`, `https://`, `magnet:`, `socks4(a)://`, `socks5(h)://`,
+/// `postgres(ql)://`) inside free-form prose (e.g. error bodies) while preserving surrounding
+/// diagnostic text verbatim.
 pub fn redact_urls_in_text(raw: &str) -> String {
+    const URL_SCHEMES: &[&str] = &[
+        "https://",
+        "http://",
+        "magnet:",
+        "socks5h://",
+        "socks5://",
+        "socks4a://",
+        "socks4://",
+        "postgresql://",
+        "postgres://",
+    ];
+
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     let bytes = raw.as_bytes();
     while i < bytes.len() {
         let rest = &raw[i..];
-        let is_http = rest
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || rest
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-        if is_http {
+        let boundary_ok =
+            i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        let matched_scheme = boundary_ok
+            && URL_SCHEMES.iter().any(|scheme| {
+                rest.len() >= scheme.len()
+                    && rest.is_char_boundary(scheme.len())
+                    && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
+            });
+        if matched_scheme {
             let mut end = i;
             while end < bytes.len() {
                 let b = bytes[end];
@@ -481,58 +502,259 @@ pub fn redact_urls_in_text(raw: &str) -> String {
     out
 }
 
-/// Redact embedded URL secrets as well as common auth headers, bearer/basic tokens,
-/// and Marquee session cookies inside free-form log/error text.
+fn match_case_insensitive_prefix(
+    text: &str,
+    bytes: &[u8],
+    offset: usize,
+    prefix: &str,
+) -> Option<usize> {
+    let rest = &text[offset..];
+    let plen = prefix.len();
+    if rest.len() >= plen
+        && rest.is_char_boundary(plen)
+        && rest[..plen].eq_ignore_ascii_case(prefix)
+    {
+        let boundary_ok =
+            offset == 0 || (!bytes[offset - 1].is_ascii_alphanumeric() && bytes[offset - 1] != b'_');
+        boundary_ok.then_some(plen)
+    } else {
+        None
+    }
+}
+
+fn redact_cookie_pairs(raw_value: &str) -> String {
+    raw_value
+        .split(';')
+        .map(|part| {
+            let trimmed_start = part.trim_start();
+            let leading = &part[..part.len() - trimmed_start.len()];
+            if let Some((name, val)) = trimmed_start.split_once('=') {
+                if val.trim().is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{leading}{name}=REDACTED")
+                }
+            } else if trimmed_start.trim().is_empty() {
+                part.to_string()
+            } else {
+                format!("{leading}REDACTED")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Redact embedded URL secrets as well as common auth headers, cookies, bearer/basic tokens,
+/// webhook signatures, and sensitive key=value secrets inside free-form log/error text.
 pub fn redact_secrets_in_text(raw: &str) -> String {
     let url_redacted = redact_urls_in_text(raw);
     let mut out = String::with_capacity(url_redacted.len());
     let bytes = url_redacted.as_bytes();
     let mut i = 0;
 
-    // Prefixes followed by a secret token value up to whitespace or delimiter.
+    // Prefixes followed by a single secret token value up to whitespace or delimiter.
     const TOKEN_PREFIXES: &[&str] = &[
         "bearer ",
         "basic ",
         "x-api-key:",
         "x-plex-token:",
         "x-emby-token:",
+        "x-gotify-key:",
+        "x-marquee-signature-256:",
         "marquee_v2_session=",
+        "apikey=",
+        "api_key=",
+        "passkey=",
+        "client_secret=",
+        "password=",
     ];
 
     while i < bytes.len() {
         let rest = &url_redacted[i..];
-        let matched_prefix = TOKEN_PREFIXES.iter().find_map(|prefix| {
-            let plen = prefix.len();
-            if rest.len() >= plen
-                && rest.is_char_boundary(plen)
-                && rest[..plen].eq_ignore_ascii_case(prefix)
-            {
-                // Avoid matching mid-identifier (e.g. `my_bearer `).
-                let boundary_ok = i == 0
-                    || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
-                boundary_ok.then_some(plen)
-            } else {
-                None
-            }
-        });
 
-        if let Some(plen) = matched_prefix {
+        // 1. Authorization header: preserve `Bearer`/`Basic` scheme label via the token prefix
+        //    matcher on the next iteration, and redact any other scheme/raw value completely.
+        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "authorization:")
+        {
             out.push_str(&rest[..plen]);
             i += plen;
-            // Preserve optional whitespace after `:` before the token.
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 out.push(bytes[i] as char);
                 i += 1;
             }
+            let after = &url_redacted[i..];
+            let starts_with_known_scheme = (after.len() >= 7
+                && after.is_char_boundary(7)
+                && after[..7].eq_ignore_ascii_case("bearer "))
+                || (after.len() >= 6
+                    && after.is_char_boundary(6)
+                    && after[..6].eq_ignore_ascii_case("basic "));
+            if starts_with_known_scheme {
+                continue;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                out.push(quote as char);
+                i += 1;
+                let after_q = &url_redacted[i..];
+                if (after_q.len() >= 7
+                    && after_q.is_char_boundary(7)
+                    && after_q[..7].eq_ignore_ascii_case("bearer "))
+                    || (after_q.len() >= 6
+                        && after_q.is_char_boundary(6)
+                        && after_q[..6].eq_ignore_ascii_case("basic "))
+                {
+                    continue;
+                }
+                let tok_start = i;
+                while i < bytes.len() && bytes[i] != quote && !matches!(bytes[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+                if i > tok_start {
+                    out.push_str("REDACTED");
+                }
+                if i < bytes.len() && bytes[i] == quote {
+                    out.push(quote as char);
+                    i += 1;
+                }
+            } else {
+                let tok_start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b')' | b'}' | b']'
+                    )
+                {
+                    i += 1;
+                }
+                if i > tok_start {
+                    out.push_str("REDACTED");
+                }
+            }
+            continue;
+        }
+
+        // 2. Set-Cookie header: redact the cookie value before attributes (`; Path=/; HttpOnly`).
+        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "set-cookie:") {
+            out.push_str(&rest[..plen]);
+            i += plen;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let quote = (i < bytes.len() && matches!(bytes[i], b'"' | b'\'')).then(|| {
+                let q = bytes[i];
+                out.push(q as char);
+                i += 1;
+                q
+            });
             let tok_start = i;
             while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b';' | b',' | b')' | b'}' | b']')
+                && !matches!(
+                    bytes[i],
+                    b'\r' | b'\n' | b';' | b',' | b')' | b'}' | b']'
+                )
+                && quote.map_or(!matches!(bytes[i], b'"' | b'\''), |q| bytes[i] != q)
             {
                 i += 1;
             }
-            if i > tok_start {
+            let seg = &url_redacted[tok_start..i];
+            if let Some((name, val)) = seg.split_once('=') {
+                out.push_str(name);
+                out.push('=');
+                if !val.trim().is_empty() {
+                    out.push_str("REDACTED");
+                }
+            } else if !seg.trim().is_empty() {
                 out.push_str("REDACTED");
+            }
+            if let Some(q) = quote
+                && i < bytes.len()
+                && bytes[i] == q
+            {
+                out.push(q as char);
+                i += 1;
+            }
+            continue;
+        }
+
+        // 3. Cookie header: redact all cookie values in the header.
+        if let Some(plen) = match_case_insensitive_prefix(&url_redacted, bytes, i, "cookie:") {
+            out.push_str(&rest[..plen]);
+            i += plen;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                out.push(q as char);
+                i += 1;
+                let tok_start = i;
+                while i < bytes.len() && bytes[i] != q && !matches!(bytes[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+                out.push_str(&redact_cookie_pairs(&url_redacted[tok_start..i]));
+                if i < bytes.len() && bytes[i] == q {
+                    out.push(q as char);
+                    i += 1;
+                }
+            } else {
+                let tok_start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b'\r' | b'\n' | b',' | b'"' | b'\'' | b')' | b'}' | b']'
+                    )
+                {
+                    i += 1;
+                }
+                out.push_str(&redact_cookie_pairs(&url_redacted[tok_start..i]));
+            }
+            continue;
+        }
+
+        let matched_prefix = TOKEN_PREFIXES
+            .iter()
+            .find_map(|prefix| match_case_insensitive_prefix(&url_redacted, bytes, i, prefix));
+
+        if let Some(plen) = matched_prefix {
+            out.push_str(&rest[..plen]);
+            i += plen;
+            // Preserve optional whitespace after `:` / `=` before the token.
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                out.push(q as char);
+                i += 1;
+                let tok_start = i;
+                while i < bytes.len() && bytes[i] != q && !matches!(bytes[i], b'\r' | b'\n') {
+                    i += 1;
+                }
+                if i > tok_start {
+                    out.push_str("REDACTED");
+                }
+                if i < bytes.len() && bytes[i] == q {
+                    out.push(q as char);
+                    i += 1;
+                }
+            } else {
+                let tok_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[i],
+                        b'"' | b'\'' | b';' | b',' | b'&' | b')' | b'}' | b']'
+                    )
+                {
+                    i += 1;
+                }
+                if i > tok_start {
+                    out.push_str("REDACTED");
+                }
             }
         } else {
             let ch = rest.chars().next().unwrap();
@@ -1005,7 +1227,7 @@ mod tests {
             redact_secrets_in_text(
                 "Authorization: Bearer tok_secret_123, X-Api-Key: key_abc, Cookie: marquee_v2_session=sess_xyz; theme=dark"
             ),
-            "Authorization: Bearer REDACTED, X-Api-Key: REDACTED, Cookie: marquee_v2_session=REDACTED; theme=dark"
+            "Authorization: Bearer REDACTED, X-Api-Key: REDACTED, Cookie: marquee_v2_session=REDACTED; theme=REDACTED"
         );
         assert_eq!(
             redact_secrets_in_text("failed calling https://idx.local/api?apikey=123 with Basic dXNlcjpwYXNz"),
@@ -1020,6 +1242,38 @@ mod tests {
         );
         assert!(!redacted_magnet.contains("mysecret"));
         assert!(redacted_magnet.contains("REDACTED"));
+
+        // Wave 4: extended URL schemes (magnet, socks4/4a/5/5h, postgres/postgresql),
+        // tracker query keys, and header / key-value secret redaction.
+        let tracker_url = "https://tracker.example/dl?dlkey=d1&rss_key=r2&download_key=k3&signature=s4&hmac=h5&pid=p6&ok=1";
+        let redacted_tracker = redact_url_secrets(tracker_url);
+        for leaked in ["d1", "r2", "k3", "s4", "h5", "p6"] {
+            assert!(!redacted_tracker.contains(leaked), "leaked {leaked} in {redacted_tracker}");
+        }
+        assert!(redacted_tracker.contains("ok=1"));
+
+        let prose = "connect error postgres://pguser:pgpass@db.local:5432/marquee and postgresql://u:p@db2/app via socks5h://pxu:pxp@gluetun:1080 socks5://a:b@h:1 socks4://a:b@h:1 socks4a://a:b@h:1 magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Ftr.example%2Fann%3Fdlkey%3Dtopsecret";
+        let redacted_prose = redact_urls_in_text(prose);
+        for leaked in ["pguser", "pgpass", "pxu", "pxp", "topsecret"] {
+            assert!(!redacted_prose.contains(leaked), "leaked {leaked} in {redacted_prose}");
+        }
+        assert!(redacted_prose.contains("postgres://db.local:5432/marquee"));
+        assert!(redacted_prose.contains("socks5h://gluetun:1080"));
+
+        let hdrs = "X-Gotify-Key: gkey_999, Authorization: Token custom_tok, Set-Cookie: sid=cookie_sec; Path=/; HttpOnly, X-Marquee-Signature-256: sha256=sig_abc";
+        let redacted_hdrs = redact_secrets_in_text(hdrs);
+        for leaked in ["gkey_999", "custom_tok", "cookie_sec", "sig_abc"] {
+            assert!(!redacted_hdrs.contains(leaked), "leaked {leaked} in {redacted_hdrs}");
+        }
+        assert!(redacted_hdrs.contains("Path=/; HttpOnly"));
+
+        let kv = "apikey=ak1 api_key=ak2 passkey=pk3 client_secret=\"cs4\" password=pw5&safe=ok";
+        let redacted_kv = redact_secrets_in_text(kv);
+        for leaked in ["ak1", "ak2", "pk3", "cs4", "pw5"] {
+            assert!(!redacted_kv.contains(leaked), "leaked {leaked} in {redacted_kv}");
+        }
+        assert!(redacted_kv.contains("safe=ok"));
+        assert!(redacted_kv.contains("client_secret=\"REDACTED\""));
     }
 
     #[tokio::test]

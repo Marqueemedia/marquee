@@ -22,6 +22,10 @@ use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
 use crate::proxy::RequestContext;
 
+const MAX_ROLE_IDS: usize = 64;
+const MAX_OVERRIDES: usize = 128;
+const MAX_PERMISSIONS: usize = 128;
+
 fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -226,6 +230,12 @@ async fn create_user(
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
     principal.require_permission("system.users")?;
+    if body.role_ids.len() > MAX_ROLE_IDS {
+        return Err(ApiError::validation(
+            "role_ids",
+            format!("role_ids must contain at most {MAX_ROLE_IDS} entries"),
+        ));
+    }
     let saved = state
         .runtime
         .iam
@@ -286,6 +296,16 @@ async fn update_user(
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
     principal.require_permission("system.users")?;
+    if body
+        .role_ids
+        .as_ref()
+        .is_some_and(|roles| roles.len() > MAX_ROLE_IDS)
+    {
+        return Err(ApiError::validation(
+            "role_ids",
+            format!("role_ids must contain at most {MAX_ROLE_IDS} entries"),
+        ));
+    }
     let updated = state
         .runtime
         .iam
@@ -354,6 +374,12 @@ async fn set_user_overrides(
     Json(body): Json<SetOverridesBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
     principal.require_permission("system.users")?;
+    if body.overrides.len() > MAX_OVERRIDES {
+        return Err(ApiError::validation(
+            "overrides",
+            format!("overrides must contain at most {MAX_OVERRIDES} entries"),
+        ));
+    }
     let updated = state
         .runtime
         .iam
@@ -399,6 +425,12 @@ async fn create_role(
     Json(body): Json<SaveRoleBody>,
 ) -> Result<(StatusCode, Json<RoleResponse>), ApiError> {
     principal.require_permission("system.users")?;
+    if body.permissions.len() > MAX_PERMISSIONS {
+        return Err(ApiError::validation(
+            "permissions",
+            format!("permissions must contain at most {MAX_PERMISSIONS} entries"),
+        ));
+    }
     let saved = state
         .runtime
         .iam
@@ -433,6 +465,12 @@ async fn update_role(
     Json(body): Json<SaveRoleBody>,
 ) -> Result<Json<RoleResponse>, ApiError> {
     principal.require_permission("system.users")?;
+    if body.permissions.len() > MAX_PERMISSIONS {
+        return Err(ApiError::validation(
+            "permissions",
+            format!("permissions must contain at most {MAX_PERMISSIONS} entries"),
+        ));
+    }
     let updated = state
         .runtime
         .iam

@@ -17,8 +17,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install cargo-deny (if not preinstalled)
+        run: |
+          if ! cargo deny --version >/dev/null 2>&1; then
+            cargo install --locked cargo-deny
+          fi
       - name: Check dependencies (cargo-deny)
-        run: cargo deny check || true
+        run: cargo deny check bans advisories sources licenses
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace (SQLite)

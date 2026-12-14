@@ -62,7 +62,7 @@ const emit = defineEmits<{
           <span>Revoke</span>
         </button>
         <template v-else>
-          <select v-model="grantSelection[u.external_id]" class="field w-auto text-base sm:text-xs">
+          <select v-model="grantSelection[u.external_id]" class="field w-auto max-w-full min-w-0 text-base sm:text-xs">
             <optgroup label="Create New Marquee User">
               <option v-for="r in roleOptions" :key="r" :value="`create:${r}`">New user ({{ r }})</option>
             </optgroup>

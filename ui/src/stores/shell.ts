@@ -306,12 +306,15 @@ export const useShellStore = defineStore('shell', () => {
       sseConnected.value = true;
       sseConnecting.value = false;
       if (isReconnect) {
-        void Promise.all([
+        const reconnectTasks: Array<Promise<unknown>> = [
           refreshLibraries(),
           refreshQueueAndUnmatched(),
           refreshHealth(),
-          useJobsStore().hydrateRunning(),
-        ]);
+        ];
+        if (auth.hasPermission('system.settings')) {
+          reconnectTasks.push(useJobsStore().hydrateRunning());
+        }
+        void Promise.all(reconnectTasks);
       }
     };
 
@@ -320,13 +323,12 @@ export const useShellStore = defineStore('shell', () => {
       sseConnected.value = false;
       // Explicitly manage reconnection whenever EventSource closes (e.g. 502/503/401/restart)
       // or errors repeatedly so the stream never gets stuck permanently closed.
-      if (es.readyState === EventSource.CLOSED || sseRetryAttempt >= 1) {
+      const closed = es.readyState === EventSource.CLOSED;
+      if (closed || sseRetryAttempt >= 1) {
         es.close();
         if (eventSource === es) eventSource = null;
         sseConnecting.value = false;
-        if (sseRetryAttempt >= 2) {
-          void verifySessionAfterSseErrors(gen);
-        }
+        void verifySessionAfterSseErrors(gen);
         scheduleSseReconnect(gen);
       } else {
         sseConnecting.value = true;

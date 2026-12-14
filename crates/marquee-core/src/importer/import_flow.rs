@@ -13,6 +13,7 @@ use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, LibraryId, MediaItemId, QualityProfileId,
     TrackedDownloadId, VersionTargetId,
 };
+use marquee_integrations::mediainfo::ProbedMediaInfo;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::json;
 
@@ -25,6 +26,7 @@ use crate::media_fs::{
     reject_ancestor_symlinks_for_field, resolve_target_base_dir,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::naming::{
     build_naming_context, clean_opt_len, model_to_media_file_view, render_relative_path,
@@ -66,6 +68,7 @@ struct ImportCommitInput {
     refresh_dedup_key: String,
     is_upgrade: bool,
     outcome: TransferOutcome,
+    copy_fallback_warning: bool,
     profile: Option<QualityProfile>,
     ruleset: Arc<CompiledRuleset>,
 }
@@ -103,7 +106,30 @@ impl ImportService {
         let ruleset = self.quality.compiled_ruleset().await?;
 
         let probed = if cfg.use_ffprobe {
-            self.prober.probe_file(&req.source_path).await
+            let raw_probe = self.prober.probe_file(&req.source_path).await;
+            let ffprobe_installed = if raw_probe.is_none() {
+                self.prober.is_available().await
+            } else {
+                true
+            };
+            match evaluate_ffprobe_verdict(raw_probe, ffprobe_installed) {
+                Ok(info) => info,
+                Err(msg) => {
+                    let src_str = req.source_path.to_string_lossy().to_string();
+                    self.record_import_failed(
+                        &ctx,
+                        &req,
+                        req.source_title.as_deref().unwrap_or(&src_file_name),
+                        "corrupt_or_unplayable_media",
+                        &src_str,
+                    )
+                    .await;
+                    return Err(CoreError::validation(
+                        format!("Source file '{}': {msg}", req.source_path.display()),
+                        Some("source_path"),
+                    ));
+                }
+            }
         } else {
             None
         };
@@ -152,6 +178,14 @@ impl ImportService {
         let superseded_entries =
             collect_superseded_entries(&ctx, &ep_ids_raw, req.replace_existing);
         let transfer_mode = resolve_transfer_mode(req.mode, cfg.use_hardlinks);
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
 
         let prepared = prepare_and_transfer_import(PrepareTransferInput {
             root_path: root_path.clone(),
@@ -167,6 +201,19 @@ impl ImportService {
             compiled_hygiene,
         })
         .await?;
+
+        let copy_fallback_warning = transfer_mode == TransferMode::HardlinkOrCopy
+            && prepared.disk_transfer.outcome == TransferOutcome::Copied
+            && auto_cfg.warn_on_copy_fallback;
+        if copy_fallback_warning {
+            tracing::warn!(
+                source_path = %req.source_path.display(),
+                destination_path = %prepared.dest_abs.display(),
+                version_target_id = ctx.target.id,
+                media_item_id = ctx.media_item.id,
+                "Hardlink failed and fell back to full file copy (verify download and library folders share the same filesystem/volume)"
+            );
+        }
 
         let is_upgrade = prepared.disk_transfer.outcome != TransferOutcome::AlreadyInPlace
             && !prepared.other_superseded_ids.is_empty();
@@ -234,6 +281,7 @@ impl ImportService {
             refresh_dedup_key,
             is_upgrade,
             outcome: prepared.disk_transfer.outcome,
+            copy_fallback_warning,
             profile,
             ruleset,
         };
@@ -496,6 +544,15 @@ impl ImportService {
                         "extra_files": input.extra_rel_paths,
                         "size_bytes": input.size_bytes,
                     });
+                    if input.copy_fallback_warning
+                        && let Some(obj) = details_map.as_object_mut()
+                    {
+                        obj.insert("copy_fallback_warning".to_string(), json!(true));
+                        obj.insert(
+                            "warning".to_string(),
+                            json!("Hardlink failed and fell back to full file copy (different filesystems or mounts)"),
+                        );
+                    }
                     if let Some((new_lib_id, _, _, _, rule_id, replace_sib_id)) =
                         input.reloc_tx_info
                         && let Some(obj) = details_map.as_object_mut()
@@ -692,6 +749,15 @@ async fn validate_source_file(
             Some("source_path"),
         ));
     }
+    if src_meta.len() == 0 {
+        return Err(CoreError::validation(
+            format!(
+                "Source file '{}' is empty (0 bytes) and cannot be imported",
+                source_path.display()
+            ),
+            Some("source_path"),
+        ));
+    }
 
     if let Ok(canon) = tokio::fs::canonicalize(source_path).await {
         if is_forbidden_system_path(&canon) {
@@ -829,4 +895,72 @@ fn apply_metadata_to_media_file(
     active.edition = Set(clean_opt_len(edition_clean, 128));
     active.original_filename = Set(orig_name_clean);
     active.media_info_json = Set(meta.media_info_json.clone());
+}
+
+fn evaluate_ffprobe_verdict(
+    probed: Option<ProbedMediaInfo>,
+    ffprobe_installed: bool,
+) -> Result<Option<ProbedMediaInfo>, &'static str> {
+    match probed {
+        Some(info) => {
+            if info.video_codec.is_none() && info.resolution.is_none() {
+                Err("ffprobe found no playable video stream (corrupt or audio-only file)")
+            } else {
+                Ok(Some(info))
+            }
+        }
+        None if ffprobe_installed => {
+            Err("failed ffprobe media verification (corrupt, truncated, or unplayable video)")
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validate_source_file_rejects_zero_byte_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_file = tmp.path().join("Empty.Movie.2025.mkv");
+        std::fs::write(&empty_file, b"").unwrap();
+
+        let err = validate_source_file(&empty_file, None).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::Validation { .. }),
+            "expected validation error for 0-byte file, got {err:?}"
+        );
+        assert!(err.to_string().contains("0 bytes"));
+
+        let non_empty = tmp.path().join("Valid.Movie.2025.mkv");
+        std::fs::write(&non_empty, b"video").unwrap();
+        assert_eq!(validate_source_file(&non_empty, None).await.unwrap(), 5);
+    }
+
+    #[test]
+    fn evaluate_ffprobe_verdict_distinguishes_missing_binary_from_corrupt_media() {
+        // ffprobe binary not installed -> gracefully allow import without probed metadata.
+        assert!(evaluate_ffprobe_verdict(None, false).unwrap().is_none());
+
+        // ffprobe installed but returned None -> reject as corrupt/unplayable.
+        let corrupt_err = evaluate_ffprobe_verdict(None, true).unwrap_err();
+        assert!(corrupt_err.contains("corrupt"));
+
+        // ffprobe installed and returned JSON with no video stream -> reject.
+        let no_video = ProbedMediaInfo {
+            audio_codec: Some("AAC".to_string()),
+            ..Default::default()
+        };
+        let no_video_err = evaluate_ffprobe_verdict(Some(no_video), true).unwrap_err();
+        assert!(no_video_err.contains("no playable video stream"));
+
+        // Valid video stream -> accepted.
+        let valid = ProbedMediaInfo {
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            ..Default::default()
+        };
+        assert!(evaluate_ffprobe_verdict(Some(valid), true).unwrap().is_some());
+    }
 }

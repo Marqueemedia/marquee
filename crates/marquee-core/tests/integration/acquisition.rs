@@ -3272,7 +3272,7 @@ async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_
         .unwrap();
     assert_eq!(r1.state, DownloadState::Relocating.as_str());
 
-    // Phase 2a: Relocated to array_dir, but .part marker present -> retries (stays Relocating, retry_count=1)
+    // Phase 2a: Relocated to array_dir, but .part marker present -> waits in unpack window without burning retry_count
     phase.store(2, Ordering::SeqCst);
     let s2a = rt
         .acquisition
@@ -3287,7 +3287,16 @@ async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_
         .unwrap()
         .unwrap();
     assert_eq!(r2a.state, DownloadState::Relocating.as_str());
-    assert_eq!(r2a.retry_count, 1);
+    assert_eq!(r2a.retry_count, 0);
+    assert!(
+        r2a.status_message
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("unpack"),
+        "expected unpack wait message, got {:?}",
+        r2a.status_message
+    );
 
     // Phase 2b: Remove .part marker -> imports cleanly into ImportedSeeding (and enqueues Cross-Seed outbox)
     std::fs::remove_file(&part_marker).unwrap();

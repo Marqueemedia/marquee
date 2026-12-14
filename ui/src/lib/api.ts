@@ -138,10 +138,18 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     timeoutMs,
   );
 
-  const signal =
-    options.signal && typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([options.signal, controller.signal])
-      : (options.signal ?? controller.signal);
+  let signal: AbortSignal = controller.signal;
+  let onExternalAbort: (() => void) | null = null;
+  if (options.signal) {
+    if (typeof AbortSignal.any === 'function') {
+      signal = AbortSignal.any([options.signal, controller.signal]);
+    } else if (options.signal.aborted) {
+      controller.abort(options.signal.reason);
+    } else {
+      onExternalAbort = () => controller.abort(options.signal?.reason);
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   try {
     const response = await fetch(apiUrl(cleanPath), {
@@ -204,5 +212,8 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     return (await response.json()) as T;
   } finally {
     globalThis.clearTimeout(timer);
+    if (options.signal && onExternalAbort) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }

@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::media_fs::{
-    TransferMode, TransferOutcome, atomic_transfer_file, check_minimum_free_space,
-    ensure_within_root, move_to_recycle_bin, move_to_recycle_bin_as, normalize_rel_path,
-    prune_empty_dirs_up_to, resolve_target_base_dir,
+    TransferMode, TransferOutcome, atomic_transfer_file, atomic_transfer_file_with_fallback,
+    check_minimum_free_space, ensure_within_root, move_to_recycle_bin, move_to_recycle_bin_as,
+    normalize_rel_path, prune_empty_dirs_up_to, resolve_target_base_dir,
 };
 
 pub(super) struct TransferredExtra {
@@ -21,6 +21,7 @@ pub(super) struct TransferredExtra {
 
 pub(super) struct DiskTransferResult {
     pub(super) outcome: TransferOutcome,
+    pub(super) actual_dest_abs: PathBuf,
     pub(super) extra_rel_paths: Vec<String>,
     pub(super) extras: Vec<TransferredExtra>,
     pub(super) same_path_backup: Option<(PathBuf, PathBuf)>,
@@ -97,6 +98,43 @@ fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> Core
     }
 }
 
+fn is_cross_device_transfer(src: &Path, dest_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(src_dev) = std::fs::metadata(src).ok().map(|m| m.dev()) else {
+            return false;
+        };
+        let mut cur = dest_dir.to_path_buf();
+        while !cur.exists() {
+            if !cur.pop() {
+                return false;
+            }
+        }
+        let Some(dest_dev) = std::fs::metadata(&cur).ok().map(|m| m.dev()) else {
+            return false;
+        };
+        src_dev != dest_dev
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dest_dir);
+        false
+    }
+}
+
+fn required_extra_space_bytes(mode: TransferMode, src_size: i64, cross_device: bool) -> u64 {
+    let needs_dest_space = match mode {
+        TransferMode::Copy => true,
+        TransferMode::HardlinkOrCopy | TransferMode::Move => cross_device,
+    };
+    if needs_dest_space {
+        u64::try_from(src_size).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 pub(super) async fn prepare_and_transfer_import(
     input: PrepareTransferInput,
 ) -> Result<PreparedImportTransfer, CoreError> {
@@ -105,11 +143,9 @@ pub(super) async fn prepare_and_transfer_import(
             resolve_target_base_dir(&input.root_path, &input.target_folder_rel)?;
         let (old_target_dir, _) =
             resolve_target_base_dir(&input.old_root_path, &input.old_folder_rel)?;
-        let extra_space_bytes = if input.transfer_mode == TransferMode::Copy {
-            u64::try_from(input.size_bytes).unwrap_or(0)
-        } else {
-            0
-        };
+        let cross_device = is_cross_device_transfer(&input.source_path, &target_dir);
+        let extra_space_bytes =
+            required_extra_space_bytes(input.transfer_mode, input.size_bytes, cross_device);
         check_minimum_free_space(
             &target_dir,
             input.cfg.minimum_free_space_mb,
@@ -138,24 +174,13 @@ pub(super) async fn prepare_and_transfer_import(
             }
         }
 
-        let (dest_abs, final_rel_path) = resolve_non_colliding_destination(
+        let (dest_abs, mut final_rel_path) = resolve_non_colliding_destination(
             &input.root_path,
             &target_dir,
             &input.proposed_rel,
             &input.source_path,
             &superseded_paths_abs,
         )?;
-
-        let updated_standalone_folder_path = if is_standalone_file {
-            let root_canon =
-                std::fs::canonicalize(&input.root_path).unwrap_or_else(|_| input.root_path.clone());
-            dest_abs
-                .strip_prefix(&root_canon)
-                .ok()
-                .and_then(|p| normalize_rel_path(p).ok())
-        } else {
-            None
-        };
 
         let disk_transfer = transfer_primary_and_sidecars(
             &input.root_path,
@@ -168,8 +193,32 @@ pub(super) async fn prepare_and_transfer_import(
             &superseded_paths_abs,
         )?;
 
+        let final_dest_abs = disk_transfer.actual_dest_abs.clone();
+        if final_dest_abs != dest_abs {
+            let target_dir_canon =
+                std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+            if let Ok(rel) = final_dest_abs
+                .strip_prefix(&target_dir_canon)
+                .or_else(|_| final_dest_abs.strip_prefix(&target_dir))
+                && let Ok(norm) = normalize_rel_path(rel)
+            {
+                final_rel_path = norm;
+            }
+        }
+
+        let updated_standalone_folder_path = if is_standalone_file {
+            let root_canon =
+                std::fs::canonicalize(&input.root_path).unwrap_or_else(|_| input.root_path.clone());
+            final_dest_abs
+                .strip_prefix(&root_canon)
+                .ok()
+                .and_then(|p| normalize_rel_path(p).ok())
+        } else {
+            None
+        };
+
         Ok::<_, CoreError>(PreparedImportTransfer {
-            dest_abs,
+            dest_abs: final_dest_abs,
             final_rel_path,
             updated_standalone_folder_path,
             replaced_abs_paths,
@@ -481,29 +530,30 @@ fn transfer_primary_and_sidecars(
         same_path_backup = Some((bak, dest_abs.to_path_buf()));
     }
 
-    let outcome = match atomic_transfer_file(source_path, dest_abs, mode, perms) {
-        Ok(o) => o,
-        Err(err) => {
-            let mut rollback_failures = Vec::new();
-            if let Some((bak, orig)) = &same_path_backup
-                && bak.exists()
-                && let Err(rb_err) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
-            {
-                tracing::error!(
-                    source_path = %bak.display(),
-                    dest_path = %orig.display(),
-                    error = %rb_err,
-                    "Failed restoring primary backup after import transfer failure"
-                );
-                rollback_failures.push(format!(
-                    "restore backup '{}' -> '{}': {rb_err}",
-                    bak.display(),
-                    orig.display()
-                ));
+    let (outcome, actual_dest_abs) =
+        match atomic_transfer_file_with_fallback(source_path, dest_abs, mode, perms) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let mut rollback_failures = Vec::new();
+                if let Some((bak, orig)) = &same_path_backup
+                    && bak.exists()
+                    && let Err(rb_err) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
+                {
+                    tracing::error!(
+                        source_path = %bak.display(),
+                        dest_path = %orig.display(),
+                        error = %rb_err,
+                        "Failed restoring primary backup after import transfer failure"
+                    );
+                    rollback_failures.push(format!(
+                        "restore backup '{}' -> '{}': {rb_err}",
+                        bak.display(),
+                        orig.display()
+                    ));
+                }
+                return Err(append_rollback_warning(err, &rollback_failures));
             }
-            return Err(append_rollback_warning(err, &rollback_failures));
-        }
-    };
+        };
 
     let mut extra_rel_paths = Vec::new();
     let mut extras = Vec::new();
@@ -513,8 +563,8 @@ fn transfer_primary_and_sidecars(
         && let (Some(src_dir), Some(src_stem), Some(dest_dir), Some(dest_stem)) = (
             source_path.parent(),
             source_path.file_stem().and_then(|s| s.to_str()),
-            dest_abs.parent(),
-            dest_abs.file_stem().and_then(|s| s.to_str()),
+            actual_dest_abs.parent(),
+            actual_dest_abs.file_stem().and_then(|s| s.to_str()),
         )
     {
         let prefix = format!("{src_stem}.");
@@ -586,16 +636,16 @@ fn transfer_primary_and_sidecars(
                     }
                 }
 
-                match atomic_transfer_file(&extra_src, &dest_extra, mode, perms) {
-                    Ok(extra_outcome) => {
-                        if let Ok(rel) = dest_extra.strip_prefix(&target_dir_canon)
+                match atomic_transfer_file_with_fallback(&extra_src, &dest_extra, mode, perms) {
+                    Ok((extra_outcome, actual_extra_dest)) => {
+                        if let Ok(rel) = actual_extra_dest.strip_prefix(&target_dir_canon)
                             && let Ok(rel_norm) = normalize_rel_path(rel)
                         {
                             extra_rel_paths.push(rel_norm);
                         }
                         extras.push(TransferredExtra {
                             src_abs: extra_src,
-                            dest_abs: dest_extra,
+                            dest_abs: actual_extra_dest,
                             outcome: extra_outcome,
                             overwritten_backup,
                         });
@@ -621,6 +671,7 @@ fn transfer_primary_and_sidecars(
 
     Ok(DiskTransferResult {
         outcome,
+        actual_dest_abs,
         extra_rel_paths,
         extras,
         same_path_backup,
@@ -862,6 +913,7 @@ mod tests {
             &missing_dest,
             DiskTransferResult {
                 outcome: TransferOutcome::Moved,
+                actual_dest_abs: missing_dest.clone(),
                 extra_rel_paths: Vec::new(),
                 extras: Vec::new(),
                 same_path_backup: None,
@@ -872,5 +924,37 @@ mod tests {
 
         let err = append_rollback_warning(CoreError::Conflict("DB commit failed".into()), &failures);
         assert!(err.to_string().contains("partial disk rollback failed"));
+    }
+
+    #[test]
+    fn required_extra_space_bytes_accounts_for_cross_device_hardlink_and_move() {
+        let size = 10_000_000_000_i64;
+        // Copy always requires destination free space.
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::Copy, size, false),
+            size as u64
+        );
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::Copy, size, true),
+            size as u64
+        );
+        // Same-device hardlink/move requires 0 extra destination bytes.
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::HardlinkOrCopy, size, false),
+            0
+        );
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::Move, size, false),
+            0
+        );
+        // Cross-device hardlink/move falls back to full copy, so it must reserve src_size!
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::HardlinkOrCopy, size, true),
+            size as u64
+        );
+        assert_eq!(
+            required_extra_space_bytes(TransferMode::Move, size, true),
+            size as u64
+        );
     }
 }

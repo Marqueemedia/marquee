@@ -49,6 +49,7 @@ const REGION_OPTIONS = [
 const showSecrets = ref(false);
 const showAdvanced = ref(false);
 const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | null>(null);
+const clearSecretError = ref<string | null>(null);
 
 const SECRET_LABELS: Record<'tmdb' | 'tvdb' | 'tvdb_pin', string> = {
   tmdb: 'TMDB API Key / Read Token',
@@ -56,11 +57,26 @@ const SECRET_LABELS: Record<'tmdb' | 'tvdb' | 'tvdb_pin', string> = {
   tvdb_pin: 'TVDB Subscriber PIN',
 };
 
+function requestClearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): void {
+  clearSecretError.value = null;
+  pendingClearSecret.value = kind;
+}
+
+function closeClearSecretModal(): void {
+  pendingClearSecret.value = null;
+  clearSecretError.value = null;
+}
+
 async function confirmClearSecret(): Promise<void> {
   if (!pendingClearSecret.value) return;
+  clearSecretError.value = null;
   const kind = pendingClearSecret.value;
   const ok = await clearSecret(kind);
-  if (ok) pendingClearSecret.value = null;
+  if (ok) {
+    closeClearSecretModal();
+  } else {
+    clearSecretError.value = error.value || 'Failed to clear stored credential.';
+  }
 }
 
 const {
@@ -128,7 +144,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline inline-flex items-center gap-1"
                 :disabled="saving"
-                @click="pendingClearSecret = 'tmdb'"
+                @click="requestClearSecret('tmdb')"
               >
                 <Trash2 class="h-3 w-3" />
                 <span>Clear</span>
@@ -154,7 +170,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline inline-flex items-center gap-1"
                 :disabled="saving"
-                @click="pendingClearSecret = 'tvdb'"
+                @click="requestClearSecret('tvdb')"
               >
                 <Trash2 class="h-3 w-3" />
                 <span>Clear</span>
@@ -182,7 +198,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline"
                 :disabled="saving"
-                @click="pendingClearSecret = 'tvdb_pin'"
+                @click="requestClearSecret('tvdb_pin')"
               >
                 Clear
               </button>
@@ -320,7 +336,8 @@ onMounted(() => void load());
       confirm-label="Clear Credential"
       danger
       :busy="saving"
-      @close="pendingClearSecret = null"
+      :error="clearSecretError"
+      @close="closeClearSecretModal"
       @confirm="confirmClearSecret"
     />
   </div>

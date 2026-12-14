@@ -118,6 +118,106 @@ fn nzbget_size_bytes(obj: &Value, hi_key: &str, lo_key: &str, mb_key: &str) -> u
         .saturating_mul(1024 * 1024)
 }
 
+fn parse_nzbget_history_entry(
+    h: &Value,
+    client_id: &str,
+    client_name: &str,
+) -> Option<(i64, QueueItem)> {
+    let nzb_id_num = h.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
+    let raw_status = h.get("Status").and_then(Value::as_str).unwrap_or("");
+    if raw_status.starts_with("DELETED") {
+        return None;
+    }
+    let status = map_nzbget_history_status(raw_status);
+    let total_bytes = nzbget_size_bytes(h, "FileSizeHi", "FileSizeLo", "FileSizeMB");
+
+    let item = QueueItem {
+        client_id: client_id.to_string(),
+        client_name: client_name.to_string(),
+        client_type: DownloadClientType::Nzbget,
+        protocol: DownloadProtocol::Usenet,
+        external_id: nzb_id_num.to_string(),
+        title: h
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown")
+            .to_string(),
+        category: h
+            .get("Category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        labels: Vec::new(),
+        status: status.to_string(),
+        status_detail: if raw_status.trim().to_ascii_uppercase().starts_with("WARNING") {
+            Some(raw_status.to_string())
+        } else {
+            None
+        },
+        size_bytes: total_bytes,
+        remaining_bytes: 0,
+        progress_pct: if status == "completed" { 100.0 } else { 0.0 },
+        download_speed_bps: 0,
+        eta_seconds: None,
+        seed_ratio: None,
+        seed_time_secs: None,
+        is_metadata_stalled: false,
+        is_stalled: false,
+        seeder_count: None,
+        remote_output_path: h
+            .get("FinalDir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                h.get("DestDir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string),
+        mapped_output_path: None,
+        error_message: if status == "failed" {
+            Some(format_nzbget_failure_reason(h, raw_status))
+        } else {
+            None
+        },
+    };
+    Some((nzb_id_num, item))
+}
+
+/// Scan full NZBGet history for specific tracked `NZBID`s that may have aged beyond the 150-entry
+/// default history window returned by `fetch_queue`.
+pub async fn fetch_history_by_ids(
+    http: &reqwest::Client,
+    conn: &ClientConnection,
+    client_id: &str,
+    client_name: &str,
+    external_ids: &[String],
+) -> Result<Vec<QueueItem>> {
+    let want_ids: HashSet<i64> = external_ids
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect();
+    if want_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hist_val = rpc_call(http, conn, "history", json!([false])).await?;
+    let mut items = Vec::new();
+    if let Some(hist) = hist_val.as_array() {
+        for h in hist {
+            let nzb_id_num = h.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
+            if !want_ids.contains(&nzb_id_num) {
+                continue;
+            }
+            if let Some((_, item)) = parse_nzbget_history_entry(h, client_id, client_name) {
+                items.push(item);
+            }
+        }
+    }
+    Ok(items)
+}
+
 pub async fn fetch_queue(
     http: &reqwest::Client,
     conn: &ClientConnection,
@@ -236,68 +336,14 @@ pub async fn fetch_queue(
     let hist_val = rpc_call(http, conn, "history", json!([false])).await?;
     if let Some(hist) = hist_val.as_array() {
         for h in hist.iter().take(150) {
-            let nzb_id_num = h.get("NZBID").and_then(Value::as_i64).unwrap_or(0);
+            let Some((nzb_id_num, item)) = parse_nzbget_history_entry(h, client_id, client_name)
+            else {
+                continue;
+            };
             if nzb_id_num > 0 && seen_ids.contains(&nzb_id_num) {
                 continue;
             }
-            let nzb_id = nzb_id_num.to_string();
-            let raw_status = h.get("Status").and_then(Value::as_str).unwrap_or("");
-            if raw_status.starts_with("DELETED") {
-                continue;
-            }
-            let status = map_nzbget_history_status(raw_status);
-            let total_bytes = nzbget_size_bytes(h, "FileSizeHi", "FileSizeLo", "FileSizeMB");
-
-            items.push(QueueItem {
-                client_id: client_id.to_string(),
-                client_name: client_name.to_string(),
-                client_type: DownloadClientType::Nzbget,
-                protocol: DownloadProtocol::Usenet,
-                external_id: nzb_id,
-                title: h
-                    .get("Name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown")
-                    .to_string(),
-                category: h
-                    .get("Category")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                labels: Vec::new(),
-                status: status.to_string(),
-                status_detail: if raw_status.trim().to_ascii_uppercase().starts_with("WARNING") {
-                    Some(raw_status.to_string())
-                } else {
-                    None
-                },
-                size_bytes: total_bytes,
-                remaining_bytes: 0,
-                progress_pct: if status == "completed" { 100.0 } else { 0.0 },
-                download_speed_bps: 0,
-                eta_seconds: None,
-                seed_ratio: None,
-                seed_time_secs: None,
-                is_metadata_stalled: false,
-                is_stalled: false,
-                seeder_count: None,
-                remote_output_path: h
-                    .get("FinalDir")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        h.get("DestDir")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .map(str::to_string),
-                mapped_output_path: None,
-                error_message: if status == "failed" {
-                    Some(format_nzbget_failure_reason(h, raw_status))
-                } else {
-                    None
-                },
-            });
+            items.push(item);
         }
     }
 
@@ -502,5 +548,55 @@ mod tests {
         assert!(format_nzbget_failure_reason(&space, "WARNING/SPACE").contains("disk space"));
         let health = json!({ "Status": "WARNING/HEALTH", "Health": 880 });
         assert!(format_nzbget_failure_reason(&health, "WARNING/HEALTH").contains("88.0%"));
+    }
+
+    #[tokio::test]
+    async fn fetch_history_by_ids_finds_entries_beyond_150_cap() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mut entries = Vec::with_capacity(210);
+        for i in 1..=210_i64 {
+            entries.push(json!({
+                "NZBID": i,
+                "Name": format!("Release.{i}"),
+                "Category": "movies",
+                "Status": "SUCCESS/ALL",
+                "FileSizeMB": 100,
+                "FinalDir": format!("/downloads/Release.{i}")
+            }));
+        }
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/jsonrpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "version": "1.1",
+                "result": entries,
+                "error": null
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Nzbget,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let found = fetch_history_by_ids(&http, &conn, "1", "NZBGet", &["205".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].external_id, "205");
+        assert_eq!(found[0].status, "completed");
+        assert_eq!(
+            found[0].remote_output_path.as_deref(),
+            Some("/downloads/Release.205")
+        );
     }
 }

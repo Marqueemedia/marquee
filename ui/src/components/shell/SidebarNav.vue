@@ -96,6 +96,7 @@ function exitSettings(): void {
         <button
           type="button"
           class="flex items-center text-left cursor-pointer min-w-0"
+          aria-label="Go to Marquee Dashboard"
           @click="goTo('/')"
         >
           <MarqueeLogo />

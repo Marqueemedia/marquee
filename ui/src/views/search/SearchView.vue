@@ -225,6 +225,7 @@ watch(
               :alt="hit.title"
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="h-20 w-14 shrink-0 border border-border object-cover rounded-ui"
             />
             <div v-else class="flex h-20 w-14 shrink-0 items-center justify-center border border-border bg-obi text-muted rounded-ui">

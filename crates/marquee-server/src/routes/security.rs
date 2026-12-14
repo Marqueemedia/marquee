@@ -22,6 +22,8 @@ use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState};
 use crate::proxy::RequestContext;
 
+const MAX_API_KEY_SCOPES: usize = 64;
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ApiKeyResponse {
     pub id: ApiKeyId,
@@ -120,6 +122,16 @@ async fn create_api_key(
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), ApiError> {
     require_session_auth(principal.auth_method)?;
+    if body
+        .scopes
+        .as_ref()
+        .is_some_and(|scopes| scopes.len() > MAX_API_KEY_SCOPES)
+    {
+        return Err(ApiError::validation(
+            "scopes",
+            format!("scopes must contain at most {MAX_API_KEY_SCOPES} entries"),
+        ));
+    }
     let (summary, raw_key) = state
         .runtime
         .auth

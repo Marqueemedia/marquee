@@ -72,13 +72,14 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/marquee/
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# Set MARQUEE_BIND=[::]:9898 for dual-stack IPv6 + IPv4 on hosts with IPv6 enabled.
 ENV CONFIG_DIR=/config \
     MARQUEE_BIND=0.0.0.0:9898 \
     PUID=1000 \
     PGID=1000 \
+    UMASK=002 \
     TZ=UTC
 
-VOLUME ["/config"]
 EXPOSE 9898
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

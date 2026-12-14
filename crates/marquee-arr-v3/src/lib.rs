@@ -4,12 +4,15 @@ mod quality;
 mod system;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, Request, State},
-    http::{StatusCode, header, request::Parts},
+    extract::{ConnectInfo, FromRequestParts, Path, Request, State},
+    http::{HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, put},
@@ -366,47 +369,89 @@ impl IntoResponse for ArrError {
     }
 }
 
+/// Resolved client IP injected by the host server's proxy-context middleware so
+/// Arr v3 rate limiting keys on the trusted client IP rather than the reverse proxy.
+#[derive(Debug, Clone, Copy)]
+pub struct ArrClientIp(pub IpAddr);
+
+/// Instance-owned failed-credential rate-limiter hook provided by the host server.
+/// Returns `true` if the failed attempt is within quota (`401`), or `false` when the IP
+/// has exceeded the failed-credential limit (`429 Too Many Requests`).
+pub trait FailedCredentialLimiter: Send + Sync {
+    fn record_failure(
+        &self,
+        client_ip: Option<IpAddr>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
+
+#[derive(Clone)]
+struct ArrAuthState {
+    runtime: Arc<AppRuntime>,
+    failure_limiter: Option<Arc<dyn FailedCredentialLimiter>>,
+}
+
+fn too_many_requests_response() -> Response {
+    let mut res = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({ "message": "Too many failed authentication attempts; please try again later" })),
+    )
+        .into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    res
+}
+
 async fn arr_v3_auth_middleware(
-    State(runtime): State<Arc<AppRuntime>>,
+    State(auth_state): State<ArrAuthState>,
     mut req: Request,
     next: Next,
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let client_ip = req
+        .extensions()
+        .get::<ArrClientIp>()
+        .map(|c| c.0.to_canonical())
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip().to_canonical())
+        });
 
-    let (auth_source, extracted_key) = if let Some(val) = req.headers().get("x-api-key") {
-        (
-            "x-api-key",
-            val.to_str()
-                .ok()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        )
-    } else if let Some(auth_val) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| {
-            s.as_bytes()
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
-        })
-    {
-        let token = auth_val[7..].trim();
-        ("bearer", (!token.is_empty()).then(|| token.to_string()))
-    } else {
-        (
-            "query",
-            req.uri().query().and_then(|q| {
+    let (auth_source, attempted_credential, extracted_key) =
+        if let Some(val) = req.headers().get("x-api-key") {
+            (
+                "x-api-key",
+                true,
+                val.to_str()
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            )
+        } else if let Some(auth_val) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| {
+                s.eq_ignore_ascii_case("bearer")
+                    || s.as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            })
+        {
+            let token = auth_val.get(7..).map(str::trim).unwrap_or("");
+            ("bearer", true, (!token.is_empty()).then(|| token.to_string()))
+        } else {
+            let query_pair = req.uri().query().and_then(|q| {
                 form_urlencoded::parse(q.as_bytes())
                     .find(|(k, _)| k.eq_ignore_ascii_case("apikey"))
                     .map(|(_, v)| v.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }),
-        )
-    };
+            });
+            let attempted = query_pair.is_some();
+            ("query", attempted, query_pair.filter(|s| !s.is_empty()))
+        };
 
     let Some(raw_key) = extracted_key else {
         tracing::warn!(
@@ -414,10 +459,23 @@ async fn arr_v3_auth_middleware(
             path = %path,
             "arr_v3 request rejected: missing API key (expected X-Api-Key header, Bearer token, or ?apikey=)"
         );
+        if attempted_credential
+            && let Some(ref limiter) = auth_state.failure_limiter
+            && !limiter.record_failure(client_ip).await
+        {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                auth_source,
+                client_ip = ?client_ip,
+                "arr_v3 failed credential rate limit exceeded"
+            );
+            return too_many_requests_response();
+        }
         return ArrError::unauthorized("Unauthorized").into_response();
     };
 
-    match runtime.auth.authenticate_api_key(&raw_key).await {
+    match auth_state.runtime.auth.authenticate_api_key(&raw_key).await {
         Ok(principal) => {
             tracing::debug!(
                 method = %method,
@@ -448,6 +506,18 @@ async fn arr_v3_auth_middleware(
                 reason = %safe_reason,
                 "arr_v3 request rejected: API key authentication failed"
             );
+            if let Some(ref limiter) = auth_state.failure_limiter
+                && !limiter.record_failure(client_ip).await
+            {
+                tracing::warn!(
+                    method = %method,
+                    path = %path,
+                    auth_source,
+                    client_ip = ?client_ip,
+                    "arr_v3 failed credential rate limit exceeded"
+                );
+                return too_many_requests_response();
+            }
             ArrError::unauthorized("Unauthorized").into_response()
         }
     }
@@ -672,10 +742,23 @@ fn core_v3_routes() -> Router<Arc<AppRuntime>> {
 
 /// Fixed-scope Arr v3 router for `/api/v3`, `/radarr/api/v3`, and `/sonarr/api/v3`.
 pub fn router(scope: ArrScope, runtime: Arc<AppRuntime>) -> Router<Arc<AppRuntime>> {
+    router_with_limiter(scope, runtime, None)
+}
+
+/// Fixed-scope Arr v3 router wired with an instance-owned failed-credential rate limiter.
+pub fn router_with_limiter(
+    scope: ArrScope,
+    runtime: Arc<AppRuntime>,
+    failure_limiter: Option<Arc<dyn FailedCredentialLimiter>>,
+) -> Router<Arc<AppRuntime>> {
+    let auth_state = ArrAuthState {
+        runtime,
+        failure_limiter,
+    };
     core_v3_routes()
         .layer(middleware::from_fn_with_state(scope, fixed_scope_middleware))
         .layer(middleware::from_fn_with_state(
-            runtime,
+            auth_state,
             arr_v3_auth_middleware,
         ))
 }
@@ -683,10 +766,22 @@ pub fn router(scope: ArrScope, runtime: Arc<AppRuntime>) -> Router<Arc<AppRuntim
 /// Library-scoped Arr v3 router meant to be nested at `/arr/library/{library_id}/api/v3`.
 /// Extracts `library_id` from the outer path segment into `ArrScope::Library(LibraryId)`.
 pub fn library_scoped_router(runtime: Arc<AppRuntime>) -> Router<Arc<AppRuntime>> {
+    library_scoped_router_with_limiter(runtime, None)
+}
+
+/// Library-scoped Arr v3 router wired with an instance-owned failed-credential rate limiter.
+pub fn library_scoped_router_with_limiter(
+    runtime: Arc<AppRuntime>,
+    failure_limiter: Option<Arc<dyn FailedCredentialLimiter>>,
+) -> Router<Arc<AppRuntime>> {
+    let auth_state = ArrAuthState {
+        runtime,
+        failure_limiter,
+    };
     core_v3_routes()
         .layer(middleware::from_fn(path_library_scope_middleware))
         .layer(middleware::from_fn_with_state(
-            runtime,
+            auth_state,
             arr_v3_auth_middleware,
         ))
 }

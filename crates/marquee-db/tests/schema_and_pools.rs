@@ -500,6 +500,8 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
         0
     );
 
+    assert_wave4_check_constraints_parity(pools).await;
+
     // Clean up test rows so repeated runs against a persistent PostgreSQL database remain idempotent.
     pools
         .write_tx(|tx| {
@@ -1719,12 +1721,12 @@ async fn migrations_000004_and_000003_down_and_up_roundtrip_preserves_sqlite_seq
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(4))
+    Migrator::down(&conn, Some(5))
         .await
-        .expect("down 000006 + 000005 + 000004 + 000003 must succeed cleanly");
+        .expect("down 000007..=000003 must succeed cleanly");
     Migrator::up(&conn, None)
         .await
-        .expect("re-up 000003..=000006 must succeed cleanly");
+        .expect("re-up 000003..=000007 must succeed cleanly");
 
     // Verify kept library survived (remapped from best_match -> none by 000003::down) and
     // inserting a new library gets an ID strictly greater than deleted_lib_id (sqlite_sequence preserved!).
@@ -2176,5 +2178,518 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
     );
     assert_eq!(tv_snap.missing_monitored_count, 0);
     assert!(tv_snap.cutoff_met);
+}
+
+async fn assert_rejected_sql(pools: &DbPools, sql: &str, label: &str) {
+    let backend = pools.read().conn().get_database_backend();
+    let res = pools
+        .write_tx(|tx| {
+            let stmt = Statement::from_string(backend, sql.to_string());
+            Box::pin(async move { tx.execute_raw(stmt).await })
+        })
+        .await;
+    assert!(
+        res.is_err(),
+        "CHECK constraint must reject {label} on {:?}",
+        pools.engine()
+    );
+}
+
+async fn assert_wave4_check_constraints_parity(pools: &DbPools) {
+    use marquee_db::entities::quality_profiles;
+
+    let now = Utc::now().to_rfc3339();
+    let now_fixed = Utc::now().fixed_offset();
+
+    // Seed temporary parent rows needed for FK-constrained tables (media_files, pending_delayed_grabs, quality_profile_items).
+    let (lib_id, item_id, vt_id, qp_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("Wave4 Check Parity QP".to_string()),
+                    media_type: Set("movie".to_string()),
+                    mode: Set("advanced".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("custom".to_string()),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let lib = libraries::ActiveModel {
+                    name: Set("Wave4 Check Parity Lib".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/tmp/wave4-check-parity".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Wave4 Check Movie".to_string()),
+                    sort_title: Set("wave4 check movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Wave4 Check Movie".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now_fixed),
+                    updated_at: Set(now_fixed),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((lib.id, item.id, vt.id, qp.id))
+            })
+        })
+        .await
+        .expect("insert wave4 parity parent rows");
+
+    // 1 & 2. libraries: default_minimum_availability & default_monitor_preset
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO libraries (name, media_type, default_minimum_availability, created_at, updated_at) \
+             VALUES ('Bad MinAvail Lib', 'movie', 'soonish', '{now}', '{now}')"
+        ),
+        "invalid libraries.default_minimum_availability",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO libraries (name, media_type, default_monitor_preset, created_at, updated_at) \
+             VALUES ('Bad Preset Lib', 'movie', 'bogus_preset', '{now}', '{now}')"
+        ),
+        "invalid libraries.default_monitor_preset",
+    )
+    .await;
+
+    // 3. download_blocklist: protocol
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO download_blocklist (protocol, release_title, reason, created_at) \
+             VALUES ('ftp', 'Bad.Release.mkv', 'test', '{now}')"
+        ),
+        "invalid download_blocklist.protocol",
+    )
+    .await;
+
+    // 4. activity_history: protocol
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO activity_history (event_type, source_title, protocol, created_at) \
+             VALUES ('grabbed', 'Bad.Release.mkv', 'ftp', '{now}')"
+        ),
+        "invalid activity_history.protocol",
+    )
+    .await;
+
+    // 5. profile_sync_sources: media_type
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO profile_sync_sources (name, kind, repo_url, branch, media_type, created_at, updated_at) \
+             VALUES ('Bad Source', 'trash', 'https://example.com', 'main', 'podcast', '{now}', '{now}')"
+        ),
+        "invalid profile_sync_sources.media_type",
+    )
+    .await;
+
+    // 6. media_files: size_bytes >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO media_files (version_target_id, relative_path, size_bytes, discovered_at) \
+             VALUES ({vt_id}, 'bad-size.mkv', -100, '{now}')"
+        ),
+        "negative media_files.size_bytes",
+    )
+    .await;
+
+    // 7. pending_delayed_grabs: size_bytes IS NULL OR size_bytes >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO pending_delayed_grabs (media_item_id, version_target_id, protocol, release_title, download_url_enc, size_bytes, reason, published_at, grab_after_at, state, created_at, updated_at) \
+             VALUES ({item_id}, {vt_id}, 'torrent', 'Bad.Delay.mkv', 'enc', -1, 'delay', '{now}', '{now}', 'pending', '{now}', '{now}')"
+        ),
+        "negative pending_delayed_grabs.size_bytes",
+    )
+    .await;
+
+    // 8. jobs: attempts, progress_current, progress_total >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO jobs (kind, queue_class, state, attempts, max_attempts, run_after, created_at) \
+             VALUES ('library_scan', 'fast', 'queued', -1, 1, '{now}', '{now}')"
+        ),
+        "negative jobs.attempts",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO jobs (kind, queue_class, state, progress_current, max_attempts, run_after, created_at) \
+             VALUES ('library_scan', 'fast', 'queued', -5, 1, '{now}', '{now}')"
+        ),
+        "negative jobs.progress_current",
+    )
+    .await;
+
+    // 9. outbox_events: attempts >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+             VALUES ('test.topic', '{{}}', 'pending', -1, '{now}', '{now}')"
+        ),
+        "negative outbox_events.attempts",
+    )
+    .await;
+
+    // 10. delay_profiles: delay mins >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO delay_profiles (name, preferred_protocol, usenet_delay_mins, created_at, updated_at) \
+             VALUES ('Bad Delay', 'usenet', -10, '{now}', '{now}')"
+        ),
+        "negative delay_profiles.usenet_delay_mins",
+    )
+    .await;
+
+    // 11. quality_definitions: min_mb_per_min >= 0, max >= min, preferred >= 0
+    assert_rejected_sql(
+        pools,
+        "INSERT INTO quality_definitions (quality_name, title, min_mb_per_min, max_mb_per_min) \
+         VALUES ('Bad-QD-Range', 'Bad', 50.0, 10.0)",
+        "quality_definitions.max_mb_per_min < min_mb_per_min",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        "INSERT INTO quality_definitions (quality_name, title, min_mb_per_min, preferred_mb_per_min) \
+         VALUES ('Bad-QD-Pref', 'Bad', 1.0, -5.0)",
+        "negative quality_definitions.preferred_mb_per_min",
+    )
+    .await;
+
+    // 12. quality_profile_items: min >= 0 and max >= min
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO quality_profile_items (quality_profile_id, position, quality_name, min_mb_per_min, max_mb_per_min) \
+             VALUES ({qp_id}, 1, 'WEBDL-1080p', 40.0, 20.0)"
+        ),
+        "quality_profile_items.max_mb_per_min < min_mb_per_min",
+    )
+    .await;
+
+    // 13. indexers: rate_limit_per_min > 0 and counters >= 0
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO indexers (name, protocol, base_url, rate_limit_per_min, created_at, updated_at) \
+             VALUES ('Bad Indexer Zero Rate', 'torznab', 'https://idx.example', 0, '{now}', '{now}')"
+        ),
+        "indexers.rate_limit_per_min = 0",
+    )
+    .await;
+    assert_rejected_sql(
+        pools,
+        &format!(
+            "INSERT INTO indexers (name, protocol, base_url, minimum_seeders, created_at, updated_at) \
+             VALUES ('Bad Indexer Neg Seeders', 'torznab', 'https://idx.example', -1, '{now}', '{now}')"
+        ),
+        "negative indexers.minimum_seeders",
+    )
+    .await;
+
+    // Cleanup temporary parent rows so PostgreSQL test runs remain idempotent.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                version_targets::Entity::delete_by_id(vt_id).exec(tx).await?;
+                media_items::Entity::delete_by_id(item_id).exec(tx).await?;
+                libraries::Entity::delete_by_id(lib_id).exec(tx).await?;
+                quality_profiles::Entity::delete_by_id(qp_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("cleanup wave4 parity parent rows");
+}
+
+#[tokio::test]
+async fn migration_000007_sqlite_check_parity_and_down_up_roundtrip() {
+    use marquee_db::entities::{
+        indexers, media_files, pending_delayed_grabs, profile_sync_sources,
+    };
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        SqlxSqliteConnector,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_000007_parity.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // Verify all 13 CHECK constraints are enforced immediately after fresh migration.
+    assert_wave4_check_constraints_parity(&pools).await;
+
+    // Insert valid rows utilizing columns added in migrations 000005 & 000006, plus child FK rows.
+    let (pss_id, pdg_id, idx_id, mf_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Roundtrip 000007 Lib".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/roundtrip-000007".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Roundtrip Movie".to_string()),
+                    sort_title: Set("roundtrip movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Roundtrip Movie".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("Roundtrip.Movie.2026.mkv".to_string()),
+                    size_bytes: Set(4_096),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let idx = indexers::ActiveModel {
+                    name: Set("Roundtrip Indexer".to_string()),
+                    protocol: Set("torznab".to_string()),
+                    base_url: Set("https://idx.roundtrip.test".to_string()),
+                    rate_limit_per_min: Set(30),
+                    minimum_seeders: Set(2),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pdg = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(vt.id),
+                    indexer_id: Set(Some(idx.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Roundtrip.Movie.2026.1080p.mkv".to_string()),
+                    download_url_enc: Set("enc:url".to_string()),
+                    size_bytes: Set(Some(2_048)),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(3),
+                    fallback_triggered: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pss = profile_sync_sources::ActiveModel {
+                    name: Set("TRaSH Movies".to_string()),
+                    kind: Set("trash_guides".to_string()),
+                    repo_url: Set("https://github.com/TRaSH-Guides/Guides".to_string()),
+                    branch: Set("master".to_string()),
+                    media_type: Set("movie".to_string()),
+                    enabled: Set(true),
+                    selected_profiles_json: Set(Some("[\"hd-bluray-web\"]".to_string())),
+                    last_etag: Set(Some("W/\"etag-123\"".to_string())),
+                    sync_policy: Set("merge_keep_custom".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((pss.id, pdg.id, idx.id, mf.id))
+            })
+        })
+        .await
+        .unwrap();
+    pools.close_gracefully().await;
+
+    // Roll back 000007 -> insert a legacy out-of-range value -> re-apply 000007 -> verify normalization & zero FK errors.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("000007::down must succeed cleanly with zero FK violations");
+
+    // Pre-000007 SQLite allows a legacy invalid outbox_events.attempts = -5 and negative media_files.size_bytes.
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+             VALUES ('legacy.bad', '{{}}', 'pending', -5, '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("legacy pre-000007 negative attempts should insert when parity check is rolled back");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-applying 000007::up must normalize legacy rows and pass PRAGMA foreign_key_check");
+
+    // Verify legacy row was normalized to attempts = 0.
+    let normalized_attempts = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT attempts FROM outbox_events WHERE topic = 'legacy.bad'",
+        ))
+        .await
+        .unwrap()
+        .expect("legacy outbox row preserved")
+        .try_get_by_index::<i32>(0)
+        .unwrap();
+    assert_eq!(normalized_attempts, 0);
+
+    // Verify 000005 & 000006 columns survived the rebuild intact.
+    let pss_after = profile_sync_sources::Entity::find_by_id(pss_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("profile_sync_source preserved");
+    assert_eq!(
+        pss_after.selected_profiles_json.as_deref(),
+        Some("[\"hd-bluray-web\"]")
+    );
+    assert_eq!(pss_after.last_etag.as_deref(), Some("W/\"etag-123\""));
+    assert_eq!(pss_after.sync_policy, "merge_keep_custom");
+
+    let pdg_after = pending_delayed_grabs::Entity::find_by_id(pdg_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("pending_delayed_grab preserved");
+    assert_eq!(pdg_after.retry_count, 3);
+    assert!(pdg_after.fallback_triggered);
+    assert_eq!(pdg_after.indexer_id, Some(idx_id));
+
+    let mf_after = media_files::Entity::find_by_id(mf_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("media_file preserved");
+    assert_eq!(mf_after.size_bytes, 4_096);
+
+    // Verify PRAGMA foreign_key_check reports zero violations.
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;",
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "expected zero FK violations after 000007 roundtrip");
+
+    // Verify CHECK constraint is active again after re-up.
+    let post_up_bad = conn
+        .execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+                 VALUES ('post.bad', '{{}}', 'pending', -1, '{now_str}', '{now_str}')"
+            ),
+        ))
+        .await;
+    assert!(
+        post_up_bad.is_err(),
+        "000007 CHECK constraint must reject negative attempts after re-applying migration"
+    );
 }
 

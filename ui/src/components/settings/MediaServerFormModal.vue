@@ -28,6 +28,7 @@ import {
   type PathMapping,
 } from '@/api/integrations';
 import { ApiClientError } from '@/lib/api';
+import { isSafeHttpUrl } from '@/lib/navigation';
 
 const props = withDefaults(
   defineProps<{
@@ -178,6 +179,11 @@ async function beginPlexSignIn(): Promise<void> {
   try {
     const pin = await startPlexPin();
     if (isDisposed || !props.open || seq !== plexSessionSeq) {
+      return;
+    }
+    if (!isSafeHttpUrl(pin.auth_url)) {
+      stopPlexPolling();
+      error.value = 'Received an unsafe Plex authentication URL.';
       return;
     }
     plexAuthUrl.value = pin.auth_url;
@@ -374,7 +380,7 @@ async function submit(): Promise<void> {
           </button>
         </div>
 
-        <div v-if="plexPolling && plexAuthUrl" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
+        <div v-if="plexPolling && plexAuthUrl && isSafeHttpUrl(plexAuthUrl)" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
           <span class="text-muted">Complete sign-in in the Plex tab (or open it directly):</span>
           <a :href="plexAuthUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm shrink-0">
             <ExternalLink class="h-3.5 w-3.5" />
@@ -531,7 +537,13 @@ async function submit(): Promise<void> {
                     placeholder="Server path (/data/movies)"
                     class="field flex-1 font-mono text-base sm:text-xs"
                   />
-                  <button type="button" class="btn btn-sm btn-danger shrink-0" @click="removePathMapping(idx)">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger shrink-0"
+                    aria-label="Remove path mapping"
+                    title="Remove path mapping"
+                    @click="removePathMapping(idx)"
+                  >
                     <Trash2 class="h-3.5 w-3.5" />
                   </button>
                 </div>

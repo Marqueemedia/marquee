@@ -120,6 +120,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
         alt=""
         decoding="async"
         fetchpriority="low"
+        referrerpolicy="no-referrer"
         class="h-full w-full object-cover object-top"
       />
       <div class="absolute inset-0 hero-backdrop-scrim" />
@@ -167,6 +168,7 @@ const isBusy = computed(() => Boolean(props.busyAction));
               :alt="media.title"
               decoding="async"
               fetchpriority="high"
+              referrerpolicy="no-referrer"
               class="h-full w-full object-cover"
             />
             <component

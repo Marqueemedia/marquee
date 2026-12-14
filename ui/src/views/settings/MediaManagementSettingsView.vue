@@ -67,6 +67,7 @@ const libraries = ref<LibraryResponse[]>([]);
 
 const confirmCleanupOpen = ref(false);
 const cleaningRecycleBin = ref(false);
+const cleanupError = ref<string | null>(null);
 
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let namingPreviewSeq = 0;
@@ -233,14 +234,16 @@ async function saveHygiene(): Promise<void> {
 async function handleCleanupRecycleBin(): Promise<void> {
   if (cleaningRecycleBin.value || isReadOnlyEffective.value) return;
   cleaningRecycleBin.value = true;
+  cleanupError.value = null;
   error.value = '';
   feedback.value = '';
   try {
     const res = await cleanupRecycleBin();
     confirmCleanupOpen.value = false;
+    cleanupError.value = null;
     feedback.value = `Recycle bin cleanup queued (job #${res.job_id}).`;
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Cleanup failed.';
+    cleanupError.value = err instanceof ApiClientError ? err.message : 'Cleanup failed.';
   } finally {
     cleaningRecycleBin.value = false;
   }
@@ -341,7 +344,7 @@ onBeforeUnmount(() => {
       :saving="saving"
       :cleaning-recycle-bin="cleaningRecycleBin"
       @save="saveConfig"
-      @request-cleanup="confirmCleanupOpen = true"
+      @request-cleanup="cleanupError = null; confirmCleanupOpen = true"
     />
 
     <FileHygieneTab
@@ -374,7 +377,8 @@ onBeforeUnmount(() => {
       confirm-label="Run Cleanup"
       danger
       :busy="cleaningRecycleBin"
-      @close="confirmCleanupOpen = false"
+      :error="cleanupError"
+      @close="confirmCleanupOpen = false; cleanupError = null"
       @confirm="handleCleanupRecycleBin"
     />
   </div>

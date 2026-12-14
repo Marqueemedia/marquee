@@ -94,6 +94,11 @@ function toggleShelf(id: ShelfId): void {
   }
 }
 
+function restoreDefaultShelves(): void {
+  enabledShelves.value = ALL_SHELVES.map((s) => s.id);
+  void loadAll();
+}
+
 async function loadShelf(id: ShelfId, seq = loadSeq): Promise<void> {
   const nextErrors = { ...shelfErrors.value };
   delete nextErrors[id];
@@ -282,6 +287,18 @@ watch(
     <div v-if="loading" class="py-16 flex flex-col items-center justify-center gap-2 text-muted">
       <Loader2 class="h-6 w-6 animate-spin text-accent" />
       <span class="font-mono text-xs">Loading Discover shelves…</span>
+    </div>
+
+    <div
+      v-else-if="visibleShelves.length === 0"
+      class="border border-dashed border-border bg-card rounded-ui py-12 px-4 text-center space-y-3"
+    >
+      <p class="text-sm text-muted">
+        All Discover shelves are currently hidden.
+      </p>
+      <button type="button" class="btn btn-primary" @click="restoreDefaultShelves">
+        Restore default shelves
+      </button>
     </div>
 
     <div v-else class="space-y-6">

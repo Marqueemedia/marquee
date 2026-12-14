@@ -79,7 +79,13 @@ onMounted(() => {
           </div>
           <div class="flex items-center gap-1.5">
             <input :value="radarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
-            <button type="button" class="btn btn-sm shrink-0" @click="copyUrl('radarr', radarrUrl)">
+            <button
+              type="button"
+              class="btn btn-sm shrink-0"
+              aria-label="Copy Radarr v3 endpoint URL"
+              title="Copy Radarr v3 URL"
+              @click="copyUrl('radarr', radarrUrl)"
+            >
               <Check v-if="copiedKey === 'radarr'" class="h-3.5 w-3.5 text-ok" />
               <Copy v-else class="h-3.5 w-3.5" />
             </button>
@@ -93,7 +99,13 @@ onMounted(() => {
           </div>
           <div class="flex items-center gap-1.5">
             <input :value="sonarrUrl" readonly class="field flex-1 font-mono text-base sm:text-xs" />
-            <button type="button" class="btn btn-sm shrink-0" @click="copyUrl('sonarr', sonarrUrl)">
+            <button
+              type="button"
+              class="btn btn-sm shrink-0"
+              aria-label="Copy Sonarr v3 endpoint URL"
+              title="Copy Sonarr v3 URL"
+              @click="copyUrl('sonarr', sonarrUrl)"
+            >
               <Check v-if="copiedKey === 'sonarr'" class="h-3.5 w-3.5 text-ok" />
               <Copy v-else class="h-3.5 w-3.5" />
             </button>

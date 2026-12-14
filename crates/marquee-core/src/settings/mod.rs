@@ -2,11 +2,15 @@ mod metadata;
 mod types;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -36,6 +40,7 @@ pub use self::types::{
 pub const CONFIG_KEY_GENERAL: &str = "settings.general";
 pub const CONFIG_KEY_AUTH: &str = "settings.auth";
 pub const CONFIG_KEY_AUTH_SECRETS: &str = "settings.auth.secrets";
+pub const CONFIG_KEY_CALENDAR_FEED_TOKEN: &str = "auth.calendar_feed_token";
 pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
@@ -172,6 +177,7 @@ pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
+    calendar_token_lock: Arc<Mutex<()>>,
 }
 
 impl SettingsService {
@@ -180,6 +186,7 @@ impl SettingsService {
             config,
             http,
             http_resilience: HttpResilience::new(),
+            calendar_token_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -702,6 +709,75 @@ impl SettingsService {
                 .is_some_and(|s| !s.trim().is_empty()),
         })
     }
+
+    /// Reads the encrypted dedicated calendar iCal feed token without writing to the database.
+    pub async fn get_calendar_feed_token(&self) -> Result<Option<String>, CoreError> {
+        let token = self
+            .config
+            .get_secret(CONFIG_KEY_CALENDAR_FEED_TOKEN)
+            .await?
+            .map(|s| s.expose_secret().trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(token)
+    }
+
+    /// Returns the encrypted dedicated calendar iCal feed token, generating and persisting one
+    /// on first fetch under an instance-owned lock so concurrent callers agree on the same token.
+    pub async fn get_or_create_calendar_feed_token(&self) -> Result<String, CoreError> {
+        if let Some(existing) = self.get_calendar_feed_token().await? {
+            return Ok(existing);
+        }
+        let _guard = self.calendar_token_lock.lock().await;
+        if let Some(existing) = self.get_calendar_feed_token().await? {
+            return Ok(existing);
+        }
+        let token = format!("mqc_{}", crate::crypto::generate_opaque_token());
+        self.config
+            .set_secret(
+                CONFIG_KEY_CALENDAR_FEED_TOKEN,
+                &SecretString::from(token.clone()),
+                SCHEMA_VERSION,
+            )
+            .await?;
+        Ok(token)
+    }
+
+    /// Generates and persists a fresh encrypted calendar iCal feed token, immediately invalidating
+    /// any previously issued token.
+    pub async fn rotate_calendar_feed_token(&self) -> Result<String, CoreError> {
+        let _guard = self.calendar_token_lock.lock().await;
+        let token = format!("mqc_{}", crate::crypto::generate_opaque_token());
+        self.config
+            .set_secret(
+                CONFIG_KEY_CALENDAR_FEED_TOKEN,
+                &SecretString::from(token.clone()),
+                SCHEMA_VERSION,
+            )
+            .await?;
+        Ok(token)
+    }
+
+    /// Strictly read-only constant-time verification of a candidate calendar iCal feed token.
+    pub async fn verify_calendar_feed_token(&self, candidate: &str) -> Result<bool, CoreError> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Some(stored) = self.get_calendar_feed_token().await? else {
+            return Ok(false);
+        };
+        Ok(constant_time_eq_secret(&stored, trimmed))
+    }
+}
+
+fn constant_time_eq_secret(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff: u8 = 0;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Result<(), CoreError> {
@@ -991,5 +1067,44 @@ mod tests {
         assert_eq!(rss.interval_secs, 1200);
         assert_eq!(sweep.interval_secs, 5400);
         assert_eq!(cdh.interval_secs, 45);
+    }
+
+    #[tokio::test]
+    async fn calendar_feed_token_is_encrypted_idempotent_verifiable_and_rotatable() {
+        use marquee_db::{DbPools, entities::settings as settings_entity};
+        use tempfile::TempDir;
+        use crate::crypto::SecretKey;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("calendar_token.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let svc = SettingsService::new(cfg, HttpClientFactory::new_default());
+
+        assert!(svc.get_calendar_feed_token().await.unwrap().is_none());
+        assert!(!svc.verify_calendar_feed_token("anything").await.unwrap());
+
+        let tok1 = svc.get_or_create_calendar_feed_token().await.unwrap();
+        assert!(tok1.starts_with("mqc_"));
+        assert_eq!(svc.get_or_create_calendar_feed_token().await.unwrap(), tok1);
+
+        // Verify stored encrypted in settings table (never plaintext)
+        let row = settings_entity::Entity::find_by_id(CONFIG_KEY_CALENDAR_FEED_TOKEN)
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.encrypted);
+        assert_ne!(row.value_text, tok1);
+
+        assert!(svc.verify_calendar_feed_token(&tok1).await.unwrap());
+        assert!(!svc.verify_calendar_feed_token("mqc_wrong").await.unwrap());
+
+        let tok2 = svc.rotate_calendar_feed_token().await.unwrap();
+        assert_ne!(tok1, tok2);
+        assert!(!svc.verify_calendar_feed_token(&tok1).await.unwrap());
+        assert!(svc.verify_calendar_feed_token(&tok2).await.unwrap());
     }
 }

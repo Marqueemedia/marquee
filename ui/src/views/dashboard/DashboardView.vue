@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { ArrowRight, Loader2, Plus, RefreshCw, SlidersHorizontal, X } from 'lucide-vue-next';
 import DashboardActivityWidgets from '@/components/dashboard/DashboardActivityWidgets.vue';
@@ -91,15 +91,29 @@ const showChecklist = computed(
     checklist.value.some((item) => !item.done),
 );
 
-async function loadDashboardData(): Promise<void> {
+let dashboardAbort: AbortController | null = null;
+let dashboardLoadSeq = 0;
+let sseRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let queueRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function loadDashboardData(options: { includeDiscover?: boolean } = {}): Promise<void> {
+  const includeDiscover = options.includeDiscover ?? true;
+  if (dashboardAbort) dashboardAbort.abort();
+  const controller = new AbortController();
+  dashboardAbort = controller;
+  const seq = ++dashboardLoadSeq;
+  const signal = controller.signal;
+
   loading.value = !dashboard.value;
   const tasks = [
-    getDashboard(),
-    auth.hasPermission('queue.view') ? getQueue() : Promise.resolve([] as QueueEntryResponse[]),
-    getWantedMissing({ page: 1, page_size: 10 }),
-    getWantedCutoff({ page: 1, page_size: 10 }),
-    browseLibrary({ page: 1, page_size: 18, sort_by: 'added', sort_dir: 'desc' }),
-    getDiscoverShelves({ shelf: discoverShelf.value }),
+    getDashboard(signal),
+    auth.hasPermission('queue.view') ? getQueue(signal) : Promise.resolve([] as QueueEntryResponse[]),
+    getWantedMissing({ page: 1, page_size: 10 }, signal),
+    getWantedCutoff({ page: 1, page_size: 10 }, signal),
+    browseLibrary({ page: 1, page_size: 18, sort_by: 'added', sort_dir: 'desc' }, signal),
+    includeDiscover
+      ? getDiscoverShelves({ shelf: discoverShelf.value }, signal)
+      : Promise.resolve(null),
     canManageSystem.value ? getDiskSpace() : Promise.resolve([] as DiskSpaceResponse[]),
     canManageSystem.value ? listSchedules() : Promise.resolve([] as JobScheduleResponse[]),
   ] as const;
@@ -107,16 +121,39 @@ async function loadDashboardData(): Promise<void> {
   const [dashRes, queueRes, missRes, cutRes, recRes, discRes, diskRes, schedRes] =
     await Promise.allSettled(tasks);
 
+  if (signal.aborted || seq !== dashboardLoadSeq) return;
+
   if (dashRes.status === 'fulfilled') dashboard.value = dashRes.value;
   if (queueRes.status === 'fulfilled') queue.value = queueRes.value;
   if (missRes.status === 'fulfilled') missingItems.value = missRes.value.items;
   if (cutRes.status === 'fulfilled') cutoffItems.value = cutRes.value.items;
   if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
-  if (discRes.status === 'fulfilled') discoverItems.value = discRes.value;
+  if (discRes.status === 'fulfilled' && discRes.value !== null) discoverItems.value = discRes.value;
   if (diskRes.status === 'fulfilled') diskSpaces.value = diskRes.value;
   if (schedRes.status === 'fulfilled') schedules.value = schedRes.value;
 
   loading.value = false;
+}
+
+function scheduleSseDashboardRefresh(): void {
+  if (sseRefreshTimer !== null) clearTimeout(sseRefreshTimer);
+  sseRefreshTimer = setTimeout(() => {
+    sseRefreshTimer = null;
+    void loadDashboardData({ includeDiscover: false });
+  }, 250);
+}
+
+function scheduleSseQueueRefresh(): void {
+  if (!auth.hasPermission('queue.view')) return;
+  if (queueRefreshTimer !== null) clearTimeout(queueRefreshTimer);
+  queueRefreshTimer = setTimeout(() => {
+    queueRefreshTimer = null;
+    void getQueue()
+      .then((q) => {
+        queue.value = q;
+      })
+      .catch(() => {});
+  }, 250);
 }
 
 async function loadChecklist(): Promise<void> {
@@ -199,15 +236,28 @@ function handleDiscoverSelect(entry: DiscoverEntryResponse): void {
 
 onMounted(() => {
   dashStore.hydrateFromPreferences();
-  void loadDashboardData();
+  void loadDashboardData({ includeDiscover: true });
   void loadChecklist();
 });
 
-useSseEvent('media.updated', () => void loadDashboardData());
-useSseEvent('download.imported', () => void loadDashboardData());
-useSseEvent('queue.updated', () => {
-  if (auth.hasPermission('queue.view')) void getQueue().then((q) => (queue.value = q)).catch(() => {});
+onBeforeUnmount(() => {
+  if (sseRefreshTimer !== null) {
+    clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = null;
+  }
+  if (queueRefreshTimer !== null) {
+    clearTimeout(queueRefreshTimer);
+    queueRefreshTimer = null;
+  }
+  if (dashboardAbort) {
+    dashboardAbort.abort();
+    dashboardAbort = null;
+  }
 });
+
+useSseEvent('media.updated', scheduleSseDashboardRefresh);
+useSseEvent('download.imported', scheduleSseDashboardRefresh);
+useSseEvent('queue.updated', scheduleSseQueueRefresh);
 </script>
 
 <template>

@@ -246,23 +246,33 @@ onBeforeRouteLeave(() => {
 
 function requestRevokeUser(provider: 'plex' | 'jellyfin', externalId: string, label: string): void {
   if (!canManageUsers.value) return;
+  revokeUserError.value = null;
   pendingRevokeUser.value = { provider, externalId, label };
+}
+
+const revokeUserError = ref<string | null>(null);
+
+function closeRevokeModal(): void {
+  pendingRevokeUser.value = null;
+  revokeUserError.value = null;
 }
 
 async function confirmRevokeUser(): Promise<void> {
   if (!pendingRevokeUser.value || !canManageUsers.value) return;
   const { provider, externalId, label } = pendingRevokeUser.value;
   busyRevokeId.value = externalId;
+  revokeUserError.value = null;
   error.value = '';
   feedback.value = '';
   try {
     await revokeExternalAuthUser(provider, externalId);
-    pendingRevokeUser.value = null;
+    closeRevokeModal();
     feedback.value = `Revoked Marquee access for ${label}.`;
     if (provider === 'plex') await plexTabRef.value?.reloadUsers();
     else await jellyfinTabRef.value?.reloadUsers();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : `Failed to revoke access for ${label}.`;
+    revokeUserError.value =
+      err instanceof ApiClientError ? err.message : `Failed to revoke access for ${label}.`;
   } finally {
     busyRevokeId.value = null;
   }
@@ -451,7 +461,8 @@ onMounted(() => void load());
       confirm-label="Revoke Access"
       danger
       :busy="Boolean(busyRevokeId)"
-      @close="pendingRevokeUser = null"
+      :error="revokeUserError"
+      @close="closeRevokeModal"
       @confirm="confirmRevokeUser"
     />
   </div>

@@ -285,12 +285,20 @@ describe('Versions & Multi-Library Settings and MoveTargetModal', () => {
     expect(wrapper.text()).toContain('Dune');
     expect(wrapper.text()).not.toContain('Replace Existing');
 
-    // Colliding rows are unchecked by default — opt in, then click Apply Selected
+    // Colliding rows are unchecked by default — opt in, click Apply Selected, then confirm modal
     const rowCheckbox = wrapper.find('article input[type="checkbox"]');
     expect(rowCheckbox.exists()).toBe(true);
     await rowCheckbox.setValue(true);
     const applyBtn = wrapper.findAll('button').find((b) => b.text().includes('Apply Selected'));
     await applyBtn!.trigger('click');
+    await flushPromises();
+    expect(mockApplyRoutingReconcile).toHaveBeenCalledTimes(0);
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Apply Reconciliation'),
+    );
+    expect(confirmBtn).toBeDefined();
+    confirmBtn!.click();
     await flushPromises();
     expect(mockApplyRoutingReconcile).toHaveBeenCalledTimes(1);
   });

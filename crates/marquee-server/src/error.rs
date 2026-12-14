@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use marquee_core::CoreError;
@@ -122,7 +122,7 @@ impl IntoResponse for ApiError {
             }
         };
 
-        (
+        let mut res = (
             status,
             Json(ErrorEnvelope {
                 error: message,
@@ -131,6 +131,11 @@ impl IntoResponse for ApiError {
                 details,
             }),
         )
-            .into_response()
+            .into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        }
+        res
     }
 }

@@ -565,11 +565,19 @@ impl HttpResilience {
 
     fn backoff_delay(&self, attempt: usize) -> Duration {
         let shift = attempt.min(10) as u32;
-        let scaled = self
+        let base = self
             .retry_min_delay
             .checked_mul(1u32 << shift)
-            .unwrap_or(self.retry_max_delay);
-        scaled.clamp(self.retry_min_delay, self.retry_max_delay)
+            .unwrap_or(self.retry_max_delay)
+            .clamp(self.retry_min_delay, self.retry_max_delay);
+        // Add 0..=25% randomized jitter to prevent thundering-herd retry spikes.
+        let base_ms = base.as_millis() as u64;
+        if base_ms < 4 {
+            return base;
+        }
+        let rand_byte = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
+        let jitter_ms = (base_ms / 4).saturating_mul(rand_byte) / 255;
+        Duration::from_millis(base_ms.saturating_add(jitter_ms)).min(self.retry_max_delay)
     }
 }
 

@@ -34,26 +34,26 @@ const emit = defineEmits<{
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="block space-y-1">
           <span class="micro-label">RSS Sync Interval (min)</span>
-          <input v-model.number="form.rss_sync_interval_minutes" type="number" min="5" class="field font-mono text-base sm:text-sm" />
+          <input v-model.number="form.rss_sync_interval_minutes" type="number" min="5" max="1440" class="field font-mono text-base sm:text-sm" />
         </label>
         <label class="block space-y-1">
           <span class="micro-label">Missing / Upgrade Sweep (min)</span>
-          <input v-model.number="form.missing_upgrade_sweep_interval_minutes" type="number" min="15" class="field font-mono text-base sm:text-sm" />
+          <input v-model.number="form.missing_upgrade_sweep_interval_minutes" type="number" min="15" max="10080" class="field font-mono text-base sm:text-sm" />
         </label>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <label class="block space-y-1">
           <span class="micro-label">Sweep Batch Size</span>
-          <input v-model.number="form.sweep_batch_size" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          <input v-model.number="form.sweep_batch_size" type="number" min="1" max="500" class="field font-mono text-base sm:text-sm" />
         </label>
         <label class="block space-y-1">
-          <span class="micro-label">Sweep Cooldown (hrs)</span>
-          <input v-model.number="form.sweep_cooldown_hours" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          <span class="micro-label">Sweep Cooldown (hrs, 0 = off)</span>
+          <input v-model.number="form.sweep_cooldown_hours" type="number" min="0" max="720" class="field font-mono text-base sm:text-sm" />
         </label>
         <label class="block space-y-1">
-          <span class="micro-label">Max Auto-Grabs / Hr</span>
-          <input v-model.number="form.max_auto_grabs_per_hour" type="number" min="1" class="field font-mono text-base sm:text-sm" />
+          <span class="micro-label">Max Auto-Grabs / Hr (0 = unlimited)</span>
+          <input v-model.number="form.max_auto_grabs_per_hour" type="number" min="0" max="1000" class="field font-mono text-base sm:text-sm" />
         </label>
       </div>
 

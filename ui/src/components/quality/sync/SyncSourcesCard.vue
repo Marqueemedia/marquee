@@ -35,6 +35,7 @@ const saving = ref(false);
 const togglingId = ref<string | null>(null);
 const deleteTarget = ref<SyncSourceWithPolicy | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
 const githubTokenConfigured = ref(false);
 const githubTokenInput = ref('');
 const savingToken = ref(false);
@@ -164,14 +165,16 @@ onMounted(() => {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  deleteError.value = null;
   try {
     const name = deleteTarget.value.name;
     await deleteSyncSource(String(deleteTarget.value.id));
     deleteTarget.value = null;
+    deleteError.value = null;
     emit('notify', `Deleted sync source "${name}".`);
     emit('reload');
   } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to delete sync source.');
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Failed to delete sync source.';
   } finally {
     deleting.value = false;
   }
@@ -227,7 +230,7 @@ async function confirmDelete(): Promise<void> {
             <button type="button" class="btn btn-sm" aria-label="Sync now" title="Sync now" @click="handleRun(s)">
               <Play class="h-3.5 w-3.5" />
             </button>
-            <button type="button" class="btn btn-sm btn-danger" aria-label="Delete source" title="Delete source" @click="deleteTarget = s">
+            <button type="button" class="btn btn-sm btn-danger" aria-label="Delete source" title="Delete source" @click="deleteError = null; deleteTarget = s">
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
@@ -344,7 +347,8 @@ async function confirmDelete(): Promise<void> {
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="deleteTarget = null; deleteError = null"
       @confirm="confirmDelete"
     />
   </div>

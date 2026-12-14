@@ -40,6 +40,7 @@ const emit = defineEmits<{
           class="h-full w-full object-cover"
           loading="lazy"
           decoding="async"
+          referrerpolicy="no-referrer"
         />
         <div v-else class="flex h-full items-center justify-center p-2 text-center text-[11px] font-mono text-muted">
           {{ card.title }}

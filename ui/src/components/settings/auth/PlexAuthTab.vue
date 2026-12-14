@@ -10,6 +10,7 @@ import {
   type MarqueeUserOptionResponse,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
+import { isSafeHttpUrl } from '@/lib/navigation';
 import ExternalAccessGrantsPanel from './ExternalAccessGrantsPanel.vue';
 import type { AuthFormState } from './types';
 
@@ -109,6 +110,11 @@ async function beginDiscovery(): Promise<void> {
   try {
     const pin = await startPlexPin();
     if (isDisposed || seq !== plexSessionSeq) return;
+    if (!isSafeHttpUrl(pin.auth_url)) {
+      stopPlexPolling();
+      emit('error', 'Received an unsafe Plex authentication URL.');
+      return;
+    }
     plexAuthUrl.value = pin.auth_url;
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
@@ -226,7 +232,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       </button>
     </div>
 
-    <div v-if="plexPolling && plexAuthUrl" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
+    <div v-if="plexPolling && plexAuthUrl && isSafeHttpUrl(plexAuthUrl)" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
       <span class="text-muted">Complete sign-in in Plex:</span>
       <a :href="plexAuthUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm">
         <ExternalLink class="h-3.5 w-3.5" />

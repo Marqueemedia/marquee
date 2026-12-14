@@ -1,12 +1,16 @@
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
-use marquee_db::entities::{active_download_claims, download_clients, tracked_downloads};
+use marquee_db::entities::{
+    active_download_claims, download_clients, indexers, tracked_downloads,
+};
 use marquee_domain::parser::is_video_file;
 use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{blackhole, is_blackhole};
+use marquee_integrations::downloads::{
+    QueueItem, blackhole, is_blackhole, remote_path_mapping_matches_client,
+};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -14,9 +18,10 @@ use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportFileResult, ImportMode};
-use crate::media_fs::{ensure_within_root, load_media_management_config};
+use crate::media_fs::{TransferOutcome, ensure_within_root, load_media_management_config};
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::apply_mapped_path;
+use super::{apply_mapped_path, is_seeding_finished};
 
 impl AcquisitionService {
     pub async fn manual_import_tracked_download(
@@ -71,7 +76,7 @@ impl AcquisitionService {
             None => None,
         };
 
-        let safe_file_path = self
+        let (safe_file_path, live_item) = self
             .resolve_manual_import_path(&td, client_row.as_ref(), &file_path)
             .await?;
 
@@ -102,7 +107,7 @@ impl AcquisitionService {
                 ImportMode::Copy
             }
         } else {
-            ImportMode::Auto
+            ImportMode::Move
         };
         let res = self
             .importer
@@ -185,18 +190,122 @@ impl AcquisitionService {
                         )
                         .await?;
                 } else {
+                    let already_in_place =
+                        imported.transfer_outcome == TransferOutcome::AlreadyInPlace;
+                    let auto_cfg: AutomationSettings = self
+                        .config_store
+                        .get_json(CONFIG_KEY_AUTOMATION)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, v)| v)
+                        .unwrap_or_default();
+                    let indexer_opt = match td.indexer_id {
+                        Some(iid) => {
+                            indexers::Entity::find_by_id(iid)
+                                .one(self.db.read().conn())
+                                .await
+                                .ok()
+                                .flatten()
+                        }
+                        None => None,
+                    };
+
+                    let remove_completed = client_row.as_ref().is_some_and(|c| c.remove_completed);
+                    let live_status = live_item
+                        .as_ref()
+                        .map(|i| i.status.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let seeding_done = live_item.as_ref().is_some_and(|live| {
+                        is_seeding_finished(live, &episode_ids, &auto_cfg, indexer_opt.as_ref())
+                    });
+
+                    let (event, msg, should_remove_now) = if already_in_place {
+                        (
+                            DownloadEvent::ImportSucceededFinal,
+                            "Manually imported (already in place; skipped client file deletion)",
+                            false,
+                        )
+                    } else if protocol == DownloadProtocol::Torrent
+                        && remove_completed
+                        && live_item.is_some()
+                        && matches!(live_status.as_str(), "seeding" | "completed")
+                        && !seeding_done
+                    {
+                        (
+                            DownloadEvent::ImportSucceededSeeding,
+                            "Manually imported; seeding in torrent client",
+                            false,
+                        )
+                    } else if protocol == DownloadProtocol::Torrent
+                        && remove_completed
+                        && live_item.is_some()
+                        && seeding_done
+                    {
+                        (
+                            DownloadEvent::ImportSucceededFinal,
+                            "Manually imported; seeding goal met",
+                            true,
+                        )
+                    } else {
+                        (
+                            DownloadEvent::ImportSucceededFinal,
+                            "Manually imported",
+                            remove_completed && protocol != DownloadProtocol::Torrent,
+                        )
+                    };
+
                     let final_state = importing_state
-                        .transition(DownloadEvent::ImportSucceededFinal)
+                        .transition(event)
                         .unwrap_or(DownloadState::Imported);
-                    let _ = self
+                    let transitioned = self
                         .transition_simple(
                             td.id,
                             importing_state,
                             final_state,
-                            Some("Manually imported"),
+                            Some(msg),
                             Some(Utc::now()),
                         )
                         .await?;
+
+                    if transitioned
+                        && should_remove_now
+                        && !already_in_place
+                        && let Some(ref c) = client_row
+                    {
+                        let remove_ext_id = live_item
+                            .as_ref()
+                            .map(|i| i.external_id.clone())
+                            .or_else(|| td.external_id.clone())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(ref ext_id) = remove_ext_id
+                            && !self
+                                .has_non_terminal_sibling_for_external_id(td.id, c.id, ext_id)
+                                .await
+                                .unwrap_or(true)
+                            && let Ok(adapter) = self.build_client_adapter(c)
+                            && let Err(err) = adapter.remove(ext_id, true).await
+                        {
+                            tracing::warn!(
+                                tracked_download_id = td.id,
+                                client_name = %c.name,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "Manual import failed to remove completed download from client after DB commit"
+                            );
+                            if protocol == DownloadProtocol::Torrent {
+                                let _ = self
+                                    .transition_simple(
+                                        td.id,
+                                        final_state,
+                                        DownloadState::ImportedSeeding,
+                                        Some("Manually imported; client cleanup pending retry"),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
                 }
                 self.events.publish(DomainEvent::QueueUpdated);
                 Ok(imported)
@@ -228,8 +337,9 @@ impl AcquisitionService {
         td: &tracked_downloads::Model,
         client_row: Option<&download_clients::Model>,
         file_path: &Path,
-    ) -> Result<PathBuf, CoreError> {
+    ) -> Result<(PathBuf, Option<QueueItem>), CoreError> {
         let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        let mut matched_live_item: Option<QueueItem> = None;
         let mappings = self.load_remote_path_rules().await?;
         if let Some(c) = client_row {
             if let Some(ref seed_path) = c.seed_relocate_path
@@ -239,7 +349,9 @@ impl AcquisitionService {
             }
             let cid_str = c.id.to_string();
             for m in &mappings {
-                if m.host == c.base_url || m.host == cid_str {
+                if remote_path_mapping_matches_client(&m.host, &c.base_url, &cid_str)
+                    && !m.local_path.trim().is_empty()
+                {
                     allowed_roots.push(PathBuf::from(m.local_path.trim()));
                 }
             }
@@ -249,15 +361,27 @@ impl AcquisitionService {
                 && let Ok(items) = adapter.list_queue().await
                 && let Some(mut item) = items.into_iter().find(|i| {
                     let ext_trimmed = ext_id.trim();
-                    i.external_id.eq_ignore_ascii_case(ext_trimmed)
+                    let item_ext = i.external_id.trim();
+                    item_ext.eq_ignore_ascii_case(ext_trimmed)
+                        || (ext_trimmed.len() == 64
+                            && item_ext.len() == 40
+                            && ext_trimmed[..40].eq_ignore_ascii_case(item_ext))
+                        || (ext_trimmed.len() == 40
+                            && item_ext.len() == 64
+                            && item_ext[..40].eq_ignore_ascii_case(ext_trimmed))
                         || (is_blackhole(i.client_type)
                             && blackhole::matches_external_id(&i.external_id, ext_trimmed))
                 })
             {
                 apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
-                if let Some(p) = item.mapped_output_path.or(item.remote_output_path) {
+                if let Some(p) = item
+                    .mapped_output_path
+                    .clone()
+                    .or_else(|| item.remote_output_path.clone())
+                {
                     allowed_roots.push(PathBuf::from(p));
                 }
+                matched_live_item = Some(item);
             }
         }
 
@@ -309,7 +433,7 @@ impl AcquisitionService {
             CoreError::Internal(anyhow::anyhow!("Manual import path check panicked: {e}"))
         })??;
 
-        Ok(safe_file_path)
+        Ok((safe_file_path, matched_live_item))
     }
 }
 
@@ -507,6 +631,263 @@ mod tests {
         assert!(
             rem_claims.is_empty(),
             "original target claim must not leak after cross-target manual import"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_import_honors_wildcard_rpm_usenet_move_and_torrent_imported_seeding() {
+        use marquee_db::entities::remote_path_mappings;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("manual_rpm_seeding.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+        let mut media_cfg = MediaManagementConfig::preset_trash();
+        media_cfg.use_ffprobe = false;
+        media_cfg.use_hardlinks = true;
+        rt.importer
+            .update_media_management_config(media_cfg)
+            .await
+            .unwrap();
+
+        let lib_root = dir.path().join("movies_lib");
+        let local_dl_root = dir.path().join("mapped_dl");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        std::fs::create_dir_all(&local_dl_root).unwrap();
+
+        let usenet_src = local_dl_root.join("Usenet.Movie.2025.1080p.WEB-DL.mkv");
+        let torrent_src = local_dl_root.join("Torrent.Movie.2025.1080p.WEB-DL.mkv");
+        std::fs::write(&usenet_src, b"usenet-video-data").unwrap();
+        std::fs::write(&torrent_src, b"torrent-video-data").unwrap();
+
+        let qbit_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "Torrent.Movie.2025.1080p.WEB-DL",
+                    "state": "uploading",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "ratio": 0.1,
+                    "seeding_time": 60,
+                    "content_path": "/remote/dl/Torrent.Movie.2025.1080p.WEB-DL.mkv"
+                }
+            ])))
+            .mount(&qbit_srv)
+            .await;
+
+        let now = Utc::now().fixed_offset();
+        let lib_root_str = lib_root.to_string_lossy().to_string();
+        let local_dl_str = local_dl_root.to_string_lossy().to_string();
+        let qbit_uri = qbit_srv.uri();
+
+        let (usenet_td_id, torrent_td_id, target_a_id, target_b_id) = db
+            .write_tx(|tx| {
+                let lib_root_str = lib_root_str.clone();
+                let local_dl_str = local_dl_str.clone();
+                let qbit_uri = qbit_uri.clone();
+                Box::pin(async move {
+                    // Wildcard `*` Remote Path Mapping
+                    remote_path_mappings::ActiveModel {
+                        host: Set("*".to_string()),
+                        remote_path: Set("/remote/dl".to_string()),
+                        local_path: Set(local_dl_str),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let lib = libraries::ActiveModel {
+                        name: Set("Movies".to_string()),
+                        media_type: Set("movie".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set(lib_root_str),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let m1 = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Usenet Movie".to_string()),
+                        sort_title: Set("usenet movie".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let t1 = version_targets::ActiveModel {
+                        media_item_id: Set(m1.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("Usenet Movie (2025)".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let m2 = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("Torrent Movie".to_string()),
+                        sort_title: Set("torrent movie".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let t2 = version_targets::ActiveModel {
+                        media_item_id: Set(m2.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("Torrent Movie (2025)".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let sab_client = download_clients::ActiveModel {
+                        name: Set("SAB".to_string()),
+                        client_type: Set("sabnzbd".to_string()),
+                        protocol: Set("usenet".to_string()),
+                        base_url: Set("http://sab.local:8080".to_string()),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let qbit_client = download_clients::ActiveModel {
+                        name: Set("qBit".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(qbit_uri),
+                        priority: Set(2),
+                        enabled: Set(true),
+                        remove_completed: Set(true),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let td_usenet = tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(m1.id)),
+                        version_target_id: Set(Some(t1.id)),
+                        client_id: Set(Some(sab_client.id)),
+                        protocol: Set("usenet".to_string()),
+                        release_title: Set("Usenet.Movie.2025.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let td_torrent = tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(m2.id)),
+                        version_target_id: Set(Some(t2.id)),
+                        client_id: Set(Some(qbit_client.id)),
+                        external_id: Set(Some(
+                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                        )),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Torrent.Movie.2025.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    Ok::<_, crate::error::CoreError>((td_usenet.id, td_torrent.id, t1.id, t2.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        // 1. Usenet manual import passes wildcard `*` RPM validation and MOVES source file.
+        let usenet_res = rt
+            .acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(usenet_td_id),
+                usenet_src.clone(),
+                VersionTargetId::new(target_a_id),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            usenet_res.transfer_outcome,
+            crate::media_fs::TransferOutcome::Moved
+        );
+        assert!(!usenet_src.exists(), "Usenet manual import must Move source file");
+
+        // 2. Torrent manual import with remove_completed=true enters ImportedSeeding while seeding.
+        let torrent_res = rt
+            .acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(torrent_td_id),
+                torrent_src.clone(),
+                VersionTargetId::new(target_b_id),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(torrent_src.exists(), "Seeding torrent source must remain intact");
+        assert!(torrent_res.destination_path.exists());
+
+        let td_torrent_after = tracked_downloads::Entity::find_by_id(torrent_td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            td_torrent_after.state,
+            DownloadState::ImportedSeeding.as_str()
         );
     }
 }

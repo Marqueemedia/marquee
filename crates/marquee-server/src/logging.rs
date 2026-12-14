@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -10,6 +11,99 @@ use tracing_subscriber::{EnvFilter, Registry, fmt, reload};
 
 /// Maximum number of rotated daily log files retained in `$CONFIG_DIR/logs/`.
 const MAX_ROTATED_LOG_FILES: usize = 14;
+const MAX_REDACT_LINE_BYTES: usize = 64 * 1024;
+
+/// `io::Write` adapter that buffers up to line boundaries (or drop/flush) and passes every
+/// emitted log line through `marquee_core::redact_secrets_in_text` before forwarding to `inner`.
+struct RedactingWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> RedactingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    fn flush_slice(inner: &mut W, slice: &[u8]) -> io::Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(slice);
+        let redacted = marquee_core::redact_secrets_in_text(&text);
+        inner.write_all(redacted.as_bytes())
+    }
+
+    fn drain_complete_lines(&mut self) -> io::Result<()> {
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let end = pos + 1;
+            Self::flush_slice(&mut self.inner, &self.buf[..end])?;
+            self.buf.drain(..end);
+        }
+        if self.buf.len() >= MAX_REDACT_LINE_BYTES {
+            Self::flush_slice(&mut self.inner, &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn flush_remaining(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            Self::flush_slice(&mut self.inner, &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for RedactingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        self.drain_complete_lines()?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_remaining()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Drop for RedactingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush_remaining();
+    }
+}
+
+/// `MakeWriter` wrapper applying `RedactingWriter` to every per-event writer produced by `inner`.
+#[derive(Clone)]
+struct RedactingMakeWriter<M> {
+    inner: M,
+}
+
+impl<M> RedactingMakeWriter<M> {
+    fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+impl<'a, M> fmt::MakeWriter<'a> for RedactingMakeWriter<M>
+where
+    M: fmt::MakeWriter<'a>,
+{
+    type Writer = RedactingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter::new(self.inner.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        RedactingWriter::new(self.inner.make_writer_for(meta))
+    }
+}
 
 type FilterReloadHandle = reload::Handle<EnvFilter, Registry>;
 
@@ -87,15 +181,22 @@ pub fn init_file_logging(log_dir: &Path, default_level: &str) -> Result<LoggingG
         EnvFilter::try_from_default_env().unwrap_or_else(|_| build_env_filter(default_level));
     let (filter_layer, reload_handle) = reload::Layer::new(initial_filter);
 
+    let stdout_writer = RedactingMakeWriter::new(io::stdout);
+    let file_writer = RedactingMakeWriter::new(non_blocking_file);
+
     if use_json_log_format() {
-        let stdout_layer = fmt::layer().json().with_ansi(false).with_target(true);
+        let stdout_layer = fmt::layer()
+            .json()
+            .with_ansi(false)
+            .with_target(true)
+            .with_writer(stdout_writer);
         let file_layer = fmt::layer()
             .json()
             .with_ansi(false)
             .with_target(true)
             .with_file(true)
             .with_line_number(true)
-            .with_writer(non_blocking_file);
+            .with_writer(file_writer);
 
         tracing_subscriber::registry()
             .with(filter_layer)
@@ -106,13 +207,16 @@ pub fn init_file_logging(log_dir: &Path, default_level: &str) -> Result<LoggingG
     } else {
         // Disable ANSI on stdout as well so shared `FormattedFields` on spans (e.g. `http_request`)
         // never leak raw ANSI escape sequences into `marquee.log`.
-        let stdout_layer = fmt::layer().with_ansi(false).with_target(true);
+        let stdout_layer = fmt::layer()
+            .with_ansi(false)
+            .with_target(true)
+            .with_writer(stdout_writer);
         let file_layer = fmt::layer()
             .with_ansi(false)
             .with_target(true)
             .with_file(true)
             .with_line_number(true)
-            .with_writer(non_blocking_file);
+            .with_writer(file_writer);
 
         tracing_subscriber::registry()
             .with(filter_layer)
@@ -149,23 +253,32 @@ pub fn apply_log_level(level: &str) -> bool {
     }
 }
 
+fn format_redacted_panic(location: &str, payload: &str) -> (String, String) {
+    (
+        marquee_core::redact_secrets_in_text(location),
+        marquee_core::redact_secrets_in_text(payload),
+    )
+}
+
 fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let location = info
+    std::panic::set_hook(Box::new(|info| {
+        let raw_location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown".to_string());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        let raw_payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
             (*s).to_string()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
             s.clone()
         } else {
             "non-string panic payload".to_string()
         };
-        let safe_payload = marquee_core::redact_secrets_in_text(&payload);
-        tracing::error!(location = %location, panic = %safe_payload, "unhandled panic");
-        prev(info);
+        let (safe_location, safe_payload) = format_redacted_panic(&raw_location, &raw_payload);
+        tracing::error!(location = %safe_location, panic = %safe_payload, "unhandled panic");
+        let _ = writeln!(
+            io::stderr(),
+            "marquee panic at {safe_location}: {safe_payload}"
+        );
     }));
 }
 
@@ -232,6 +345,61 @@ mod tests {
             !content.contains("\x1b["),
             "disk log files must not contain ANSI escape codes"
         );
+    }
+
+    #[test]
+    fn redacting_make_writer_scrubs_secrets_before_writing_to_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("marquee")
+            .filename_suffix("log")
+            .max_log_files(MAX_ROTATED_LOG_FILES)
+            .build(tmp.path())
+            .expect("rolling appender");
+
+        let (writer, guard) = tracing_appender::non_blocking(appender);
+        let subscriber = tracing_subscriber::registry()
+            .with(build_env_filter("info"))
+            .with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_writer(RedactingMakeWriter::new(writer)),
+            );
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                detail = "failed postgres://admin:supersecret@db:5432/marquee X-Gotify-Key: gotify_xyz apikey=rawkey123",
+                "upstream failure"
+            );
+        });
+        drop(guard);
+
+        let log_file = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .next()
+            .unwrap();
+        let content = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!content.contains("supersecret"), "leaked db pass: {content}");
+        assert!(!content.contains("gotify_xyz"), "leaked gotify key: {content}");
+        assert!(!content.contains("rawkey123"), "leaked apikey: {content}");
+        assert!(content.contains("REDACTED"), "expected REDACTED marker: {content}");
+    }
+
+    #[test]
+    fn format_redacted_panic_scrubs_credentials_from_panic_payload() {
+        let (loc, msg) = format_redacted_panic(
+            "src/db.rs:42:9",
+            "connect failed for postgresql://user:hunter2@db.local/marquee Bearer tok_999",
+        );
+        assert_eq!(loc, "src/db.rs:42:9");
+        assert!(!msg.contains("hunter2"));
+        assert!(!msg.contains("tok_999"));
+        assert!(msg.contains("postgresql://db.local/marquee"));
+        assert!(msg.contains("Bearer REDACTED"));
     }
 
     // Ensure our Registry type satisfies Subscriber at compile time.

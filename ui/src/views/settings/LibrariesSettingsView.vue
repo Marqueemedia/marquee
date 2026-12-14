@@ -57,6 +57,18 @@ const togglingVlibId = ref<string | null>(null);
 
 const deleteTarget = ref<{ kind: 'library' | 'vlib' | 'tag'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(target: { kind: 'library' | 'vlib' | 'tag'; id: string; label: string }): void {
+  if (!canDelete.value) return;
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 const tabs = computed(() => [
   { id: 'libraries', label: 'Libraries & Roots', count: libraries.value.length },
@@ -88,11 +100,13 @@ async function loadAll(): Promise<void> {
 }
 
 function openCreateLibrary(): void {
+  if (!canManage.value) return;
   libEditing.value = null;
   libModalOpen.value = true;
 }
 
 function openEditLibrary(lib: LibraryResponse): void {
+  if (!canManage.value) return;
   libEditing.value = lib;
   libModalOpen.value = true;
 }
@@ -106,6 +120,7 @@ async function onLibrarySaved(): Promise<void> {
 }
 
 async function handleScan(lib: LibraryResponse): Promise<void> {
+  if (!canManage.value) return;
   error.value = '';
   try {
     const res = await scanLibrary(String(lib.id));
@@ -117,6 +132,7 @@ async function handleScan(lib: LibraryResponse): Promise<void> {
 }
 
 async function handleScanAll(): Promise<void> {
+  if (!canManage.value) return;
   scanningAll.value = true;
   error.value = '';
   try {
@@ -208,16 +224,16 @@ async function toggleVlibEnabled(v: VirtualLibraryResponse): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value || !canDelete.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     const { kind, id } = deleteTarget.value;
     if (kind === 'library') await deleteLibrary(id);
     else if (kind === 'vlib') await deleteVirtualLibrary(id);
     else if (kind === 'tag') await deleteTag(id);
-    deleteTarget.value = null;
+    closeDeleteModal();
     await Promise.all([loadAll(), shell.refreshLibraries()]);
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }
@@ -295,11 +311,13 @@ onMounted(() => {
       :profiles="profiles"
       :loading="loading"
       :scanning-all="scanningAll"
+      :can-manage="canManage"
+      :can-delete="canDelete"
       @scan-all="handleScanAll"
       @create="openCreateLibrary"
       @scan="handleScan"
       @edit="openEditLibrary"
-      @delete="(lib) => (deleteTarget = { kind: 'library', id: String(lib.id), label: lib.name })"
+      @delete="(lib) => requestDelete({ kind: 'library', id: String(lib.id), label: lib.name })"
     />
 
     <VirtualLibrariesTab
@@ -310,18 +328,21 @@ onMounted(() => {
       :tags="tags"
       :genres="genres"
       :toggling-vlib-id="togglingVlibId"
+      :can-manage="canManage"
+      :can-delete="canDelete"
       @create="openCreateVlib"
       @edit="openEditVlib"
       @toggle="toggleVlibEnabled"
-      @delete="(v) => (deleteTarget = { kind: 'vlib', id: String(v.id), label: v.name })"
+      @delete="(v) => requestDelete({ kind: 'vlib', id: String(v.id), label: v.name })"
     />
 
     <TagsTab
       v-else
       :tags="tags"
       :can-manage="canManage"
+      :can-delete="canDelete"
       @created="loadAll"
-      @delete="(t) => (deleteTarget = { kind: 'tag', id: String(t.id), label: t.name })"
+      @delete="(t) => requestDelete({ kind: 'tag', id: String(t.id), label: t.name })"
       @error="(msg) => (error = msg)"
     />
 
@@ -352,7 +373,8 @@ onMounted(() => {
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

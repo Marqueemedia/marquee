@@ -9,6 +9,8 @@ const props = defineProps<{
   profiles: QualityProfileResponse[];
   loading: boolean;
   scanningAll: boolean;
+  canManage: boolean;
+  canDelete: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -38,7 +40,7 @@ function scanProfileLabel(lib: LibraryResponse): string {
 
 <template>
   <section class="space-y-4">
-    <div class="flex flex-wrap justify-end gap-2">
+    <div v-if="canManage" class="flex flex-wrap justify-end gap-2">
       <button
         v-if="libraries.length > 0"
         type="button"
@@ -82,6 +84,7 @@ function scanProfileLabel(lib: LibraryResponse): string {
 
           <div class="flex items-center gap-1.5 shrink-0">
             <button
+              v-if="canManage"
               type="button"
               class="btn btn-sm"
               :disabled="Boolean(jobsStore.activeScanForLibrary(String(lib.id)))"
@@ -93,13 +96,16 @@ function scanProfileLabel(lib: LibraryResponse): string {
               />
               <span>{{ jobsStore.activeScanForLibrary(String(lib.id)) ? 'Scanning…' : 'Scan' }}</span>
             </button>
-            <button type="button" class="btn btn-sm" @click="emit('edit', lib)">
+            <button v-if="canManage" type="button" class="btn btn-sm" @click="emit('edit', lib)">
               <Pencil class="h-3.5 w-3.5" />
               <span>Edit</span>
             </button>
             <button
+              v-if="canDelete"
               type="button"
               class="btn btn-sm text-err"
+              :aria-label="`Delete library ${lib.name}`"
+              title="Delete library"
               @click="emit('delete', lib)"
             >
               <Trash2 class="h-3.5 w-3.5" />

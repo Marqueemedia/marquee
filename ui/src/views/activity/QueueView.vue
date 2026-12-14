@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core';
 import { AlertTriangle, Loader2, Pause, Play, RefreshCw } from 'lucide-vue-next';
 import ManualImportModal from '@/components/activity/ManualImportModal.vue';
@@ -35,6 +35,13 @@ import { useAuthStore } from '@/stores/auth';
 const auth = useAuthStore();
 const canManageQueue = computed(() => auth.hasPermission('queue.manage'));
 const canManage = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
+const canManualImport = computed(
+  () =>
+    auth.hasPermission('queue.manage') &&
+    auth.hasPermission('library.manage') &&
+    auth.hasPermission('library.delete') &&
+    auth.canWrite,
+);
 
 const activeTab = ref<'active' | 'delayed' | 'history' | 'blocklist'>('active');
 const loading = ref(true);
@@ -107,6 +114,11 @@ async function loadTab(): Promise<void> {
     delayedTotal.value = dRes.total;
     unhealthyClients.value = dcRes.filter((c) => c.enabled && Boolean(c.last_error));
 
+    if (dRes.items.length === 0 && delayedPage.value > 1) {
+      delayedPage.value = Math.max(1, Math.ceil(dRes.total / pageSize));
+      return;
+    }
+
     if (tab === 'history') {
       const hRes = await listHistory({ page: historyPage.value, page_size: pageSize });
       if (seq !== loadSeq) return;
@@ -117,6 +129,10 @@ async function loadTab(): Promise<void> {
       if (seq !== loadSeq) return;
       blocklistItems.value = bRes.items;
       blocklistTotal.value = bRes.total;
+      if (bRes.items.length === 0 && blocklistPage.value > 1) {
+        blocklistPage.value = Math.max(1, Math.ceil(bRes.total / pageSize));
+        return;
+      }
     }
   } catch (err) {
     if (seq !== loadSeq) return;
@@ -143,11 +159,26 @@ useIntervalFn(() => {
   }
 }, 5000);
 
-useSseEvent('queue.updated', () => void loadTab());
-useSseEvent('download.imported', () => void loadTab());
-useSseEvent('download.failed', () => void loadTab());
+let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleSseReload(): void {
+  if (sseReloadTimer !== null) clearTimeout(sseReloadTimer);
+  sseReloadTimer = setTimeout(() => {
+    sseReloadTimer = null;
+    void loadTab();
+  }, 250);
+}
+
+useSseEvent('queue.updated', scheduleSseReload);
+useSseEvent('download.imported', scheduleSseReload);
+useSseEvent('download.failed', scheduleSseReload);
 
 onMounted(() => void loadTab());
+onBeforeUnmount(() => {
+  if (sseReloadTimer !== null) {
+    clearTimeout(sseReloadTimer);
+    sseReloadTimer = null;
+  }
+});
 
 function openRemove(entry: QueueEntryResponse): void {
   if (!canManageQueue.value) return;
@@ -311,6 +342,7 @@ async function handleClearBlocklist(): Promise<void> {
       :loading="loading"
       :can-manage="canManage"
       :can-manage-queue="canManageQueue"
+      :can-manual-import="canManualImport"
       @manual-import="(entry) => (manualImportEntry = entry)"
       @remove="openRemove"
     />

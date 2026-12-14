@@ -190,10 +190,10 @@ impl IamService {
         if let Some(ref et) = filter.event_type
             && !et.trim().is_empty()
         {
-            let trimmed = et.trim();
+            let trimmed = et.trim().to_ascii_lowercase();
             if trimmed.ends_with('.') {
                 use sea_orm::sea_query::ExprTrait;
-                let escaped = escape_like_prefix(trimmed);
+                let escaped = escape_like_prefix(&trimmed);
                 q = q.filter(
                     Expr::col(audit_logs::Column::EventType)
                         .like(LikeExpr::new(escaped).escape('\\')),
@@ -280,5 +280,42 @@ mod tests {
         assert_eq!(escape_like_prefix("api_key."), r"api\_key.%");
         assert_eq!(escape_like_prefix("100%_test."), r"100\%\_test.%");
         assert_eq!(escape_like_prefix(r"a\b."), r"a\\b.%");
+    }
+
+    #[tokio::test]
+    async fn list_audit_logs_normalizes_uppercase_prefix_filter() {
+        use marquee_db::DbPools;
+        use crate::auth::AuthService;
+
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let auth = AuthService::new(db.clone());
+        let iam = IamService::new(db, auth.clone());
+
+        auth.record_audit(None, "security.rate_limited", None, AuditContext::default(), None)
+            .await
+            .unwrap();
+        auth.record_audit(None, "auth.login_success", None, AuditContext::default(), None)
+            .await
+            .unwrap();
+
+        let upper_prefix = iam
+            .list_audit_logs(AuditLogFilter {
+                event_type: Some("SECURITY.".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(upper_prefix.total, 1);
+        assert_eq!(upper_prefix.items[0].event_type, "security.rate_limited");
+
+        let upper_exact = iam
+            .list_audit_logs(AuditLogFilter {
+                event_type: Some("AUTH.LOGIN_SUCCESS".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(upper_exact.total, 1);
+        assert_eq!(upper_exact.items[0].event_type, "auth.login_success");
     }
 }

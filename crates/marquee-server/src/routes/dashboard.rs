@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
+    Extension, Json,
+    extract::{FromRequestParts, Path, Query, State},
+    http::{StatusCode, header, request::Parts},
     response::IntoResponse,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use url::form_urlencoded;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -24,7 +26,8 @@ use marquee_domain::{
 use marquee_integrations::TmdbDiscoverEntry;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, check_failed_credential_rate_limit};
+use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DashboardRecentActivityResponse {
@@ -493,6 +496,82 @@ pub struct CalendarQueryParams {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+pub struct CalendarIcsQueryParams {
+    /// Inclusive start date (`YYYY-MM-DD`). Defaults to today.
+    pub start: Option<String>,
+    /// Inclusive end date (`YYYY-MM-DD`). Defaults to `start + 30 days`.
+    pub end: Option<String>,
+    #[serde(default)]
+    pub include_unmonitored: bool,
+    /// Optional dedicated rotatable calendar feed token for iCal subscriptions.
+    pub token: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CalendarFeedTokenResponse {
+    pub token: String,
+}
+
+impl std::fmt::Debug for CalendarFeedTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarFeedTokenResponse")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Authorizes `GET /api/v1/calendar/feed.ics` via either:
+/// 1. `?token=<dedicated_feed_token>` verified in constant time (never logged), OR
+/// 2. Standard `AuthUser` (cookie / Bearer / X-Api-Key) with `calendar.view` permission.
+struct CalendarFeedAccess;
+
+impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let query_token = parts.uri.query().and_then(|q| {
+            form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k.eq_ignore_ascii_case("token"))
+                .map(|(_, v)| v.into_owned())
+        });
+        if let Some(raw_token) = query_token {
+            let trimmed = raw_token.trim();
+            if !trimmed.is_empty()
+                && state
+                    .runtime
+                    .settings
+                    .verify_calendar_feed_token(trimmed)
+                    .await?
+            {
+                return Ok(Self);
+            }
+            let req_ctx = parts.extensions.get::<RequestContext>().cloned();
+            let req_path = parts.uri.path().to_string();
+            tracing::warn!(
+                auth_source = "calendar_token",
+                path = %req_path,
+                "rejected invalid calendar feed token"
+            );
+            return Err(check_failed_credential_rate_limit(
+                state,
+                req_ctx.as_ref(),
+                "calendar_token",
+                &req_path,
+                ApiError::Unauthorized("Invalid calendar feed token".to_string()),
+            )
+            .await);
+        }
+
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        principal.require_permission("calendar.view")?;
+        Ok(Self)
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct DiscoverQueryParams {
     /// Shelf name: `trending`, `digital`, `theaters`, `physical`, `upcoming`, `tv`.
     pub shelf: Option<String>,
@@ -898,21 +977,88 @@ async fn get_calendar(
 
 #[utoipa::path(
     get,
-    path = "/calendar/feed.ics",
+    path = "/calendar/feed-token",
     tag = "Calendar",
-    params(CalendarQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "RFC 5545 iCalendar feed", content_type = "text/calendar", body = String)
+        (status = 200, description = "Dedicated calendar iCal feed token", body = CalendarFeedTokenResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Missing library.view permission", body = ErrorEnvelope)
+    )
+)]
+async fn get_calendar_feed_token(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let token = state
+        .runtime
+        .settings
+        .get_or_create_calendar_feed_token()
+        .await?;
+    Ok(Json(CalendarFeedTokenResponse { token }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/calendar/feed-token/rotate",
+    tag = "Calendar",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Rotated dedicated calendar iCal feed token", body = CalendarFeedTokenResponse),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Missing system.settings or library.manage permission", body = ErrorEnvelope)
+    )
+)]
+async fn rotate_calendar_feed_token(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
+    if !principal.has_permission("system.settings") && !principal.has_permission("library.manage") {
+        return Err(ApiError::Forbidden(
+            "Rotating calendar feed token requires system.settings or library.manage permission"
+                .to_string(),
+        ));
+    }
+    let token = state
+        .runtime
+        .settings
+        .rotate_calendar_feed_token()
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "calendar.feed_token_rotated",
+            None,
+            &ctx,
+            json!({}),
+        )
+        .await;
+    Ok(Json(CalendarFeedTokenResponse { token }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/calendar/feed.ics",
+    tag = "Calendar",
+    params(CalendarIcsQueryParams),
+    security((), ("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "RFC 5545 iCalendar feed", content_type = "text/calendar", body = String),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope)
     )
 )]
 async fn get_calendar_ics(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
-    Query(params): Query<CalendarQueryParams>,
+    _auth: CalendarFeedAccess,
+    Query(params): Query<CalendarIcsQueryParams>,
 ) -> Result<impl IntoResponse, ApiError> {
-    principal.require_permission("calendar.view")?;
-    let (start, end) = parse_calendar_range(&params)?;
+    let (start, end) = parse_calendar_range(&CalendarQueryParams {
+        start: params.start,
+        end: params.end,
+        include_unmonitored: params.include_unmonitored,
+    })?;
     let ics = state
         .runtime
         .read_models
@@ -960,6 +1106,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(wanted_missing))
         .routes(routes!(wanted_cutoff))
         .routes(routes!(get_calendar))
+        .routes(routes!(get_calendar_feed_token))
+        .routes(routes!(rotate_calendar_feed_token))
         .routes(routes!(get_calendar_ics))
         .routes(routes!(get_discover_shelf))
 }

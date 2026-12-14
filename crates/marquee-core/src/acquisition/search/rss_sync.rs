@@ -23,13 +23,14 @@ use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
 use crate::quality::profile_view_to_domain;
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::matching::{
     ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
     evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
     normalize_candidate_size_bytes, normalize_match_title, release_external_id_matches,
 };
-use super::{RssSyncSummary, indexer_matches_target_tags};
+use super::{RssSyncSummary, indexer_matches_target_tags, parse_protocol_preference};
 
 struct RssSyncState {
     rss_indexers: Vec<indexers::Model>,
@@ -45,6 +46,7 @@ struct RssSyncState {
     ruleset: Arc<CompiledRuleset>,
     profiles_cache: HashMap<i64, QualityProfile>,
     bad_groups: Vec<String>,
+    preferred_protocol: Option<DownloadProtocol>,
 }
 
 #[derive(Default)]
@@ -79,11 +81,19 @@ impl AcquisitionService {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("RSS sync cancelled".into()));
             }
-            let Some((new_releases, top_watermark)) =
+            let Some((mut new_releases, top_watermark)) =
                 self.poll_rss_indexer(idx_row, &mut summary).await
             else {
                 continue;
             };
+
+            if let Some(pref) = state.preferred_protocol {
+                new_releases.sort_by(|a, b| {
+                    let a_pref = a.protocol == pref;
+                    let b_pref = b.protocol == pref;
+                    b_pref.cmp(&a_pref)
+                });
+            }
 
             let fl_mode = idx_row
                 .freeleech_mode
@@ -308,6 +318,19 @@ impl AcquisitionService {
             profiles_cache.insert(prof.id.as_i64(), effective);
         }
         let bad_groups = self.quality.active_bad_groups().await;
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let mut rss_indexers = rss_indexers;
+        if let Some(pref) = preferred_protocol {
+            sort_rss_indexers_by_protocol(&mut rss_indexers, pref);
+        }
 
         Ok(Some(RssSyncState {
             rss_indexers,
@@ -323,6 +346,7 @@ impl AcquisitionService {
             ruleset,
             profiles_cache,
             bad_groups,
+            preferred_protocol,
         }))
     }
 
@@ -691,5 +715,36 @@ impl AcquisitionService {
                 })
             })
             .await;
+    }
+}
+
+fn indexer_matches_preferred_protocol(protocol_str: &str, pref: DownloadProtocol) -> bool {
+    match pref {
+        DownloadProtocol::Usenet => protocol_str.eq_ignore_ascii_case("newznab"),
+        DownloadProtocol::Torrent => protocol_str.eq_ignore_ascii_case("torznab"),
+    }
+}
+
+fn sort_rss_indexers_by_protocol(indexers: &mut [indexers::Model], pref: DownloadProtocol) {
+    indexers.sort_by(|a, b| {
+        let a_pref = indexer_matches_preferred_protocol(&a.protocol, pref);
+        let b_pref = indexer_matches_preferred_protocol(&b.protocol, pref);
+        b_pref
+            .cmp(&a_pref)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_protocol_preference_matcher_maps_newznab_and_torznab() {
+        assert!(indexer_matches_preferred_protocol("newznab", DownloadProtocol::Usenet));
+        assert!(!indexer_matches_preferred_protocol("torznab", DownloadProtocol::Usenet));
+        assert!(indexer_matches_preferred_protocol("torznab", DownloadProtocol::Torrent));
+        assert!(!indexer_matches_preferred_protocol("newznab", DownloadProtocol::Torrent));
     }
 }

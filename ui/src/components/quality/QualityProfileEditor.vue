@@ -48,6 +48,7 @@ const draft = ref<DraftState | null>(null);
 const dirty = ref(false);
 const saving = ref(false);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
 const showRawScores = ref(true);
 const showAllProfiles = ref(false);
 const showCreateModal = ref(false);
@@ -245,15 +246,17 @@ async function saveProfile(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!pendingDelete.value) return;
   deleting.value = true;
+  deleteError.value = null;
   try {
     await deleteQualityProfile(pendingDelete.value.id);
     emit('notify', `Deleted "${pendingDelete.value.name}".`);
     pendingDelete.value = null;
+    deleteError.value = null;
     selectedId.value = '';
     draft.value = null;
     emit('reload');
   } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to delete profile.');
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Failed to delete profile.';
   } finally {
     deleting.value = false;
   }
@@ -298,7 +301,7 @@ onBeforeUnmount(() => {
           @media-type-change="handleMediaTypeChange"
           @discard="discardDraft"
           @save="saveProfile"
-          @request-delete="pendingDelete = draft"
+          @request-delete="deleteError = null; pendingDelete = draft"
         />
 
         <SimpleModeEditor
@@ -354,8 +357,9 @@ onBeforeUnmount(() => {
       confirm-label="Delete"
       danger
       :busy="deleting"
+      :error="deleteError"
       @confirm="confirmDelete"
-      @close="pendingDelete = null"
+      @close="pendingDelete = null; deleteError = null"
     />
     <ConfirmModal
       :open="pendingSwitchProfile !== null"
@@ -363,6 +367,7 @@ onBeforeUnmount(() => {
       :message="`You have unsaved edits on &quot;${draft?.name ?? ''}&quot;. Switch to &quot;${pendingSwitchProfile?.name ?? ''}&quot; and discard them?`"
       confirm-label="Discard & Switch"
       danger
+      :error="null"
       @confirm="confirmDiscardAndSwitch"
       @close="pendingSwitchProfile = null"
     />

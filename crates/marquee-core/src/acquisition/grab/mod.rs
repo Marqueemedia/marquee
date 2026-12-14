@@ -30,8 +30,8 @@ use marquee_integrations::downloads::{
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::json;
 
@@ -53,13 +53,16 @@ impl AcquisitionService {
         &self,
         req: GrabReleaseRequest,
     ) -> Result<TrackedDownloadView, CoreError> {
-        self.grab_release_inner(req, None).await
+        let enforce_concurrency_cap = !req.bypass_delay;
+        self.grab_release_inner(req, None, enforce_concurrency_cap)
+            .await
     }
 
     pub(super) async fn grab_release_inner(
         &self,
         req: GrabReleaseRequest,
         source_pending_grab_id: Option<i64>,
+        enforce_concurrency_cap: bool,
     ) -> Result<TrackedDownloadView, CoreError> {
         if crate::media_fs::load_media_management_config(&self.config_store)
             .await?
@@ -200,24 +203,26 @@ impl AcquisitionService {
                 i.seed_time_limit_mins
             }
         });
+        let auto_cfg: AutomationSettings = match self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+        {
+            Ok(Some((_, v))) => v,
+            Ok(None) => AutomationSettings::default(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed loading automation settings during grab"
+                );
+                AutomationSettings::default()
+            }
+        };
+        let max_concurrent_cap = enforce_concurrency_cap
+            .then(|| u64::try_from(auto_cfg.max_concurrent_downloads.clamp(1, 100)).unwrap_or(5));
         if req.protocol == DownloadProtocol::Torrent
             && (seed_ratio_limit.is_none() || seed_time_limit_mins.is_none())
         {
-            let auto_cfg: AutomationSettings = match self
-                .config_store
-                .get_json(CONFIG_KEY_AUTOMATION)
-                .await
-            {
-                Ok(Some((_, v))) => v,
-                Ok(None) => AutomationSettings::default(),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Failed loading automation settings for default seed limits"
-                    );
-                    AutomationSettings::default()
-                }
-            };
             if seed_ratio_limit.is_none() {
                 seed_ratio_limit = auto_cfg.default_seed_ratio_limit;
             }
@@ -260,6 +265,21 @@ impl AcquisitionService {
                             format!("Download client '{}' is disabled", live_client.name),
                             Some("download_client_id"),
                         ));
+                    }
+                    if let Some(cap) = max_concurrent_cap {
+                        let active_count = tracked_downloads::Entity::find()
+                            .filter(tracked_downloads::Column::State.is_in([
+                                DownloadState::Submitting.as_str(),
+                                DownloadState::Queued.as_str(),
+                                DownloadState::Downloading.as_str(),
+                            ]))
+                            .count(tx)
+                            .await?;
+                        if active_count >= cap {
+                            return Err(CoreError::Conflict(format!(
+                                "Maximum concurrent downloads limit reached ({active_count}/{cap})"
+                            )));
+                        }
                     }
 
                     let row = tracked_downloads::ActiveModel {

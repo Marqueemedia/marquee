@@ -16,7 +16,6 @@ import {
   type UnmatchedFileResponse,
   type UnmatchedItemResponse,
 } from '@/api/media';
-import { listTargets, type VersionTargetSummaryResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import { useAuthStore } from '@/stores/auth';
@@ -25,6 +24,13 @@ import { useShellStore } from '@/stores/shell';
 const auth = useAuthStore();
 const shell = useShellStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canManualImport = computed(
+  () =>
+    auth.hasPermission('queue.manage') &&
+    auth.hasPermission('library.manage') &&
+    auth.hasPermission('library.delete') &&
+    auth.canWrite,
+);
 
 const activeTab = ref<'titles' | 'files' | 'queue' | 'disk'>('titles');
 const loading = ref(false);
@@ -38,10 +44,10 @@ const unmatchedItems = ref<UnmatchedItemResponse[]>([]);
 const unmatchedFiles = ref<UnmatchedFileResponse[]>([]);
 const deleteFileTarget = ref<UnmatchedFileResponse | null>(null);
 const deletingFile = ref(false);
+const deleteFileError = ref<string | null>(null);
 
 const blockedQueue = ref<QueueEntryResponse[]>([]);
 const manualImportEntry = ref<QueueEntryResponse | null>(null);
-const targets = ref<VersionTargetSummaryResponse[]>([]);
 const diskTabRef = ref<InstanceType<typeof DiskFileImportTab> | null>(null);
 
 let unmatchedSeq = 0;
@@ -104,18 +110,29 @@ async function onItemResolved(msg: string): Promise<void> {
   await loadUnmatched();
 }
 
+function requestDeleteFile(file: UnmatchedFileResponse): void {
+  deleteFileError.value = null;
+  deleteFileTarget.value = file;
+}
+
+function closeDeleteFileModal(): void {
+  deleteFileTarget.value = null;
+  deleteFileError.value = null;
+}
+
 async function confirmDeleteFile(): Promise<void> {
   if (!deleteFileTarget.value) return;
   deletingFile.value = true;
+  deleteFileError.value = null;
   error.value = '';
   feedback.value = '';
   try {
     await deleteMediaFile(String(deleteFileTarget.value.file_id));
     feedback.value = `Deleted "${deleteFileTarget.value.relative_path}".`;
-    deleteFileTarget.value = null;
+    closeDeleteFileModal();
     await loadUnmatched();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to delete file.';
+    deleteFileError.value = err instanceof ApiClientError ? err.message : 'Failed to delete file.';
   } finally {
     deletingFile.value = false;
   }
@@ -132,12 +149,7 @@ function handleRefresh(): void {
 watch(selectedLibraryId, () => void loadUnmatched());
 
 onMounted(async () => {
-  const [libs, tPage] = await Promise.all([
-    listLibraries().catch(() => []),
-    listTargets({ page: 1, page_size: 100 }).catch(() => ({ items: [] })),
-  ]);
-  libraries.value = libs;
-  targets.value = tPage.items;
+  libraries.value = await listLibraries().catch(() => []);
   await loadUnmatched();
 });
 </script>
@@ -153,7 +165,7 @@ onMounted(async () => {
         <select
           v-if="activeTab === 'titles' || activeTab === 'files'"
           v-model="selectedLibraryId"
-          class="field w-auto text-base sm:text-sm"
+          class="field w-auto max-w-full min-w-0 text-base sm:text-sm"
           aria-label="Filter by library"
         >
           <option value="">All Libraries</option>
@@ -202,7 +214,7 @@ onMounted(async () => {
       :loading="loading"
       :can-manage="canManage"
       @assigned="onItemResolved"
-      @delete-file="(file) => (deleteFileTarget = file)"
+      @delete-file="requestDeleteFile"
       @error="(msg) => (error = msg)"
     />
 
@@ -229,7 +241,7 @@ onMounted(async () => {
             </div>
           </div>
           <button
-            v-if="canManage && entry.tracked_download"
+            v-if="canManualImport && entry.tracked_download"
             type="button"
             class="btn btn-primary btn-sm shrink-0"
             @click="manualImportEntry = entry"
@@ -245,7 +257,6 @@ onMounted(async () => {
       v-else
       ref="diskTabRef"
       :initial-path="shell.libraries[0]?.root_folders[0]?.path"
-      :targets="targets"
       :can-manage="canManage"
       @imported="(msg) => (feedback = msg)"
       @error="(msg) => (error = msg)"
@@ -265,7 +276,8 @@ onMounted(async () => {
       confirm-label="Delete File"
       danger
       :busy="deletingFile"
-      @close="deleteFileTarget = null"
+      :error="deleteFileError"
+      @close="closeDeleteFileModal"
       @confirm="confirmDeleteFile"
     />
   </div>

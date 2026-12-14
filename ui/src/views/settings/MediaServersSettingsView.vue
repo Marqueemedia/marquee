@@ -30,6 +30,17 @@ const modalOpen = ref(false);
 const editingServer = ref<MediaServerResponse | null>(null);
 const deleteTarget = ref<MediaServerResponse | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(s: MediaServerResponse): void {
+  deleteError.value = null;
+  deleteTarget.value = s;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 function serverStatus(s: MediaServerResponse): { state: 'ok' | 'error' | 'disabled' | 'unknown'; label: string } {
   if (!s.enabled) return { state: 'disabled', label: 'Disabled' };
@@ -106,13 +117,13 @@ async function handleRefreshAll(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     await deleteMediaServer(String(deleteTarget.value.id));
-    deleteTarget.value = null;
+    closeDeleteModal();
     await load();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to delete media server.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Failed to delete media server.';
   } finally {
     deleting.value = false;
   }
@@ -222,10 +233,22 @@ onMounted(() => void load());
               <RefreshCw v-else class="h-3.5 w-3.5" />
               <span>Refresh</span>
             </button>
-          <button type="button" class="btn btn-sm" @click="editingServer = s; modalOpen = true">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :aria-label="`Edit media server ${s.name}`"
+            title="Edit media server"
+            @click="editingServer = s; modalOpen = true"
+          >
             <Pencil class="h-3.5 w-3.5" />
           </button>
-          <button type="button" class="btn btn-sm text-err" @click="deleteTarget = s">
+          <button
+            type="button"
+            class="btn btn-sm text-err"
+            :aria-label="`Delete media server ${s.name}`"
+            title="Delete media server"
+            @click="requestDelete(s)"
+          >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -246,7 +269,8 @@ onMounted(() => void load());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

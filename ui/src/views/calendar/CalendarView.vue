@@ -8,16 +8,24 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  KeyRound,
   Loader2,
   RefreshCw,
   Search,
   Zap,
 } from 'lucide-vue-next';
 import CommandBar from '@/components/primitives/CommandBar.vue';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import SlideOverInspector from '@/components/primitives/SlideOverInspector.vue';
 import { type LifecycleTone, toneColorVar } from '@/components/primitives/types';
 import { automaticSearch } from '@/api/acquisition';
-import { calendarFeedUrl, getCalendar, type CalendarEntryResponse } from '@/api/dashboard';
+import {
+  calendarFeedUrl,
+  getCalendar,
+  getCalendarFeedToken,
+  rotateCalendarFeedToken,
+  type CalendarEntryResponse,
+} from '@/api/dashboard';
 import { ApiClientError } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import { episodeCode, formatDate } from '@/lib/format';
@@ -26,7 +34,12 @@ import { useShellStore } from '@/stores/shell';
 
 const auth = useAuthStore();
 const shell = useShellStore();
-const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canSearchQueue = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
+const canRotateFeedToken = computed(
+  () =>
+    (auth.hasPermission('system.settings') || auth.hasPermission('library.manage')) &&
+    auth.canWrite,
+);
 
 type ViewMode = 'month' | 'week' | 'agenda';
 const viewMode = ref<ViewMode>('agenda');
@@ -41,6 +54,10 @@ const error = ref('');
 const entries = ref<CalendarEntryResponse[]>([]);
 const inspected = ref<CalendarEntryResponse | null>(null);
 const copiedIcal = ref(false);
+const copyingIcal = ref(false);
+const rotatingToken = ref(false);
+const confirmRotateOpen = ref(false);
+const rotateError = ref('');
 const searchingEvent = ref(false);
 const searchFeedback = ref('');
 
@@ -187,21 +204,50 @@ onBeforeUnmount(() => {
 });
 
 async function copyIcalUrl(): Promise<void> {
-  const rel = calendarFeedUrl({ include_unmonitored: includeUnmonitored.value });
-  const full = typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel;
-  const ok = await copyToClipboard(full);
-  if (ok) {
-    copiedIcal.value = true;
-    if (copyResetTimer) clearTimeout(copyResetTimer);
-    copyResetTimer = setTimeout(() => {
-      copyResetTimer = null;
-      copiedIcal.value = false;
-    }, 2000);
+  if (copyingIcal.value) return;
+  copyingIcal.value = true;
+  error.value = '';
+  try {
+    const { token } = await getCalendarFeedToken();
+    const rel = calendarFeedUrl({
+      include_unmonitored: includeUnmonitored.value,
+      token,
+    });
+    const full = typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel;
+    const ok = await copyToClipboard(full);
+    if (ok) {
+      copiedIcal.value = true;
+      if (copyResetTimer) clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        copiedIcal.value = false;
+      }, 2000);
+    }
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to load iCal feed token.';
+  } finally {
+    copyingIcal.value = false;
+  }
+}
+
+async function handleRotateIcalToken(): Promise<void> {
+  if (rotatingToken.value) return;
+  rotatingToken.value = true;
+  rotateError.value = '';
+  try {
+    await rotateCalendarFeedToken();
+    confirmRotateOpen.value = false;
+    copiedIcal.value = false;
+  } catch (err) {
+    rotateError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to rotate iCal feed token.';
+  } finally {
+    rotatingToken.value = false;
   }
 }
 
 async function handleSearchInspected(): Promise<void> {
-  if (!inspected.value || !canManage.value || searchingEvent.value) return;
+  if (!inspected.value || !canSearchQueue.value || searchingEvent.value) return;
   const seq = ++searchSeq;
   const ev = inspected.value;
   searchingEvent.value = true;
@@ -214,7 +260,16 @@ async function handleSearchInspected(): Promise<void> {
     });
     if (seq !== searchSeq || inspected.value !== ev) return;
     const accepted = res.releases.filter((r) => r.accepted).length;
-    searchFeedback.value = `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable release(s).`;
+    const grabbed = res.grabbed ?? 0;
+    const delayed = res.delayed ?? 0;
+    const grabErrors = res.grab_errors?.length ?? 0;
+    const parts = [
+      `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable`,
+      `${grabbed} grabbed`,
+      `${delayed} delayed`,
+    ];
+    if (grabErrors > 0) parts.push(`${grabErrors} grab error(s)`);
+    searchFeedback.value = `${parts.join(', ')}.`;
   } catch (err) {
     if (seq !== searchSeq || inspected.value !== ev) return;
     searchFeedback.value = err instanceof ApiClientError ? err.message : 'Search failed.';
@@ -264,10 +319,26 @@ onMounted(() => void loadCalendar());
       </template>
 
       <template #actions>
-        <button type="button" class="btn" @click="copyIcalUrl">
-          <Check v-if="copiedIcal" class="h-3.5 w-3.5 text-ok" />
+        <button type="button" class="btn" :disabled="copyingIcal" @click="copyIcalUrl">
+          <Loader2 v-if="copyingIcal" class="h-3.5 w-3.5 animate-spin" />
+          <Check v-else-if="copiedIcal" class="h-3.5 w-3.5 text-ok" />
           <Copy v-else class="h-3.5 w-3.5" />
           <span>{{ copiedIcal ? 'iCal Copied' : 'Copy iCal URL' }}</span>
+        </button>
+
+        <button
+          v-if="canRotateFeedToken"
+          type="button"
+          class="btn"
+          aria-label="Rotate iCal feed token"
+          title="Rotate iCal feed token"
+          :disabled="rotatingToken"
+          @click="
+            rotateError = '';
+            confirmRotateOpen = true;
+          "
+        >
+          <KeyRound class="h-3.5 w-3.5" />
         </button>
 
         <button type="button" class="btn" :disabled="loading" @click="loadCalendar">
@@ -292,14 +363,14 @@ onMounted(() => void loadCalendar());
           />
         </div>
 
-        <select v-model="mediaTypeFilter" class="field w-auto text-base sm:text-sm" aria-label="Media type">
+        <select v-model="mediaTypeFilter" class="field w-auto max-w-full min-w-0 text-base sm:text-sm" aria-label="Media type">
           <option value="all">All Types</option>
           <option value="movie">Movies</option>
           <option value="series">TV Series</option>
           <option value="anime">Anime</option>
         </select>
 
-        <select v-model="libraryFilter" class="field w-auto text-base sm:text-sm" aria-label="Library">
+        <select v-model="libraryFilter" class="field w-auto max-w-full min-w-0 text-base sm:text-sm" aria-label="Library">
           <option value="all">All Libraries</option>
           <option v-for="lib in shell.libraries" :key="String(lib.id)" :value="String(lib.id)">
             {{ lib.name }}
@@ -442,6 +513,7 @@ onMounted(() => void loadCalendar());
               :alt="inspected.title"
               loading="lazy"
               decoding="async"
+              referrerpolicy="no-referrer"
               class="h-full w-full object-cover"
             />
             <CalendarDays v-else class="h-6 w-6 text-subtle" />
@@ -466,7 +538,7 @@ onMounted(() => void loadCalendar());
 
         <div class="space-y-2">
           <button
-            v-if="canManage && !inspected.has_file"
+            v-if="canSearchQueue && !inspected.has_file"
             type="button"
             class="btn w-full justify-center"
             :disabled="searchingEvent"
@@ -487,5 +559,20 @@ onMounted(() => void loadCalendar());
         </div>
       </div>
     </SlideOverInspector>
+
+    <ConfirmModal
+      :open="confirmRotateOpen"
+      title="Rotate iCal Feed Token"
+      message="Rotating the iCal feed token will immediately invalidate all previously copied calendar subscription URLs. Existing calendar apps will need to re-subscribe with the new URL."
+      confirm-label="Rotate Token"
+      tone="danger"
+      :busy="rotatingToken"
+      :error="rotateError"
+      @close="
+        confirmRotateOpen = false;
+        rotateError = '';
+      "
+      @confirm="handleRotateIcalToken"
+    />
   </div>
 </template>

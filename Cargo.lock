@@ -2194,6 +2194,7 @@ dependencies = [
  "futures",
  "hex",
  "jsonwebtoken",
+ "libc",
  "marquee-db",
  "marquee-domain",
  "marquee-integrations",

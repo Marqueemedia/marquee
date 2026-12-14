@@ -31,7 +31,7 @@ use crate::media_fs::{
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::discovery::discover_output_files;
+use super::discovery::{discover_output_files, validate_output_path_safety};
 use super::{
     CdhCycleSummary, apply_mapped_path, category_matches, has_active_unpack_markers,
     is_ready_to_import, is_seeding_finished, load_tracked_episodes_map, normalize_match_title,
@@ -50,6 +50,9 @@ enum EarlyHygieneResult {
 
 const DEFAULT_VANISH_GRACE_SECS: i64 = 300;
 const BLACKHOLE_VANISH_GRACE_SECS: i64 = 7 * 86_400;
+const UNPACK_WAIT_WINDOW_MINS: i64 = 45;
+const UNPACK_WAIT_STATUS_PREFIX: &str =
+    "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_ / .tmp / .!ut)";
 
 fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
     if client_type.is_some_and(is_blackhole) {
@@ -59,13 +62,18 @@ fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
     }
 }
 
+fn is_hex_of_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn find_live_item<'a>(
     live_items: &'a HashMap<(i64, String), QueueItem>,
     client_id: i64,
     ext_id: &str,
     is_bh: bool,
 ) -> Option<&'a QueueItem> {
-    if let Some(exact) = live_items.get(&(client_id, ext_id.to_ascii_lowercase())) {
+    let ext_lower = ext_id.trim().to_ascii_lowercase();
+    if let Some(exact) = live_items.get(&(client_id, ext_lower.clone())) {
         return Some(exact);
     }
     if is_bh {
@@ -73,6 +81,19 @@ fn find_live_item<'a>(
             (*cid == client_id && blackhole::matches_external_id(&item.external_id, ext_id))
                 .then_some(item)
         });
+    }
+    // BitTorrent v2 SHA-256 (64-char hex) <-> 40-char truncated torrent ID matching.
+    if is_hex_of_len(&ext_lower, 64) {
+        let prefix40 = &ext_lower[..40];
+        if let Some(item) = live_items.get(&(client_id, prefix40.to_string())) {
+            return Some(item);
+        }
+    } else if is_hex_of_len(&ext_lower, 40)
+        && let Some((_, item)) = live_items.iter().find(|((cid, k), _)| {
+            *cid == client_id && is_hex_of_len(k, 64) && k.starts_with(&ext_lower)
+        })
+    {
+        return Some(item);
     }
     None
 }
@@ -168,7 +189,7 @@ impl AcquisitionService {
             .collect();
 
         let polled = self
-            .poll_enabled_download_clients(&clients, &mappings, &cancel, &mut summary)
+            .poll_enabled_download_clients(&clients, &active_rows, &mappings, &cancel, &mut summary)
             .await?;
 
         let mut any_changed = false;
@@ -207,6 +228,7 @@ impl AcquisitionService {
                     client_row,
                     &polled.live_items,
                     &mut claimed_ext_ids,
+                    auto_cfg.auto_blocklist_on_failure,
                     &mut summary,
                     &mut any_changed,
                 )
@@ -289,6 +311,7 @@ impl AcquisitionService {
                             next_state,
                             &redact_urls_in_text(&msg),
                             ActivityEventType::Failed,
+                            auto_cfg.auto_blocklist_on_failure,
                         )
                         .await?
                 {
@@ -325,6 +348,7 @@ impl AcquisitionService {
                         client_row,
                         &ext_id,
                         media_cfg.read_only_mode,
+                        auto_cfg.auto_blocklist_on_failure,
                         &compiled_hygiene,
                         &mut summary,
                         &mut any_changed,
@@ -441,7 +465,10 @@ impl AcquisitionService {
                 }
             }
 
-            // Active progress transition Queued -> Downloading or Relocating, plus stalled cleanup
+            // Active progress transition Queued -> Downloading, plus stalled cleanup.
+            // Client-initiated `"moving"` (e.g. SABnzbd/NZBGet post-process move or qBittorrent
+            // incomplete->complete move) stays in active Downloading rather than entering
+            // `Relocating`, which is reserved strictly for Marquee-initiated pre-import relocation.
             if matches!(
                 status.as_str(),
                 "queued"
@@ -450,6 +477,7 @@ impl AcquisitionService {
                     | "verifying"
                     | "repairing"
                     | "unpacking"
+                    | "moving"
                     | "paused"
             ) {
                 let mut effective_state = cur_state;
@@ -517,6 +545,7 @@ impl AcquisitionService {
                                             next_state,
                                             &msg,
                                             ActivityEventType::Failed,
+                                            auto_cfg.auto_blocklist_on_failure,
                                         )
                                         .await?
                                     {
@@ -549,22 +578,6 @@ impl AcquisitionService {
                     }
                 } else if td.stalled_since.is_some() {
                     let _ = self.set_stalled_since(td.id, None).await;
-                }
-                continue;
-            }
-            if status == "moving" {
-                if let Ok(next_state) = cur_state.transition(DownloadEvent::RelocationStarted)
-                    && self
-                        .transition_simple(
-                            td.id,
-                            cur_state,
-                            next_state,
-                            live.status_detail.as_deref(),
-                            None,
-                        )
-                        .await?
-                {
-                    any_changed = true;
                 }
                 continue;
             }
@@ -607,6 +620,7 @@ impl AcquisitionService {
     async fn poll_enabled_download_clients(
         &self,
         clients: &[download_clients::Model],
+        active_rows: &[tracked_downloads::Model],
         mappings: &[RemotePathMappingRule],
         cancel: &CancellationToken,
         summary: &mut CdhCycleSummary,
@@ -640,6 +654,34 @@ impl AcquisitionService {
                     for mut item in items.drain(..) {
                         apply_mapped_path(&c.base_url, &cid_str, &mut item, mappings);
                         live_items.insert((c.id, item.external_id.to_ascii_lowercase()), item);
+                    }
+                    // Look up any tracked IDs for this client that aged past the client's default
+                    // history window (e.g. SABnzbd/NZBGet servers with >150 history entries).
+                    let is_bh = c
+                        .client_type
+                        .parse::<DownloadClientType>()
+                        .ok()
+                        .is_some_and(is_blackhole);
+                    let missing_ids: Vec<String> = active_rows
+                        .iter()
+                        .filter(|td| td.client_id == Some(c.id))
+                        .filter_map(|td| {
+                            let ext = td.external_id.as_deref()?.trim();
+                            if ext.is_empty() {
+                                return None;
+                            }
+                            find_live_item(&live_items, c.id, ext, is_bh)
+                                .is_none()
+                                .then(|| ext.to_string())
+                        })
+                        .collect();
+                    if !missing_ids.is_empty()
+                        && let Ok(extra_items) = adapter.lookup_missing_ids(&missing_ids).await
+                    {
+                        for mut item in extra_items {
+                            apply_mapped_path(&c.base_url, &cid_str, &mut item, mappings);
+                            live_items.insert((c.id, item.external_id.to_ascii_lowercase()), item);
+                        }
                     }
                     self.record_client_poll_status(c.id, None, now).await;
                 }
@@ -697,6 +739,7 @@ impl AcquisitionService {
         client_row: &download_clients::Model,
         live_items: &HashMap<(i64, String), QueueItem>,
         claimed_ext_ids: &mut HashSet<(i64, String)>,
+        auto_blocklist_on_failure: bool,
         summary: &mut CdhCycleSummary,
         any_changed: &mut bool,
     ) -> Result<Option<String>, CoreError> {
@@ -761,6 +804,7 @@ impl AcquisitionService {
                     next_state,
                     "Tracked download has no external_id and could not be matched in client after 10 minutes",
                     ActivityEventType::Failed,
+                    auto_blocklist_on_failure,
                 )
                 .await?;
             *any_changed = true;
@@ -777,6 +821,7 @@ impl AcquisitionService {
         client_row: &download_clients::Model,
         ext_id: &str,
         read_only_mode: bool,
+        auto_blocklist_on_failure: bool,
         compiled_hygiene: &CompiledHygienePolicy,
         summary: &mut CdhCycleSummary,
         any_changed: &mut bool,
@@ -829,6 +874,7 @@ impl AcquisitionService {
                             next_state,
                             &msg,
                             ActivityEventType::ImportFailed,
+                            auto_blocklist_on_failure,
                         )
                         .await?
                     {
@@ -994,28 +1040,46 @@ impl AcquisitionService {
             return Ok(());
         };
 
-        // Guard against active unpacking / partial writes (.part / .!qB / _UNPACK_)
+        // Guard against symlink traversal / data_dir overlap before inspecting unpack markers.
+        let safety_path = output_path.clone();
+        let safety_data_dir = self.data_dir.clone();
+        let path_safety = tokio::task::spawn_blocking(move || {
+            validate_output_path_safety(&safety_path, safety_data_dir.as_deref())
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Output path safety check panicked: {e}")))?;
+        if let Err(e) = path_safety {
+            let reason = format!(
+                "Output path rejected: {}",
+                redact_urls_in_text(&e.to_string())
+            );
+            if let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted)
+                && self
+                    .transition_simple(td.id, cur_state, importing_state, Some("Importing"), None)
+                    .await?
+            {
+                self.mark_needs_manual(td.id, importing_state, &reason, summary)
+                    .await?;
+                *any_changed = true;
+            }
+            return Ok(());
+        }
+
+        // Guard against active unpacking / partial writes (.part / .!qB / _UNPACK_ / .tmp / .!ut)
+        // using a dedicated 45-minute wait window without burning `retry_count`.
         let unpack_check_path = output_path.clone();
         let unpacking =
             tokio::task::spawn_blocking(move || has_active_unpack_markers(&unpack_check_path))
                 .await
                 .unwrap_or(false);
         if unpacking {
-            if self
-                .record_import_retry(
-                    td,
-                    cur_state,
-                    "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_)",
-                )
-                .await?
-            {
-                summary.needs_manual += 1;
+            if self.record_unpack_wait(td, cur_state, summary).await? {
+                *any_changed = true;
             }
-            *any_changed = true;
             return Ok(());
         }
 
-        let disc = match discover_output_files(output_path.clone()).await {
+        let disc = match discover_output_files(output_path.clone(), self.data_dir.clone()).await {
             Ok(d) => d,
             Err(e @ CoreError::NotFound(_)) => {
                 let reason = format!(
@@ -1114,6 +1178,7 @@ impl AcquisitionService {
                         failed,
                         &msg,
                         ActivityEventType::ImportFailed,
+                        auto_cfg.auto_blocklist_on_failure,
                     )
                     .await?;
                 summary.failed += 1;
@@ -1149,7 +1214,7 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        let import_plan = match self.plan_import_files(td, &disc.video_files, td_eps).await {
+        let import_plan = match self.plan_import_files(td, &disc, td_eps).await {
             Ok(p) => p,
             Err(reason) => {
                 let clean_reason = redact_urls_in_text(&reason);
@@ -1408,7 +1473,7 @@ impl AcquisitionService {
         Ok(())
     }
 
-    async fn has_non_terminal_sibling_for_external_id(
+    pub(super) async fn has_non_terminal_sibling_for_external_id(
         &self,
         td_id: i64,
         client_id: i64,
@@ -1535,6 +1600,7 @@ impl AcquisitionService {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fail_and_blocklist_tracked(
         &self,
         td: &tracked_downloads::Model,
@@ -1543,6 +1609,7 @@ impl AcquisitionService {
         next_state: DownloadState,
         reason: &str,
         history_event: ActivityEventType,
+        auto_blocklist: bool,
     ) -> Result<bool, CoreError> {
         let td_id = td.id;
         let now = Utc::now().fixed_offset();
@@ -1580,18 +1647,20 @@ impl AcquisitionService {
                             .exec(tx)
                             .await?;
 
-                        download_blocklist::ActiveModel {
-                            media_item_id: Set(row.media_item_id),
-                            indexer_name: Set(row.indexer_name.clone()),
-                            protocol: Set(row.protocol.clone()),
-                            release_title: Set(row.release_title.clone()),
-                            download_id: Set(row.external_id.clone()),
-                            reason: Set(reason_owned.clone()),
-                            created_at: Set(now),
-                            ..Default::default()
+                        if auto_blocklist {
+                            download_blocklist::ActiveModel {
+                                media_item_id: Set(row.media_item_id),
+                                indexer_name: Set(row.indexer_name.clone()),
+                                protocol: Set(row.protocol.clone()),
+                                release_title: Set(row.release_title.clone()),
+                                download_id: Set(row.external_id.clone()),
+                                reason: Set(reason_owned.clone()),
+                                created_at: Set(now),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
                         }
-                        .insert(tx)
-                        .await?;
 
                         activity_history::ActiveModel {
                             event_type: Set(history_event.as_str().to_string()),
@@ -1651,6 +1720,68 @@ impl AcquisitionService {
             });
         }
         Ok(updated)
+    }
+
+    /// Waits up to `UNPACK_WAIT_WINDOW_MINS` (45m) while active unpack markers exist without
+    /// incrementing `retry_count`. On first detection, stamps `status_message` and `updated_at`
+    /// once; on subsequent cycles, preserves `updated_at` so elapsed time measures from the
+    /// first-seen unpack timestamp, escalating to `NeedsManualImport` only once 45m elapse.
+    async fn record_unpack_wait(
+        &self,
+        td: &tracked_downloads::Model,
+        cur_state: DownloadState,
+        summary: &mut CdhCycleSummary,
+    ) -> Result<bool, CoreError> {
+        let already_waiting = td
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with(UNPACK_WAIT_STATUS_PREFIX));
+
+        if !already_waiting {
+            let td_id = td.id;
+            let now = Utc::now().fixed_offset();
+            let updated = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let res = tracked_downloads::Entity::update_many()
+                            .col_expr(
+                                tracked_downloads::Column::StatusMessage,
+                                sea_orm::sea_query::Expr::value(UNPACK_WAIT_STATUS_PREFIX),
+                            )
+                            .col_expr(
+                                tracked_downloads::Column::UpdatedAt,
+                                sea_orm::sea_query::Expr::value(now),
+                            )
+                            .filter(tracked_downloads::Column::Id.eq(td_id))
+                            .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                            .exec(tx)
+                            .await?;
+                        Ok::<_, CoreError>(res.rows_affected > 0)
+                    })
+                })
+                .await?;
+            return Ok(updated);
+        }
+
+        let elapsed = Utc::now() - td.updated_at.with_timezone(&Utc);
+        if elapsed < Duration::minutes(UNPACK_WAIT_WINDOW_MINS) {
+            return Ok(false);
+        }
+
+        let Ok(next_state) = cur_state.transition(DownloadEvent::ImportNeedsManual) else {
+            return Ok(false);
+        };
+        let timeout_msg = format!(
+            "Download remained unpacking or writing partial files for over {UNPACK_WAIT_WINDOW_MINS} minutes"
+        );
+        let transitioned = self
+            .transition_simple(td.id, cur_state, next_state, Some(&timeout_msg), None)
+            .await?;
+        if transitioned {
+            summary.needs_manual += 1;
+        }
+        Ok(transitioned)
     }
 
     async fn record_import_retry(
@@ -3148,6 +3279,268 @@ mod tests {
         assert!(
             delayed_rows[0].fallback_triggered,
             "newly created delayed fallback grab must be marked fallback_triggered=true"
+        );
+    }
+
+    #[test]
+    fn find_live_item_matches_v2_64char_and_40char_truncated_hashes() {
+        let v2_full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let v2_prefix40 = &v2_full[..40];
+
+        let mut map40 = HashMap::new();
+        let item = make_queue_item(
+            "1",
+            DownloadClientType::Qbittorrent,
+            v2_prefix40,
+            "V2.Movie.2025",
+            "downloading",
+        );
+        map40.insert((1, v2_prefix40.to_string()), item);
+        assert!(find_live_item(&map40, 1, v2_full, false).is_some());
+
+        let mut map64 = HashMap::new();
+        let item64 = make_queue_item(
+            "1",
+            DownloadClientType::Qbittorrent,
+            v2_full,
+            "V2.Movie.2025",
+            "downloading",
+        );
+        map64.insert((1, v2_full.to_string()), item64);
+        assert!(find_live_item(&map64, 1, v2_prefix40, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn unpack_wait_window_preserves_retry_count_and_escalates_after_45_minutes() {
+        use super::{CdhCycleSummary, UNPACK_WAIT_STATUS_PREFIX};
+        use crate::error::CoreError;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("unpack_wait.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let now = Utc::now().fixed_offset();
+
+        let td = db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let row = tracked_downloads::ActiveModel {
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Big.4K.Remux.2025".to_string()),
+                        state: Set(DownloadState::Downloading.as_str().to_string()),
+                        retry_count: Set(0),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(row)
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut summary = CdhCycleSummary::default();
+        // Cycle 1: first-seen unpack marker sets status_message without incrementing retry_count.
+        assert!(
+            rt.acquisition
+                .record_unpack_wait(&td, DownloadState::Downloading, &mut summary)
+                .await
+                .unwrap()
+        );
+        let after1 = tracked_downloads::Entity::find_by_id(td.id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after1.state, DownloadState::Downloading.as_str());
+        assert_eq!(after1.retry_count, 0);
+        assert!(
+            after1
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with(UNPACK_WAIT_STATUS_PREFIX))
+        );
+        assert_eq!(summary.needs_manual, 0);
+
+        // Cycle 2..5 (within 45m): still waiting, retry_count stays 0, updated_at preserved.
+        for _ in 0..4 {
+            assert!(
+                !rt.acquisition
+                    .record_unpack_wait(&after1, DownloadState::Downloading, &mut summary)
+                    .await
+                    .unwrap()
+            );
+        }
+        let after_wait = tracked_downloads::Entity::find_by_id(td.id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_wait.state, DownloadState::Downloading.as_str());
+        assert_eq!(after_wait.retry_count, 0);
+        assert_eq!(after_wait.updated_at, after1.updated_at);
+
+        // Simulate 46 minutes elapsed since first unpack detection -> escalates to NeedsManualImport.
+        let mut expired = after_wait;
+        expired.updated_at = (Utc::now() - Duration::minutes(46)).fixed_offset();
+        assert!(
+            rt.acquisition
+                .record_unpack_wait(&expired, DownloadState::Downloading, &mut summary)
+                .await
+                .unwrap()
+        );
+        let final_row = tracked_downloads::Entity::find_by_id(td.id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_row.state, DownloadState::NeedsManualImport.as_str());
+        assert_eq!(final_row.retry_count, 0);
+        assert_eq!(summary.needs_manual, 1);
+    }
+
+    #[tokio::test]
+    async fn client_moving_does_not_enter_relocating_and_auto_blocklist_setting_is_honored() {
+        use marquee_db::entities::download_blocklist;
+        use crate::error::CoreError;
+        use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("moving_blocklist.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+        // Disable auto_blocklist_on_failure in AutomationSettings
+        let auto = AutomationSettings {
+            auto_blocklist_on_failure: false,
+            ..AutomationSettings::default()
+        };
+        rt.config_store
+            .set_json(CONFIG_KEY_AUTOMATION, &auto, 1)
+            .await
+            .unwrap();
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": "1111111111111111111111111111111111111111",
+                    "name": "Moving.Release.2025",
+                    "state": "moving",
+                    "size": 1000,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "content_path": "/downloads/Moving.Release.2025"
+                },
+                {
+                    "hash": "2222222222222222222222222222222222222222",
+                    "name": "Failed.Release.2025",
+                    "state": "error",
+                    "size": 1000,
+                    "amount_left": 500,
+                    "progress": 0.5,
+                    "content_path": "/downloads/Failed.Release.2025"
+                }
+            ])))
+            .mount(&srv)
+            .await;
+
+        let now = Utc::now().fixed_offset();
+        let base_url = srv.uri();
+        let (td_moving_id, td_failed_id) = db
+            .write_tx(|tx| {
+                let base_url = base_url.clone();
+                Box::pin(async move {
+                    let client = download_clients::ActiveModel {
+                        name: Set("qBit".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(base_url),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td_moving = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(client.id)),
+                        external_id: Set(Some("1111111111111111111111111111111111111111".into())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Moving.Release.2025".to_string()),
+                        state: Set(DownloadState::Queued.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td_failed = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(client.id)),
+                        external_id: Set(Some("2222222222222222222222222222222222222222".into())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Failed.Release.2025".to_string()),
+                        state: Set(DownloadState::Downloading.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>((td_moving.id, td_failed.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let summary = rt
+            .acquisition
+            .process_completed_downloads(CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(summary.failed, 1);
+
+        let moving_after = tracked_downloads::Entity::find_by_id(td_moving_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            moving_after.state,
+            DownloadState::Downloading.as_str(),
+            "client-initiated moving must stay in Downloading and never enter Relocating"
+        );
+
+        let failed_after = tracked_downloads::Entity::find_by_id(td_failed_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_after.state, DownloadState::Failed.as_str());
+
+        let blocklist_rows = download_blocklist::Entity::find()
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert!(
+            blocklist_rows.is_empty(),
+            "auto_blocklist_on_failure=false must prevent auto-blocklisting failed downloads"
         );
     }
 }

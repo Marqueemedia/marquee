@@ -43,6 +43,7 @@ const emit = defineEmits<{
           type="text"
           class="field font-mono text-base sm:text-sm"
         />
+        <span class="block text-[11px] text-muted">{{ t('settingsNetwork.timezoneHint') }}</span>
       </label>
       <label class="block space-y-1">
         <span class="micro-label">{{ t('settingsNetwork.language') }}</span>
@@ -51,6 +52,7 @@ const emit = defineEmits<{
           type="text"
           class="field font-mono text-base sm:text-sm"
         />
+        <span class="block text-[11px] text-muted">{{ t('settingsNetwork.languageHint') }}</span>
       </label>
       <label class="block space-y-1">
         <span class="micro-label">{{ t('settingsNetwork.logLevel') }}</span>

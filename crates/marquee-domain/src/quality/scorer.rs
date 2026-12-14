@@ -1102,4 +1102,52 @@ mod tests {
             "Source condition must not fall back to raw_title when quality_source is None"
         );
     }
+
+    #[test]
+    fn unlabeled_unknown_source_releases_always_map_to_canonical_quality_tiers() {
+        use crate::quality::CANONICAL_QUALITIES;
+
+        let profile = QualityProfile {
+            id: QualityProfileId::new(95),
+            name: "All Canonical".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let ruleset = CompiledRuleset::default();
+
+        for raw in [
+            "Movie.2024.2160p.x265-GRP",
+            "Movie.2024.1080p.x264-GRP",
+            "Movie.2024.720p.x264-GRP",
+            "Movie.2024.480p.x264-GRP",
+            "Movie.2024.x264-GRP",
+            "[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv",
+        ] {
+            let eval = score_release(raw, None, None, &profile, &ruleset);
+            assert!(
+                CANONICAL_QUALITIES.contains(&eval.quality.as_str()),
+                "release '{raw}' resolved to non-canonical quality '{}'",
+                eval.quality
+            );
+            assert_ne!(eval.quality, "Unknown");
+            assert!(
+                eval.quality_rank.is_some(),
+                "release '{raw}' must resolve to a ranked canonical tier"
+            );
+            assert!(
+                eval.accepted,
+                "release '{raw}' should be accepted on all-tiers profile: {:?}",
+                eval.rejection_reasons
+            );
+        }
+    }
 }

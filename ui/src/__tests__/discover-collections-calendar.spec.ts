@@ -46,7 +46,11 @@ vi.mock('@/api/dashboard', () => ({
       poster_url: null,
     },
   ]),
-  calendarFeedUrl: vi.fn().mockReturnValue('/api/v1/calendar/feed.ics'),
+  calendarFeedUrl: vi.fn().mockImplementation((q?: { token?: string; include_unmonitored?: boolean }) =>
+    `/api/v1/calendar/feed.ics?token=${q?.token ?? ''}`,
+  ),
+  getCalendarFeedToken: vi.fn().mockResolvedValue({ token: 'cal-feed-tok-123' }),
+  rotateCalendarFeedToken: vi.fn().mockResolvedValue({ token: 'cal-feed-tok-456' }),
 }));
 
 vi.mock('@/api/media', () => ({
@@ -189,6 +193,7 @@ vi.mock('@/api/targets', () => ({
 
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({ has_tmdb_api_key: true }),
+  getAutomationSettings: vi.fn().mockResolvedValue({ auto_search_on_add: true }),
 }));
 
 function makeRouter() {

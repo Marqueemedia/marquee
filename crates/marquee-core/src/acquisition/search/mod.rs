@@ -21,6 +21,15 @@ pub(crate) fn indexer_matches_target_tags(indexer_tags: &[TagId], target_tags: &
     indexer_tags.iter().any(|t| target_tags.contains(t))
 }
 
+/// Parses `AutomationSettings::protocol_preference` (`prefer_usenet`, `prefer_torrent`, `none`).
+pub(crate) fn parse_protocol_preference(raw: &str) -> Option<DownloadProtocol> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefer_usenet" | "usenet" => Some(DownloadProtocol::Usenet),
+        "prefer_torrent" | "torrent" => Some(DownloadProtocol::Torrent),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluatedReleaseView {
     pub indexer_id: IndexerId,

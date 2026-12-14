@@ -661,6 +661,7 @@ pub async fn proxy_context_middleware(
     let ctx = RequestContext::from_headers_opt(&proxy, peer_ip, req.headers());
     if let Some(ip) = ctx.client_ip {
         tracing::Span::current().record("client_ip", tracing::field::display(ip));
+        req.extensions_mut().insert(marquee_arr_v3::ArrClientIp(ip));
     }
     req.extensions_mut().insert(ctx);
     next.run(req).await

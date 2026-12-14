@@ -708,6 +708,108 @@
         ]
       }
     },
+    "/api/v1/calendar/feed-token": {
+      "get": {
+        "tags": [
+          "Calendar"
+        ],
+        "operationId": "get_calendar_feed_token",
+        "responses": {
+          "200": {
+            "description": "Dedicated calendar iCal feed token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CalendarFeedTokenResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing library.view permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/calendar/feed-token/rotate": {
+      "post": {
+        "tags": [
+          "Calendar"
+        ],
+        "operationId": "rotate_calendar_feed_token",
+        "responses": {
+          "200": {
+            "description": "Rotated dedicated calendar iCal feed token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CalendarFeedTokenResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing system.settings or library.manage permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/calendar/feed.ics": {
       "get": {
         "tags": [
@@ -746,6 +848,18 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "Optional dedicated rotatable calendar feed token for iCal subscriptions.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -758,9 +872,20 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
+          {},
           {
             "CookieAuth": []
           },
@@ -13588,6 +13713,17 @@
           },
           "version_target_id": {
             "$ref": "#/components/schemas/VersionTargetId"
+          }
+        }
+      },
+      "CalendarFeedTokenResponse": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
           }
         }
       },

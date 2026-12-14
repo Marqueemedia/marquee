@@ -28,6 +28,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  develop-lint:
+    name: Fast Lint & Supply-Chain Gate (develop)
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/marquee-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check dependencies (cargo-deny)
+        run: cargo deny check bans advisories sources licenses
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
     name: Test & Lint (UI + Rust)
     if: github.ref != 'refs/heads/develop'
@@ -117,21 +142,38 @@ jobs:
           TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
         run: cargo nextest run -p marquee-db
 
-  docker:
-    name: Build & Push Docker Image (GHCR)
-    needs: [test, test-postgres]
+  docker-build:
+    name: Build, Scan & Push Digest (${{ matrix.platform }})
+    needs: [develop-lint, test, test-postgres]
     if: >-
       always() &&
       github.event_name != 'pull_request' &&
+      (needs.develop-lint.result == 'success' || needs.develop-lint.result == 'skipped') &&
       (needs.test.result == 'success' || needs.test.result == 'skipped') &&
       (needs.test-postgres.result == 'success' || needs.test-postgres.result == 'skipped')
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Resolve lowercase image name
+        id: repo
+        run: |
+          IMAGE_NAME="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -147,7 +189,94 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.repo.outputs.image }}
+
+      - name: Build local image for Trivy scan (${{ matrix.platform }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          pull: true
+          build-args: RUNTIME_APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+          tags: marquee-scan:${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=marquee-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=marquee-${{ matrix.arch }}
+
+      - name: Trivy container image vulnerability scan (${{ matrix.platform }})
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: "v0.77.0"
+          image-ref: marquee-scan:${{ matrix.arch }}
+          scanners: vuln
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push scanned image by digest (${{ matrix.platform }})
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: RUNTIME_APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=marquee-${{ matrix.arch }}
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    name: Merge & Push Multi-Arch OCI Manifest (GHCR)
+    needs: [docker-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Resolve lowercase image name
+        id: repo
+        run: |
+          IMAGE_NAME="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.repo.outputs.image }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
@@ -155,42 +284,27 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Resolve scan image tag
-        id: scan-tag
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE: ${{ steps.repo.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS"
+
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+
+      - name: Inspect published multi-arch manifest
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           FIRST_TAG=$(printf '%s\n' "$TAGS" | head -n 1)
-          echo "ref=${FIRST_TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Build Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          pull: true
-          build-args: RUNTIME_APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Trivy container image vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          version: "v0.77.0"
-          image-ref: ${{ steps.scan-tag.outputs.ref }}
-          scanners: vuln
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
-
-      - name: Push Docker image
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          printf '%s\n' "$TAGS" | while IFS= read -r tag; do
-            [ -n "$tag" ] && docker push "$tag"
-          done
+          docker buildx imagetools inspect "$FIRST_TAG"

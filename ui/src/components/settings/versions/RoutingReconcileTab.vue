@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { AlertTriangle, ArrowRight, Loader2, RefreshCw } from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import type { LibraryResponse } from '@/api/libraries';
 import type { MediaType } from '@/api/media';
 import {
@@ -13,6 +14,7 @@ import {
 import { updateTarget } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
 
 interface ReconcileRowState {
@@ -35,6 +37,7 @@ const emit = defineEmits<{
   error: [message: string];
 }>();
 
+const auth = useAuthStore();
 const jobsStore = useJobsStore();
 
 const filterMediaType = ref<'' | MediaType>('');
@@ -43,10 +46,69 @@ const loading = ref(false);
 const items = ref<ReconcileItemPreviewResponse[]>([]);
 const rows = ref<Record<string, ReconcileRowState>>({});
 const applying = ref(false);
+const moveFilesOnDisk = ref(!auth.readOnlyMode);
+const confirmApplyOpen = ref(false);
+const confirmApplyError = ref<string | null>(null);
+
+watch(
+  () => auth.readOnlyMode,
+  (isRo) => {
+    if (isRo) moveFilesOnDisk.value = false;
+  },
+);
+
+const effectiveMoveFiles = computed(() => !auth.readOnlyMode && moveFilesOnDisk.value);
 
 const selectedItems = computed(() =>
   items.value.filter((item) => rows.value[String(item.version_target_id)]?.selected),
 );
+
+const reconcileSummary = computed(() => {
+  let moves = 0;
+  let replacements = 0;
+  let pins = 0;
+  for (const item of selectedItems.value) {
+    const row = rows.value[String(item.version_target_id)];
+    if (!row) continue;
+    if (row.resolution === 'pin') {
+      pins += 1;
+    } else {
+      moves += 1;
+      if (item.collision.level !== 'none' && row.resolution === 'replace_existing' && row.replaceTargetId) {
+        replacements += 1;
+      }
+    }
+  }
+  return { moves, replacements, pins };
+});
+
+const confirmApplyMessage = computed(() => {
+  const { moves, replacements, pins } = reconcileSummary.value;
+  const parts: string[] = [];
+  if (moves > 0) {
+    parts.push(
+      `move ${moves} target(s) (${effectiveMoveFiles.value ? 'moving files on disk' : 'database-only, leaving files in place'})`,
+    );
+  }
+  if (replacements > 0) {
+    parts.push(`replace and remove ${replacements} existing sibling target(s)`);
+  }
+  if (pins > 0) {
+    parts.push(`pin ${pins} target(s) in their current library`);
+  }
+  return `Apply batch reconciliation to ${parts.join(', ')}?`;
+});
+
+function openConfirmApply(): void {
+  if (selectedItems.value.length === 0) return;
+  confirmApplyError.value = null;
+  confirmApplyOpen.value = true;
+}
+
+function closeConfirmApply(): void {
+  confirmApplyOpen.value = false;
+  confirmApplyError.value = null;
+}
 
 async function loadPreview(): Promise<void> {
   if (!props.canManage) return;
@@ -119,7 +181,7 @@ async function applySelected(): Promise<void> {
         new_label: row.customLabel.trim() || item.suggested_label || null,
         routed_by_rule_id: String(item.matched_rule_id),
         collision_action,
-        move_files: row.moveFiles,
+        move_files: effectiveMoveFiles.value,
       });
     }
 
@@ -131,10 +193,12 @@ async function applySelected(): Promise<void> {
     const parts: string[] = [];
     if (movePayload.length > 0) parts.push(`Queued reconciliation for ${movePayload.length} target(s).`);
     if (pinnedCount > 0) parts.push(`Pinned ${pinnedCount} target(s) in place.`);
+    closeConfirmApply();
     emit('feedback', parts.join(' '));
     await loadPreview();
   } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to apply reconciliation.');
+    confirmApplyError.value =
+      err instanceof ApiClientError ? err.message : 'Failed to apply reconciliation.';
   } finally {
     applying.value = false;
   }
@@ -174,16 +238,32 @@ onMounted(() => {
         </button>
       </div>
 
-      <button
-        v-if="canManage"
-        type="button"
-        class="btn btn-primary"
-        :disabled="selectedItems.length === 0 || applying"
-        @click="applySelected"
-      >
-        <Loader2 v-if="applying" class="h-4 w-4 animate-spin" />
-        <span>Apply Selected ({{ selectedItems.length }})</span>
-      </button>
+      <div v-if="canManage" class="flex flex-wrap items-center gap-3">
+        <label
+          class="inline-flex items-center gap-2 text-xs text-fg"
+          :class="auth.readOnlyMode ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
+        >
+          <input
+            v-model="moveFilesOnDisk"
+            type="checkbox"
+            class="accent-[var(--accent)]"
+            :disabled="auth.readOnlyMode"
+          />
+          <span>
+            Move files on disk
+            <span v-if="auth.readOnlyMode" class="text-warn font-mono">(Safe Mode: DB-only)</span>
+          </span>
+        </label>
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="selectedItems.length === 0 || applying"
+          @click="openConfirmApply"
+        >
+          <Loader2 v-if="applying" class="h-4 w-4 animate-spin" />
+          <span>Apply Selected ({{ selectedItems.length }})</span>
+        </button>
+      </div>
       <span v-else class="text-xs font-mono text-muted">
         Read-only preview — requires library.manage permission to apply moves.
       </span>
@@ -244,16 +324,16 @@ onMounted(() => {
             </div>
           </label>
 
-          <div v-if="rows[String(item.version_target_id)]" class="flex flex-wrap items-center gap-2">
+          <div v-if="rows[String(item.version_target_id)]" class="flex flex-wrap items-center gap-2 min-w-0">
             <select
               v-model="rows[String(item.version_target_id)]!.resolution"
-              class="field !w-auto text-base sm:text-xs py-1"
+              class="field !w-auto max-w-full min-w-0 text-base sm:text-xs py-1"
             >
               <option value="keep_both">
                 {{ item.collision.level === 'none' ? 'Move to Destination' : 'Keep Both (Disambiguate)' }}
               </option>
               <option
-                v-if="item.collision.level !== 'none' && canDelete && item.existing_siblings.length > 0"
+                v-if="item.collision.level !== 'none' && canDelete && !auth.readOnlyMode && item.existing_siblings.length > 0"
                 value="replace_existing"
               >
                 Replace Existing Sibling
@@ -272,5 +352,17 @@ onMounted(() => {
         </div>
       </article>
     </div>
+
+    <ConfirmModal
+      :open="confirmApplyOpen"
+      title="Confirm Batch Routing Reconciliation"
+      :message="confirmApplyMessage"
+      confirm-label="Apply Reconciliation"
+      :danger="reconcileSummary.replacements > 0 || effectiveMoveFiles"
+      :busy="applying"
+      :error="confirmApplyError"
+      @close="closeConfirmApply"
+      @confirm="applySelected"
+    />
   </section>
 </template>

@@ -216,7 +216,20 @@ async fn error_request_id_middleware(
     let (mut parts, body) = res.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         parts.headers.remove(header::CONTENT_LENGTH);
-        return Response::from_parts(parts, axum::body::Body::empty());
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let fallback = serde_json::to_vec(&ErrorEnvelope {
+            error: "Error response too large".to_string(),
+            code: "internal_error",
+            request_id: Some(req_id),
+            details: None,
+        })
+        .unwrap_or_else(|_| {
+            b"{\"error\":\"Error response too large\",\"code\":\"internal_error\"}".to_vec()
+        });
+        return Response::from_parts(parts, axum::body::Body::from(fallback));
     };
     if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(obj) = val.as_object_mut()
@@ -327,12 +340,16 @@ fn build_router_with_concurrency_semaphore(
     let mounted_base_path = proxy.mounted_base_path.clone();
     let proxy_handle = ProxyConfigHandle::new(proxy);
     let auth_rate_limiter = Arc::new(AuthRateLimiter::new(20, 10));
+    let api_key_failure_limiter = Arc::new(AuthRateLimiter::new(20, 10));
+    let arr_failure_limiter: Arc<dyn marquee_arr_v3::FailedCredentialLimiter> =
+        api_key_failure_limiter.clone();
     let state = Arc::new(ServerState {
         runtime: runtime.clone(),
         proxy: proxy_handle.clone(),
         sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
+        api_key_failure_limiter,
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
         security_audit_semaphore: Arc::new(Semaphore::new(MAX_PENDING_SECURITY_AUDITS)),
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -398,27 +415,42 @@ fn build_router_with_concurrency_semaphore(
         .nest("/api/v1", api_v1)
         .nest(
             "/api/v3",
-            marquee_arr_v3::router(ArrScope::Unified, runtime.clone())
-                .with_state(runtime.clone())
-                .layer(arr_timeout),
+            marquee_arr_v3::router_with_limiter(
+                ArrScope::Unified,
+                runtime.clone(),
+                Some(arr_failure_limiter.clone()),
+            )
+            .with_state(runtime.clone())
+            .layer(arr_timeout),
         )
         .nest(
             "/radarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Radarr, runtime.clone())
-                .with_state(runtime.clone())
-                .layer(arr_timeout),
+            marquee_arr_v3::router_with_limiter(
+                ArrScope::Radarr,
+                runtime.clone(),
+                Some(arr_failure_limiter.clone()),
+            )
+            .with_state(runtime.clone())
+            .layer(arr_timeout),
         )
         .nest(
             "/sonarr/api/v3",
-            marquee_arr_v3::router(ArrScope::Sonarr, runtime.clone())
-                .with_state(runtime.clone())
-                .layer(arr_timeout),
+            marquee_arr_v3::router_with_limiter(
+                ArrScope::Sonarr,
+                runtime.clone(),
+                Some(arr_failure_limiter.clone()),
+            )
+            .with_state(runtime.clone())
+            .layer(arr_timeout),
         )
         .nest(
             "/arr/library/{library_id}/api/v3",
-            marquee_arr_v3::library_scoped_router(runtime.clone())
-                .with_state(runtime)
-                .layer(arr_timeout),
+            marquee_arr_v3::library_scoped_router_with_limiter(
+                runtime.clone(),
+                Some(arr_failure_limiter),
+            )
+            .with_state(runtime)
+            .layer(arr_timeout),
         );
 
     let spa_proxy = proxy_handle.clone();
@@ -596,5 +628,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn error_request_id_middleware_returns_json_envelope_for_oversized_chunked_error() {
+        let oversized_app = Router::new()
+            .route(
+                "/big-error",
+                get(|| async {
+                    let big_chunk = "x".repeat(70 * 1024);
+                    let stream = futures::stream::once(async move {
+                        Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+                            "{{\"error\":\"{big_chunk}\",\"code\":\"bad_request\"}}"
+                        )))
+                    });
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .layer(middleware::from_fn(error_request_id_middleware))
+            .layer(middleware::from_fn(request_id_middleware));
+
+        let res = oversized_app
+            .oneshot(
+                Request::builder()
+                    .uri("/big-error")
+                    .header("x-request-id", "req_test_big_err")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "Error response too large");
+        assert_eq!(json["code"], "internal_error");
+        assert_eq!(json["request_id"], "req_test_big_err");
     }
 }

@@ -85,6 +85,17 @@ const roleForm = reactive({
 
 const deleteTarget = ref<{ kind: 'user' | 'role'; id: string; label: string } | null>(null);
 const deleting = ref(false);
+const deleteError = ref<string | null>(null);
+
+function requestDelete(target: { kind: 'user' | 'role'; id: string; label: string }): void {
+  deleteError.value = null;
+  deleteTarget.value = target;
+}
+
+function closeDeleteModal(): void {
+  deleteTarget.value = null;
+  deleteError.value = null;
+}
 
 const tabs = computed(() => [
   { id: 'users', label: 'Users', count: users.value.length },
@@ -266,14 +277,14 @@ async function saveRole(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
-  error.value = '';
+  deleteError.value = null;
   try {
     if (deleteTarget.value.kind === 'user') await deleteUser(deleteTarget.value.id);
     else await deleteRole(deleteTarget.value.id);
-    deleteTarget.value = null;
+    closeDeleteModal();
     await loadAll();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
+    deleteError.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }
@@ -353,7 +364,7 @@ onMounted(() => void loadAll());
               type="button"
               class="btn btn-sm text-err"
               :aria-label="`Delete user ${u.username}`"
-              @click="deleteTarget = { kind: 'user', id: u.id, label: u.username }"
+              @click="requestDelete({ kind: 'user', id: u.id, label: u.username })"
             >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
@@ -414,7 +425,7 @@ onMounted(() => void loadAll());
                 type="button"
                 class="btn btn-sm text-err"
                 :aria-label="`Delete role ${r.name}`"
-                @click="deleteTarget = { kind: 'role', id: String(r.id), label: r.name }"
+                @click="requestDelete({ kind: 'role', id: String(r.id), label: r.name })"
               >
                 <Trash2 class="h-3.5 w-3.5" />
               </button>
@@ -580,7 +591,8 @@ onMounted(() => void loadAll());
       confirm-label="Delete"
       danger
       :busy="deleting"
-      @close="deleteTarget = null"
+      :error="deleteError"
+      @close="closeDeleteModal"
       @confirm="confirmDelete"
     />
   </div>

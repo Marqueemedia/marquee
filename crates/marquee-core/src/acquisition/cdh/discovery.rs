@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use marquee_db::entities::{episodes, media_items, tracked_downloads};
@@ -13,18 +14,147 @@ use walkdir::WalkDir;
 use crate::acquisition::AcquisitionService;
 use crate::acquisition::search::match_release_to_item_episodes;
 use crate::error::CoreError;
-use crate::media_fs::is_ignored_dir_name;
+use crate::media_fs::{
+    is_forbidden_system_path, is_ignored_dir_name, overlaps_data_dir,
+    reject_ancestor_symlinks_for_field,
+};
 
+#[derive(Debug)]
 pub(super) struct DiscoveredDownloadFiles {
     pub(super) all_paths: Vec<PathBuf>,
     pub(super) video_files: Vec<(PathBuf, Option<String>, u64)>,
+}
+
+fn is_archive_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "rar" | "zip" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso"
+    ) {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    bytes.len() == 3
+        && bytes[0] == b'r'
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
+pub(super) fn has_unextracted_archives(all_paths: &[PathBuf]) -> bool {
+    all_paths.iter().any(|p| is_archive_path(p))
+}
+
+fn plan_series_import_files(
+    media_type: &str,
+    item_episodes: &[episodes::Model],
+    video_files: &[(PathBuf, Option<String>, u64)],
+    all_paths: &[PathBuf],
+    td_ep_ids: &[EpisodeId],
+) -> Result<Vec<(PathBuf, Vec<EpisodeId>)>, String> {
+    let has_archives = has_unextracted_archives(all_paths);
+
+    if video_files.len() == 1 && !td_ep_ids.is_empty() {
+        if td_ep_ids.len() > 1 && has_archives {
+            return Err(
+                "Season pack contains unextracted archive files (.rar/.zip/.7z); waiting for extraction or manual import"
+                    .to_string(),
+            );
+        }
+        return Ok(vec![(video_files[0].0.clone(), td_ep_ids.to_vec())]);
+    }
+
+    let mut best_by_eps: BTreeMap<Vec<EpisodeId>, (PathBuf, u64)> = BTreeMap::new();
+    let mut unmatched_files: Vec<String> = Vec::new();
+
+    for (path, parent_dir, size_bytes) in video_files {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let parsed = parse_release_name(file_name);
+        let (mut eps, _) = match_release_to_item_episodes(media_type, &parsed, item_episodes);
+
+        if eps.is_empty()
+            && let Some(dir_name) = parent_dir.as_deref()
+            && let Some(folder_season) = extract_season_from_folder(dir_name)
+            && let Some(bare_ep) = extract_bare_episode_number(file_name)
+        {
+            let mut scene_set = BTreeSet::new();
+            for ep in item_episodes {
+                if ep.scene_season_number == Some(folder_season)
+                    && ep.scene_episode_number == Some(bare_ep)
+                {
+                    scene_set.insert(ep.id);
+                }
+            }
+            if !scene_set.is_empty() {
+                eps = scene_set.into_iter().map(EpisodeId::new).collect();
+            } else {
+                let mut canonical_set = BTreeSet::new();
+                for ep in item_episodes {
+                    if ep.season_number == folder_season && ep.episode_number == bare_ep {
+                        canonical_set.insert(ep.id);
+                    }
+                }
+                eps = canonical_set.into_iter().map(EpisodeId::new).collect();
+            }
+        }
+
+        if eps.is_empty() {
+            unmatched_files.push(file_name.to_string());
+            continue;
+        }
+
+        eps.sort_by_key(|e| e.as_i64());
+        eps.dedup();
+
+        // Deduplicate duplicate episode matches (e.g. `Show.S01E01.SAMPLE-GROUP.mkv` alongside
+        // the real episode) by keeping the largest video file for each episode set.
+        match best_by_eps.entry(eps) {
+            Entry::Vacant(v) => {
+                v.insert((path.clone(), *size_bytes));
+            }
+            Entry::Occupied(mut o) => {
+                if *size_bytes > o.get().1 {
+                    o.insert((path.clone(), *size_bytes));
+                }
+            }
+        }
+    }
+
+    if best_by_eps.is_empty() {
+        let first = unmatched_files
+            .first()
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        return Err(format!("Could not map completed file '{first}' to an episode"));
+    }
+
+    if !unmatched_files.is_empty() {
+        tracing::warn!(
+            skipped_count = unmatched_files.len(),
+            skipped_files = ?unmatched_files,
+            matched_count = best_by_eps.len(),
+            "CDH skipping unmatched stray/bonus video files while importing matched episodes"
+        );
+    }
+
+    let mut plan: Vec<(PathBuf, Vec<EpisodeId>)> = best_by_eps
+        .into_iter()
+        .map(|(eps, (path, _))| (path, eps))
+        .collect();
+    plan.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(plan)
 }
 
 impl AcquisitionService {
     pub(super) async fn plan_import_files(
         &self,
         td: &tracked_downloads::Model,
-        video_files: &[(PathBuf, Option<String>, u64)],
+        disc: &DiscoveredDownloadFiles,
         td_ep_ids: &[EpisodeId],
     ) -> Result<Vec<(PathBuf, Vec<EpisodeId>)>, String> {
         let Some(item_id) = td.media_item_id else {
@@ -40,7 +170,7 @@ impl AcquisitionService {
         if item.media_type == "movie" {
             // Pick largest video file for single-movie release
             let mut best: Option<(u64, PathBuf)> = None;
-            for (path, _, len) in video_files {
+            for (path, _, len) in &disc.video_files {
                 if best.as_ref().is_none_or(|(b_len, _)| *len > *b_len) {
                     best = Some((*len, path.clone()));
                 }
@@ -51,10 +181,6 @@ impl AcquisitionService {
             return Ok(vec![(path, Vec::new())]);
         }
 
-        if video_files.len() == 1 && !td_ep_ids.is_empty() {
-            return Ok(vec![(video_files[0].0.clone(), td_ep_ids.to_vec())]);
-        }
-
         let item_episodes = episodes::Entity::find()
             .filter(episodes::Column::MediaItemId.eq(item.id))
             .order_by_asc(episodes::Column::SeasonNumber)
@@ -63,57 +189,56 @@ impl AcquisitionService {
             .await
             .map_err(|e| e.to_string())?;
 
-        let mut plan = Vec::with_capacity(video_files.len());
-        for (path, parent_dir, _) in video_files {
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            let parsed = parse_release_name(file_name);
-            let (mut eps, _) =
-                match_release_to_item_episodes(&item.media_type, &parsed, &item_episodes);
-
-            if eps.is_empty()
-                && let Some(dir_name) = parent_dir.as_deref()
-                && let Some(folder_season) = extract_season_from_folder(dir_name)
-                && let Some(bare_ep) = extract_bare_episode_number(file_name)
-            {
-                let mut scene_set = BTreeSet::new();
-                for ep in &item_episodes {
-                    if ep.scene_season_number == Some(folder_season)
-                        && ep.scene_episode_number == Some(bare_ep)
-                    {
-                        scene_set.insert(ep.id);
-                    }
-                }
-                if !scene_set.is_empty() {
-                    eps = scene_set.into_iter().map(EpisodeId::new).collect();
-                } else {
-                    let mut canonical_set = BTreeSet::new();
-                    for ep in &item_episodes {
-                        if ep.season_number == folder_season && ep.episode_number == bare_ep {
-                            canonical_set.insert(ep.id);
-                        }
-                    }
-                    eps = canonical_set.into_iter().map(EpisodeId::new).collect();
-                }
-            }
-
-            if eps.is_empty() {
-                return Err(format!(
-                    "Could not map completed file '{}' to an episode",
-                    file_name
-                ));
-            }
-            plan.push((path.clone(), eps));
-        }
-
-        Ok(plan)
+        plan_series_import_files(
+            &item.media_type,
+            &item_episodes,
+            &disc.video_files,
+            &disc.all_paths,
+            td_ep_ids,
+        )
     }
+}
+
+pub(super) fn validate_output_path_safety(
+    output_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), CoreError> {
+    if output_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::validation(
+            "Completed download path cannot contain '..' components",
+            Some("output_path"),
+        ));
+    }
+    if is_forbidden_system_path(output_path) {
+        return Err(CoreError::validation(
+            format!(
+                "Completed download path '{}' points to a protected system directory",
+                output_path.display()
+            ),
+            Some("output_path"),
+        ));
+    }
+    reject_ancestor_symlinks_for_field(output_path, "output_path")?;
+    if let Some(dd) = data_dir
+        && overlaps_data_dir(output_path, dd)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "Completed download path '{}' cannot overlap Marquee's data directory",
+                output_path.display()
+            ),
+            Some("output_path"),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn discover_output_files(
     output_path: PathBuf,
+    data_dir: Option<PathBuf>,
 ) -> Result<DiscoveredDownloadFiles, CoreError> {
     if output_path
         .components()
@@ -125,6 +250,8 @@ pub(super) async fn discover_output_files(
         ));
     }
     tokio::task::spawn_blocking(move || {
+        validate_output_path_safety(&output_path, data_dir.as_deref())?;
+
         let meta = std::fs::symlink_metadata(&output_path).map_err(|e| {
             CoreError::NotFound(format!(
                 "Output path '{}' does not exist: {e}",
@@ -136,6 +263,28 @@ pub(super) async fn discover_output_files(
                 "Completed download path cannot be a symlink",
                 Some("output_path"),
             ));
+        }
+        if let Ok(canon) = std::fs::canonicalize(&output_path) {
+            if is_forbidden_system_path(&canon) {
+                return Err(CoreError::validation(
+                    format!(
+                        "Completed download path '{}' resolves to a protected system directory",
+                        output_path.display()
+                    ),
+                    Some("output_path"),
+                ));
+            }
+            if let Some(ref dd) = data_dir
+                && overlaps_data_dir(&canon, dd)
+            {
+                return Err(CoreError::validation(
+                    format!(
+                        "Completed download path '{}' resolves inside Marquee's data directory",
+                        output_path.display()
+                    ),
+                    Some("output_path"),
+                ));
+            }
         }
 
         let mut all_paths = Vec::new();
@@ -212,4 +361,136 @@ pub(super) async fn discover_output_files(
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Discovery task panicked: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ep(id: i64, season: i32, episode: i32) -> episodes::Model {
+        episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: 1,
+            season_number: season,
+            episode_number: episode,
+            absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            title: Some(format!("Ep {episode}")),
+            overview: None,
+            air_date: None,
+            air_timestamp: None,
+            runtime_mins: Some(45),
+        }
+    }
+
+    #[test]
+    fn season_pack_dedups_sample_by_largest_file_and_skips_stray_bonus_clips() {
+        let eps = vec![mk_ep(101, 1, 1), mk_ep(102, 1, 2)];
+        let td_eps = vec![EpisodeId::new(101), EpisodeId::new(102)];
+
+        let video_files = vec![
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL-GROUP.mkv"),
+                Some("Show.S01".to_string()),
+                2_000_000_000,
+            ),
+            // Sorts AFTER the real file alphabetically, but much smaller sample!
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL.SAMPLE-GROUP.mkv"),
+                Some("Show.S01".to_string()),
+                45_000_000,
+            ),
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E02.1080p.WEB-DL-GROUP.mkv"),
+                Some("Show.S01".to_string()),
+                2_100_000_000,
+            ),
+            // Unmatched stray bonus clip must NOT fail the whole season pack!
+            (
+                PathBuf::from("/dl/Show.S01/Bonus.Behind.The.Scenes.Interview.mkv"),
+                Some("Show.S01".to_string()),
+                120_000_000,
+            ),
+        ];
+
+        let plan = plan_series_import_files("series", &eps, &video_files, &[], &td_eps).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(
+            plan[0],
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E01.1080p.WEB-DL-GROUP.mkv"),
+                vec![EpisodeId::new(101)]
+            )
+        );
+        assert_eq!(
+            plan[1],
+            (
+                PathBuf::from("/dl/Show.S01/Show.S01E02.1080p.WEB-DL-GROUP.mkv"),
+                vec![EpisodeId::new(102)]
+            )
+        );
+    }
+
+    #[test]
+    fn season_pack_rejects_one_file_fallback_when_unextracted_archives_exist() {
+        let eps = vec![mk_ep(101, 1, 1), mk_ep(102, 1, 2)];
+        let td_eps = vec![EpisodeId::new(101), EpisodeId::new(102)];
+        let video_files = vec![(
+            PathBuf::from("/dl/Show.S01/Show.S01.SAMPLE-GROUP.mkv"),
+            Some("Show.S01".to_string()),
+            30_000_000,
+        )];
+        let all_paths = vec![
+            PathBuf::from("/dl/Show.S01/Show.S01.SAMPLE-GROUP.mkv"),
+            PathBuf::from("/dl/Show.S01/Show.S01.rar"),
+            PathBuf::from("/dl/Show.S01/Show.S01.r00"),
+        ];
+
+        let err = plan_series_import_files("series", &eps, &video_files, &all_paths, &td_eps)
+            .unwrap_err();
+        assert!(err.contains("unextracted archive"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_output_files_rejects_ancestor_symlinks_and_data_dir_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let real_dl = tmp.path().join("downloads");
+        let nested_real = real_dl.join("Release");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&nested_real).unwrap();
+        std::fs::write(nested_real.join("Movie.2025.mkv"), b"video").unwrap();
+
+        // Ancestor symlink pointing to real_dl -> rejected.
+        let sym_ancestor = tmp.path().join("sym_dl");
+        std::os::unix::fs::symlink(&real_dl, &sym_ancestor).unwrap();
+        let err = discover_output_files(sym_ancestor.join("Release"), Some(data_dir.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Validation { .. }));
+
+        // Path inside data_dir -> rejected.
+        let inside_data = data_dir.join("backups");
+        std::fs::create_dir_all(&inside_data).unwrap();
+        let err_data = discover_output_files(inside_data, Some(data_dir.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_data, CoreError::Validation { .. }));
+
+        // Ancestor of data_dir -> rejected (overlaps data_dir).
+        let err_anc = discover_output_files(tmp.path().to_path_buf(), Some(data_dir.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_anc, CoreError::Validation { .. }));
+
+        // Clean sibling directory -> allowed.
+        let ok = discover_output_files(nested_real, Some(data_dir))
+            .await
+            .unwrap();
+        assert_eq!(ok.video_files.len(), 1);
+    }
 }
