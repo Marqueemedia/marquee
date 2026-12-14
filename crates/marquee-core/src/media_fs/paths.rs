@@ -269,8 +269,9 @@ pub fn validate_non_root_non_system_path(
 fn is_forbidden_system_recycle_root(norm: &Path) -> bool {
     let s = norm.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
     matches!(
-        trimmed,
+        lower.as_str(),
         "" | "/"
             | "/bin"
             | "/boot"
@@ -286,11 +287,13 @@ fn is_forbidden_system_recycle_root(norm: &Path) -> bool {
             | "/root"
             | "/run"
             | "/sbin"
+            | "/share"
             | "/srv"
             | "/sys"
             | "/tmp"
             | "/usr"
             | "/var"
+            | "/volumes"
     )
 }
 
@@ -768,8 +771,16 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
     matches!(
         lower.as_str(),
         "@eadir"
+            | "@recycle"
+            | "@recently-snapshot"
+            | "@transcode"
+            | "@__thumb"
+            | "@tmp"
+            | "@sharesnap"
+            | "~snapshot"
             | "#recycle"
             | "$recycle.bin"
+            | "lost+found"
             | "system volume information"
             | "bdmv"
             | "certificate"
@@ -854,12 +865,18 @@ mod tests {
 
     #[test]
     fn recycle_bin_rejects_system_dirs_and_root_ancestors() {
-        for forbidden in ["/media", "/tmp", "/home", "/etc", "/var", "/mnt", "/"] {
+        for forbidden in [
+            "/media", "/tmp", "/home", "/etc", "/var", "/mnt", "/share", "/volumes", "/Volumes",
+            "/",
+        ] {
             assert!(
                 validate_recycle_bin_path(Path::new(forbidden)).is_err(),
                 "expected system dir '{forbidden}' to be rejected"
             );
         }
+        // Dedicated subdirectories under NAS mount roots are allowed.
+        assert!(validate_recycle_bin_path(Path::new("/share/media/.recycle")).is_ok());
+        assert!(validate_recycle_bin_path(Path::new("/volumes/media/.recycle")).is_ok());
 
         let tmp = tempfile::tempdir().unwrap();
         let media = tmp.path().join("media");
@@ -983,6 +1000,39 @@ mod tests {
                     "path"
                 )
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn is_ignored_dir_name_skips_nas_and_linux_system_directories() {
+        for ignored in [
+            "@eaDir",
+            "@Recycle",
+            "@recycle",
+            "@Recently-Snapshot",
+            "@transcode",
+            "@__thumb",
+            "@TMP",
+            "@sharesnap",
+            "~snapshot",
+            "~SNAPSHOT",
+            "#recycle",
+            "$RECYCLE.BIN",
+            "lost+found",
+            "LOST+FOUND",
+            ".Trash-1000",
+        ] {
+            assert!(
+                is_ignored_dir_name(ignored),
+                "expected '{ignored}' to be ignored"
+            );
+        }
+
+        for keep in ["Season 01", "Movies", "Anime", "Lost (2004)"] {
+            assert!(
+                !is_ignored_dir_name(keep),
+                "expected media dir '{keep}' not to be ignored"
             );
         }
     }

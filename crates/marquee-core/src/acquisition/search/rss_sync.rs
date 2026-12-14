@@ -20,13 +20,14 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter
 use tokio_util::sync::CancellationToken;
 
 use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest};
-use crate::acquisition::{AcquisitionService, classify_indexer_error};
+use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
+use crate::quality::profile_view_to_domain;
 
 use super::matching::{
-    ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, evaluate_upgrade_over_target,
-    looks_like_tv_release, match_release_to_item_episodes, normalize_match_title,
-    release_external_id_matches,
+    ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
+    evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
+    normalize_candidate_size_bytes, normalize_match_title, release_external_id_matches,
 };
 use super::{RssSyncSummary, indexer_matches_target_tags};
 
@@ -58,6 +59,14 @@ type RssWatermark = (String, Option<DateTime<FixedOffset>>);
 
 impl AcquisitionService {
     pub async fn rss_sync(&self, cancel: CancellationToken) -> Result<RssSyncSummary, CoreError> {
+        if crate::media_fs::load_media_management_config(&self.config_store)
+            .await?
+            .read_only_mode
+        {
+            tracing::warn!("Read-Only Safe Mode is enabled; skipping RSS sync");
+            return Ok(RssSyncSummary::default());
+        }
+
         let now = Utc::now();
         let Some(state) = self.load_rss_sync_state(now).await? else {
             return Ok(RssSyncSummary::default());
@@ -153,12 +162,16 @@ impl AcquisitionService {
                 .collect();
             let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
 
-            let items = media_items::Entity::find()
-                .filter(media_items::Column::Id.is_in(item_ids.clone()))
-                .all(conn)
-                .await?;
-            let items_by_id: HashMap<i64, media_items::Model> =
-                items.into_iter().map(|i| (i.id, i)).collect();
+            let mut items_by_id: HashMap<i64, media_items::Model> = HashMap::new();
+            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for item in media_items::Entity::find()
+                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    items_by_id.insert(item.id, item);
+                }
+            }
 
             let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
             for item in items_by_id.values() {
@@ -167,27 +180,31 @@ impl AcquisitionService {
                     alias_map.entry(norm).or_default().push(item.id);
                 }
             }
-            for alias in media_aliases::Entity::find()
-                .filter(media_aliases::Column::MediaItemId.is_in(item_ids.clone()))
-                .all(conn)
-                .await?
-            {
-                let norm = normalize_match_title(&alias.alias);
-                if !norm.is_empty() {
-                    alias_map.entry(norm).or_default().push(alias.media_item_id);
+            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for alias in media_aliases::Entity::find()
+                    .filter(media_aliases::Column::MediaItemId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    let norm = normalize_match_title(&alias.alias);
+                    if !norm.is_empty() {
+                        alias_map.entry(norm).or_default().push(alias.media_item_id);
+                    }
                 }
             }
 
-            let ext_rows = media_external_ids::Entity::find()
-                .filter(media_external_ids::Column::MediaItemId.is_in(item_ids.clone()))
-                .all(conn)
-                .await?;
             let mut ext_by_item_rows: HashMap<i64, Vec<media_external_ids::Model>> = HashMap::new();
-            for row in ext_rows {
-                ext_by_item_rows
-                    .entry(row.media_item_id)
-                    .or_default()
-                    .push(row);
+            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for row in media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::MediaItemId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    ext_by_item_rows
+                        .entry(row.media_item_id)
+                        .or_default()
+                        .push(row);
+                }
             }
             let mut ext_ids_by_item: HashMap<i64, ItemExternalIds> = HashMap::new();
             let mut ext_lookup = ExternalIdLookup::default();
@@ -207,37 +224,45 @@ impl AcquisitionService {
 
             let mut tags_by_indexer: HashMap<i64, Vec<TagId>> = HashMap::new();
             let rss_idx_ids: Vec<i64> = rss_indexers.iter().map(|i| i.id).collect();
-            for jt in indexer_tags::Entity::find()
-                .filter(indexer_tags::Column::IndexerId.is_in(rss_idx_ids))
-                .all(conn)
-                .await?
-            {
-                tags_by_indexer
-                    .entry(jt.indexer_id)
-                    .or_default()
-                    .push(TagId::new(jt.tag_id));
+            for chunk in rss_idx_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for jt in indexer_tags::Entity::find()
+                    .filter(indexer_tags::Column::IndexerId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    tags_by_indexer
+                        .entry(jt.indexer_id)
+                        .or_default()
+                        .push(TagId::new(jt.tag_id));
+                }
             }
 
             let mut tags_by_target: HashMap<i64, Vec<TagId>> = HashMap::new();
-            for jt in version_target_tags::Entity::find()
-                .filter(version_target_tags::Column::VersionTargetId.is_in(target_ids))
-                .all(conn)
-                .await?
-            {
-                tags_by_target
-                    .entry(jt.version_target_id)
-                    .or_default()
-                    .push(TagId::new(jt.tag_id));
+            for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for jt in version_target_tags::Entity::find()
+                    .filter(version_target_tags::Column::VersionTargetId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    tags_by_target
+                        .entry(jt.version_target_id)
+                        .or_default()
+                        .push(TagId::new(jt.tag_id));
+                }
             }
 
-            let blocklist_rows = download_blocklist::Entity::find()
-                .filter(
-                    Condition::any()
-                        .add(download_blocklist::Column::MediaItemId.is_in(item_ids))
-                        .add(download_blocklist::Column::MediaItemId.is_null()),
-                )
+            let mut blocklist_rows = download_blocklist::Entity::find()
+                .filter(download_blocklist::Column::MediaItemId.is_null())
                 .all(conn)
                 .await?;
+            for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                blocklist_rows.extend(
+                    download_blocklist::Entity::find()
+                        .filter(download_blocklist::Column::MediaItemId.is_in(chunk.iter().copied()))
+                        .all(conn)
+                        .await?,
+                );
+            }
             let mut block_titles: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
             let mut block_hashes: HashMap<Option<i64>, HashSet<String>> = HashMap::new();
             for b in blocklist_rows {
@@ -276,11 +301,11 @@ impl AcquisitionService {
         }
 
         let ruleset = self.quality.compiled_ruleset().await?;
+        let global_limits = self.quality.global_size_limits().await?;
         let mut profiles_cache: HashMap<i64, QualityProfile> = HashMap::new();
         for prof in self.quality.list_profiles().await? {
-            if let Ok(domain_p) = self.quality.get_domain_profile(prof.id).await {
-                profiles_cache.insert(prof.id.as_i64(), domain_p);
-            }
+            let effective = profile_view_to_domain(&prof).with_global_size_limits(&global_limits);
+            profiles_cache.insert(prof.id.as_i64(), effective);
         }
         let bad_groups = self.quality.active_bad_groups().await;
 
@@ -480,19 +505,6 @@ impl AcquisitionService {
                     continue;
                 }
 
-                let ctx = ScoreContext {
-                    size_bytes: rel.size_bytes,
-                    runtime_mins: item.runtime_mins,
-                    indexer_flags: &rel.flags,
-                    original_language: item.original_language.as_deref(),
-                    community_bad_groups: &state.bad_groups,
-                    seadex_match: None,
-                };
-                let eval = score_release_with_context(&rel.title, profile, &state.ruleset, &ctx);
-                if !eval.accepted {
-                    continue;
-                }
-
                 self.ensure_rss_target_details_loaded(item, target.id, lazy)
                     .await?;
 
@@ -520,6 +532,20 @@ impl AcquisitionService {
                     (eps, sp)
                 };
 
+                let normalized_size = normalize_candidate_size_bytes(rel.size_bytes, ep_ids.len());
+                let ctx = ScoreContext {
+                    size_bytes: normalized_size,
+                    runtime_mins: item.runtime_mins,
+                    indexer_flags: &rel.flags,
+                    original_language: item.original_language.as_deref(),
+                    community_bad_groups: &state.bad_groups,
+                    seadex_match: None,
+                };
+                let eval = score_release_with_context(&rel.title, profile, &state.ruleset, &ctx);
+                if !eval.accepted {
+                    continue;
+                }
+
                 let target_files = lazy
                     .existing_by_target
                     .get(&target.id)
@@ -529,8 +555,19 @@ impl AcquisitionService {
                 let empty_mon = HashMap::new();
                 let f_ep_map = lazy.file_ep_by_target.get(&target.id).unwrap_or(&empty_fmap);
                 let ep_mon = target_ep_mon.unwrap_or(&empty_mon);
-                let (upgrade_ok, _, _) = evaluate_upgrade_over_target(
+                let upgrade_eval = candidate_eval_for_upgrade(
+                    &rel.title,
                     &eval,
+                    &rel.flags,
+                    normalized_size,
+                    item.runtime_mins,
+                    item.original_language.as_deref(),
+                    &state.bad_groups,
+                    profile,
+                    &state.ruleset,
+                );
+                let (upgrade_ok, _, _) = evaluate_upgrade_over_target(
+                    &upgrade_eval,
                     &UpgradeTargetContext {
                         matched_ep_ids: &ep_ids,
                         existing_files: target_files,
@@ -538,6 +575,7 @@ impl AcquisitionService {
                         target_ep_mon: ep_mon,
                         runtime_mins: item.runtime_mins,
                         original_language: item.original_language.as_deref(),
+                        community_bad_groups: &state.bad_groups,
                         profile,
                         ruleset: &state.ruleset,
                     },
@@ -562,6 +600,7 @@ impl AcquisitionService {
                     info_hash: rel.info_hash.clone(),
                     is_season_pack,
                     bypass_delay: false,
+                    fallback_triggered: false,
                 };
 
                 match self.hold_or_grab_release(grab_req).await {
@@ -602,15 +641,19 @@ impl AcquisitionService {
             let mut f_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
             if !files.is_empty() {
                 let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
-                for j in media_file_episodes::Entity::find()
-                    .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
-                    .all(conn)
-                    .await?
-                {
-                    f_ep_map
-                        .entry(j.media_file_id)
-                        .or_default()
-                        .push(j.episode_id);
+                for chunk in fids.chunks(SQL_IN_CHUNK_SIZE) {
+                    for j in media_file_episodes::Entity::find()
+                        .filter(
+                            media_file_episodes::Column::MediaFileId.is_in(chunk.iter().copied()),
+                        )
+                        .all(conn)
+                        .await?
+                    {
+                        f_ep_map
+                            .entry(j.media_file_id)
+                            .or_default()
+                            .push(j.episode_id);
+                    }
                 }
             }
             let ep_mon: HashMap<i64, bool> = version_target_episodes::Entity::find()

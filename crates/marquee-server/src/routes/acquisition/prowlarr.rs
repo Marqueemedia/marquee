@@ -9,6 +9,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::DEDUP_PROWLARR_SYNC;
 use marquee_core::{
     EnqueueJobRequest, ProwlarrConfigView, ProwlarrTestResult, SaveProwlarrConfigInput,
 };
@@ -231,7 +232,7 @@ async fn sync_prowlarr(
         .enqueue(EnqueueJobRequest {
             kind: marquee_core::JOB_PROWLARR_SYNC.to_string(),
             queue_class: QueueClass::ExternalApi,
-            dedup_key: Some("prowlarr_sync".to_string()),
+            dedup_key: Some(DEDUP_PROWLARR_SYNC.to_string()),
             priority: 10,
             payload: json!({
                 "sync_indexers": body.sync_indexers,

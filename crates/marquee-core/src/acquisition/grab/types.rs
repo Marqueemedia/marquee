@@ -4,9 +4,9 @@ use marquee_domain::{
     DelayedGrabState, DownloadClientId, DownloadProtocol, DownloadState, EpisodeId, IndexerId,
     MediaItemId, PendingDelayedGrabId, TrackedDownloadId, VersionTargetId,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GrabReleaseRequest {
     pub version_target_id: VersionTargetId,
     pub episode_ids: Vec<EpisodeId>,
@@ -23,6 +23,8 @@ pub struct GrabReleaseRequest {
     pub info_hash: Option<String>,
     pub is_season_pack: bool,
     pub bypass_delay: bool,
+    #[serde(default)]
+    pub fallback_triggered: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

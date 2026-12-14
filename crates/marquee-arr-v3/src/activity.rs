@@ -10,6 +10,10 @@ use chrono::{Duration, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use marquee_core::jobs::{
+    DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_MISSING_UPGRADE_SWEEP,
+    DEDUP_RSS_SYNC, library_scan_dedup_key,
+};
 use marquee_core::{
     ActivityHistoryFilter, AppRuntime, AuthPrincipal, CoreError, EnqueueJobRequest,
     JOB_COLLECTION_SYNC, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN,
@@ -236,6 +240,21 @@ pub async fn run_command(
         payload_map.insert("library_id".to_string(), json!(lib.id.as_i64()));
     }
 
+    let scoped_library_id = payload_map.get("library_id").and_then(Value::as_i64);
+    let dedup_key = match job_kind {
+        JOB_COMPLETED_DOWNLOAD_HANDLING => Some(DEDUP_CDH.to_string()),
+        JOB_RSS_SYNC => Some(DEDUP_RSS_SYNC.to_string()),
+        JOB_MISSING_UPGRADE_SWEEP => Some(DEDUP_MISSING_UPGRADE_SWEEP.to_string()),
+        JOB_CONFIG_BACKUP => Some(DEDUP_CONFIG_BACKUP.to_string()),
+        JOB_LIBRARY_RESCAN => Some(
+            scoped_library_id
+                .map(library_scan_dedup_key)
+                .unwrap_or_else(|| DEDUP_LIBRARY_SCAN_ALL.to_string()),
+        ),
+        JOB_LIBRARY_SCAN => scoped_library_id.map(library_scan_dedup_key),
+        _ => None,
+    };
+
     let payload = Value::Object(payload_map);
 
     let enqueued = runtime
@@ -243,7 +262,7 @@ pub async fn run_command(
         .enqueue(EnqueueJobRequest {
             kind: job_kind.to_string(),
             queue_class,
-            dedup_key: None,
+            dedup_key,
             priority: 5,
             payload,
             max_attempts: 1,

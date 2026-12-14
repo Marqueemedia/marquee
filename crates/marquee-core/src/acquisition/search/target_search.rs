@@ -19,12 +19,13 @@ use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
 use marquee_integrations::indexers::{IndexerClient, RawRelease, SearchQueryParams};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::acquisition::{AcquisitionService, classify_indexer_error};
+use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
 
 use super::matching::{
-    ItemExternalIds, UpgradeTargetContext, evaluate_upgrade_over_target, looks_like_tv_release,
-    match_release_to_item_episodes, release_external_id_matches,
+    ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
+    evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
+    normalize_candidate_size_bytes, release_external_id_matches,
 };
 use super::{
     EvaluatedReleaseView, IndexerSearchTelemetry, TargetSearchResult, indexer_matches_target_tags,
@@ -86,7 +87,7 @@ impl AcquisitionService {
         let profile = match ctx.target.quality_profile_id {
             Some(profile_id) => Some(
                 self.quality
-                    .get_domain_profile(QualityProfileId::new(profile_id))
+                    .get_effective_domain_profile(QualityProfileId::new(profile_id))
                     .await?,
             ),
             None if interactive => None,
@@ -209,15 +210,17 @@ impl AcquisitionService {
         let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
         if !existing_files.is_empty() {
             let fids: Vec<i64> = existing_files.iter().map(|f| f.id).collect();
-            for j in media_file_episodes::Entity::find()
-                .filter(media_file_episodes::Column::MediaFileId.is_in(fids))
-                .all(conn)
-                .await?
-            {
-                file_ep_map
-                    .entry(j.media_file_id)
-                    .or_default()
-                    .push(j.episode_id);
+            for chunk in fids.chunks(SQL_IN_CHUNK_SIZE) {
+                for j in media_file_episodes::Entity::find()
+                    .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    file_ep_map
+                        .entry(j.media_file_id)
+                        .or_default()
+                        .push(j.episode_id);
+                }
             }
         }
         let item_episodes = if item.media_type != "movie" {
@@ -258,15 +261,17 @@ impl AcquisitionService {
         let mut idx_tags_map: HashMap<i64, Vec<TagId>> = HashMap::new();
         if !all_enabled.is_empty() {
             let idx_ids: Vec<i64> = all_enabled.iter().map(|i| i.id).collect();
-            for jt in indexer_tags::Entity::find()
-                .filter(indexer_tags::Column::IndexerId.is_in(idx_ids))
-                .all(conn)
-                .await?
-            {
-                idx_tags_map
-                    .entry(jt.indexer_id)
-                    .or_default()
-                    .push(TagId::new(jt.tag_id));
+            for chunk in idx_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                for jt in indexer_tags::Entity::find()
+                    .filter(indexer_tags::Column::IndexerId.is_in(chunk.iter().copied()))
+                    .all(conn)
+                    .await?
+                {
+                    idx_tags_map
+                        .entry(jt.indexer_id)
+                        .or_default()
+                        .push(TagId::new(jt.tag_id));
+                }
             }
         }
         let eligible_indexers: Vec<indexers::Model> = all_enabled
@@ -425,9 +430,60 @@ impl AcquisitionService {
                 .as_deref()
                 .is_some_and(|h| env.block_hashes.contains(&h.trim().to_ascii_lowercase()));
 
+        let pre_parsed = parse_release_name(&rel.title);
+        let (matched_eps, is_season_pack, mut ep_reasons) = if env.ctx.item.media_type == "movie" {
+            let mut r = Vec::new();
+            if looks_like_tv_release(&pre_parsed, &rel.categories) {
+                r.push("TV/episodic release rejected for movie target".to_string());
+            }
+            (Vec::new(), false, r)
+        } else {
+            let mut r = Vec::new();
+            let (eps, sp) = match_release_to_item_episodes(
+                &env.ctx.item.media_type,
+                &pre_parsed,
+                &env.ctx.item_episodes,
+            );
+            if eps.is_empty() {
+                r.push("Could not match release to any known episode".to_string());
+            } else {
+                // Enforce requested season/episode scope when searching a specific season or episode
+                if let Some(req_s) = env.season {
+                    let in_scope = eps.iter().any(|eid| {
+                        env.ep_by_id.get(&eid.as_i64()).is_some_and(|e| {
+                            e.season_number == req_s
+                                && env.episode.is_none_or(|req_e| e.episode_number == req_e)
+                        })
+                    });
+                    if !in_scope {
+                        r.push(match env.episode {
+                            Some(req_e) => {
+                                format!("Release does not match requested S{req_s:02}E{req_e:02}")
+                            }
+                            None => format!("Release does not match requested Season {req_s}"),
+                        });
+                    }
+                }
+                if !env.interactive
+                    && !eps.iter().any(|eid| {
+                        env.ctx
+                            .target_ep_mon
+                            .get(&eid.as_i64())
+                            .copied()
+                            .unwrap_or(true)
+                    })
+                {
+                    r.push("Matched episode(s) are unmonitored".to_string());
+                }
+            }
+            (eps, sp, r)
+        };
+
+        let normalized_size = normalize_candidate_size_bytes(rel.size_bytes, matched_eps.len());
+
         let (eval, mut reasons) = if let Some(prof) = env.profile {
             let ctx = ScoreContext {
-                size_bytes: rel.size_bytes,
+                size_bytes: normalized_size,
                 runtime_mins: env.ctx.item.runtime_mins,
                 indexer_flags: &rel.flags,
                 original_language: env.ctx.item.original_language.as_deref(),
@@ -438,12 +494,11 @@ impl AcquisitionService {
             let r = std::mem::take(&mut e.rejection_reasons);
             (e, r)
         } else {
-            let parsed = parse_release_name(&rel.title);
-            let quality = marquee_domain::quality::resolve_quality_name(&parsed);
+            let quality = marquee_domain::quality::resolve_quality_name(&pre_parsed);
             (
                 ReleaseEvaluation {
                     raw_title: rel.title.clone(),
-                    parsed,
+                    parsed: pre_parsed,
                     quality,
                     quality_rank: None,
                     quality_allowed: true,
@@ -490,58 +545,25 @@ impl AcquisitionService {
             reasons.push("Release external ID does not match media item".to_string());
         }
 
-        let (matched_eps, is_season_pack) = if env.ctx.item.media_type == "movie" {
-            if looks_like_tv_release(&eval.parsed, &rel.categories) {
-                reasons.push("TV/episodic release rejected for movie target".to_string());
-            }
-            (Vec::new(), false)
-        } else {
-            let (eps, sp) = match_release_to_item_episodes(
-                &env.ctx.item.media_type,
-                &eval.parsed,
-                &env.ctx.item_episodes,
-            );
-            if eps.is_empty() {
-                reasons.push("Could not match release to any known episode".to_string());
-            } else {
-                // Enforce requested season/episode scope when searching a specific season or episode
-                if let Some(req_s) = env.season {
-                    let in_scope = eps.iter().any(|eid| {
-                        env.ep_by_id.get(&eid.as_i64()).is_some_and(|e| {
-                            e.season_number == req_s
-                                && env.episode.is_none_or(|req_e| e.episode_number == req_e)
-                        })
-                    });
-                    if !in_scope {
-                        reasons.push(match env.episode {
-                            Some(req_e) => {
-                                format!("Release does not match requested S{req_s:02}E{req_e:02}")
-                            }
-                            None => format!("Release does not match requested Season {req_s}"),
-                        });
-                    }
-                }
-                if !env.interactive
-                    && !eps.iter().any(|eid| {
-                        env.ctx
-                            .target_ep_mon
-                            .get(&eid.as_i64())
-                            .copied()
-                            .unwrap_or(true)
-                    })
-                {
-                    reasons.push("Matched episode(s) are unmonitored".to_string());
-                }
-            }
-            (eps, sp)
-        };
+        reasons.append(&mut ep_reasons);
 
         let (upgrade_ok, is_upgrade_candidate, upgrade_reason) = if let Some(prof) = env.profile {
             if env.ctx.item.media_type != "movie" && matched_eps.is_empty() {
                 (true, false, None)
             } else {
-                evaluate_upgrade_over_target(
+                let upgrade_eval = candidate_eval_for_upgrade(
+                    &rel.title,
                     &eval,
+                    &rel.flags,
+                    normalized_size,
+                    env.ctx.item.runtime_mins,
+                    env.ctx.item.original_language.as_deref(),
+                    &env.bad_groups,
+                    prof,
+                    env.ruleset,
+                );
+                evaluate_upgrade_over_target(
+                    &upgrade_eval,
                     &UpgradeTargetContext {
                         matched_ep_ids: &matched_eps,
                         existing_files: &env.ctx.existing_files,
@@ -549,6 +571,7 @@ impl AcquisitionService {
                         target_ep_mon: &env.ctx.target_ep_mon,
                         runtime_mins: env.ctx.item.runtime_mins,
                         original_language: env.ctx.item.original_language.as_deref(),
+                        community_bad_groups: &env.bad_groups,
                         profile: prof,
                         ruleset: env.ruleset,
                     },

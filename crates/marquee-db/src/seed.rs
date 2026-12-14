@@ -110,6 +110,7 @@ const CANONICAL_QUALITY_DEFS: &[QualityDefSpec] = &[
 const DEFAULT_SCHEDULES: &[(&str, i32)] = &[
     ("session_cleanup", 3600),
     ("audit_log_pruning", 86_400),
+    ("housekeeping_pruning", 86_400),
     ("config_backup", 86_400),
     ("recycle_bin_cleanup", 86_400),
     ("completed_download_handling", 60),
@@ -285,13 +286,21 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
         scores_4k.push((id, 600));
     }
 
-    // 2. Seed 4 Classic (Advanced) Quality Profiles
-    type AdvancedProfileSpec<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [(i64, i32)]);
+    // 2. Seed 4 Classic (Advanced) Quality Profiles with achievable format-score cutoffs.
+    type AdvancedProfileSpec<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        i32,
+        &'a [&'a str],
+        &'a [(i64, i32)],
+    );
     let advanced_specs: &[AdvancedProfileSpec<'_>] = &[
         (
             "HD-1080p",
             "any",
             "Bluray-1080p",
+            500,
             &["Bluray-1080p", "WEBDL-1080p", "WEBRip-1080p", "HDTV-1080p"],
             &scores_1080,
         ),
@@ -299,6 +308,7 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
             "Ultra-HD (4K HDR)",
             "any",
             "Bluray-2160p",
+            2000,
             &["Bluray-2160p", "WEBDL-2160p", "WEBRip-2160p"],
             &scores_4k,
         ),
@@ -306,6 +316,7 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
             "Remux 2160p",
             "movie",
             "Remux-2160p",
+            2000,
             &["Remux-2160p", "Bluray-2160p", "WEBDL-2160p"],
             &scores_4k,
         ),
@@ -313,6 +324,7 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
             "Any (720p/1080p)",
             "any",
             "Bluray-1080p",
+            500,
             &[
                 "Bluray-1080p",
                 "WEBDL-1080p",
@@ -327,14 +339,14 @@ async fn seed_builtin_quality_tx(tx: &DatabaseTransaction) -> Result<()> {
         ),
     ];
 
-    for &(name, media_type, cutoff, allowed, scores) in advanced_specs {
+    for &(name, media_type, cutoff, cutoff_format_score, allowed, scores) in advanced_specs {
         insert_seeded_profile_tx(
             tx,
             name,
             media_type,
             "advanced",
             cutoff,
-            10_000,
+            cutoff_format_score,
             allowed,
             scores,
             None,
@@ -813,11 +825,19 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
         .collect();
 
     let now = Utc::now();
+    let mut daily_slot: i64 = 0;
     for &(task_key, interval_secs) in DEFAULT_SCHEDULES {
+        let stagger_secs = if interval_secs >= 86_400 {
+            daily_slot += 1;
+            daily_slot * 1800
+        } else {
+            0
+        };
         if existing.contains(task_key) {
             continue;
         }
-        let next_run_at = (now + Duration::seconds(i64::from(interval_secs))).fixed_offset();
+        let next_run_at =
+            (now + Duration::seconds(i64::from(interval_secs) + stagger_secs)).fixed_offset();
         let model = job_schedules::ActiveModel {
             task_key: Set(task_key.to_string()),
             enabled: Set(true),
@@ -834,4 +854,59 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn seed_sets_achievable_advanced_cutoffs_housekeeping_and_staggered_daily_schedules() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("seed_test.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+
+        let profiles = quality_profiles::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap();
+        let cutoff_of = |name: &str| {
+            profiles
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.cutoff_format_score)
+        };
+        assert_eq!(cutoff_of("HD-1080p"), Some(500));
+        assert_eq!(cutoff_of("Any (720p/1080p)"), Some(500));
+        assert_eq!(cutoff_of("Ultra-HD (4K HDR)"), Some(2000));
+        assert_eq!(cutoff_of("Remux 2160p"), Some(2000));
+
+        let schedules = job_schedules::Entity::find()
+            .all(pools.read().conn())
+            .await
+            .unwrap();
+        assert!(
+            schedules
+                .iter()
+                .any(|s| s.task_key == "housekeeping_pruning" && s.interval_secs == 86_400),
+            "expected daily housekeeping_pruning schedule"
+        );
+
+        let mut daily_next_runs: Vec<i64> = schedules
+            .iter()
+            .filter(|s| s.interval_secs >= 86_400)
+            .map(|s| s.next_run_at.timestamp())
+            .collect();
+        daily_next_runs.sort_unstable();
+        assert!(daily_next_runs.len() >= 8);
+        for pair in daily_next_runs.windows(2) {
+            assert_eq!(
+                pair[1] - pair[0],
+                1800,
+                "daily schedules must be staggered by 30 minutes"
+            );
+        }
+    }
 }

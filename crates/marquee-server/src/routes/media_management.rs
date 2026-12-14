@@ -12,6 +12,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::{DEDUP_RECYCLE_BIN_CLEANUP, organize_apply_dedup_key};
 use marquee_core::{
     AddImportExclusionInput, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
     BulkOrganizePreviewResponse, BulkOrganizeTargetPreview, EnqueueJobRequest,
@@ -566,7 +567,7 @@ async fn organize_apply(
         .enqueue(EnqueueJobRequest {
             kind: JOB_ORGANIZE_APPLY.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some(format!("organize_apply:{target_id}")),
+            dedup_key: Some(organize_apply_dedup_key(target_id)),
             priority: 5,
             payload: json!({ "target_id": target_id }),
             max_attempts: 1,
@@ -855,7 +856,7 @@ async fn trigger_recycle_bin_cleanup(
         .enqueue(EnqueueJobRequest {
             kind: JOB_RECYCLE_BIN_CLEANUP.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some("recycle_bin_cleanup".to_string()),
+            dedup_key: Some(DEDUP_RECYCLE_BIN_CLEANUP.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,

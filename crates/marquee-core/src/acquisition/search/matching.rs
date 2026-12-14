@@ -87,10 +87,57 @@ pub(crate) fn match_release_to_item_episodes(
     (matched.into_iter().map(EpisodeId::new).collect(), is_season_pack)
 }
 
+/// Normalize a candidate release's total byte size to a per-episode byte size when the release
+/// covers multiple episodes (e.g., a season pack or multi-episode release), so MB/min and
+/// `SizeSpecification` rules compare apples-to-apples with single-episode `media_files`.
+pub(super) fn normalize_candidate_size_bytes(
+    size_bytes: Option<u64>,
+    matched_episode_count: usize,
+) -> Option<u64> {
+    let bytes = size_bytes.filter(|&b| b > 0)?;
+    if matched_episode_count > 1 {
+        Some((bytes / (matched_episode_count as u64)).max(1))
+    } else {
+        Some(bytes)
+    }
+}
+
+/// Score a candidate release for upgrade comparison against on-disk `media_files` without
+/// non-persisted `indexer_flags` (e.g. `G_Freeleech`, `Internal`) so transient indexer flags
+/// cannot trigger infinite upgrade loops while still contributing to acceptance and ranking.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn candidate_eval_for_upgrade<'a>(
+    raw_title: &str,
+    base_eval: &ReleaseEvaluation,
+    indexer_flags: &[String],
+    size_bytes: Option<u64>,
+    runtime_mins: Option<i32>,
+    original_language: Option<&'a str>,
+    community_bad_groups: &'a [String],
+    profile: &QualityProfile,
+    ruleset: &marquee_domain::quality::CompiledRuleset,
+) -> ReleaseEvaluation {
+    if indexer_flags.is_empty() {
+        return base_eval.clone();
+    }
+    let ctx = ScoreContext {
+        size_bytes,
+        runtime_mins,
+        indexer_flags: &[],
+        original_language,
+        community_bad_groups,
+        seadex_match: None,
+    };
+    let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
+    eval.accepted = base_eval.accepted;
+    eval
+}
+
 fn score_media_file(
     f: &media_files::Model,
     runtime_mins: Option<i32>,
     original_language: Option<&str>,
+    community_bad_groups: &[String],
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -104,7 +151,7 @@ fn score_media_file(
         runtime_mins,
         indexer_flags: &[],
         original_language,
-        community_bad_groups: &[],
+        community_bad_groups,
         seadex_match: None,
     };
     score_release_with_context(name, profile, ruleset, &ctx)
@@ -135,6 +182,7 @@ pub(crate) struct UpgradeTargetContext<'a> {
     pub target_ep_mon: &'a HashMap<i64, bool>,
     pub runtime_mins: Option<i32>,
     pub original_language: Option<&'a str>,
+    pub community_bad_groups: &'a [String],
     pub profile: &'a QualityProfile,
     pub ruleset: &'a marquee_domain::quality::CompiledRuleset,
 }
@@ -149,6 +197,7 @@ pub(crate) fn evaluate_upgrade_over_target(
     let target_ep_mon = target_ctx.target_ep_mon;
     let runtime_mins = target_ctx.runtime_mins;
     let original_language = target_ctx.original_language;
+    let community_bad_groups = target_ctx.community_bad_groups;
     let profile = target_ctx.profile;
     let ruleset = target_ctx.ruleset;
     if matched_ep_ids.is_empty() {
@@ -157,7 +206,16 @@ pub(crate) fn evaluate_upgrade_over_target(
         }
         let evals: Vec<ReleaseEvaluation> = existing_files
             .iter()
-            .map(|f| score_media_file(f, runtime_mins, original_language, profile, ruleset))
+            .map(|f| {
+                score_media_file(
+                    f,
+                    runtime_mins,
+                    original_language,
+                    community_bad_groups,
+                    profile,
+                    ruleset,
+                )
+            })
             .collect();
         if let Some(best_cur) = pick_best_eval(evals.iter()) {
             let decision = is_upgrade(best_cur, cand_eval, profile);
@@ -189,7 +247,14 @@ pub(crate) fn evaluate_upgrade_over_target(
             if overlaps {
                 file_evals.insert(
                     f.id,
-                    score_media_file(f, runtime_mins, original_language, profile, ruleset),
+                    score_media_file(
+                        f,
+                        runtime_mins,
+                        original_language,
+                        community_bad_groups,
+                        profile,
+                        ruleset,
+                    ),
                 );
                 for &eid in f_eps {
                     if matched_set.contains(&eid) {
@@ -384,4 +449,190 @@ pub(super) fn normalize_match_title(raw: &str) -> String {
         .map(|s| s.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use chrono::Utc;
+    use marquee_db::entities::media_files;
+    use marquee_domain::quality::{
+        CompiledRuleset, CustomFormat, FormatCondition, QualityProfile, ScoreContext,
+        SimpleProfileConfig, default_all_tiers, score_release_with_context,
+    };
+    use marquee_domain::{CustomFormatId, QualityProfileId};
+
+    use super::{
+        UpgradeTargetContext, candidate_eval_for_upgrade, evaluate_upgrade_over_target,
+        normalize_candidate_size_bytes,
+    };
+
+    fn make_media_file(id: i64, original_filename: &str, size_bytes: i64) -> media_files::Model {
+        let now = Utc::now().fixed_offset();
+        media_files::Model {
+            id,
+            version_target_id: 1,
+            relative_path: original_filename.to_string(),
+            size_bytes,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("x264".to_string()),
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("WEB-DL".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some(original_filename.to_string()),
+            media_info_json: None,
+            discovered_at: now,
+        }
+    }
+
+    #[test]
+    fn season_pack_size_is_normalized_per_episode() {
+        assert_eq!(normalize_candidate_size_bytes(Some(12_000_000_000), 12), Some(1_000_000_000));
+        assert_eq!(normalize_candidate_size_bytes(Some(2_000_000_000), 1), Some(2_000_000_000));
+        assert_eq!(normalize_candidate_size_bytes(Some(2_000_000_000), 0), Some(2_000_000_000));
+        assert_eq!(normalize_candidate_size_bytes(Some(0), 10), None);
+        assert_eq!(normalize_candidate_size_bytes(None, 10), None);
+    }
+
+    #[test]
+    fn indexer_flag_points_do_not_cause_infinite_upgrade_loop_against_on_disk_file() {
+        let fl_cf = CustomFormat {
+            id: CustomFormatId::new(11),
+            name: "Freeleech".to_string(),
+            description: None,
+            category: "other".to_string(),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "Freeleech Flag".to_string(),
+                condition_type: "indexer_flag".to_string(),
+                pattern: "G_Freeleech".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            external_id: None,
+        };
+        let profile = QualityProfile {
+            id: QualityProfileId::new(1),
+            name: "CF Freeleech".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 100,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::from([(CustomFormatId::new(11), 50)]),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let ruleset = CompiledRuleset::from_custom_formats(&[fl_cf]);
+        let flags = vec!["G_Freeleech".to_string()];
+
+        let title = "Dune.Part.Two.2024.1080p.WEB-DL.x264-GRP";
+        let full_eval = score_release_with_context(
+            title,
+            &profile,
+            &ruleset,
+            &ScoreContext {
+                indexer_flags: &flags,
+                ..Default::default()
+            },
+        );
+        // Full score keeps +50 for ranking/tie-breaking
+        assert_eq!(full_eval.custom_format_score, 50);
+
+        // Upgrade eval strips non-persisted indexer flags
+        let upgrade_eval = candidate_eval_for_upgrade(
+            title,
+            &full_eval,
+            &flags,
+            None,
+            Some(120),
+            Some("en"),
+            &[],
+            &profile,
+            &ruleset,
+        );
+        assert_eq!(upgrade_eval.custom_format_score, 0);
+
+        let on_disk = make_media_file(1, "Dune.Part.Two.2024.1080p.WEB-DL.x264-OTHER.mkv", 4_000_000_000);
+        let (ok, is_upg, _reason) = evaluate_upgrade_over_target(
+            &upgrade_eval,
+            &UpgradeTargetContext {
+                matched_ep_ids: &[],
+                existing_files: &[on_disk],
+                file_ep_map: &HashMap::new(),
+                target_ep_mon: &HashMap::new(),
+                runtime_mins: Some(120),
+                original_language: Some("en"),
+                community_bad_groups: &[],
+                profile: &profile,
+                ruleset: &ruleset,
+            },
+        );
+        assert!(!ok && !is_upg, "Freeleech flag alone must not trigger upgrade loop");
+    }
+
+    #[test]
+    fn bad_group_existing_file_is_upgraded_symmetrically_in_simple_mode() {
+        let profile = QualityProfile {
+            id: QualityProfileId::new(2),
+            name: "Simple 1080p".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(SimpleProfileConfig::default()),
+        };
+        let ruleset = CompiledRuleset::default();
+        let bad_groups = vec!["YTS".to_string()];
+
+        let cand = score_release_with_context(
+            "Movie.2024.1080p.WEB-DL.x264-NTb",
+            &profile,
+            &ruleset,
+            &ScoreContext {
+                community_bad_groups: &bad_groups,
+                ..Default::default()
+            },
+        );
+        assert!(cand.accepted);
+
+        let existing_yts = make_media_file(1, "Movie.2024.1080p.WEB-DL.x264-YTS.mkv", 2_000_000_000);
+        let (ok, is_upg, _) = evaluate_upgrade_over_target(
+            &cand,
+            &UpgradeTargetContext {
+                matched_ep_ids: &[],
+                existing_files: &[existing_yts],
+                file_ep_map: &HashMap::new(),
+                target_ep_mon: &HashMap::new(),
+                runtime_mins: Some(120),
+                original_language: Some("en"),
+                community_bad_groups: &bad_groups,
+                profile: &profile,
+                ruleset: &ruleset,
+            },
+        );
+        assert!(
+            ok && is_upg,
+            "existing bad-group YTS file must be rejected symmetrically so good NTb release upgrades it"
+        );
+    }
 }

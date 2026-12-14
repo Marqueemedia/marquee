@@ -15,7 +15,7 @@ impl QualityService {
         raw_title: &str,
         ctx: &ScoreContext<'_>,
     ) -> Result<ReleaseEvaluation, CoreError> {
-        let profile = self.get_domain_profile(profile_id).await?;
+        let profile = self.get_effective_domain_profile(profile_id).await?;
         let ruleset = self.compiled_ruleset().await?;
         Ok(score_release_with_context(raw_title, &profile, &ruleset, ctx))
     }
@@ -51,7 +51,28 @@ impl QualityService {
     }
 
     /// Returns the active community bad release group names for live release scoring.
+    ///
+    /// Respects `AutomationSettings.bad_groups_enabled` (defaulting to `true` when unset);
+    /// when disabled, returns an empty list so Simple Lifecycle Mode does not penalize
+    /// community bad groups.
     pub async fn active_bad_groups(&self) -> Vec<String> {
+        if let Some(ref store) = self.config_store {
+            match store
+                .get_json::<crate::settings::AutomationSettings>(
+                    crate::settings::CONFIG_KEY_AUTOMATION,
+                )
+                .await
+            {
+                Ok(Some((_, auto))) if !auto.bad_groups_enabled => return Vec::new(),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed loading settings.automation for bad_groups_enabled; defaulting to enabled"
+                    );
+                }
+            }
+        }
         match self.get_bad_groups_feed().await {
             Ok(feed) if !feed.groups.is_empty() => feed.groups,
             _ => FALLBACK_BAD_GROUPS.iter().map(|s| (*s).to_string()).collect(),

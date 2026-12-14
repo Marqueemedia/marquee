@@ -11,7 +11,8 @@ use marquee_integrations::downloads::{
 };
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use secrecy::ExposeSecret;
 
@@ -293,6 +294,19 @@ impl AcquisitionService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    // Serialize against concurrent grabs on PostgreSQL so a grab cannot sneak in
+                    // and commit with client_id = NULL after the active_count check.
+                    let mut client_query = download_clients::Entity::find_by_id(id.as_i64());
+                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
+                        client_query = client_query.lock_exclusive();
+                    }
+                    if client_query.one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound(format!(
+                            "Download client {} not found",
+                            id.as_i64()
+                        )));
+                    }
+
                     let active_count = tracked_downloads::Entity::find()
                         .filter(tracked_downloads::Column::ClientId.eq(id.as_i64()))
                         .filter(
@@ -342,6 +356,17 @@ impl AcquisitionService {
             .ok_or_else(|| {
                 CoreError::NotFound(format!("Download client {} not found", id.as_i64()))
             })?;
+        let parsed_type = row.client_type.parse::<DownloadClientType>()?;
+        if is_blackhole(parsed_type)
+            && crate::media_fs::load_media_management_config(&self.config_store)
+                .await?
+                .read_only_mode
+        {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; Blackhole write probe tests are blocked"
+                    .to_string(),
+            ));
+        }
         let client = self.build_client_adapter(&row)?;
         let res = client.test().await;
         let now = Utc::now().fixed_offset();
@@ -409,6 +434,16 @@ impl AcquisitionService {
         secret: Option<String>,
         ignore_tls_errors: bool,
     ) -> Result<ClientTestResult, CoreError> {
+        if is_blackhole(client_type)
+            && crate::media_fs::load_media_management_config(&self.config_store)
+                .await?
+                .read_only_mode
+        {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; Blackhole write probe tests are blocked"
+                    .to_string(),
+            ));
+        }
         let clean_url = validate_client_url(client_type, base_url, self.data_dir.as_deref())?;
         let resolved_secret = match secret.filter(|s| !s.trim().is_empty()) {
             Some(s) => Some(s.trim().to_string()),

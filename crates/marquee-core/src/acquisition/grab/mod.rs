@@ -29,7 +29,10 @@ use marquee_integrations::downloads::{
     resolve_torrent_payload,
 };
 use marquee_integrations::http::redact_urls_in_text;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
+};
 use serde_json::json;
 
 use crate::error::{CoreError, is_unique_violation};
@@ -58,6 +61,15 @@ impl AcquisitionService {
         req: GrabReleaseRequest,
         source_pending_grab_id: Option<i64>,
     ) -> Result<TrackedDownloadView, CoreError> {
+        if crate::media_fs::load_media_management_config(&self.config_store)
+            .await?
+            .read_only_mode
+        {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; download grabs are blocked".to_string(),
+            ));
+        }
+
         let release_title = validate_required_name(&req.release_title, 512, "release_title")?;
         let resolved_url = self
             .resolve_grab_url(req.indexer_id, &req.download_url)
@@ -231,6 +243,25 @@ impl AcquisitionService {
                 let indexer_name = indexer_name.clone();
                 let quality = effective_quality.clone();
                 Box::pin(async move {
+                    // Serialize with `delete_download_client` on PostgreSQL so the client cannot
+                    // be deleted concurrently leaving this active tracked_download with client_id = NULL.
+                    let mut client_check = download_clients::Entity::find_by_id(client_row.id);
+                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
+                        client_check = client_check.lock_shared();
+                    }
+                    let Some(live_client) = client_check.one(tx).await? else {
+                        return Err(CoreError::NotFound(format!(
+                            "Download client {} not found",
+                            client_row.id
+                        )));
+                    };
+                    if !live_client.enabled {
+                        return Err(CoreError::validation(
+                            format!("Download client '{}' is disabled", live_client.name),
+                            Some("download_client_id"),
+                        ));
+                    }
+
                     let row = tracked_downloads::ActiveModel {
                         client_id: Set(Some(client_row.id)),
                         external_id: Set(None),
@@ -247,7 +278,7 @@ impl AcquisitionService {
                         state: Set(DownloadState::Submitting.as_str().to_string()),
                         status_message: Set(None),
                         retry_count: Set(0),
-                        fallback_triggered: Set(false),
+                        fallback_triggered: Set(req.fallback_triggered),
                         files_checked: Set(false),
                         stalled_since: Set(None),
                         grabbed_at: Set(now),
@@ -604,13 +635,16 @@ impl AcquisitionService {
                     (url, None, h)
                 }
                 Err(err) => {
-                    return Err(CoreError::validation(
-                        format!(
-                            "Blocked download URL: {}",
-                            redact_urls_in_text(&err.to_string())
-                        ),
-                        Some("download_url"),
-                    ));
+                    let safe_err = redact_urls_in_text(&err.to_string());
+                    if is_permanent_torrent_url_error(&safe_err) {
+                        return Err(CoreError::validation(
+                            format!("Blocked download URL: {safe_err}"),
+                            Some("download_url"),
+                        ));
+                    }
+                    return Err(CoreError::External(format!(
+                        "Transient failure resolving torrent payload: {safe_err}"
+                    )));
                 }
             }
         } else {
@@ -645,5 +679,54 @@ impl AcquisitionService {
             .or_else(|| extract_magnet_infohash(&final_url));
 
         Ok(ext_id)
+    }
+}
+
+/// Classify `resolve_torrent_payload` errors into permanent validation/SSRF failures versus
+/// transient HTTP/network/client errors so delayed grabs only cancel on permanent failures.
+fn is_permanent_torrent_url_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("blocked")
+        || lower.contains("restricted")
+        || lower.contains("cloud metadata")
+        || lower.contains("link-local")
+        || lower.contains("ssrf")
+        || lower.contains("unsupported")
+        || lower.contains("control character")
+        || lower.contains("missing host")
+        || lower.contains("cannot be empty")
+        || lower.contains("invalid download_url")
+        || lower.contains("invalid url")
+        || lower.contains("invalid magnet")
+        || lower.contains("magnet url must contain")
+        || lower.contains("omitted location")
+        || lower.contains("redirect hops")
+        || lower.contains("invalid scheme")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_permanent_torrent_url_error;
+
+    #[test]
+    fn torrent_url_error_classification_separates_permanent_from_transient() {
+        assert!(is_permanent_torrent_url_error(
+            "Blocked torrent URL targeting restricted cloud metadata/link-local address"
+        ));
+        assert!(is_permanent_torrent_url_error(
+            "Torrent download URL exceeded 5 redirect hops without resolving"
+        ));
+        assert!(is_permanent_torrent_url_error(
+            "Unsupported scheme 'file' in download URL"
+        ));
+        assert!(is_permanent_torrent_url_error(
+            "Torrent download redirect response omitted Location header"
+        ));
+        assert!(!is_permanent_torrent_url_error(
+            "HTTP 503 Service Unavailable fetching torrent payload"
+        ));
+        assert!(!is_permanent_torrent_url_error(
+            "operation timed out connecting to indexer"
+        ));
     }
 }

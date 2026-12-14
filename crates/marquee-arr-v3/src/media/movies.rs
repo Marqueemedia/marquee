@@ -9,6 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
     AppRuntime, CreateVersionTargetInput, EnqueueJobRequest, JOB_MISSING_UPGRADE_SWEEP,
     MediaItemDetail, TargetListFilter, UpdateVersionTargetInput, UpsertMovieInput,
@@ -296,7 +297,7 @@ pub async fn add_movie(
             .enqueue(EnqueueJobRequest {
                 kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(format!("arr_search:target:{}", detail.summary.id.as_i64())),
+                dedup_key: Some(target_search_dedup_key(detail.summary.id.as_i64())),
                 priority: 5,
                 payload: json!({
                     "arr_command": "MoviesSearch",

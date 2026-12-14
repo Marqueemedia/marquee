@@ -19,10 +19,10 @@ use serde_json::json;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
-    ExtractedFileMetadata, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, TransferMode, TransferOutcome, extract_file_metadata,
-    hash_dedup_key, is_forbidden_system_path, is_within_data_dir, load_hygiene_policy,
-    load_media_management_config, reject_ancestor_symlinks_for_field, resolve_target_base_dir,
+    ExtractedFileMetadata, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+    TransferMode, TransferOutcome, extract_file_metadata, hash_dedup_key, is_forbidden_system_path,
+    is_within_data_dir, load_hygiene_policy, load_media_management_config,
+    reject_ancestor_symlinks_for_field, resolve_target_base_dir,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
@@ -555,6 +555,7 @@ impl ImportService {
                             topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
                             dedup_key: Some(input.refresh_dedup_key),
                             payload: json!({
+                                "event": if input.is_upgrade { "upgrade" } else { "import" },
                                 "library_id": LibraryId::new(input.library_id),
                                 "media_item_id": MediaItemId::new(input.media_item_id),
                                 "version_target_id": VersionTargetId::new(input.target_id),
@@ -582,23 +583,6 @@ impl ImportService {
                         },
                     )
                     .await?;
-
-                    if input.protocol_str.as_deref() == Some("torrent") {
-                        OutboxDispatcher::enqueue_in_tx(
-                            tx,
-                            OutboxEventInput {
-                                topic: OUTBOX_TOPIC_CROSS_SEED_WEBHOOK.to_string(),
-                                dedup_key: None,
-                                payload: json!({
-                                    "path": input.dest_parent_str,
-                                    "relative_path": input.final_rel_path,
-                                    "source_title": input.req_source_title,
-                                    "tracked_download_id": input.tracked_download_id,
-                                }),
-                            },
-                        )
-                        .await?;
-                    }
 
                     Ok::<_, CoreError>((saved, ActivityHistoryId::new(history_row.id)))
                 })

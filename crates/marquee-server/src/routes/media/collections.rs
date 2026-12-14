@@ -11,6 +11,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::DEDUP_COLLECTION_SYNC;
 use marquee_core::{
     CollectionDetail, CollectionPartView, CollectionSummary, EnqueueJobRequest,
     JOB_COLLECTION_SYNC, UpdateCollectionInput, UpsertCollectionInput, UpsertCollectionPartInput,
@@ -329,7 +330,7 @@ async fn sync_collections(
         .enqueue(EnqueueJobRequest {
             kind: JOB_COLLECTION_SYNC.to_string(),
             queue_class: QueueClass::ExternalApi,
-            dedup_key: Some(JOB_COLLECTION_SYNC.to_string()),
+            dedup_key: Some(DEDUP_COLLECTION_SYNC.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,

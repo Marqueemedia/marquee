@@ -212,16 +212,21 @@ pub(super) fn dedup_tag_ids(raw: Vec<TagId>) -> Vec<TagId> {
         .collect()
 }
 
+const SQL_IN_CHUNK_SIZE: usize = 500;
+
 pub(super) async fn verify_tags_exist(tx: &DatabaseTransaction, tag_ids: &[TagId]) -> Result<(), CoreError> {
     if tag_ids.is_empty() {
         return Ok(());
     }
     let raw: Vec<i64> = tag_ids.iter().map(|t| t.as_i64()).collect();
-    let found = tags::Entity::find()
-        .filter(tags::Column::Id.is_in(raw.clone()))
-        .all(tx)
-        .await?
-        .len();
+    let mut found = 0usize;
+    for chunk in raw.chunks(SQL_IN_CHUNK_SIZE) {
+        found += tags::Entity::find()
+            .filter(tags::Column::Id.is_in(chunk.to_vec()))
+            .all(tx)
+            .await?
+            .len();
+    }
     if found != raw.len() {
         return Err(CoreError::validation(
             "One or more referenced tag IDs do not exist",
@@ -249,15 +254,17 @@ pub(super) async fn load_targets_tags_map(
         return Ok(HashMap::new());
     }
     let ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
-    let rows = version_target_tags::Entity::find()
-        .filter(version_target_tags::Column::VersionTargetId.is_in(ids))
-        .all(conn)
-        .await?;
     let mut map: HashMap<i64, Vec<TagId>> = HashMap::new();
-    for r in rows {
-        map.entry(r.version_target_id)
-            .or_default()
-            .push(TagId::new(r.tag_id));
+    for chunk in ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let rows = version_target_tags::Entity::find()
+            .filter(version_target_tags::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for r in rows {
+            map.entry(r.version_target_id)
+                .or_default()
+                .push(TagId::new(r.tag_id));
+        }
     }
     for v in map.values_mut() {
         v.sort_by_key(|t| t.as_i64());
@@ -278,16 +285,18 @@ pub(super) async fn load_target_files(
         return Ok(Vec::new());
     }
     let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
-    let joins = media_file_episodes::Entity::find()
-        .filter(media_file_episodes::Column::MediaFileId.is_in(file_ids))
-        .all(conn)
-        .await?;
     let mut ep_map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
-    for j in joins {
-        ep_map
-            .entry(j.media_file_id)
-            .or_default()
-            .push(EpisodeId::new(j.episode_id));
+    for chunk in file_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let joins = media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for j in joins {
+            ep_map
+                .entry(j.media_file_id)
+                .or_default()
+                .push(EpisodeId::new(j.episode_id));
+        }
     }
     for v in ep_map.values_mut() {
         v.sort_by_key(|e| e.as_i64());
@@ -313,14 +322,16 @@ pub(super) async fn load_target_episodes(
         return Ok(Vec::new());
     }
     let ep_ids: Vec<i64> = vtes.iter().map(|v| v.episode_id).collect();
-    let ep_rows = episodes::Entity::find()
-        .filter(episodes::Column::Id.is_in(ep_ids))
-        .all(conn)
-        .await?;
-    let ep_map: HashMap<i64, (i32, i32)> = ep_rows
-        .into_iter()
-        .map(|e| (e.id, (e.season_number, e.episode_number)))
-        .collect();
+    let mut ep_map: HashMap<i64, (i32, i32)> = HashMap::with_capacity(ep_ids.len());
+    for chunk in ep_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let ep_rows = episodes::Entity::find()
+            .filter(episodes::Column::Id.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for e in ep_rows {
+            ep_map.insert(e.id, (e.season_number, e.episode_number));
+        }
+    }
     let mut out: Vec<TargetEpisodeView> = vtes
         .into_iter()
         .filter_map(|v| {

@@ -1,30 +1,36 @@
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::notification_channels};
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
 use marquee_integrations::http::{
-    HttpClientFactory, redact_url_secrets, redact_urls_in_text, same_url_origin,
+    HttpClientFactory, is_ssrf_blocked_error, redact_url_secrets, redact_urls_in_text,
+    same_url_origin,
 };
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload,
 };
+use marquee_integrations::resilience::ClassifiedHttpError;
 
 use crate::error::{CoreError, is_unique_violation};
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
-use crate::outbox::OutboxHandler;
+use crate::outbox::{OutboxDispatchError, OutboxHandler};
 
 const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
 const ENC_PREFIX: &str = "enc:";
+const NOTIFICATION_FANOUT_CONCURRENCY: usize = 4;
 
 fn redact_display_url(raw: &str) -> String {
     let redacted = redact_url_secrets(raw);
@@ -110,6 +116,24 @@ pub struct NotificationDispatchOutcome {
     pub channel_name: String,
     pub ok: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DetailedNotificationOutcome {
+    outcome: NotificationDispatchOutcome,
+    persist_status: bool,
+    permanent: bool,
+    retry_after: Option<StdDuration>,
+}
+
+fn classify_notification_error(err: &anyhow::Error) -> (bool, Option<StdDuration>) {
+    if let Some(http_err) = err.downcast_ref::<ClassifiedHttpError>() {
+        return (http_err.permanent, http_err.retry_after);
+    }
+    if is_ssrf_blocked_error(err.as_ref()) {
+        return (true, None);
+    }
+    (false, None)
 }
 
 #[derive(Clone)]
@@ -583,7 +607,9 @@ impl NotificationService {
             "This is a test notification from Marquee.",
             None,
         );
-        let outcome = self.send_row(&row, &payload).await?;
+        let detailed = self.send_row_detailed(&row, &payload, None).await;
+        self.persist_delivery_statuses(std::slice::from_ref(&detailed)).await;
+        let outcome = detailed.outcome;
         if outcome.ok {
             Ok(())
         } else {
@@ -672,20 +698,57 @@ impl NotificationService {
         &self,
         payload: &NotificationPayload,
     ) -> Result<Vec<NotificationDispatchOutcome>, CoreError> {
+        let detailed = self.dispatch_event_detailed(payload, None).await?;
+        Ok(detailed.into_iter().map(|d| d.outcome).collect())
+    }
+
+    async fn dispatch_event_detailed(
+        &self,
+        payload: &NotificationPayload,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<DetailedNotificationOutcome>, CoreError> {
         let rows = notification_channels::Entity::find()
             .filter(notification_channels::Column::Enabled.eq(true))
             .order_by_asc(notification_channels::Column::Id)
             .all(self.db.read().conn())
             .await?;
 
-        let mut outcomes = Vec::new();
-        for row in rows {
-            if !Self::is_subscribed(&row, payload.event) {
-                continue;
-            }
-            outcomes.push(self.send_row(&row, payload).await?);
+        let target_rows: Vec<(usize, notification_channels::Model)> = rows
+            .into_iter()
+            .filter(|row| Self::is_subscribed(row, payload.event))
+            .enumerate()
+            .collect();
+
+        if target_rows.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(outcomes)
+
+        // Fan out outbound HTTP deliveries with bounded concurrency, then persist all statuses
+        // in ONE single batched `write_tx` (avoiding N concurrent writers on SQLite).
+        let svc = self.clone();
+        let payload_owned = payload.clone();
+        let cancel_owned = cancel.cloned();
+        let mut indexed: Vec<(usize, DetailedNotificationOutcome)> =
+            stream::iter(target_rows.into_iter().map(move |(idx, row)| {
+                let svc = svc.clone();
+                let payload_ref = payload_owned.clone();
+                let cancel_opt = cancel_owned.clone();
+                async move {
+                    let res = svc
+                        .send_row_detailed(&row, &payload_ref, cancel_opt.as_ref())
+                        .await;
+                    (idx, res)
+                }
+            }))
+            .buffer_unordered(NOTIFICATION_FANOUT_CONCURRENCY)
+            .collect()
+            .await;
+
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let detailed: Vec<DetailedNotificationOutcome> =
+            indexed.into_iter().map(|(_, d)| d).collect();
+        self.persist_delivery_statuses(&detailed).await;
+        Ok(detailed)
     }
 
     fn is_subscribed(row: &notification_channels::Model, event: NotificationEvent) -> bool {
@@ -701,98 +764,144 @@ impl NotificationService {
         }
     }
 
-    async fn send_row(
+    async fn send_row_detailed(
         &self,
         row: &notification_channels::Model,
         payload: &NotificationPayload,
-    ) -> Result<NotificationDispatchOutcome, CoreError> {
+        cancel: Option<&CancellationToken>,
+    ) -> DetailedNotificationOutcome {
         let channel_id = NotificationChannelId::new(row.id);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return DetailedNotificationOutcome {
+                outcome: NotificationDispatchOutcome {
+                    channel_id,
+                    channel_name: row.name.clone(),
+                    ok: false,
+                    error: Some("Notification delivery cancelled".to_string()),
+                },
+                persist_status: false,
+                permanent: false,
+                retry_after: None,
+            };
+        }
         let channel = match self.build_channel(row) {
             Ok(c) => c,
             Err(err) => {
                 let safe_err = redact_urls_in_text(&err.to_string());
-                return Ok(NotificationDispatchOutcome {
-                    channel_id,
-                    channel_name: row.name.clone(),
-                    ok: false,
-                    error: Some(safe_err),
-                });
+                return DetailedNotificationOutcome {
+                    outcome: NotificationDispatchOutcome {
+                        channel_id,
+                        channel_name: row.name.clone(),
+                        ok: false,
+                        error: Some(safe_err),
+                    },
+                    persist_status: false,
+                    permanent: true,
+                    retry_after: None,
+                };
             }
         };
-        let now = Utc::now().fixed_offset();
 
-        match channel.send(payload).await {
-            Ok(()) => {
-                if let Err(db_err) = self
-                    .db
-                    .write_tx(|tx| {
-                        Box::pin(async move {
-                            if let Some(m) =
-                                notification_channels::Entity::find_by_id(channel_id.as_i64())
-                                    .one(tx)
-                                    .await?
-                            {
-                                let mut am: notification_channels::ActiveModel = m.into();
-                                am.last_status = Set(Some("ok".to_string()));
-                                am.last_error = Set(None);
-                                am.last_sent_at = Set(Some(now));
-                                am.updated_at = Set(now);
-                                am.update(tx).await?;
-                            }
-                            Ok::<(), CoreError>(())
-                        })
-                    })
-                    .await
-                {
-                    tracing::warn!(
-                        notification_channel_id = channel_id.as_i64(),
-                        error = %db_err,
-                        "Failed to persist notification delivery success status"
-                    );
+        let send_res = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    return DetailedNotificationOutcome {
+                        outcome: NotificationDispatchOutcome {
+                            channel_id,
+                            channel_name: row.name.clone(),
+                            ok: false,
+                            error: Some("Notification delivery cancelled".to_string()),
+                        },
+                        persist_status: false,
+                        permanent: false,
+                        retry_after: None,
+                    };
                 }
-                Ok(NotificationDispatchOutcome {
+                r = channel.send(payload) => r,
+            }
+        } else {
+            channel.send(payload).await
+        };
+
+        match send_res {
+            Ok(()) => DetailedNotificationOutcome {
+                outcome: NotificationDispatchOutcome {
                     channel_id,
                     channel_name: row.name.clone(),
                     ok: true,
                     error: None,
-                })
-            }
+                },
+                persist_status: true,
+                permanent: false,
+                retry_after: None,
+            },
             Err(err) => {
+                let (permanent, retry_after) = classify_notification_error(&err);
                 let safe_err = redact_urls_in_text(&err.to_string());
-                if let Err(db_err) = self
-                    .db
-                    .write_tx(|tx| {
-                        let safe_err = safe_err.clone();
-                        Box::pin(async move {
-                            if let Some(m) =
-                                notification_channels::Entity::find_by_id(channel_id.as_i64())
-                                    .one(tx)
-                                    .await?
-                            {
-                                let mut am: notification_channels::ActiveModel = m.into();
-                                am.last_status = Set(Some("error".to_string()));
-                                am.last_error = Set(Some(safe_err));
-                                am.updated_at = Set(now);
-                                am.update(tx).await?;
-                            }
-                            Ok::<(), CoreError>(())
-                        })
-                    })
-                    .await
-                {
-                    tracing::warn!(
-                        notification_channel_id = channel_id.as_i64(),
-                        error = %db_err,
-                        "Failed to persist notification delivery error status"
-                    );
+                DetailedNotificationOutcome {
+                    outcome: NotificationDispatchOutcome {
+                        channel_id,
+                        channel_name: row.name.clone(),
+                        ok: false,
+                        error: Some(safe_err),
+                    },
+                    persist_status: true,
+                    permanent,
+                    retry_after,
                 }
-                Ok(NotificationDispatchOutcome {
-                    channel_id,
-                    channel_name: row.name.clone(),
-                    ok: false,
-                    error: Some(safe_err),
-                })
             }
+        }
+    }
+
+    async fn persist_delivery_statuses(&self, outcomes: &[DetailedNotificationOutcome]) {
+        let updates: Vec<(i64, bool, Option<String>)> = outcomes
+            .iter()
+            .filter(|o| o.persist_status)
+            .map(|o| {
+                (
+                    o.outcome.channel_id.as_i64(),
+                    o.outcome.ok,
+                    o.outcome.error.clone(),
+                )
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let now = Utc::now().fixed_offset();
+        if let Err(db_err) = self
+            .db
+            .write_tx(|tx| {
+                let updates = updates.clone();
+                Box::pin(async move {
+                    for (cid, ok, err_msg) in updates {
+                        if let Some(m) = notification_channels::Entity::find_by_id(cid)
+                            .one(tx)
+                            .await?
+                        {
+                            let mut am: notification_channels::ActiveModel = m.into();
+                            if ok {
+                                am.last_status = Set(Some("ok".to_string()));
+                                am.last_error = Set(None);
+                                am.last_sent_at = Set(Some(now));
+                            } else {
+                                am.last_status = Set(Some("error".to_string()));
+                                am.last_error = Set(err_msg);
+                            }
+                            am.updated_at = Set(now);
+                            am.update(tx).await?;
+                        }
+                    }
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+        {
+            tracing::warn!(
+                count = outcomes.len(),
+                error = %db_err,
+                "Failed to persist batched notification delivery statuses"
+            );
         }
     }
 }
@@ -827,8 +936,21 @@ impl NotificationOutboxHandler {
 #[async_trait]
 impl OutboxHandler for NotificationOutboxHandler {
     async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
+        let cancel = CancellationToken::new();
+        self.dispatch_with_cancel(topic, payload, &cancel).await
+    }
+
+    async fn dispatch_with_cancel(
+        &self,
+        topic: &str,
+        payload: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(), anyhow::Error> {
         if topic != OUTBOX_TOPIC_NOTIFICATION_DISPATCH {
             return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(OutboxDispatchError::transient("Notification dispatch cancelled", None).into());
         }
         let event_str = payload
             .get("event")
@@ -868,68 +990,92 @@ impl OutboxHandler for NotificationOutboxHandler {
                 && row.enabled
                 && NotificationService::is_subscribed(&row, event)
             {
-                let outcome = self.service.send_row(&row, &notif).await?;
-                if !outcome.ok {
-                    anyhow::bail!(
+                let detailed = self
+                    .service
+                    .send_row_detailed(&row, &notif, Some(cancel))
+                    .await;
+                self.service
+                    .persist_delivery_statuses(std::slice::from_ref(&detailed))
+                    .await;
+                if !detailed.outcome.ok {
+                    let msg = format!(
                         "Notification delivery failed: {}: {}",
-                        outcome.channel_name,
-                        outcome.error.as_deref().unwrap_or("unknown error")
+                        detailed.outcome.channel_name,
+                        detailed.outcome.error.as_deref().unwrap_or("unknown error")
                     );
+                    if detailed.permanent {
+                        return Err(OutboxDispatchError::permanent(msg).into());
+                    }
+                    return Err(OutboxDispatchError::transient(msg, detailed.retry_after).into());
                 }
             }
             return Ok(());
         }
 
-        let outcomes = self.service.dispatch_event(&notif).await?;
-        let succeeded = outcomes.iter().filter(|o| o.ok).count();
-        let failed: Vec<&NotificationDispatchOutcome> =
-            outcomes.iter().filter(|o| !o.ok).collect();
+        let detailed = self
+            .service
+            .dispatch_event_detailed(&notif, Some(cancel))
+            .await?;
+        let succeeded = detailed.iter().filter(|d| d.outcome.ok).count();
+        let failed: Vec<&DetailedNotificationOutcome> =
+            detailed.iter().filter(|d| !d.outcome.ok).collect();
         if failed.is_empty() {
             return Ok(());
         }
 
         if succeeded > 0 {
-            let failed_ids: Vec<i64> = failed.iter().map(|o| o.channel_id.as_i64()).collect();
-            let base_payload = payload.clone();
-            self.service
-                .db
-                .write_tx(|tx| {
-                    let failed_ids = failed_ids.clone();
-                    let base_payload = base_payload.clone();
-                    Box::pin(async move {
-                        for cid in failed_ids {
-                            let mut targeted = base_payload.clone();
-                            if let Some(obj) = targeted.as_object_mut() {
-                                obj.insert("channel_id".to_string(), Value::from(cid));
+            let transient_failed_ids: Vec<i64> = failed
+                .iter()
+                .filter(|d| !d.permanent)
+                .map(|d| d.outcome.channel_id.as_i64())
+                .collect();
+            if !transient_failed_ids.is_empty() {
+                let base_payload = payload.clone();
+                self.service
+                    .db
+                    .write_tx(|tx| {
+                        let failed_ids = transient_failed_ids.clone();
+                        let base_payload = base_payload.clone();
+                        Box::pin(async move {
+                            for cid in failed_ids {
+                                let mut targeted = base_payload.clone();
+                                if let Some(obj) = targeted.as_object_mut() {
+                                    obj.insert("channel_id".to_string(), Value::from(cid));
+                                }
+                                crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                    tx,
+                                    crate::outbox::OutboxEventInput {
+                                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                        dedup_key: None,
+                                        payload: targeted,
+                                    },
+                                )
+                                .await?;
                             }
-                            crate::outbox::OutboxDispatcher::enqueue_in_tx(
-                                tx,
-                                crate::outbox::OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                                    dedup_key: None,
-                                    payload: targeted,
-                                },
-                            )
-                            .await?;
-                        }
-                        Ok::<(), CoreError>(())
+                            Ok::<(), CoreError>(())
+                        })
                     })
-                })
-                .await?;
+                    .await?;
+            }
             return Ok(());
         }
 
         let failures: Vec<String> = failed
             .iter()
-            .map(|o| {
+            .map(|d| {
                 format!(
                     "{}: {}",
-                    o.channel_name,
-                    o.error.as_deref().unwrap_or("unknown error")
+                    d.outcome.channel_name,
+                    d.outcome.error.as_deref().unwrap_or("unknown error")
                 )
             })
             .collect();
-        anyhow::bail!("Notification delivery failed: {}", failures.join("; "));
+        let msg = format!("Notification delivery failed: {}", failures.join("; "));
+        if failed.iter().all(|d| d.permanent) {
+            return Err(OutboxDispatchError::permanent(msg).into());
+        }
+        let max_retry_after = failed.iter().filter_map(|d| d.retry_after).max();
+        Err(OutboxDispatchError::transient(msg, max_retry_after).into())
     }
 }
 
@@ -1070,5 +1216,102 @@ mod tests {
                 ..Default::default()
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn persist_delivery_statuses_batches_updates_in_single_tx_and_classifies_errors() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("notif_batch.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let svc = NotificationService::new(pools, key, HttpClientFactory::new_default());
+
+        let c1 = svc
+            .create(SaveNotificationChannelInput {
+                name: "Webhook 1".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: true,
+                on_delete: true,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("https://hooks.example.test/1".to_string()),
+                    ..Default::default()
+                },
+                secrets: None,
+            })
+            .await
+            .unwrap();
+        let c2 = svc
+            .create(SaveNotificationChannelInput {
+                name: "Webhook 2".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: true,
+                on_delete: true,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("https://hooks.example.test/2".to_string()),
+                    ..Default::default()
+                },
+                secrets: None,
+            })
+            .await
+            .unwrap();
+
+        svc.persist_delivery_statuses(&[
+            DetailedNotificationOutcome {
+                outcome: NotificationDispatchOutcome {
+                    channel_id: c1.id,
+                    channel_name: c1.name.clone(),
+                    ok: true,
+                    error: None,
+                },
+                persist_status: true,
+                permanent: false,
+                retry_after: None,
+            },
+            DetailedNotificationOutcome {
+                outcome: NotificationDispatchOutcome {
+                    channel_id: c2.id,
+                    channel_name: c2.name.clone(),
+                    ok: false,
+                    error: Some("HTTP 404 Not Found".to_string()),
+                },
+                persist_status: true,
+                permanent: true,
+                retry_after: None,
+            },
+        ])
+        .await;
+
+        let v1 = svc.get(c1.id).await.unwrap();
+        let v2 = svc.get(c2.id).await.unwrap();
+        assert_eq!(v1.last_status.as_deref(), Some("ok"));
+        assert!(v1.last_sent_at.is_some());
+        assert_eq!(v2.last_status.as_deref(), Some("error"));
+        assert_eq!(v2.last_error.as_deref(), Some("HTTP 404 Not Found"));
+
+        let perm: anyhow::Error = ClassifiedHttpError::permanent("HTTP 403").into();
+        assert_eq!(classify_notification_error(&perm), (true, None));
+        let trans: anyhow::Error =
+            ClassifiedHttpError::transient("HTTP 429", Some(StdDuration::from_secs(12))).into();
+        assert_eq!(
+            classify_notification_error(&trans),
+            (false, Some(StdDuration::from_secs(12)))
+        );
     }
 }

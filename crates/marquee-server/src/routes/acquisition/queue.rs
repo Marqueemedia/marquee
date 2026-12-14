@@ -13,6 +13,7 @@ use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::DEDUP_CDH;
 use marquee_core::{
     EnqueueJobRequest, GrabOutcome, GrabReleaseRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
     PendingDelayedGrabView, QueueEntryView, TrackedDownloadView,
@@ -339,6 +340,7 @@ async fn grab_release(
             info_hash: body.info_hash,
             is_season_pack: body.is_season_pack,
             bypass_delay: body.bypass_delay,
+            fallback_triggered: false,
         })
         .await?;
     Ok(Json(outcome.into()))
@@ -413,7 +415,7 @@ async fn trigger_cdh(
         .enqueue(EnqueueJobRequest {
             kind: JOB_COMPLETED_DOWNLOAD_HANDLING.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some("completed_download_handling".to_string()),
+            dedup_key: Some(DEDUP_CDH.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,

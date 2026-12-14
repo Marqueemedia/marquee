@@ -3,18 +3,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
-use marquee_domain::{EpisodeId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId};
+use marquee_domain::{
+    EpisodeId, LibraryId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId,
+};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use serde_json::json;
 
 use marquee_db::entities::{
-    episodes, media_file_episodes, media_files, root_folders, version_targets,
+    episodes, media_file_episodes, media_files, media_items, root_folders, version_targets,
 };
 use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups};
 
 use crate::error::CoreError;
 use crate::events::DomainEvent;
-use crate::media_fs::{load_media_management_config, resolve_target_base_dir};
+use crate::media_fs::{
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, hash_dedup_key,
+    load_media_management_config, resolve_target_base_dir,
+};
+use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use super::{MAX_BATCH_INPUT, TargetService};
 use super::crud::{DiskFileDeletion, delete_disk_files};
 use super::types::{MediaFileView, UpsertMediaFileInput};
@@ -347,6 +354,33 @@ impl TargetService {
                         }
                         None => None,
                     };
+                    let refresh_path = if let Some(ref t) = target
+                        && let Some(rf) = root_folders::Entity::find_by_id(t.root_folder_id)
+                            .one(tx)
+                            .await?
+                    {
+                        let root_path = PathBuf::from(&rf.path);
+                        resolve_target_base_dir(&root_path, &t.folder_path)
+                            .ok()
+                            .map(|(target_dir, _)| {
+                                target_dir
+                                    .join(&row.relative_path)
+                                    .to_string_lossy()
+                                    .to_string()
+                            })
+                    } else {
+                        None
+                    };
+                    let media_title = if let Some(ref t) = target {
+                        media_items::Entity::find_by_id(t.media_item_id)
+                            .one(tx)
+                            .await?
+                            .map(|m| m.title)
+                            .unwrap_or_else(|| format!("Media #{}", t.media_item_id))
+                    } else {
+                        row.relative_path.clone()
+                    };
+
                     media_files::Entity::delete_by_id(row.id).exec(tx).await?;
                     if let Some(ref t) = target {
                         recompute_target_rollups(
@@ -354,6 +388,44 @@ impl TargetService {
                             VersionTargetId::new(t.id),
                             profile.as_ref(),
                             Some(ruleset.as_ref()),
+                        )
+                        .await?;
+
+                        if let Some(ref path_str) = refresh_path {
+                            OutboxDispatcher::enqueue_in_tx_debounced(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", path_str)),
+                                    payload: json!({
+                                        "event": "delete",
+                                        "library_id": LibraryId::new(t.library_id),
+                                        "media_item_id": MediaItemId::new(t.media_item_id),
+                                        "version_target_id": VersionTargetId::new(t.id),
+                                        "path": path_str,
+                                    }),
+                                },
+                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                            )
+                            .await?;
+                        }
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: None,
+                                payload: json!({
+                                    "event": "delete",
+                                    "title": media_title,
+                                    "message": format!(
+                                        "Deleted file '{}' from '{}'",
+                                        row.relative_path, media_title
+                                    ),
+                                    "media_item_id": MediaItemId::new(t.media_item_id),
+                                    "version_target_id": VersionTargetId::new(t.id),
+                                    "relative_path": row.relative_path,
+                                }),
+                            },
                         )
                         .await?;
                     }

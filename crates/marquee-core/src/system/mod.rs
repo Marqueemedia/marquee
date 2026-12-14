@@ -3,12 +3,14 @@ mod logs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use marquee_db::{
@@ -25,6 +27,8 @@ use marquee_integrations::mediainfo::ffprobe_available;
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKeySource;
 use crate::error::CoreError;
+use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::SettingsService;
 
 pub use self::backups::{
@@ -117,6 +121,7 @@ pub struct SystemService {
     backup_dir: PathBuf,
     log_dir: PathBuf,
     ffprobe_cache: Arc<RwLock<Option<(bool, Instant)>>>,
+    last_health_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
 impl SystemService {
@@ -140,6 +145,7 @@ impl SystemService {
             backup_dir,
             log_dir,
             ffprobe_cache: Arc::new(RwLock::new(None)),
+            last_health_fingerprint: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -206,6 +212,15 @@ impl SystemService {
     pub async fn health(&self) -> Result<Vec<HealthCheckItem>, CoreError> {
         let conn = self.db.read().conn();
         let mut checks = Vec::new();
+
+        // 0. SQLite network filesystem check (NFS/SMB/FUSE WAL hazard warning)
+        if let Some(warning) = self.db.sqlite_network_fs_warning() {
+            checks.push(HealthCheckItem {
+                source: "DatabaseCheck".to_string(),
+                severity: HealthSeverity::Warning,
+                message: warning.to_string(),
+            });
+        }
 
         // 1. Root folders accessibility
         let folders = root_folders::Entity::find().all(conn).await?;
@@ -341,6 +356,97 @@ impl SystemService {
                 message: "ffprobe was not found in PATH; media inspection will be limited."
                     .to_string(),
             });
+        }
+
+        Ok(checks)
+    }
+
+    /// Evaluate system health and emit a deduplicated `health_issue` outbox notification when
+    /// new warnings or errors appear compared to the last observed degraded fingerprint.
+    /// (Kept separate from `health()` so HTTP `GET /api/v1/system/health` remains strictly read-only.)
+    pub async fn check_health_and_notify(&self) -> Result<Vec<HealthCheckItem>, CoreError> {
+        let checks = self.health().await?;
+        let degraded: Vec<&HealthCheckItem> = checks
+            .iter()
+            .filter(|c| c.severity != HealthSeverity::Ok)
+            .collect();
+
+        if degraded.is_empty() {
+            let mut guard = self
+                .last_health_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return Ok(checks);
+        }
+
+        let mut parts: Vec<String> = degraded
+            .iter()
+            .map(|c| format!("{:?}:{}:{}", c.severity, c.source, c.message))
+            .collect();
+        parts.sort();
+        let mut hasher = Sha256::new();
+        for p in &parts {
+            hasher.update(p.as_bytes());
+            hasher.update(b"\n");
+        }
+        let fingerprint = hex::encode(hasher.finalize());
+
+        let changed = {
+            let mut guard = self
+                .last_health_fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() == Some(fingerprint.as_str()) {
+                false
+            } else {
+                *guard = Some(fingerprint.clone());
+                true
+            }
+        };
+
+        if changed {
+            let issue_count = degraded.len();
+            let summary_lines: Vec<String> = degraded
+                .iter()
+                .take(5)
+                .map(|c| format!("[{}] {}", c.source, c.message))
+                .collect();
+            let message = if issue_count > 5 {
+                format!(
+                    "{} (+{} more)",
+                    summary_lines.join("; "),
+                    issue_count - 5
+                )
+            } else {
+                summary_lines.join("; ")
+            };
+            let dedup_key = format!("health_issue:{}", &fingerprint[..16]);
+            let payload = json!({
+                "event": "health_issue",
+                "title": format!("Marquee Health Issue ({issue_count})"),
+                "message": message,
+                "issue_count": issue_count,
+                "issues": degraded,
+            });
+            self.db
+                .write_tx(|tx| {
+                    let dedup_key = dedup_key.clone();
+                    let payload = payload.clone();
+                    Box::pin(async move {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: Some(dedup_key),
+                                payload,
+                            },
+                        )
+                        .await?;
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
         }
 
         Ok(checks)
@@ -638,5 +744,50 @@ fn probe_disk_usage(path: &Path) -> Option<(u64, u64)> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marquee_integrations::http::HttpClientFactory;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn check_health_and_notify_emits_deduplicated_health_issue_notification() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("health_notify.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(cfg.clone(), HttpClientFactory::new_default());
+        let sys = SystemService::new(
+            pools.clone(),
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            dir.path().to_path_buf(),
+        );
+
+        // Fresh DB has warnings (no root folders, no download clients, etc.) -> emits 1 event.
+        let checks = sys.check_health_and_notify().await.unwrap();
+        assert!(!checks.is_empty());
+        let count_after_first = outbox_events::Entity::find()
+            .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_NOTIFICATION_DISPATCH))
+            .count(pools.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(count_after_first, 1);
+
+        // Second check with identical degraded state must NOT emit a duplicate notification.
+        let _ = sys.check_health_and_notify().await.unwrap();
+        let count_after_second = outbox_events::Entity::find()
+            .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_NOTIFICATION_DISPATCH))
+            .count(pools.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(count_after_second, 1);
     }
 }

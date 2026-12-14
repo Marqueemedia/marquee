@@ -5,8 +5,11 @@ use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, download_clients,
     tracked_downloads,
 };
-use marquee_domain::{ActivityEventType, DownloadClientId, DownloadEvent, DownloadState};
-use marquee_integrations::downloads::QueueItem;
+use marquee_domain::{
+    ActivityEventType, DownloadClientId, DownloadEvent, DownloadState, MediaItemId,
+    TrackedDownloadId, VersionTargetId,
+};
+use marquee_integrations::downloads::{QueueItem, blackhole, is_blackhole};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
@@ -15,6 +18,8 @@ use crate::acquisition::AcquisitionService;
 use crate::acquisition::grab::{TrackedDownloadView, model_to_tracked_view};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
+use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
+use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
 use super::{
     QueueEntryView, apply_mapped_path, category_matches, load_tracked_episodes_map,
@@ -66,6 +71,17 @@ impl AcquisitionService {
                 apply_mapped_path(&c.base_url, &cid_str, item, &mappings);
                 let tracked = tracked_by_key
                     .get(&(c.id, item.external_id.to_ascii_lowercase()))
+                    .or_else(|| {
+                        if is_blackhole(item.client_type) {
+                            tracked_by_key.iter().find_map(|((cid, ext), view)| {
+                                (*cid == c.id
+                                    && blackhole::matches_external_id(&item.external_id, ext))
+                                .then_some(view)
+                            })
+                        } else {
+                            None
+                        }
+                    })
                     .cloned();
                 entries.push(QueueEntryView {
                     item: item.clone(),
@@ -325,25 +341,42 @@ impl AcquisitionService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let clients: HashMap<i64, download_clients::Model> = if client_ids.is_empty() {
-            HashMap::new()
-        } else {
-            download_clients::Entity::find()
-                .filter(download_clients::Column::Id.is_in(client_ids))
+        let mut clients: HashMap<i64, download_clients::Model> = HashMap::new();
+        for chunk in client_ids.chunks(500) {
+            let rows = download_clients::Entity::find()
+                .filter(download_clients::Column::Id.is_in(chunk.to_vec()))
                 .filter(download_clients::Column::Enabled.eq(true))
                 .all(self.db.read().conn())
-                .await?
-                .into_iter()
-                .map(|c| (c.id, c))
-                .collect()
-        };
+                .await?;
+            for c in rows {
+                clients.insert(c.id, c);
+            }
+        }
 
         let mut queues_by_client: HashMap<i64, Vec<QueueItem>> = HashMap::new();
         for (cid, client_row) in &clients {
-            if let Ok(adapter) = self.build_client_adapter(client_row)
-                && let Ok(items) = adapter.list_queue().await
-            {
-                queues_by_client.insert(*cid, items);
+            match self.build_client_adapter(client_row) {
+                Ok(adapter) => match adapter.list_queue().await {
+                    Ok(items) => {
+                        queues_by_client.insert(*cid, items);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            client_id = cid,
+                            client_name = %client_row.name,
+                            error = %redact_urls_in_text(&err.to_string()),
+                            "recover_stale_submitting failed to poll enabled download client"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        client_id = cid,
+                        client_name = %client_row.name,
+                        error = %redact_urls_in_text(&err.to_string()),
+                        "recover_stale_submitting failed to initialize download client adapter"
+                    );
+                }
             }
         }
 
@@ -360,14 +393,24 @@ impl AcquisitionService {
             })
             .collect();
 
+        const SUBMITTING_UNREACHABLE_HARD_CAP_HOURS: i64 = 24;
+        let now_utc = now_fixed.with_timezone(&Utc);
         let mut recovered = 0usize;
         for td in stale_submitting {
             let matched_ext = td.client_id.and_then(|cid| {
                 queues_by_client.get(&cid).and_then(|items| {
                     if let Some(ext) = td.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let ext_trimmed = ext.trim();
                         return items
                             .iter()
-                            .find(|i| i.external_id.eq_ignore_ascii_case(ext.trim()))
+                            .find(|i| {
+                                i.external_id.eq_ignore_ascii_case(ext_trimmed)
+                                    || (is_blackhole(i.client_type)
+                                        && blackhole::matches_external_id(
+                                            &i.external_id,
+                                            ext_trimmed,
+                                        ))
+                            })
                             .map(|i| i.external_id.clone());
                     }
                     let want_title = normalize_match_title(&td.release_title);
@@ -431,6 +474,23 @@ impl AcquisitionService {
                     recovered += 1;
                 }
             } else {
+                // If the enabled download client failed to poll this cycle, do NOT falsely fail
+                // the Submitting download or drop its active_download_claims unless the 24h hard cap
+                // has elapsed.
+                if let Some(cid) = td.client_id
+                    && clients.contains_key(&cid)
+                    && !queues_by_client.contains_key(&cid)
+                    && td.updated_at.with_timezone(&Utc)
+                        > now_utc - Duration::hours(SUBMITTING_UNREACHABLE_HARD_CAP_HOURS)
+                {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        client_id = cid,
+                        "Skipping stale submitting failure because download client was unreachable during poll"
+                    );
+                    continue;
+                }
+
                 let td_id = td.id;
                 let release_title = td.release_title.clone();
                 let quality = td.quality.clone();
@@ -484,17 +544,39 @@ impl AcquisitionService {
                                 version_target_id: Set(td.version_target_id),
                                 episode_id: Set(None),
                                 tracked_download_id: Set(Some(td_id)),
-                                source_title: Set(release_title),
-                                quality: Set(quality),
+                                source_title: Set(release_title.clone()),
+                                quality: Set(quality.clone()),
                                 custom_format_score: Set(td.custom_format_score),
-                                protocol: Set(Some(protocol)),
-                                indexer_name: Set(indexer_name),
-                                download_client_name: Set(client_name),
+                                protocol: Set(Some(protocol.clone())),
+                                indexer_name: Set(indexer_name.clone()),
+                                download_client_name: Set(client_name.clone()),
                                 details_json: Set(json!({ "reason": reason }).to_string()),
                                 created_at: Set(now_fixed),
                                 ..Default::default()
                             }
                             .insert(tx)
+                            .await?;
+                            OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                    dedup_key: Some(format!("download_failed:{td_id}")),
+                                    payload: json!({
+                                        "event": "download_failed",
+                                        "media_item_id": td.media_item_id.map(MediaItemId::new),
+                                        "version_target_id": td.version_target_id.map(VersionTargetId::new),
+                                        "tracked_download_id": TrackedDownloadId::new(td_id),
+                                        "title": release_title,
+                                        "release_title": release_title,
+                                        "quality": quality,
+                                        "protocol": protocol,
+                                        "indexer": indexer_name,
+                                        "client": client_name,
+                                        "message": format!("Download failed ({}): {}", release_title, reason),
+                                        "reason": reason,
+                                    }),
+                                },
+                            )
                             .await?;
                             Ok::<_, CoreError>(true)
                         })
@@ -507,5 +589,145 @@ impl AcquisitionService {
         }
 
         Ok(recovered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+    use marquee_db::DbPools;
+    use marquee_db::entities::{
+        active_download_claims, download_clients, outbox_events, tracked_downloads,
+    };
+    use marquee_domain::DownloadState;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
+    use crate::{AppRuntime, SecretKey};
+
+    #[tokio::test]
+    async fn recover_stale_submitting_preserves_claims_when_client_unreachable_until_24h_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("queue_unreachable.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+        let now = Utc::now();
+        let recent_stale = (now - Duration::minutes(15)).fixed_offset();
+        let over_cap = (now - Duration::hours(25)).fixed_offset();
+
+        // Point an enabled qBittorrent client at a dead local port so polling fails.
+        let (td_recent_id, td_old_id) = db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let client = download_clients::ActiveModel {
+                        name: Set("Offline qBit".to_string()),
+                        client_type: Set("qbittorrent".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set("http://127.0.0.1:1".to_string()),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(true),
+                        remove_failed: Set(true),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(recent_stale),
+                        updated_at: Set(recent_stale),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let td_recent = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(client.id)),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Movie.Recent.2025".to_string()),
+                        state: Set(DownloadState::Submitting.as_str().to_string()),
+                        grabbed_at: Set(recent_stale),
+                        updated_at: Set(recent_stale),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    active_download_claims::ActiveModel {
+                        claim_key: Set("target:1:movie".to_string()),
+                        tracked_download_id: Set(td_recent.id),
+                        created_at: Set(recent_stale),
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let td_old = tracked_downloads::ActiveModel {
+                        client_id: Set(Some(client.id)),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Movie.Old.2025".to_string()),
+                        state: Set(DownloadState::Submitting.as_str().to_string()),
+                        grabbed_at: Set(over_cap),
+                        updated_at: Set(over_cap),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    active_download_claims::ActiveModel {
+                        claim_key: Set("target:2:movie".to_string()),
+                        tracked_download_id: Set(td_old.id),
+                        created_at: Set(over_cap),
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    Ok::<_, crate::error::CoreError>((td_recent.id, td_old.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let recovered = rt
+            .acquisition
+            .recover_stuck_downloads(Duration::minutes(5), Duration::minutes(15))
+            .await
+            .unwrap();
+        // Only the >24h row should be failed; the 15-minute-old row must remain Submitting.
+        assert_eq!(recovered, 1);
+
+        let recent_row = tracked_downloads::Entity::find_by_id(td_recent_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recent_row.state, DownloadState::Submitting.as_str());
+        let recent_claims = active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_recent_id))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(recent_claims.len(), 1);
+
+        let old_row = tracked_downloads::Entity::find_by_id(td_old_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_row.state, DownloadState::Failed.as_str());
+        let old_claims = active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_old_id))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert!(old_claims.is_empty());
+
+        let notifs = outbox_events::Entity::find()
+            .filter(outbox_events::Column::Topic.eq(OUTBOX_TOPIC_NOTIFICATION_DISPATCH))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(notifs.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&notifs[0].payload_json).unwrap();
+        assert_eq!(payload["event"], "download_failed");
+        assert_eq!(payload["tracked_download_id"], td_old_id.to_string());
     }
 }

@@ -6,14 +6,15 @@ use chrono::Utc;
 use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::QualityProfile;
 use marquee_domain::{
-    CollisionLevel, GenreId, MediaItemId, MediaType, QualityProfileId, QueueClass, RootFolderId,
-    RoutingMode, RoutingRuleId, RoutingStage, SourceKind, VersionTargetId,
+    CollisionLevel, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId, QueueClass,
+    RootFolderId, RoutingMode, RoutingRuleId, RoutingStage, SourceKind, VersionTargetId,
 };
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
+use serde_json::json;
 
 use marquee_db::entities::{
     episodes, libraries, library_default_tags, media_files, media_item_genres, media_items,
@@ -26,15 +27,20 @@ use marquee_db::rollups::{
 use marquee_db::{PageRequest, Paginated};
 
 use crate::catalog::evaluate_monitor_preset;
-use crate::error::{CoreError, is_foreign_key_violation};
+use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::DomainEvent;
-use crate::jobs::EnqueueJobRequest;
+use crate::jobs::{EnqueueJobRequest, target_move_dedup_key};
 use crate::media_fs::{
-    create_dir_all_with_perms, ensure_within_root, load_media_management_config,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+    create_dir_all_with_perms, ensure_within_root, hash_dedup_key, load_media_management_config,
     move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_base_dir,
 };
+use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use crate::routing::{EvaluateRoutingInput, RoutingSuggestion};
 use super::{CUTOFF_RECOMPUTE_CHUNK_SIZE, JOB_TARGET_MOVE, MAX_BATCH_INPUT, TargetService};
+
+const SQL_IN_CHUNK_SIZE: usize = 500;
+const BULK_ROLLUP_CHUNK_SIZE: usize = 20;
 use super::exclusions::record_import_exclusion_in_tx;
 use super::types::{
     BulkUpdateTargetsInput, CreateVersionTargetInput, MoveCollisionAction, MoveTargetRequest,
@@ -129,6 +135,22 @@ impl TargetService {
                     }
                     ensure_folder_within_root(&folder_path, &rf.path)?;
 
+                    // Pre-check duplicate (library_id, media_item_id, label) so conflicts map
+                    // cleanly to 409 Conflict before hitting `uq_vt_library_media_label`.
+                    let duplicate_label = version_targets::Entity::find()
+                        .filter(version_targets::Column::LibraryId.eq(lib.id))
+                        .filter(version_targets::Column::MediaItemId.eq(item.id))
+                        .filter(version_targets::Column::Label.eq(&label))
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    if duplicate_label {
+                        return Err(CoreError::Conflict(format!(
+                            "A version target with label '{label}' already exists for this media item in library '{}'",
+                            lib.name
+                        )));
+                    }
+
                     let resolved_profile_id = if let Some(pid) = input.quality_profile_id {
                         Some(pid)
                     } else if input.inherit_library_defaults
@@ -206,7 +228,12 @@ impl TargetService {
                     .insert(tx)
                     .await
                     .map_err(|e| {
-                        if is_foreign_key_violation(&e) {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(
+                                "A version target with this label already exists for this media item in this library"
+                                    .to_string(),
+                            )
+                        } else if is_foreign_key_violation(&e) {
                             CoreError::validation(
                                 "Referenced library, root folder, or quality profile does not exist",
                                 None::<&str>,
@@ -511,7 +538,12 @@ impl TargetService {
                     }
                     active.updated_at = Set(now);
                     active.update(tx).await.map_err(|e| {
-                        if is_foreign_key_violation(&e) {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(
+                                "A version target with this label already exists for this media item in this library"
+                                    .to_string(),
+                            )
+                        } else if is_foreign_key_violation(&e) {
                             CoreError::validation(
                                 "Referenced root folder or quality profile does not exist",
                                 None::<&str>,
@@ -690,7 +722,7 @@ impl TargetService {
                     .enqueue(EnqueueJobRequest {
                         kind: JOB_TARGET_MOVE.to_string(),
                         queue_class: QueueClass::DiskIo,
-                        dedup_key: Some(format!("target_move:{}", id.as_i64())),
+                        dedup_key: Some(target_move_dedup_key(id.as_i64())),
                         priority: 0,
                         payload,
                         max_attempts: 1,
@@ -755,11 +787,74 @@ impl TargetService {
                         )));
                     };
 
+                    let targets = version_targets::Entity::find()
+                        .filter(version_targets::Column::MediaItemId.eq(item.id))
+                        .all(tx)
+                        .await?;
+                    let rf_ids: Vec<i64> = targets
+                        .iter()
+                        .map(|t| t.root_folder_id)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
+                    for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        for rf in root_folders::Entity::find()
+                            .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
+                            .all(tx)
+                            .await?
+                        {
+                            rf_map.insert(rf.id, rf.path);
+                        }
+                    }
+
                     if add_import_exclusion {
                         record_import_exclusion_in_tx(tx, &item, now).await?;
                     }
 
                     media_items::Entity::delete_by_id(item.id).exec(tx).await?;
+
+                    for t in &targets {
+                        if let Some(root_str) = rf_map.get(&t.root_folder_id)
+                            && let Ok((target_dir, _)) =
+                                resolve_target_base_dir(Path::new(root_str), &t.folder_path)
+                        {
+                            let path_str = target_dir.to_string_lossy().to_string();
+                            OutboxDispatcher::enqueue_in_tx_debounced(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", &path_str)),
+                                    payload: json!({
+                                        "event": "delete",
+                                        "library_id": LibraryId::new(t.library_id),
+                                        "media_item_id": MediaItemId::new(item.id),
+                                        "version_target_id": VersionTargetId::new(t.id),
+                                        "path": path_str,
+                                    }),
+                                },
+                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                            )
+                            .await?;
+                        }
+                    }
+
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                            dedup_key: None,
+                            payload: json!({
+                                "event": "delete",
+                                "title": item.title,
+                                "message": format!("Deleted '{}' from library", item.title),
+                                "media_item_id": MediaItemId::new(item.id),
+                                "delete_files": delete_files,
+                            }),
+                        },
+                    )
+                    .await?;
+
                     Ok::<_, CoreError>(())
                 })
             })
@@ -812,11 +907,29 @@ impl TargetService {
                         )));
                     };
                     let item_id = target.media_item_id;
+                    let target_library_id = target.library_id;
+                    let target_label = target.label.clone();
+                    let refresh_path = if let Some(rf) =
+                        root_folders::Entity::find_by_id(target.root_folder_id)
+                            .one(tx)
+                            .await?
+                    {
+                        resolve_target_base_dir(Path::new(&rf.path), &target.folder_path)
+                            .ok()
+                            .map(|(dir, _)| dir.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    let item_opt = media_items::Entity::find_by_id(item_id).one(tx).await?;
+                    let item_title = item_opt
+                        .as_ref()
+                        .map(|m| m.title.clone())
+                        .unwrap_or_else(|| format!("Media #{item_id}"));
 
                     if add_import_exclusion
-                        && let Some(item) = media_items::Entity::find_by_id(item_id).one(tx).await?
+                        && let Some(ref item) = item_opt
                     {
-                        record_import_exclusion_in_tx(tx, &item, now).await?;
+                        record_import_exclusion_in_tx(tx, item, now).await?;
                     }
 
                     version_targets::Entity::delete_by_id(id.as_i64())
@@ -830,6 +943,44 @@ impl TargetService {
                     if remaining == 0 {
                         media_items::Entity::delete_by_id(item_id).exec(tx).await?;
                     }
+
+                    if let Some(ref path_str) = refresh_path {
+                        OutboxDispatcher::enqueue_in_tx_debounced(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                                dedup_key: Some(hash_dedup_key("ms_refresh:delete", path_str)),
+                                payload: json!({
+                                    "event": "delete",
+                                    "library_id": LibraryId::new(target_library_id),
+                                    "media_item_id": MediaItemId::new(item_id),
+                                    "version_target_id": id,
+                                    "path": path_str,
+                                }),
+                            },
+                            MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                        )
+                        .await?;
+                    }
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                            dedup_key: None,
+                            payload: json!({
+                                "event": "delete",
+                                "title": item_title,
+                                "message": format!(
+                                    "Deleted '{}' ({}) from library",
+                                    item_title, target_label
+                                ),
+                                "media_item_id": MediaItemId::new(item_id),
+                                "version_target_id": id,
+                                "delete_files": delete_files,
+                            }),
+                        },
+                    )
+                    .await?;
 
                     Ok::<_, CoreError>(MediaItemId::new(item_id))
                 })
@@ -922,13 +1073,14 @@ impl TargetService {
         let now = Utc::now().fixed_offset();
         let rescore_files = input.quality_profile_id.is_some();
 
-        let updated_ids = self
+        // Phase 1: commit target metadata and tag updates in a single fast write_tx
+        // (without holding the SQLite writer lock across 500 rollup recomputations).
+        let updated_targets_with_profiles: Vec<(i64, Option<i64>)> = self
             .db
             .write_tx(|tx| {
                 let target_ids = target_ids.clone();
                 let add_tags = add_tags.clone();
                 let remove_tags = remove_tags.clone();
-                let ruleset = Arc::clone(&ruleset);
                 Box::pin(async move {
                     verify_tags_exist(tx, &add_tags).await?;
 
@@ -959,10 +1111,14 @@ impl TargetService {
                         }
                     }
 
-                    let targets = version_targets::Entity::find()
-                        .filter(version_targets::Column::Id.is_in(target_ids.clone()))
-                        .all(tx)
-                        .await?;
+                    let mut targets = Vec::with_capacity(target_ids.len());
+                    for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        let mut batch = version_targets::Entity::find()
+                            .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                            .all(tx)
+                            .await?;
+                        targets.append(&mut batch);
+                    }
                     if targets.len() != target_ids.len() {
                         return Err(CoreError::NotFound(
                             "One or more version targets do not exist".to_string(),
@@ -980,7 +1136,7 @@ impl TargetService {
                         }
                     }
 
-                    let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> = HashMap::new();
+                    let mut pairs = Vec::with_capacity(targets.len());
                     for t in targets {
                         let tid = t.id;
                         let effective_pid = match input.quality_profile_id {
@@ -1006,11 +1162,15 @@ impl TargetService {
                         if !remove_tags.is_empty() {
                             let rm_raw: Vec<i64> =
                                 remove_tags.iter().map(|tg| tg.as_i64()).collect();
-                            version_target_tags::Entity::delete_many()
-                                .filter(version_target_tags::Column::VersionTargetId.eq(tid))
-                                .filter(version_target_tags::Column::TagId.is_in(rm_raw))
-                                .exec(tx)
-                                .await?;
+                            for rm_chunk in rm_raw.chunks(SQL_IN_CHUNK_SIZE) {
+                                version_target_tags::Entity::delete_many()
+                                    .filter(version_target_tags::Column::VersionTargetId.eq(tid))
+                                    .filter(
+                                        version_target_tags::Column::TagId.is_in(rm_chunk.to_vec()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                            }
                         }
                         for tag_id in &add_tags {
                             match version_target_tags::Entity::insert(
@@ -1034,43 +1194,70 @@ impl TargetService {
                                 Err(e) => return Err(e.into()),
                             }
                         }
-
-                        let profile_opt = if let Some(pid) = effective_pid {
-                            if let Some(cached) = profiles_by_id.get(&pid) {
-                                cached.as_ref()
-                            } else {
-                                let loaded = load_domain_quality_profile_in_tx(
-                                    tx,
-                                    QualityProfileId::new(pid),
-                                )
-                                .await?;
-                                profiles_by_id.insert(pid, loaded);
-                                profiles_by_id.get(&pid).and_then(|o| o.as_ref())
-                            }
-                        } else {
-                            None
-                        };
-                        recompute_target_rollups_with_options(
-                            tx,
-                            VersionTargetId::new(tid),
-                            profile_opt,
-                            Some(ruleset.as_ref()),
-                            rescore_files,
-                        )
-                        .await?;
+                        pairs.push((tid, effective_pid));
                     }
 
-                    Ok::<_, CoreError>(target_ids)
+                    Ok::<_, CoreError>(pairs)
                 })
             })
             .await?;
 
+        // Phase 2: recompute target rollups in small chunked write_tx batches so other writers
+        // can interleave cleanly on SQLite.
+        for chunk in updated_targets_with_profiles.chunks(BULK_ROLLUP_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let ruleset = Arc::clone(&ruleset);
+            self.db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> =
+                            HashMap::new();
+                        for (tid, effective_pid) in chunk_vec {
+                            let profile_opt = if let Some(pid) = effective_pid {
+                                if let Some(cached) = profiles_by_id.get(&pid) {
+                                    cached.as_ref()
+                                } else {
+                                    let loaded = load_domain_quality_profile_in_tx(
+                                        tx,
+                                        QualityProfileId::new(pid),
+                                    )
+                                    .await?;
+                                    profiles_by_id.insert(pid, loaded);
+                                    profiles_by_id.get(&pid).and_then(|o| o.as_ref())
+                                }
+                            } else {
+                                None
+                            };
+                            recompute_target_rollups_with_options(
+                                tx,
+                                VersionTargetId::new(tid),
+                                profile_opt,
+                                Some(ruleset.as_ref()),
+                                rescore_files,
+                            )
+                            .await?;
+                        }
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+        }
+
+        let updated_ids: Vec<i64> = updated_targets_with_profiles
+            .into_iter()
+            .map(|(tid, _)| tid)
+            .collect();
         let read_conn = self.db.read().conn();
-        let rows = version_targets::Entity::find()
-            .filter(version_targets::Column::Id.is_in(updated_ids))
-            .order_by_asc(version_targets::Column::Id)
-            .all(read_conn)
-            .await?;
+        let mut rows = Vec::with_capacity(updated_ids.len());
+        for chunk in updated_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let mut batch = version_targets::Entity::find()
+                .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                .order_by_asc(version_targets::Column::Id)
+                .all(read_conn)
+                .await?;
+            rows.append(&mut batch);
+        }
+        rows.sort_by_key(|r| r.id);
         let mut tags_map = load_targets_tags_map(read_conn, &rows).await?;
         for row in &rows {
             self.events.publish(DomainEvent::MediaUpdated {
@@ -1211,19 +1398,26 @@ async fn collect_disk_deletions_for_targets(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rf_map: HashMap<i64, String> = root_folders::Entity::find()
-        .filter(root_folders::Column::Id.is_in(rf_ids))
-        .all(conn)
-        .await?
-        .into_iter()
-        .map(|r| (r.id, r.path))
-        .collect();
+    let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
+    for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        for r in root_folders::Entity::find()
+            .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?
+        {
+            rf_map.insert(r.id, r.path);
+        }
+    }
 
     let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
-    let files = media_files::Entity::find()
-        .filter(media_files::Column::VersionTargetId.is_in(target_ids))
-        .all(conn)
-        .await?;
+    let mut files = Vec::new();
+    for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let mut batch = media_files::Entity::find()
+            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        files.append(&mut batch);
+    }
 
     let mut files_by_target: HashMap<i64, Vec<String>> = HashMap::new();
     for f in files {
@@ -1312,4 +1506,271 @@ pub(super) async fn delete_disk_files(
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk deletion task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marquee_db::DbPools;
+    use marquee_db::entities::outbox_events;
+    use marquee_domain::{MinimumAvailability, MonitorPreset, SourceKind};
+    use tempfile::TempDir;
+
+    use crate::catalog::UpsertMovieInput;
+    use crate::crypto::SecretKey;
+    use crate::libraries::CreateLibraryInput;
+    use crate::runtime::AppRuntime;
+    use crate::targets::UpsertMediaFileInput;
+
+    async fn setup_runtime() -> (TempDir, Arc<AppRuntime>) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("targets_unit.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let rt = Arc::new(AppRuntime::new(pools, key));
+        (dir, rt)
+    }
+
+    #[tokio::test]
+    async fn duplicate_target_label_conflicts_and_deletes_emit_outbox_events() {
+        let (dir, rt) = setup_runtime().await;
+        let movies_dir = dir.path().join("movies");
+        std::fs::create_dir_all(&movies_dir).unwrap();
+
+        let lib = rt
+            .libraries
+            .create(CreateLibraryInput {
+                name: "Movies".to_string(),
+                media_type: MediaType::Movie,
+                default_quality_profile_id: None,
+                scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+                scan_quality_profile_id: None,
+                default_monitor_preset: MonitorPreset::All,
+                default_minimum_availability: MinimumAvailability::Released,
+                default_use_season_folders: false,
+                monitor_on_scan: true,
+                enabled: true,
+                root_folders: vec![movies_dir.to_string_lossy().to_string()],
+                default_tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+        let rf_id = lib.root_folders[0].id;
+
+        let item = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Blade Runner".to_string(),
+                year: Some(1982),
+                overview: None,
+                status: None,
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(117),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let t1 = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "Default".to_string(),
+                folder_path: "Blade Runner (1982)".to_string(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            })
+            .await
+            .unwrap();
+
+        // Duplicate (library_id, media_item_id, label) must return CoreError::Conflict.
+        let dup = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "Default".to_string(),
+                folder_path: "Blade Runner (1982) Alt".to_string(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            })
+            .await;
+        assert!(matches!(dup, Err(CoreError::Conflict(_))));
+
+        // Attach a file and delete it -> must emit delete refresh + delete notification.
+        let mf = rt
+            .targets
+            .upsert_media_file(UpsertMediaFileInput {
+                version_target_id: t1.summary.id,
+                relative_path: "Blade Runner (1982).mkv".to_string(),
+                size_bytes: 1_000_000,
+                part_number: None,
+                resolution: Some("1080p".to_string()),
+                video_codec: None,
+                hdr_format: None,
+                audio_codec: None,
+                audio_channels: None,
+                audio_languages: None,
+                subtitle_languages: None,
+                release_group: None,
+                quality_source: None,
+                quality_tier: Some("Bluray-1080p".to_string()),
+                custom_format_score: Some(0),
+                edition: None,
+                original_filename: None,
+                media_info_json: None,
+                episode_ids: vec![],
+            })
+            .await
+            .unwrap();
+        rt.targets.remove_media_file(mf.id).await.unwrap();
+
+        let events_after_file_del = outbox_events::Entity::find()
+            .all(rt.db.read().conn())
+            .await
+            .unwrap();
+        assert!(events_after_file_del.iter().any(|e| {
+            e.topic == OUTBOX_TOPIC_MEDIA_SERVER_REFRESH && e.payload_json.contains("\"delete\"")
+        }));
+        assert!(events_after_file_del.iter().any(|e| {
+            e.topic == OUTBOX_TOPIC_NOTIFICATION_DISPATCH && e.payload_json.contains("\"delete\"")
+        }));
+
+        // Deleting target also emits delete refresh + delete notification.
+        rt.targets
+            .delete_target(t1.summary.id, false, false)
+            .await
+            .unwrap();
+        let events_after_target_del = outbox_events::Entity::find()
+            .all(rt.db.read().conn())
+            .await
+            .unwrap();
+        assert!(
+            events_after_target_del
+                .iter()
+                .filter(|e| e.topic == OUTBOX_TOPIC_NOTIFICATION_DISPATCH)
+                .count()
+                >= 2
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_update_targets_chunks_rollups_across_multiple_batches() {
+        let (dir, rt) = setup_runtime().await;
+        let movies_dir = dir.path().join("bulk_movies");
+        std::fs::create_dir_all(&movies_dir).unwrap();
+
+        let lib = rt
+            .libraries
+            .create(CreateLibraryInput {
+                name: "Bulk Movies".to_string(),
+                media_type: MediaType::Movie,
+                default_quality_profile_id: None,
+                scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+                scan_quality_profile_id: None,
+                default_monitor_preset: MonitorPreset::All,
+                default_minimum_availability: MinimumAvailability::Released,
+                default_use_season_folders: false,
+                monitor_on_scan: true,
+                enabled: true,
+                root_folders: vec![movies_dir.to_string_lossy().to_string()],
+                default_tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+        let rf_id = lib.root_folders[0].id;
+
+        // Create 25 targets (> BULK_ROLLUP_CHUNK_SIZE = 20) to exercise multi-chunk rollups.
+        let mut target_ids = Vec::new();
+        for i in 0..25 {
+            let item = rt
+                .catalog
+                .upsert_movie(UpsertMovieInput {
+                    title: format!("Bulk Film {i}"),
+                    year: Some(2000 + i),
+                    overview: None,
+                    status: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_mins: Some(100),
+                    content_rating: None,
+                    original_language: None,
+                    collection_id: None,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    external_ids: vec![],
+                    aliases: vec![],
+                    genres: vec![],
+                    synced_now: false,
+                })
+                .await
+                .unwrap();
+            let t = rt
+                .targets
+                .create_target(CreateVersionTargetInput {
+                    media_item_id: item.id,
+                    library_id: lib.id,
+                    root_folder_id: rf_id,
+                    label: "Default".to_string(),
+                    folder_path: format!("Bulk Film {i}"),
+                    quality_profile_id: None,
+                    monitored: true,
+                    monitor_preset: MonitorPreset::All,
+                    edition: None,
+                    minimum_availability: MinimumAvailability::Released,
+                    use_season_folders: false,
+                    source_kind: SourceKind::Manual,
+                    tag_ids: vec![],
+                    inherit_library_defaults: false,
+                })
+                .await
+                .unwrap();
+            target_ids.push(t.summary.id);
+        }
+
+        let updated = rt
+            .targets
+            .bulk_update_targets(BulkUpdateTargetsInput {
+                target_ids,
+                monitored: Some(false),
+                quality_profile_id: None,
+                root_folder_id: None,
+                minimum_availability: None,
+                add_tag_ids: vec![],
+                remove_tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.len(), 25);
+        assert!(updated.iter().all(|t| !t.monitored));
+    }
 }

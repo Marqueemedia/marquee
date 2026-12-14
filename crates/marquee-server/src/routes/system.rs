@@ -2,22 +2,26 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::DEDUP_CONFIG_BACKUP;
+use marquee_core::outbox::DeadOutboxEventView;
 use marquee_core::{
     AuthMethod, BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest,
     FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView,
     LogTailView, SystemDiagnosticsView, SystemStatusView,
 };
-use marquee_domain::QueueClass;
+use marquee_domain::{OutboxEventId, QueueClass};
+
+const RESTORE_UPLOAD_BODY_LIMIT_BYTES: usize = 24 * 1024 * 1024;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
@@ -271,6 +275,133 @@ impl From<LogTailView> for LogTailResponse {
     }
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct DeadOutboxQuery {
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DeadOutboxEventResponse {
+    pub id: OutboxEventId,
+    pub topic: String,
+    pub dedup_key: Option<String>,
+    pub payload: Value,
+    pub attempts: i32,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub next_attempt_at: DateTime<Utc>,
+}
+
+impl From<DeadOutboxEventView> for DeadOutboxEventResponse {
+    fn from(v: DeadOutboxEventView) -> Self {
+        Self {
+            id: v.id,
+            topic: v.topic,
+            dedup_key: v.dedup_key,
+            payload: v.payload,
+            attempts: v.attempts,
+            last_error: v.last_error,
+            created_at: v.created_at,
+            next_attempt_at: v.next_attempt_at,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/outbox/dead",
+    tag = "System",
+    params(DeadOutboxQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "List dead-lettered outbox events", body = [DeadOutboxEventResponse]),
+        (status = 403, description = "Missing system.settings permission", body = ErrorEnvelope)
+    )
+)]
+async fn list_dead_outbox(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<DeadOutboxQuery>,
+) -> Result<Json<Vec<DeadOutboxEventResponse>>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let rows = state
+        .runtime
+        .outbox
+        .list_dead_events(q.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/system/outbox/dead/{id}/replay",
+    tag = "System",
+    params(("id" = OutboxEventId, Path, description = "Dead outbox event ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Dead outbox event re-queued for delivery", body = DeadOutboxEventResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn replay_dead_outbox(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<DeadOutboxEventResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let replayed = state
+        .runtime
+        .outbox
+        .replay_dead_event(OutboxEventId::new(id))
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.outbox_replayed",
+            None,
+            &ctx,
+            json!({ "outbox_event_id": id, "topic": replayed.topic }),
+        )
+        .await;
+    Ok(Json(replayed.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/system/outbox/dead/{id}",
+    tag = "System",
+    params(("id" = OutboxEventId, Path, description = "Dead outbox event ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Dead outbox event dismissed"),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn dismiss_dead_outbox(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    state
+        .runtime
+        .outbox
+        .dismiss_dead_event(OutboxEventId::new(id))
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.outbox_dismissed",
+            None,
+            &ctx,
+            json!({ "outbox_event_id": id }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[utoipa::path(
     get,
     path = "/system/status",
@@ -422,7 +553,7 @@ async fn trigger_backup(
         .enqueue(EnqueueJobRequest {
             kind: JOB_CONFIG_BACKUP.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some("config_backup".to_string()),
+            dedup_key: Some(DEDUP_CONFIG_BACKUP.to_string()),
             priority: 5,
             payload: json!({ "label": label }),
             max_attempts: 1,
@@ -692,14 +823,23 @@ async fn download_log_file(
 }
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    // Allow up to 24 MiB JSON upload exclusively on the restore-upload endpoint
+    // (16 MiB backup JSON + JSON-in-JSON escaping overhead).
+    let restore_upload_router = OpenApiRouter::new()
+        .routes(routes!(restore_backup_upload))
+        .layer(DefaultBodyLimit::max(RESTORE_UPLOAD_BODY_LIMIT_BYTES));
+
     OpenApiRouter::new()
         .routes(routes!(system_status))
         .routes(routes!(system_health))
         .routes(routes!(system_diskspace))
         .routes(routes!(system_diagnostics))
+        .routes(routes!(list_dead_outbox))
+        .routes(routes!(replay_dead_outbox))
+        .routes(routes!(dismiss_dead_outbox))
         .routes(routes!(browse_fs))
         .routes(routes!(list_backups, trigger_backup))
-        .routes(routes!(restore_backup_upload))
+        .merge(restore_upload_router)
         .routes(routes!(download_backup))
         .routes(routes!(restore_backup))
         .routes(routes!(delete_backup))

@@ -62,6 +62,7 @@ watch(
     if (applyingTemplate) return;
     form.preset = mt === 'series' || mt === 'anime' ? 'tv_airnight' : 'movie_1080p';
   },
+  { flush: 'sync' },
 );
 
 async function submit(): Promise<void> {
@@ -96,7 +97,7 @@ async function submit(): Promise<void> {
       upgrade_allowed: preset.startStage !== preset.targetStage,
       cutoff_quality: stages[tIdx].canonical,
       min_format_score: 0,
-      cutoff_format_score: isSimple ? 0 : 10000,
+      cutoff_format_score: 0,
       min_upgrade_increment: 1,
       qualities: defaultTiers(allowed, isSimple ? stages : undefined),
       format_scores: {},

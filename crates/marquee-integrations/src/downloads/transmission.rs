@@ -218,7 +218,7 @@ pub async fn fetch_queue(
                 "id", "hashString", "name", "status", "totalSize",
                 "leftUntilDone", "percentDone", "rateDownload", "eta",
                 "uploadRatio", "secondsSeeding", "metadataPercentComplete", "peersSendingToUs",
-                "downloadDir", "error", "errorString", "labels"
+                "trackerStats", "downloadDir", "error", "errorString", "labels"
             ]
         }),
     )
@@ -291,10 +291,28 @@ pub async fn fetch_queue(
                 .unwrap_or(1.0);
             let is_metadata_stalled = status_num == 4 && meta_pct < 1.0;
             let is_stalled = status_num == 4 && rate_dl == 0 && pct < 1.0 && !is_metadata_stalled;
-            let seeder_count = t
+            let connected_seeds = t
                 .get("peersSendingToUs")
                 .and_then(Value::as_i64)
+                .filter(|&n| n >= 0)
                 .map(|n| n as i32);
+            let swarm_seeds = t
+                .get("trackerStats")
+                .and_then(Value::as_array)
+                .and_then(|stats| {
+                    stats
+                        .iter()
+                        .filter_map(|s| s.get("seederCount").and_then(Value::as_i64))
+                        .filter(|&n| n >= 0)
+                        .max()
+                })
+                .map(|n| n as i32);
+            let seeder_count = match (connected_seeds, swarm_seeds) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
 
             QueueItem {
                 client_id: client_id.to_string(),
@@ -435,4 +453,87 @@ pub async fn set_seed_limits(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_queue_uses_max_of_connected_and_tracker_swarm_seeders() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/transmission/rpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "success",
+                "arguments": {
+                    "torrents": [
+                        {
+                            "id": 1,
+                            "hashString": "1111111111111111111111111111111111111111",
+                            "name": "Queued.Healthy.Torrent",
+                            "status": 3,
+                            "totalSize": 2000,
+                            "leftUntilDone": 2000,
+                            "percentDone": 0.0,
+                            "rateDownload": 0,
+                            "eta": -1,
+                            "peersSendingToUs": 0,
+                            "trackerStats": [
+                                { "seederCount": -1 },
+                                { "seederCount": 19 },
+                                { "seederCount": 7 }
+                            ],
+                            "downloadDir": "/downloads",
+                            "error": 0,
+                            "errorString": "",
+                            "labels": ["movies"]
+                        },
+                        {
+                            "id": 2,
+                            "hashString": "2222222222222222222222222222222222222222",
+                            "name": "Downloading.Connected.Torrent",
+                            "status": 4,
+                            "totalSize": 2000,
+                            "leftUntilDone": 1000,
+                            "percentDone": 0.5,
+                            "rateDownload": 4096,
+                            "eta": 10,
+                            "peersSendingToUs": 5,
+                            "trackerStats": [
+                                { "seederCount": -1 }
+                            ],
+                            "downloadDir": "/downloads",
+                            "error": 0,
+                            "errorString": "",
+                            "labels": []
+                        }
+                    ]
+                }
+            })))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Transmission,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue(&http, &factory, &conn, "1", "Transmission")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, "queued");
+        assert_eq!(items[0].seeder_count, Some(19));
+        assert_eq!(items[1].seeder_count, Some(5));
+    }
 }

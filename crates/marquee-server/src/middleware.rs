@@ -29,6 +29,7 @@ pub const CSRF_HEADER_VALUE: &str = "Marquee";
 pub const API_KEY_HEADER_NAME: &str = "x-api-key";
 pub const MAX_SSE_CONNECTIONS: usize = 256;
 pub const MAX_SSE_CONNECTIONS_PER_USER: usize = 16;
+pub const MAX_PENDING_SECURITY_AUDITS: usize = 16;
 
 type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
@@ -126,6 +127,7 @@ pub struct ServerState {
     pub sse_user_counts: Arc<Mutex<HashMap<UserId, usize>>>,
     pub auth_rate_limiter: Arc<AuthRateLimiter>,
     pub security_audit_limiter: Arc<SecurityAuditLimiter>,
+    pub security_audit_semaphore: Arc<Semaphore>,
     pub general_settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -155,7 +157,10 @@ impl ServerState {
         }
     }
 
-    /// Rate-limited, best-effort audit recording for security rejections (403/429/CSRF).
+    /// Rate-limited, non-blocking best-effort audit recording for security rejections
+    /// (403/429/CSRF). Offloads the DB write onto a bounded background task (`runtime.tasks`)
+    /// so HTTP `GET` and rejection paths never block on SQLite's writer pool, dropping excess
+    /// events when saturated.
     pub async fn record_security_audit(
         &self,
         user_id: Option<UserId>,
@@ -171,20 +176,34 @@ impl ServerState {
         if !self.security_audit_limiter.allow(event_type, &rate_key).await {
             return;
         }
-        if let Err(err) = self
-            .runtime
-            .auth
-            .record_audit(
-                user_id,
+        let Ok(permit) = self.security_audit_semaphore.clone().try_acquire_owned() else {
+            tracing::warn!(
                 event_type,
-                None,
-                AuditContext::new(ip_address, user_agent),
-                Some(details),
-            )
-            .await
-        {
-            tracing::warn!(event_type, error = %err, "failed to persist security audit log entry");
-        }
+                "dropping security audit write because background audit queue is saturated"
+            );
+            return;
+        };
+        let auth = self.runtime.auth.clone();
+        let event_type_owned = event_type.to_string();
+        self.runtime.tasks.spawn(async move {
+            let _permit = permit;
+            if let Err(err) = auth
+                .record_audit(
+                    user_id,
+                    &event_type_owned,
+                    None,
+                    AuditContext::new(ip_address, user_agent),
+                    Some(details),
+                )
+                .await
+            {
+                tracing::warn!(
+                    event_type = %event_type_owned,
+                    error = %err,
+                    "failed to persist security audit log entry"
+                );
+            }
+        });
     }
 }
 
@@ -758,5 +777,79 @@ mod tests {
         assert!(limiter.check(Some(v4)).await);
         // Same IP as IPv4-mapped IPv6 must hit the exhausted bucket, not get a fresh bucket.
         assert!(!limiter.check(Some(v6_mapped)).await);
+    }
+
+    #[tokio::test]
+    async fn record_security_audit_offloads_to_background_and_drops_when_saturated() {
+        use marquee_core::{AuditLogFilter, SecretKey};
+        use marquee_db::DbPools;
+
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let secret = Arc::new(SecretKey::ephemeral_for_tests());
+        let runtime = Arc::new(AppRuntime::new(db, secret));
+        let state = ServerState {
+            runtime: runtime.clone(),
+            proxy: ProxyConfigHandle::new(crate::proxy::ProxyConfig::default()),
+            sse_semaphore: Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS)),
+            sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
+            auth_rate_limiter: Arc::new(AuthRateLimiter::new(20, 10)),
+            security_audit_limiter: Arc::new(SecurityAuditLimiter::new(20, 10)),
+            security_audit_semaphore: Arc::new(Semaphore::new(2)),
+            general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
+        };
+
+        // 1. Saturate all permits: record_security_audit must return immediately and drop the write.
+        let held = state
+            .security_audit_semaphore
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        state
+            .record_security_audit(
+                None,
+                "security.rate_limited",
+                Some("198.51.100.1".to_string()),
+                Some("FloodTest/1.0".to_string()),
+                json!({ "path": "/api/v1/auth/login" }),
+            )
+            .await;
+        drop(held);
+
+        // 2. With permits available, record_security_audit offloads onto runtime.tasks and persists.
+        state
+            .record_security_audit(
+                None,
+                "security.permission_denied",
+                Some("198.51.100.2".to_string()),
+                Some("PermTest/1.0".to_string()),
+                json!({ "path": "/api/v1/iam/users" }),
+            )
+            .await;
+        runtime.tasks.close();
+        runtime.tasks.wait().await;
+
+        let rate_limited = runtime
+            .iam
+            .list_audit_logs(AuditLogFilter {
+                event_type: Some("security.rate_limited".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            rate_limited.items.is_empty(),
+            "saturated security audit write must be dropped"
+        );
+
+        let perm_denied = runtime
+            .iam
+            .list_audit_logs(AuditLogFilter {
+                event_type: Some("security.permission_denied".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(perm_denied.items.len(), 1);
     }
 }

@@ -4,19 +4,25 @@ mod types;
 use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use chrono::{Duration, Utc};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use marquee_db::entities::roles;
+use marquee_db::entities::{job_schedules, roles};
 use marquee_integrations::http::{
-    HttpClientFactory, redact_urls_in_text, same_url_origin, validate_base_url,
+    HttpClientFactory, is_ssrf_blocked_error, redact_urls_in_text, same_url_origin,
+    validate_base_url,
+};
+use marquee_integrations::resilience::{
+    HttpResilience, is_permanent_http_status, parse_rate_limit_retry_after,
 };
 
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK;
-use crate::outbox::OutboxHandler;
+use crate::outbox::{OutboxDispatchError, OutboxHandler};
 
 pub use self::metadata::AnimeMappingSyncJobHandler;
 pub use self::types::{
@@ -165,11 +171,21 @@ fn normalize_group_role_map(map: BTreeMap<String, String>) -> BTreeMap<String, S
 pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
+    pub(super) http_resilience: HttpResilience,
 }
 
 impl SettingsService {
     pub fn new(config: ConfigStore, http: HttpClientFactory) -> Self {
-        Self { config, http }
+        Self {
+            config,
+            http,
+            http_resilience: HttpResilience::new(),
+        }
+    }
+
+    pub fn with_http_resilience(mut self, resilience: HttpResilience) -> Self {
+        self.http_resilience = resilience;
+        self
     }
 
     pub async fn get_general_saved(&self) -> Result<Option<GeneralSettings>, CoreError> {
@@ -545,7 +561,54 @@ impl SettingsService {
         self.config
             .set_json(CONFIG_KEY_AUTOMATION, &input, SCHEMA_VERSION)
             .await?;
+        self.sync_automation_schedules(&input).await?;
         Ok(input)
+    }
+
+    async fn sync_automation_schedules(
+        &self,
+        settings: &AutomationSettings,
+    ) -> Result<(), CoreError> {
+        let updates: [(&str, i32); 3] = [
+            (
+                "rss_sync",
+                settings.rss_sync_interval_minutes.saturating_mul(60).max(60),
+            ),
+            (
+                "missing_upgrade_sweep",
+                settings
+                    .missing_upgrade_sweep_interval_minutes
+                    .saturating_mul(60)
+                    .max(60),
+            ),
+            (
+                "completed_download_handling",
+                settings.cdh_interval_seconds.max(15),
+            ),
+        ];
+        let now = Utc::now();
+        self.config
+            .db()
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    for (task_key, interval_secs) in updates {
+                        if let Some(sched) =
+                            job_schedules::Entity::find_by_id(task_key).one(tx).await?
+                        {
+                            let max_next =
+                                (now + Duration::seconds(i64::from(interval_secs))).fixed_offset();
+                            let mut am: job_schedules::ActiveModel = sched.clone().into();
+                            am.interval_secs = Set(interval_secs);
+                            if sched.next_run_at > max_next {
+                                am.next_run_at = Set(max_next);
+                            }
+                            am.update(tx).await?;
+                        }
+                    }
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
     }
 
     pub async fn get_automation_secrets(&self) -> Result<AutomationSecrets, CoreError> {
@@ -630,6 +693,7 @@ impl SettingsService {
                 .set_json(CONFIG_KEY_AUTOMATION, &input.settings, SCHEMA_VERSION)
                 .await?;
         }
+        self.sync_automation_schedules(&input.settings).await?;
         Ok(AutomationSettingsView {
             settings: input.settings,
             has_cross_seed_api_key: secrets
@@ -696,11 +760,42 @@ impl CrossSeedOutboxHandler {
     }
 }
 
+fn build_cross_seed_payload(payload: &Value) -> Value {
+    let path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut body = serde_json::Map::new();
+    body.insert("path".to_string(), json!(path));
+    if let Some(info_hash) = payload
+        .get("info_hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("infoHash".to_string(), json!(info_hash));
+    }
+    Value::Object(body)
+}
+
 #[async_trait]
 impl OutboxHandler for CrossSeedOutboxHandler {
     async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
+        let cancel = CancellationToken::new();
+        self.dispatch_with_cancel(topic, payload, &cancel).await
+    }
+
+    async fn dispatch_with_cancel(
+        &self,
+        topic: &str,
+        payload: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(), anyhow::Error> {
         if topic != OUTBOX_TOPIC_CROSS_SEED_WEBHOOK {
             return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(OutboxDispatchError::transient("Cross-Seed dispatch cancelled", None).into());
         }
         let automation = self.settings.get_automation().await?;
         let Some(webhook_url) = automation
@@ -711,17 +806,17 @@ impl OutboxHandler for CrossSeedOutboxHandler {
         else {
             return Ok(());
         };
-        let validated_url = validate_base_url(webhook_url, "")
-            .map_err(|e| anyhow::anyhow!("Cross-Seed webhook URL blocked by SSRF policy: {e}"))?;
+        let validated_url = validate_base_url(webhook_url, "").map_err(|e| {
+            anyhow::Error::new(OutboxDispatchError::permanent(format!(
+                "Cross-Seed webhook URL blocked by SSRF policy: {e}"
+            )))
+        })?;
         let secrets = self.settings.get_automation_secrets().await?;
         let path = payload
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let info_hash = payload
-            .get("info_hash")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let body = build_cross_seed_payload(payload);
 
         let client = self
             .http
@@ -731,10 +826,7 @@ impl OutboxHandler for CrossSeedOutboxHandler {
         let mut req = client
             .post(&validated_url)
             .timeout(std::time::Duration::from_secs(10))
-            .json(&json!({
-                "infoHash": info_hash,
-                "path": path,
-            }));
+            .json(&body);
         if let Some(key) = secrets
             .cross_seed_api_key
             .as_deref()
@@ -744,14 +836,32 @@ impl OutboxHandler for CrossSeedOutboxHandler {
             req = req.header("X-Api-Key", key);
         }
 
-        let res = req.send().await.map_err(|e| {
-            anyhow::anyhow!(
+        let send_res = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(OutboxDispatchError::transient("Cross-Seed dispatch cancelled", None).into());
+            }
+            r = req.send() => r,
+        };
+        let res = send_res.map_err(|e| {
+            let clean = e.without_url();
+            let msg = format!(
                 "Cross-Seed webhook request failed: {}",
-                redact_urls_in_text(&e.to_string())
-            )
+                redact_urls_in_text(&clean.to_string())
+            );
+            if is_ssrf_blocked_error(&clean) {
+                anyhow::Error::new(OutboxDispatchError::permanent(msg))
+            } else {
+                anyhow::Error::new(OutboxDispatchError::transient(msg, None))
+            }
         })?;
         if !res.status().is_success() {
-            anyhow::bail!("Cross-Seed webhook returned HTTP {}", res.status());
+            let status = res.status();
+            let msg = format!("Cross-Seed webhook returned HTTP {status}");
+            if is_permanent_http_status(status) {
+                return Err(OutboxDispatchError::permanent(msg).into());
+            }
+            let retry_after = parse_rate_limit_retry_after(res.headers());
+            return Err(OutboxDispatchError::transient(msg, retry_after).into());
         }
         tracing::info!(path, "dispatched Cross-Seed webhook");
         Ok(())
@@ -806,5 +916,80 @@ mod tests {
             validate_clean_url("https://example.com/marquee/", "public_url").unwrap(),
             "https://example.com/marquee"
         );
+    }
+
+    #[test]
+    fn cross_seed_payload_omits_empty_info_hash() {
+        let without_hash = build_cross_seed_payload(&json!({
+            "path": "/media/Movies/Dune (2024)/Dune.mkv",
+            "info_hash": "",
+        }));
+        assert_eq!(
+            without_hash,
+            json!({ "path": "/media/Movies/Dune (2024)/Dune.mkv" })
+        );
+        assert!(without_hash.get("infoHash").is_none());
+
+        let with_whitespace_hash = build_cross_seed_payload(&json!({
+            "path": "/media/Movies/Dune (2024)/Dune.mkv",
+            "info_hash": "   ",
+        }));
+        assert!(with_whitespace_hash.get("infoHash").is_none());
+
+        let with_hash = build_cross_seed_payload(&json!({
+            "path": "/media/Movies/Dune (2024)/Dune.mkv",
+            "info_hash": "abcdef123456",
+        }));
+        assert_eq!(
+            with_hash,
+            json!({
+                "path": "/media/Movies/Dune (2024)/Dune.mkv",
+                "infoHash": "abcdef123456",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn update_automation_syncs_job_schedule_intervals() {
+        use std::sync::Arc;
+        use marquee_db::DbPools;
+        use tempfile::TempDir;
+        use crate::crypto::SecretKey;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("settings_sched.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let svc = SettingsService::new(cfg, HttpClientFactory::new_default())
+            .with_http_resilience(HttpResilience::new());
+
+        let auto = AutomationSettings {
+            rss_sync_interval_minutes: 20,
+            missing_upgrade_sweep_interval_minutes: 90,
+            cdh_interval_seconds: 45,
+            ..Default::default()
+        };
+        svc.update_automation(auto).await.unwrap();
+
+        let rss = job_schedules::Entity::find_by_id("rss_sync")
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let sweep = job_schedules::Entity::find_by_id("missing_upgrade_sweep")
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        let cdh = job_schedules::Entity::find_by_id("completed_download_handling")
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rss.interval_secs, 1200);
+        assert_eq!(sweep.interval_secs, 5400);
+        assert_eq!(cdh.interval_secs, 45);
     }
 }

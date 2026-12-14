@@ -20,6 +20,7 @@ use crate::entities::{
 };
 
 const CONFIG_KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
+const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 /// Minimum score delta above offline Simple scoring that indicates a persisted SeaDex bonus
 /// (`+1500` Alt / `+3000` Best) when rescoring without live SeaDex metadata.
 const SEADEX_MIN_BONUS_DELTA: i32 = 1500;
@@ -111,6 +112,17 @@ fn file_source_name(file: &media_files::Model) -> &str {
 }
 
 async fn load_bad_groups_in_tx(tx: &DatabaseTransaction) -> Result<Vec<String>, DbErr> {
+    if let Some(auto_row) = settings::Entity::find_by_id(CONFIG_KEY_AUTOMATION)
+        .one(tx)
+        .await?
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&auto_row.value_text)
+        && val
+            .get("bad_groups_enabled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    {
+        return Ok(Vec::new());
+    }
     let row = settings::Entity::find_by_id(CONFIG_KEY_BAD_GROUPS_FEED)
         .one(tx)
         .await?;
@@ -221,7 +233,7 @@ fn file_meets_cutoff(
             return false;
         }
         let file_score = file.custom_format_score.unwrap_or(computed_score);
-        return file_score >= profile.effective_cutoff_format_score();
+        return file_score >= profile.effective_cutoff_format_score_with_seadex(false);
     }
 
     let file_score = match file.custom_format_score {
@@ -709,5 +721,91 @@ mod tests {
         assert!(episode_has_aired(Some("2026-06-15T11:59:59Z"), None, now));
         assert!(!episode_has_aired(Some("2026-06-15T12:00:01Z"), None, now));
         assert!(!episode_has_aired(None, None, now));
+    }
+
+    #[test]
+    fn anime_archival_bd_and_dual_audio_cutoff_do_not_stall_without_seadex() {
+        use std::collections::BTreeMap;
+
+        use chrono::Utc;
+        use marquee_domain::QualityProfileId;
+        use marquee_domain::quality::{QualityProfile, SimpleProfileConfig, default_all_tiers};
+
+        use super::file_meets_cutoff;
+        use crate::entities::media_files;
+
+        let now = Utc::now().fixed_offset();
+        let make_file = |name: &str, tier: &str, score: Option<i32>| media_files::Model {
+            id: 1,
+            version_target_id: 1,
+            relative_path: name.to_string(),
+            size_bytes: 2_000_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("HEVC".to_string()),
+            hdr_format: None,
+            audio_codec: Some("FLAC".to_string()),
+            audio_channels: Some("2.0".to_string()),
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: Some("Judas".to_string()),
+            quality_source: Some("Bluray".to_string()),
+            quality_tier: Some(tier.to_string()),
+            custom_format_score: score,
+            edition: None,
+            original_filename: Some(name.to_string()),
+            media_info_json: None,
+            discovered_at: now,
+        };
+
+        let archival = QualityProfile {
+            id: QualityProfileId::new(1),
+            name: "Anime Archival".to_string(),
+            media_type: "anime".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: SimpleProfileConfig::for_anime_preset("archival_bd"),
+        };
+        let regular_bd = make_file(
+            "[Judas] Frieren - 01 [1080p BluRay 10bit FLAC].mkv",
+            "Bluray-1080p",
+            Some(400),
+        );
+        assert!(
+            file_meets_cutoff(&regular_bd, Some(24), Some("ja"), Some(&archival), None, &[]),
+            "archival_bd Bluray-1080p must meet cutoff without live SeaDex matching"
+        );
+
+        let dual_audio = QualityProfile {
+            id: QualityProfileId::new(2),
+            name: "Anime Dual Audio".to_string(),
+            simple_config: SimpleProfileConfig::for_anime_preset("dual_audio"),
+            ..archival
+        };
+        let subbed_bd = make_file(
+            "[SubsPlease] Frieren - 01 [1080p BluRay 10bit].mkv",
+            "Bluray-1080p",
+            Some(400),
+        );
+        assert!(
+            !file_meets_cutoff(&subbed_bd, Some(24), Some("ja"), Some(&dual_audio), None, &[]),
+            "subbed-only file must remain below dual_audio cutoff (2000)"
+        );
+        let dual_bd = make_file(
+            "[Judas] Frieren - 01 [1080p BluRay Dual Audio 10bit].mkv",
+            "Bluray-1080p",
+            Some(2400),
+        );
+        assert!(
+            file_meets_cutoff(&dual_bd, Some(24), Some("ja"), Some(&dual_audio), None, &[]),
+            "Dual Audio Bluray-1080p must meet dual_audio cutoff without waiting for unreachable SeaDex +3000"
+        );
     }
 }

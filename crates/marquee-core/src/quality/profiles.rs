@@ -57,6 +57,17 @@ impl QualityService {
         Ok(profile_view_to_domain(&view))
     }
 
+    /// Load the domain [`QualityProfile`] with global `quality_definitions` MB/min size limits
+    /// merged into any tier that does not specify explicit per-profile overrides.
+    pub async fn get_effective_domain_profile(
+        &self,
+        id: QualityProfileId,
+    ) -> Result<QualityProfile, CoreError> {
+        let profile = self.get_domain_profile(id).await?;
+        let global = self.global_size_limits().await?;
+        Ok(profile.with_global_size_limits(&global))
+    }
+
     pub async fn list_simple_domain_profiles_for_media_type(
         &self,
         media_type: marquee_domain::MediaType,

@@ -12,6 +12,7 @@ use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::{target_move_dedup_key, target_search_dedup_key};
 use marquee_core::{
     BulkUpdateTargetsInput, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_MOVE,
     JOB_TARGET_SEARCH, MediaFileView, MoveTargetRequest, TargetEpisodeView, TargetListFilter,
@@ -390,7 +391,7 @@ async fn create_target(
             .enqueue(EnqueueJobRequest {
                 kind: JOB_TARGET_SEARCH.to_string(),
                 queue_class: QueueClass::ExternalApi,
-                dedup_key: Some(format!("target_search:{target_id}")),
+                dedup_key: Some(target_search_dedup_key(target_id.as_i64())),
                 priority: 10,
                 payload: json!({ "version_target_id": target_id.as_i64() }),
                 max_attempts: 1,
@@ -628,7 +629,7 @@ async fn move_target(
         .enqueue(EnqueueJobRequest {
             kind: JOB_TARGET_MOVE.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some(format!("target_move:{id}")),
+            dedup_key: Some(target_move_dedup_key(id)),
             priority: 10,
             payload,
             max_attempts: 1,

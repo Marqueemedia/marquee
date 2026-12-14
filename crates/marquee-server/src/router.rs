@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
-use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
+use tower::ServiceBuilder;
 use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
 use tracing::Instrument;
 use utoipa::{
@@ -29,8 +29,9 @@ use marquee_db::DbEngine;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AuthRateLimiter, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME, SecurityAuditLimiter, ServerState,
-    csrf_guard_middleware, security_audit_middleware, security_headers_middleware,
+    AuthRateLimiter, MAX_PENDING_SECURITY_AUDITS, MAX_SSE_CONNECTIONS, SESSION_COOKIE_NAME,
+    SecurityAuditLimiter, ServerState, csrf_guard_middleware, security_audit_middleware,
+    security_headers_middleware,
 };
 use crate::proxy::{ProxyConfig, ProxyConfigHandle, proxy_context_middleware};
 use crate::routes;
@@ -274,7 +275,52 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     openapi
 }
 
-pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router {
+async fn concurrency_load_shed_middleware(
+    State(semaphore): State<Arc<Semaphore>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        let request_id = req
+            .headers()
+            .get(&REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        tracing::warn!(
+            path = %req.uri().path(),
+            "shedding HTTP request because concurrency limit is saturated"
+        );
+        let mut res = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorEnvelope {
+                error: "Server is temporarily overloaded; please retry shortly".to_string(),
+                code: "service_unavailable",
+                request_id,
+                details: None,
+            }),
+        )
+            .into_response();
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return res;
+    };
+    let _permit = permit;
+    next.run(req).await
+}
+
+pub fn build_router(runtime: Arc<AppRuntime>, proxy: ProxyConfig) -> Router {
+    build_router_with_concurrency_semaphore(
+        runtime,
+        proxy,
+        Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+    )
+}
+
+fn build_router_with_concurrency_semaphore(
+    runtime: Arc<AppRuntime>,
+    mut proxy: ProxyConfig,
+    concurrency_semaphore: Arc<Semaphore>,
+) -> Router {
     if proxy.mounted_base_path.is_empty() && !proxy.base_path.is_empty() {
         proxy.mounted_base_path = proxy.base_path.clone();
     }
@@ -288,6 +334,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router 
         sse_user_counts: Arc::new(Mutex::new(HashMap::new())),
         auth_rate_limiter: auth_rate_limiter.clone(),
         security_audit_limiter: Arc::new(SecurityAuditLimiter::new(5, 3)),
+        security_audit_semaphore: Arc::new(Semaphore::new(MAX_PENDING_SECURITY_AUDITS)),
         general_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
@@ -341,7 +388,6 @@ pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router 
     );
 
     let core_app = Router::new()
-        .route("/healthz", get(healthz))
         .route("/api", get(marquee_arr_v3::api_version_info))
         .route("/radarr/api", get(marquee_arr_v3::api_version_info))
         .route("/sonarr/api", get(marquee_arr_v3::api_version_info))
@@ -381,19 +427,28 @@ pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router 
         async move { crate::spa::spa_fallback(proxy, method, uri).await }
     });
 
-    let base_scoped = if mounted_base_path.is_empty() {
+    // Apply bounded concurrency limiting + immediate 503 load shedding to application/API routes,
+    // while keeping `/healthz` (and `{base_path}/healthz`) completely outside the limiter so
+    // container health probes always succeed even under API saturation.
+    let limited_app = if mounted_base_path.is_empty() {
         core_app
     } else {
-        // Keep `/healthz` reachable at the root for container HEALTHCHECK probes
-        // in addition to `{base_path}/healthz`.
-        Router::new()
-            .route("/healthz", get(healthz))
-            .nest(&mounted_base_path, core_app)
-    };
+        Router::new().nest(&mounted_base_path, core_app)
+    }
+    .layer(middleware::from_fn_with_state(
+        concurrency_semaphore,
+        concurrency_load_shed_middleware,
+    ));
+
+    let mut healthz_routes = Router::new().route("/healthz", get(healthz));
+    if !mounted_base_path.is_empty() {
+        healthz_routes =
+            healthz_routes.route(&format!("{mounted_base_path}/healthz"), get(healthz));
+    }
+    let combined = healthz_routes.merge(limited_app);
 
     let outer_layers = ServiceBuilder::new()
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn(http_access_log_middleware))
         .layer(CompressionLayer::new())
@@ -406,7 +461,7 @@ pub fn build_router(runtime: Arc<AppRuntime>, mut proxy: ProxyConfig) -> Router 
             security_headers_middleware,
         ));
 
-    base_scoped.with_state(state).layer(outer_layers)
+    combined.with_state(state).layer(outer_layers)
 }
 
 fn is_low_signal_http_path(path: &str) -> bool {
@@ -464,4 +519,82 @@ async fn http_access_log_middleware(req: Request<axum::body::Body>, next: Next) 
     });
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use marquee_core::SecretKey;
+    use marquee_db::DbPools;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn healthz_bypasses_concurrency_limit_while_api_load_sheds_with_503() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let secret = Arc::new(SecretKey::ephemeral_for_tests());
+        let runtime = Arc::new(AppRuntime::new(db, secret));
+
+        let sem = Arc::new(Semaphore::new(1));
+        let mut proxy = ProxyConfig::default();
+        proxy.base_path = "/marquee".to_string();
+        proxy.mounted_base_path = "/marquee".to_string();
+
+        let app = build_router_with_concurrency_semaphore(runtime, proxy, sem.clone());
+
+        // Saturate the concurrency semaphore.
+        let held_permit = sem.clone().acquire_owned().await.unwrap();
+
+        // 1. Saturated API route must immediately shed load with 503 + Retry-After: 5 + JSON ErrorEnvelope.
+        let api_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/marquee/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            api_res
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body = api_res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "service_unavailable");
+        assert!(json["request_id"].as_str().is_some());
+
+        // 2. Root `/healthz` AND subpath `/marquee/healthz` must STILL respond 200 OK while saturated.
+        for path in ["/healthz", "/marquee/healthz"] {
+            let hz_res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                hz_res.status(),
+                StatusCode::OK,
+                "expected {path} to bypass concurrency limit and return 200 OK"
+            );
+        }
+
+        // 3. Releasing the permit restores normal API handling.
+        drop(held_permit);
+        let recovered = app
+            .oneshot(
+                Request::builder()
+                    .uri("/marquee/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+    }
 }

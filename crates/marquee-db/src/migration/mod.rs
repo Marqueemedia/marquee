@@ -4,6 +4,7 @@ mod m20260101_000001_v2_initial;
 mod m20261215_000002_library_routing;
 mod m20261216_000003_scan_profile_best_match;
 mod m20261217_000004_schema_hardening;
+mod m20261218_000005_wave2_stability;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -16,6 +17,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000002_library_routing::Migration),
             Box::new(m20261216_000003_scan_profile_best_match::Migration),
             Box::new(m20261217_000004_schema_hardening::Migration),
+            Box::new(m20261218_000005_wave2_stability::Migration),
         ]
     }
 }

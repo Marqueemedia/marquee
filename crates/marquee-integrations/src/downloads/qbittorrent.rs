@@ -48,6 +48,8 @@ struct QbitTorrentInfo {
     #[serde(default)]
     num_seeds: Option<i32>,
     #[serde(default)]
+    num_complete: Option<i32>,
+    #[serde(default)]
     content_path: String,
     #[serde(default)]
     save_path: String,
@@ -347,6 +349,14 @@ pub async fn fetch_queue(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
+            let connected_seeds = t.num_seeds.filter(|s| *s >= 0);
+            let swarm_seeds = t.num_complete.filter(|s| *s >= 0);
+            let seeder_count = match (connected_seeds, swarm_seeds) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             QueueItem {
                 client_id: client_id.to_string(),
                 client_name: client_name.to_string(),
@@ -375,7 +385,7 @@ pub async fn fetch_queue(
                 seed_time_secs: t.seeding_time.filter(|s| *s >= 0),
                 is_metadata_stalled,
                 is_stalled,
-                seeder_count: t.num_seeds.filter(|s| *s >= 0),
+                seeder_count,
                 remote_output_path: output_path,
                 mapped_output_path: None,
                 error_message,
@@ -597,5 +607,71 @@ mod tests {
         assert_eq!(resolve_output_path("", "/downloads", r"sub\file.mkv"), None);
         assert_eq!(resolve_output_path("", "/downloads", "bad\0name.mkv"), None);
         assert_eq!(resolve_output_path("", "", "Movie.mkv"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_uses_swarm_num_complete_for_seeder_count() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "name": "Queued.Healthy.Swarm.2025",
+                    "category": "movies",
+                    "tags": "4k",
+                    "state": "queuedDL",
+                    "size": 1000,
+                    "amount_left": 1000,
+                    "progress": 0.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "num_seeds": 0,
+                    "num_complete": 42,
+                    "content_path": "/downloads/Queued.Healthy.Swarm.2025",
+                    "save_path": "/downloads"
+                },
+                {
+                    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "name": "Unknown.Swarm.Connected.2025",
+                    "category": "movies",
+                    "tags": "",
+                    "state": "downloading",
+                    "size": 1000,
+                    "amount_left": 500,
+                    "progress": 0.5,
+                    "dlspeed": 1024,
+                    "eta": 10,
+                    "num_seeds": 3,
+                    "num_complete": -1,
+                    "content_path": "/downloads/Unknown.Swarm.Connected.2025",
+                    "save_path": "/downloads"
+                }
+            ])))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue(&http, &factory, &conn, "1", "qBit")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, "queued");
+        assert_eq!(items[0].seeder_count, Some(42));
+        assert_eq!(items[1].seeder_count, Some(3));
     }
 }

@@ -6,6 +6,7 @@ use marquee_domain::parser::is_video_file;
 use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
+use marquee_integrations::downloads::{blackhole, is_blackhole};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -123,24 +124,36 @@ impl AcquisitionService {
             Ok(imported) => {
                 let remaining_claims = if !episode_ids.is_empty() {
                     let td_id_raw = td.id;
-                    let claim_keys: Vec<String> = episode_ids
-                        .iter()
-                        .map(|eid| format!("target:{}:ep:{}", target_id.as_i64(), eid.as_i64()))
-                        .collect();
+                    let mut claim_keys: Vec<String> = Vec::with_capacity(episode_ids.len() * 2);
+                    for eid in &episode_ids {
+                        claim_keys.push(format!(
+                            "target:{}:ep:{}",
+                            target_id.as_i64(),
+                            eid.as_i64()
+                        ));
+                        if let Some(orig_tid) = td.version_target_id
+                            && orig_tid != target_id.as_i64()
+                        {
+                            claim_keys.push(format!("target:{orig_tid}:ep:{}", eid.as_i64()));
+                        }
+                    }
                     self.db
                         .write_tx(|tx| {
                             let claim_keys = claim_keys.clone();
                             Box::pin(async move {
-                                active_download_claims::Entity::delete_many()
-                                    .filter(
-                                        active_download_claims::Column::TrackedDownloadId
-                                            .eq(td_id_raw),
-                                    )
-                                    .filter(
-                                        active_download_claims::Column::ClaimKey.is_in(claim_keys),
-                                    )
-                                    .exec(tx)
-                                    .await?;
+                                for chunk in claim_keys.chunks(500) {
+                                    active_download_claims::Entity::delete_many()
+                                        .filter(
+                                            active_download_claims::Column::TrackedDownloadId
+                                                .eq(td_id_raw),
+                                        )
+                                        .filter(
+                                            active_download_claims::Column::ClaimKey
+                                                .is_in(chunk.to_vec()),
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                }
                                 let rem = active_download_claims::Entity::find()
                                     .filter(
                                         active_download_claims::Column::TrackedDownloadId
@@ -234,9 +247,12 @@ impl AcquisitionService {
                 && !ext_id.trim().is_empty()
                 && let Ok(adapter) = self.build_client_adapter(c)
                 && let Ok(items) = adapter.list_queue().await
-                && let Some(mut item) = items
-                    .into_iter()
-                    .find(|i| i.external_id.eq_ignore_ascii_case(ext_id.trim()))
+                && let Some(mut item) = items.into_iter().find(|i| {
+                    let ext_trimmed = ext_id.trim();
+                    i.external_id.eq_ignore_ascii_case(ext_trimmed)
+                        || (is_blackhole(i.client_type)
+                            && blackhole::matches_external_id(&i.external_id, ext_trimmed))
+                })
             {
                 apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
                 if let Some(p) = item.mapped_output_path.or(item.remote_output_path) {
@@ -294,5 +310,203 @@ impl AcquisitionService {
         })??;
 
         Ok(safe_file_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use marquee_db::DbPools;
+    use marquee_db::entities::{
+        active_download_claims, download_clients, episodes, libraries, media_items, root_folders,
+        seasons, tracked_downloads, version_targets,
+    };
+    use marquee_domain::naming::MediaManagementConfig;
+    use marquee_domain::{DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    use crate::{AppRuntime, SecretKey};
+
+    #[tokio::test]
+    async fn manual_import_cross_target_deletes_both_original_and_requested_target_claims() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("manual_cross_target.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
+
+        let mut media_cfg = MediaManagementConfig::preset_trash();
+        media_cfg.use_ffprobe = false;
+        rt.importer
+            .update_media_management_config(media_cfg)
+            .await
+            .unwrap();
+
+        let lib_root = dir.path().join("tv_lib");
+        let dl_root = dir.path().join("downloads");
+        std::fs::create_dir_all(&lib_root).unwrap();
+        std::fs::create_dir_all(&dl_root).unwrap();
+        let src_file = dl_root.join("Show.S01E01.1080p.WEB-DL.mkv");
+        std::fs::write(&src_file, b"episode-video-bytes").unwrap();
+
+        let now = Utc::now().fixed_offset();
+        let lib_root_str = lib_root.to_string_lossy().to_string();
+        let dl_root_str = dl_root.to_string_lossy().to_string();
+
+        let (td_id, target_b_id, ep_id) = db
+            .write_tx(|tx| {
+                let lib_root_str = lib_root_str.clone();
+                let dl_root_str = dl_root_str.clone();
+                Box::pin(async move {
+                    let lib = libraries::ActiveModel {
+                        name: Set("TV".to_string()),
+                        media_type: Set("series".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set(lib_root_str),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let media = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("Show".to_string()),
+                        sort_title: Set("show".to_string()),
+                        year: Set(Some(2025)),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let season = seasons::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_number: Set(1),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep = episodes::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        title: Set(Some("Pilot".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target_a = version_targets::ActiveModel {
+                        media_item_id: Set(media.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("1080p".to_string()),
+                        folder_path: Set("Show (2025) [1080p]".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let target_b = version_targets::ActiveModel {
+                        media_item_id: Set(media.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("4K".to_string()),
+                        folder_path: Set("Show (2025) [4K]".to_string()),
+                        monitored: Set(true),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let client = download_clients::ActiveModel {
+                        name: Set("BH".to_string()),
+                        client_type: Set("torrent_blackhole".to_string()),
+                        protocol: Set("torrent".to_string()),
+                        base_url: Set(dl_root_str.clone()),
+                        seed_relocate_path: Set(Some(dl_root_str)),
+                        priority: Set(1),
+                        enabled: Set(true),
+                        remove_completed: Set(false),
+                        remove_failed: Set(false),
+                        add_paused: Set(false),
+                        ignore_tls_errors: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let td = tracked_downloads::ActiveModel {
+                        media_item_id: Set(Some(media.id)),
+                        version_target_id: Set(Some(target_a.id)),
+                        client_id: Set(Some(client.id)),
+                        external_id: Set(Some("Show.S01E01.1080p.WEB-DL".to_string())),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set("Show.S01E01.1080p.WEB-DL".to_string()),
+                        state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    // Original claim belongs to target_a!
+                    active_download_claims::ActiveModel {
+                        claim_key: Set(format!("target:{}:ep:{}", target_a.id, ep.id)),
+                        tracked_download_id: Set(td.id),
+                        created_at: Set(now),
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    Ok::<_, crate::error::CoreError>((td.id, target_b.id, ep.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        // Manually import into target_b (different from td.version_target_id == target_a).
+        rt.acquisition
+            .manual_import_tracked_download(
+                TrackedDownloadId::new(td_id),
+                src_file,
+                VersionTargetId::new(target_b_id),
+                vec![EpisodeId::new(ep_id)],
+            )
+            .await
+            .unwrap();
+
+        let td_after = tracked_downloads::Entity::find_by_id(td_id)
+            .one(db.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(td_after.state, DownloadState::Imported.as_str());
+
+        let rem_claims = active_download_claims::Entity::find()
+            .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+            .all(db.read().conn())
+            .await
+            .unwrap();
+        assert!(
+            rem_claims.is_empty(),
+            "original target claim must not leak after cross-target manual import"
+        );
     }
 }

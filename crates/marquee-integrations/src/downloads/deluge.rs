@@ -245,7 +245,7 @@ pub async fn test(
     })
 }
 
-fn sanitize_deluge_label(raw: &str) -> Option<String> {
+pub fn sanitize_deluge_label(raw: &str) -> Option<String> {
     let out: String = raw
         .trim()
         .to_ascii_lowercase()
@@ -361,6 +361,7 @@ pub async fn fetch_queue(
                 "ratio",
                 "seeding_time",
                 "num_seeds",
+                "total_seeds",
                 "save_path",
                 "label",
                 "message"
@@ -418,10 +419,22 @@ pub async fn fetch_queue(
             let is_metadata_stalled = state == "Downloading" && total_size == 0;
             let is_stalled =
                 state == "Downloading" && dl_rate == 0 && progress < 100.0 && !is_metadata_stalled;
-            let seeder_count = t
+            let connected_seeds = t
                 .get("num_seeds")
                 .and_then(Value::as_i64)
+                .filter(|&n| n >= 0)
                 .map(|n| n as i32);
+            let swarm_seeds = t
+                .get("total_seeds")
+                .and_then(Value::as_i64)
+                .filter(|&n| n >= 0)
+                .map(|n| n as i32);
+            let seeder_count = match (connected_seeds, swarm_seeds) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
 
             QueueItem {
                 client_id: client_id.to_string(),
@@ -552,4 +565,81 @@ pub async fn set_seed_limits(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_queue_uses_total_seeds_swarm_count_for_deluge() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_string_contains("auth.login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "_session_id=test-deluge-sid; Path=/")
+                    .set_body_json(json!({ "id": 1, "result": true, "error": null })),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_string_contains("web.connected"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": 2, "result": true, "error": null })),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_string_contains("core.get_torrents_status"))
+            .and(body_string_contains("total_seeds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 2,
+                "result": {
+                    "3333333333333333333333333333333333333333": {
+                        "name": "Queued.Deluge.Release",
+                        "state": "Queued",
+                        "total_size": 5000,
+                        "progress": 0.0,
+                        "download_payload_rate": 0,
+                        "eta": 0,
+                        "ratio": 0.0,
+                        "seeding_time": 0,
+                        "num_seeds": 0,
+                        "total_seeds": 31,
+                        "save_path": "/downloads",
+                        "label": "marqueemovies",
+                        "message": ""
+                    }
+                },
+                "error": null
+            })))
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Deluge,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("deluge".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let items = fetch_queue(&http, &factory, &conn, "1", "Deluge")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "queued");
+        assert_eq!(items[0].seeder_count, Some(31));
+    }
 }

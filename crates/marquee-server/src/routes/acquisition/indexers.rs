@@ -13,6 +13,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::{DEDUP_MISSING_UPGRADE_SWEEP, DEDUP_RSS_SYNC};
 use marquee_core::{
     AutoSearchOutcome, EnqueueJobRequest, EvaluatedReleaseView, IndexerView,
     JOB_MISSING_UPGRADE_SWEEP, JOB_RSS_SYNC, SaveIndexerInput, TargetSearchResult,
@@ -696,7 +697,7 @@ async fn trigger_rss_sync(
         .enqueue(EnqueueJobRequest {
             kind: JOB_RSS_SYNC.to_string(),
             queue_class: QueueClass::ExternalApi,
-            dedup_key: Some("rss_sync".to_string()),
+            dedup_key: Some(DEDUP_RSS_SYNC.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,
@@ -724,7 +725,7 @@ async fn trigger_missing_sweep(
         .enqueue(EnqueueJobRequest {
             kind: JOB_MISSING_UPGRADE_SWEEP.to_string(),
             queue_class: QueueClass::ExternalApi,
-            dedup_key: Some("missing_upgrade_sweep".to_string()),
+            dedup_key: Some(DEDUP_MISSING_UPGRADE_SWEEP.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,

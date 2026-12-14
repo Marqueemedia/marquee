@@ -1,4 +1,7 @@
-use anyhow::{Context, Result, bail};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use moka::future::Cache;
 use serde_json::{Value, json};
 
 use marquee_domain::MediaServerType;
@@ -6,11 +9,78 @@ use marquee_domain::MediaServerType;
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, reject_cloud_metadata_url,
 };
+use crate::resilience::ClassifiedHttpError;
 
 use super::{MediaServerEvent, MediaServerTestResult, RemoteLibraryInfo};
 
 const PLEX_PRODUCT: &str = "Marquee";
 const PLEX_CLIENT_ID: &str = "marquee-media-server-client";
+const DEFAULT_PLEX_SECTIONS_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_PLEX_FULL_SCAN_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Instance-owned short-TTL cache for Plex `/library/sections` responses and full-scan fallback
+/// rate-limiting (zero process-global `OnceLock`).
+#[derive(Clone)]
+pub struct PlexSectionCache {
+    sections: Cache<String, Vec<RemoteLibraryInfo>>,
+    full_scan_cooldown: Cache<String, ()>,
+}
+
+impl Default for PlexSectionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlexSectionCache {
+    pub fn new() -> Self {
+        Self::with_ttls(DEFAULT_PLEX_SECTIONS_TTL, DEFAULT_PLEX_FULL_SCAN_COOLDOWN)
+    }
+
+    pub fn with_ttls(sections_ttl: Duration, full_scan_cooldown_ttl: Duration) -> Self {
+        Self {
+            sections: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(sections_ttl)
+                .build(),
+            full_scan_cooldown: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(full_scan_cooldown_ttl)
+                .build(),
+        }
+    }
+
+    fn normalize_key(base_url: &str) -> String {
+        base_url.trim().trim_end_matches('/').to_ascii_lowercase()
+    }
+
+    pub async fn invalidate(&self, base_url: &str) {
+        let key = Self::normalize_key(base_url);
+        self.sections.invalidate(&key).await;
+        self.full_scan_cooldown.invalidate(&key).await;
+    }
+
+    pub async fn get_sections(&self, base_url: &str) -> Option<Vec<RemoteLibraryInfo>> {
+        self.sections.get(&Self::normalize_key(base_url)).await
+    }
+
+    pub async fn put_sections(&self, base_url: &str, sections: Vec<RemoteLibraryInfo>) {
+        self.sections
+            .insert(Self::normalize_key(base_url), sections)
+            .await;
+    }
+
+    /// Returns `true` if a full-scan fallback is permitted (and records the cooldown window),
+    /// or `false` if one already ran within the cooldown window.
+    pub async fn try_acquire_full_scan_fallback(&self, base_url: &str) -> bool {
+        let key = Self::normalize_key(base_url);
+        if self.full_scan_cooldown.contains_key(&key) {
+            return false;
+        }
+        self.full_scan_cooldown.insert(key, ()).await;
+        true
+    }
+}
 
 /// Test connectivity and credentials against a Plex, Jellyfin, or Emby server
 /// and return server info plus discovered libraries.
@@ -23,11 +93,12 @@ pub async fn test_connection(
 ) -> Result<MediaServerTestResult> {
     let token = api_token.trim();
     if token.is_empty() {
-        bail!("API token is required");
+        return Err(ClassifiedHttpError::permanent("API token is required").into());
     }
 
     let base = base_url.trim().trim_end_matches('/');
-    reject_cloud_metadata_url(base)?;
+    reject_cloud_metadata_url(base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
     let client = http.get_or_build_no_redirects(allow_insecure_tls, None).await?;
 
     match server_type {
@@ -48,17 +119,47 @@ pub async fn refresh_library(
     mapped_path: Option<&str>,
     event: MediaServerEvent,
 ) -> Result<String> {
+    refresh_library_with_cache(
+        http,
+        server_type,
+        base_url,
+        api_token,
+        allow_insecure_tls,
+        mapped_path,
+        event,
+        None,
+    )
+    .await
+}
+
+/// Trigger a targeted path scan or full library refresh using an instance-owned [`PlexSectionCache`]
+/// to cache Plex `/library/sections` and rate-limit unmatched full-scan fallbacks.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_library_with_cache(
+    http: &HttpClientFactory,
+    server_type: MediaServerType,
+    base_url: &str,
+    api_token: &str,
+    allow_insecure_tls: bool,
+    mapped_path: Option<&str>,
+    event: MediaServerEvent,
+    plex_cache: Option<&PlexSectionCache>,
+) -> Result<String> {
     let token = api_token.trim();
     if token.is_empty() {
-        bail!("API token is not configured for this media server");
+        return Err(ClassifiedHttpError::permanent(
+            "API token is not configured for this media server",
+        )
+        .into());
     }
 
     let base = base_url.trim().trim_end_matches('/');
-    reject_cloud_metadata_url(base)?;
+    reject_cloud_metadata_url(base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
     let client = http.get_or_build_no_redirects(allow_insecure_tls, None).await?;
 
     match server_type {
-        MediaServerType::Plex => refresh_plex(&client, base, token, mapped_path).await,
+        MediaServerType::Plex => refresh_plex(&client, base, token, mapped_path, plex_cache).await,
         MediaServerType::Jellyfin | MediaServerType::Emby => {
             refresh_jellyfin_emby(&client, base, token, mapped_path, event).await
         }
@@ -87,7 +188,12 @@ async fn test_plex(
         .context("Failed to connect to Plex Media Server")?;
 
     if !info_res.status().is_success() {
-        bail!("Plex returned HTTP {}", info_res.status());
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            info_res.status(),
+            info_res.headers(),
+            format!("Plex returned HTTP {}", info_res.status()),
+        )
+        .into());
     }
 
     let info_json: Value = read_limited_json(info_res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -133,7 +239,12 @@ async fn fetch_plex_sections(
         .context("Failed to fetch Plex library sections")?;
 
     if !res.status().is_success() {
-        bail!("Plex /library/sections returned HTTP {}", res.status());
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            res.status(),
+            res.headers(),
+            format!("Plex /library/sections returned HTTP {}", res.status()),
+        )
+        .into());
     }
 
     let body: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -194,11 +305,22 @@ async fn refresh_plex(
     base: &str,
     token: &str,
     mapped_path: Option<&str>,
+    plex_cache: Option<&PlexSectionCache>,
 ) -> Result<String> {
     if let Some(raw_path) = mapped_path.map(str::trim).filter(|s| !s.is_empty()) {
         let scan_dir = directory_for_plex_scan(raw_path);
         let scan_dir_lower = scan_dir.replace('\\', "/").to_ascii_lowercase();
-        let sections = fetch_plex_sections(client, base, token).await?;
+        let sections = if let Some(cache) = plex_cache {
+            if let Some(cached) = cache.get_sections(base).await {
+                cached
+            } else {
+                let fetched = fetch_plex_sections(client, base, token).await?;
+                cache.put_sections(base, fetched.clone()).await;
+                fetched
+            }
+        } else {
+            fetch_plex_sections(client, base, token).await?
+        };
         let matched: Vec<&RemoteLibraryInfo> = sections
             .iter()
             .filter(|sec| {
@@ -220,7 +342,11 @@ async fn refresh_plex(
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 {
-                    bail!("Invalid Plex section ID '{}' returned by server", sec.id);
+                    return Err(ClassifiedHttpError::permanent(format!(
+                        "Invalid Plex section ID '{}' returned by server",
+                        sec.id
+                    ))
+                    .into());
                 }
                 let res = client
                     .get(format!("{base}/library/sections/{}/refresh", sec.id))
@@ -237,11 +363,16 @@ async fn refresh_plex(
                     })?;
 
                 if !res.status().is_success() {
-                    bail!(
-                        "Plex partial scan for '{}' returned HTTP {}",
-                        sec.name,
-                        res.status()
-                    );
+                    return Err(ClassifiedHttpError::from_status_and_headers(
+                        res.status(),
+                        res.headers(),
+                        format!(
+                            "Plex partial scan for '{}' returned HTTP {}",
+                            sec.name,
+                            res.status()
+                        ),
+                    )
+                    .into());
                 }
             }
             let names: Vec<&str> = matched.iter().map(|s| s.name.as_str()).collect();
@@ -250,6 +381,24 @@ async fn refresh_plex(
                 names.join(", "),
                 scan_dir
             ));
+        }
+
+        tracing::warn!(
+            scan_dir = %scan_dir,
+            section_count = sections.len(),
+            "Plex path did not match any configured library section location; falling back to rate-limited full scan (check media server path mappings)"
+        );
+        if let Some(cache) = plex_cache
+            && !cache.try_acquire_full_scan_fallback(base).await
+        {
+            tracing::warn!(
+                scan_dir = %scan_dir,
+                "Skipping repeated Plex full-library fallback scan within 5m cooldown window"
+            );
+            return Ok(
+                "Skipped redundant Plex full refresh fallback (rate-limited within 5m window); verify path mappings"
+                    .to_string(),
+            );
         }
     }
 
@@ -265,7 +414,12 @@ async fn refresh_plex(
         .context("Failed to trigger full Plex library refresh")?;
 
     if !res.status().is_success() {
-        bail!("Plex full refresh returned HTTP {}", res.status());
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            res.status(),
+            res.headers(),
+            format!("Plex full refresh returned HTTP {}", res.status()),
+        )
+        .into());
     }
 
     Ok("Triggered full Plex library refresh".to_string())
@@ -351,7 +505,12 @@ async fn test_jellyfin_emby(
         .context("Failed to connect to Jellyfin/Emby server")?;
 
     if !info_res.status().is_success() {
-        bail!("Jellyfin/Emby /System/Info returned HTTP {}", info_res.status());
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            info_res.status(),
+            info_res.headers(),
+            format!("Jellyfin/Emby /System/Info returned HTTP {}", info_res.status()),
+        )
+        .into());
     }
 
     let info: Value = read_limited_json(info_res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -379,10 +538,15 @@ async fn test_jellyfin_emby(
         .context("Failed to fetch Jellyfin/Emby virtual folders")?;
 
     if !folders_res.status().is_success() {
-        bail!(
-            "Jellyfin/Emby /Library/VirtualFolders returned HTTP {}",
-            folders_res.status()
-        );
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            folders_res.status(),
+            folders_res.headers(),
+            format!(
+                "Jellyfin/Emby /Library/VirtualFolders returned HTTP {}",
+                folders_res.status()
+            ),
+        )
+        .into());
     }
 
     let folders: Vec<Value> = read_limited_json(folders_res, DEFAULT_MAX_RESPONSE_BYTES)
@@ -463,10 +627,15 @@ async fn refresh_jellyfin_emby(
             .context("Failed to notify Jellyfin/Emby of updated media path")?;
 
         if !res.status().is_success() {
-            bail!(
-                "Jellyfin/Emby /Library/Media/Updated returned HTTP {}",
-                res.status()
-            );
+            return Err(ClassifiedHttpError::from_status_and_headers(
+                res.status(),
+                res.headers(),
+                format!(
+                    "Jellyfin/Emby /Library/Media/Updated returned HTTP {}",
+                    res.status()
+                ),
+            )
+            .into());
         }
 
         return Ok(format!(
@@ -483,10 +652,12 @@ async fn refresh_jellyfin_emby(
         .context("Failed to trigger Jellyfin/Emby full library refresh")?;
 
     if !res.status().is_success() {
-        bail!(
-            "Jellyfin/Emby /Library/Refresh returned HTTP {}",
-            res.status()
-        );
+        return Err(ClassifiedHttpError::from_status_and_headers(
+            res.status(),
+            res.headers(),
+            format!("Jellyfin/Emby /Library/Refresh returned HTTP {}", res.status()),
+        )
+        .into());
     }
 
     Ok("Triggered full Jellyfin/Emby library refresh".to_string())
@@ -510,5 +681,38 @@ mod tests {
             directory_for_plex_scan("/media/TV/Mr. Robot"),
             "/media/TV/Mr. Robot"
         );
+    }
+
+    #[tokio::test]
+    async fn plex_section_cache_caches_sections_and_rate_limits_full_scan_fallback() {
+        let cache = PlexSectionCache::with_ttls(Duration::from_secs(60), Duration::from_millis(80));
+        let base = "http://plex.local:32400/";
+
+        assert!(cache.get_sections(base).await.is_none());
+        cache
+            .put_sections(
+                base,
+                vec![RemoteLibraryInfo {
+                    id: "1".to_string(),
+                    name: "Movies".to_string(),
+                    media_type: "movie".to_string(),
+                    locations: vec!["/media/movies".to_string()],
+                }],
+            )
+            .await;
+        let cached = cache
+            .get_sections("http://plex.local:32400")
+            .await
+            .expect("cached sections");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].id, "1");
+
+        // First full-scan fallback is permitted; immediate second is rate-limited.
+        assert!(cache.try_acquire_full_scan_fallback(base).await);
+        assert!(!cache.try_acquire_full_scan_fallback(base).await);
+
+        // After cooldown expires, fallback is permitted again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(cache.try_acquire_full_scan_fallback(base).await);
     }
 }

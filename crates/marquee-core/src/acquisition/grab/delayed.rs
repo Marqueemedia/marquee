@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    media_file_episodes, media_files, media_items, pending_delayed_grab_episodes,
-    pending_delayed_grabs, version_target_episodes, version_target_tags, version_targets,
+    active_download_claims, download_blocklist, media_file_episodes, media_files, media_items,
+    pending_delayed_grab_episodes, pending_delayed_grabs, version_target_episodes,
+    version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::parser::parse_release_name;
@@ -27,9 +28,23 @@ use super::types::{
     TrackedDownloadView, model_to_delayed_view,
 };
 use super::validation::{
-    compute_delay_minutes, dedup_episode_ids, episodes_overlap,
+    build_claim_keys, compute_delay_minutes, dedup_episode_ids, episodes_overlap,
     load_and_validate_target_and_episodes, select_delay_profile, validate_grab_download_url,
 };
+
+const DELAYED_GRAB_MAX_RETRIES: i32 = 5;
+const DELAYED_GRAB_MAX_OVERDUE_HOURS: i64 = 24;
+const DELAYED_GRAB_CIRCUIT_SKIP_MINS: i64 = 2;
+
+fn delayed_grab_backoff_minutes(next_retry_count: i32) -> i64 {
+    match next_retry_count {
+        ..=1 => 2,
+        2 => 5,
+        3 => 15,
+        4 => 30,
+        _ => 60,
+    }
+}
 
 impl AcquisitionService {
     /// Evaluate Delay Profiles before grabbing: either submits immediately or records an encrypted delayed hold.
@@ -37,6 +52,15 @@ impl AcquisitionService {
         &self,
         mut req: GrabReleaseRequest,
     ) -> Result<GrabOutcome, CoreError> {
+        if crate::media_fs::load_media_management_config(&self.config_store)
+            .await?
+            .read_only_mode
+        {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; download grabs are blocked".to_string(),
+            ));
+        }
+
         let release_title = validate_required_name(&req.release_title, 512, "release_title")?;
         req.release_title = release_title.clone();
         req.download_url = self
@@ -50,9 +74,9 @@ impl AcquisitionService {
         }
 
         let ep_ids_raw = dedup_episode_ids(&req.episode_ids);
-        let (target, profile_id_opt, tag_ids) = {
+        let (target, item, profile_id_opt, tag_ids) = {
             let conn = self.db.read().conn();
-            let (target, _item) =
+            let (target, item) =
                 load_and_validate_target_and_episodes(conn, req.version_target_id, &ep_ids_raw)
                     .await?;
             let tags = version_target_tags::Entity::find()
@@ -63,7 +87,7 @@ impl AcquisitionService {
                 .map(|r| TagId::new(r.tag_id))
                 .collect::<Vec<_>>();
             let pid = target.quality_profile_id.map(QualityProfileId::new);
-            (target, pid, tags)
+            (target, item, pid, tags)
         };
 
         let delay_profiles = self.quality.list_delay_profiles().await?;
@@ -77,7 +101,7 @@ impl AcquisitionService {
         let cf_score = req.custom_format_score.unwrap_or(0);
 
         let domain_prof = match profile_id_opt {
-            Some(pid) => self.quality.get_domain_profile(pid).await.ok(),
+            Some(pid) => self.quality.get_effective_domain_profile(pid).await.ok(),
             None => None,
         };
 
@@ -136,6 +160,8 @@ impl AcquisitionService {
         let dp_id = dp.id.as_i64();
         let now_fixed = now.fixed_offset();
         let info_hash_opt = clean_opt(req.info_hash.clone(), 128);
+        let claim_keys = build_claim_keys(target.id, &item.media_type, &ep_ids_raw);
+        let fallback_triggered = req.fallback_triggered;
         let secret_key = self.secret_key.clone();
         let view = self
             .db
@@ -143,6 +169,7 @@ impl AcquisitionService {
                 let url_plain = url_plain.clone();
                 let reason = reason.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
+                let claim_keys = claim_keys.clone();
                 let effective_quality = effective_quality.clone();
                 let indexer_name = clean_opt(req.indexer_name.clone(), 128);
                 let release_title = release_title.clone();
@@ -155,6 +182,23 @@ impl AcquisitionService {
                             .lock_exclusive()
                             .one(tx)
                             .await?;
+                    }
+                    // Reject delayed hold creation when an active download claim already covers
+                    // this target or episode so we don't accumulate duplicate queued holds.
+                    for chunk in claim_keys.chunks(SQL_IN_CHUNK_SIZE) {
+                        let existing_claims = active_download_claims::Entity::find()
+                            .filter(
+                                active_download_claims::Column::ClaimKey
+                                    .is_in(chunk.iter().cloned()),
+                            )
+                            .count(tx)
+                            .await?;
+                        if existing_claims > 0 {
+                            return Err(CoreError::Conflict(
+                                "An active download claim already exists for this target or episode"
+                                    .to_string(),
+                            ));
+                        }
                     }
                     let existing_pending = pending_delayed_grabs::Entity::find()
                         .filter(pending_delayed_grabs::Column::VersionTargetId.eq(target.id))
@@ -251,6 +295,8 @@ impl AcquisitionService {
                         published_at: Set(published_at.fixed_offset()),
                         grab_after_at: Set(grab_after_at.fixed_offset()),
                         state: Set(DelayedGrabState::Pending.as_str().to_string()),
+                        retry_count: Set(0),
+                        fallback_triggered: Set(fallback_triggered),
                         created_at: Set(now_fixed),
                         updated_at: Set(now_fixed),
                         ..Default::default()
@@ -374,6 +420,23 @@ impl AcquisitionService {
         &self,
         id: PendingDelayedGrabId,
     ) -> Result<TrackedDownloadView, CoreError> {
+        self.execute_delayed_grab(id, false).await
+    }
+
+    async fn execute_delayed_grab(
+        &self,
+        id: PendingDelayedGrabId,
+        forced: bool,
+    ) -> Result<TrackedDownloadView, CoreError> {
+        if crate::media_fs::load_media_management_config(&self.config_store)
+            .await?
+            .read_only_mode
+        {
+            return Err(CoreError::Forbidden(
+                "Read-Only Safe Mode is enabled; download grabs are blocked".to_string(),
+            ));
+        }
+
         let (row, ep_ids) = {
             let conn = self.db.read().conn();
             let row = pending_delayed_grabs::Entity::find_by_id(id.as_i64())
@@ -404,7 +467,107 @@ impl AcquisitionService {
             .expose_secret()
             .to_string();
         let protocol = row.protocol.parse::<DownloadProtocol>()?;
+        validate_grab_download_url(protocol, &url)?;
         let parsed = parse_release_name(&row.release_title);
+
+        if !forced {
+            // Re-check download blocklist (global + media_item_id) and target/episode monitoring.
+            let conn = self.db.read().conn();
+            let block_rows = download_blocklist::Entity::find()
+                .filter(
+                    Condition::any()
+                        .add(download_blocklist::Column::MediaItemId.eq(row.media_item_id))
+                        .add(download_blocklist::Column::MediaItemId.is_null()),
+                )
+                .all(conn)
+                .await?;
+            let title_lower = row.release_title.trim().to_ascii_lowercase();
+            let hash_lower = row
+                .info_hash
+                .as_deref()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+            let is_blocklisted = block_rows.iter().any(|b| {
+                b.release_title.trim().to_ascii_lowercase() == title_lower
+                    || hash_lower.as_deref().is_some_and(|h| {
+                        b.download_id
+                            .as_deref()
+                            .is_some_and(|bh| bh.trim().to_ascii_lowercase() == h)
+                    })
+            });
+            if is_blocklisted {
+                let reason_msg = "Cancelled: release is on the download blocklist".to_string();
+                let _ = self
+                    .mark_delayed_grab_terminal(id, DelayedGrabState::Cancelled, Some(reason_msg))
+                    .await?;
+                return Err(CoreError::Conflict(format!(
+                    "Delayed grab {} cancelled because release is blocklisted",
+                    id.as_i64()
+                )));
+            }
+
+            let target = version_targets::Entity::find_by_id(row.version_target_id)
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!(
+                        "Version target {} not found",
+                        row.version_target_id
+                    ))
+                })?;
+            if !target.monitored {
+                let reason_msg = "Cancelled: target is no longer monitored".to_string();
+                let _ = self
+                    .mark_delayed_grab_terminal(id, DelayedGrabState::Cancelled, Some(reason_msg))
+                    .await?;
+                return Err(CoreError::Conflict(format!(
+                    "Delayed grab {} cancelled because target is unmonitored",
+                    id.as_i64()
+                )));
+            }
+
+            let item = media_items::Entity::find_by_id(target.media_item_id)
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Media item {} not found", target.media_item_id))
+                })?;
+            if item.media_type != "movie" && !ep_ids.is_empty() {
+                let ep_raw: Vec<i64> = ep_ids.iter().map(|e| e.as_i64()).collect();
+                let mut ep_mon_map: HashMap<i64, bool> = HashMap::new();
+                for chunk in ep_raw.chunks(SQL_IN_CHUNK_SIZE) {
+                    for vte in version_target_episodes::Entity::find()
+                        .filter(version_target_episodes::Column::VersionTargetId.eq(target.id))
+                        .filter(
+                            version_target_episodes::Column::EpisodeId
+                                .is_in(chunk.iter().copied()),
+                        )
+                        .all(conn)
+                        .await?
+                    {
+                        ep_mon_map.insert(vte.episode_id, vte.monitored);
+                    }
+                }
+                let any_ep_monitored = ep_raw
+                    .iter()
+                    .any(|eid| ep_mon_map.get(eid).copied().unwrap_or(false));
+                if !any_ep_monitored {
+                    let reason_msg =
+                        "Cancelled: matched episode(s) are no longer monitored".to_string();
+                    let _ = self
+                        .mark_delayed_grab_terminal(
+                            id,
+                            DelayedGrabState::Cancelled,
+                            Some(reason_msg),
+                        )
+                        .await?;
+                    return Err(CoreError::Conflict(format!(
+                        "Delayed grab {} cancelled because matched episodes are unmonitored",
+                        id.as_i64()
+                    )));
+                }
+            }
+        }
 
         if !self.is_delayed_grab_still_upgrade(&row, &ep_ids).await? {
             let reason_msg =
@@ -438,6 +601,7 @@ impl AcquisitionService {
                 info_hash: row.info_hash.clone(),
                 is_season_pack: parsed.is_batch,
                 bypass_delay: true,
+                fallback_triggered: row.fallback_triggered,
             },
             Some(row_id),
         )
@@ -449,6 +613,17 @@ impl AcquisitionService {
         id: PendingDelayedGrabId,
         target_state: DelayedGrabState,
         reason: Option<String>,
+    ) -> Result<bool, CoreError> {
+        self.mark_delayed_grab_terminal_with_retry(id, target_state, reason, None)
+            .await
+    }
+
+    async fn mark_delayed_grab_terminal_with_retry(
+        &self,
+        id: PendingDelayedGrabId,
+        target_state: DelayedGrabState,
+        reason: Option<String>,
+        retry_count: Option<i32>,
     ) -> Result<bool, CoreError> {
         let now = Utc::now().fixed_offset();
         let row_id = id.as_i64();
@@ -472,6 +647,12 @@ impl AcquisitionService {
                             sea_orm::sea_query::Expr::value(r),
                         );
                     }
+                    if let Some(rc) = retry_count {
+                        upd = upd.col_expr(
+                            pending_delayed_grabs::Column::RetryCount,
+                            sea_orm::sea_query::Expr::value(rc),
+                        );
+                    }
                     let res = upd
                         .filter(pending_delayed_grabs::Column::Id.eq(row_id))
                         .filter(
@@ -487,6 +668,46 @@ impl AcquisitionService {
         Ok(affected == 1)
     }
 
+    async fn schedule_delayed_grab_retry(
+        &self,
+        id: PendingDelayedGrabId,
+        next_retry_count: Option<i32>,
+        next_grab_after: chrono::DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        let now = Utc::now().fixed_offset();
+        let next_after_fixed = next_grab_after.fixed_offset();
+        let row_id = id.as_i64();
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let mut upd = pending_delayed_grabs::Entity::update_many()
+                        .col_expr(
+                            pending_delayed_grabs::Column::GrabAfterAt,
+                            sea_orm::sea_query::Expr::value(next_after_fixed),
+                        )
+                        .col_expr(
+                            pending_delayed_grabs::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        );
+                    if let Some(rc) = next_retry_count {
+                        upd = upd.col_expr(
+                            pending_delayed_grabs::Column::RetryCount,
+                            sea_orm::sea_query::Expr::value(rc),
+                        );
+                    }
+                    upd.filter(pending_delayed_grabs::Column::Id.eq(row_id))
+                        .filter(
+                            pending_delayed_grabs::Column::State
+                                .eq(DelayedGrabState::Pending.as_str()),
+                        )
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+    }
+
     async fn is_delayed_grab_still_upgrade(
         &self,
         row: &pending_delayed_grabs::Model,
@@ -494,37 +715,41 @@ impl AcquisitionService {
     ) -> Result<bool, CoreError> {
         let (target, item, files, file_ep_map, target_ep_mon) = {
             let conn = self.db.read().conn();
-            let Some(target) = version_targets::Entity::find_by_id(row.version_target_id)
+            let target = version_targets::Entity::find_by_id(row.version_target_id)
                 .one(conn)
                 .await?
-            else {
-                return Ok(true);
-            };
-            let Some(item) = media_items::Entity::find_by_id(target.media_item_id)
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!(
+                        "Version target {} not found",
+                        row.version_target_id
+                    ))
+                })?;
+            let item = media_items::Entity::find_by_id(target.media_item_id)
                 .one(conn)
                 .await?
-            else {
-                return Ok(true);
-            };
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Media item {} not found", target.media_item_id))
+                })?;
             let files = media_files::Entity::find()
                 .filter(media_files::Column::VersionTargetId.eq(target.id))
                 .all(conn)
                 .await?;
-            if files.is_empty() {
-                return Ok(true);
-            }
-            let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
             let mut file_ep_map: HashMap<i64, Vec<i64>> = HashMap::new();
-            for chunk in fids.chunks(SQL_IN_CHUNK_SIZE) {
-                for j in media_file_episodes::Entity::find()
-                    .filter(media_file_episodes::Column::MediaFileId.is_in(chunk.iter().copied()))
-                    .all(conn)
-                    .await?
-                {
-                    file_ep_map
-                        .entry(j.media_file_id)
-                        .or_default()
-                        .push(j.episode_id);
+            if !files.is_empty() {
+                let fids: Vec<i64> = files.iter().map(|f| f.id).collect();
+                for chunk in fids.chunks(SQL_IN_CHUNK_SIZE) {
+                    for j in media_file_episodes::Entity::find()
+                        .filter(
+                            media_file_episodes::Column::MediaFileId.is_in(chunk.iter().copied()),
+                        )
+                        .all(conn)
+                        .await?
+                    {
+                        file_ep_map
+                            .entry(j.media_file_id)
+                            .or_default()
+                            .push(j.episode_id);
+                    }
                 }
             }
             let target_ep_mon: HashMap<i64, bool> = version_target_episodes::Entity::find()
@@ -540,41 +765,26 @@ impl AcquisitionService {
         let Some(profile_id) = target.quality_profile_id else {
             return Ok(true);
         };
-        let profile = match self
+        let profile = self
             .quality
-            .get_domain_profile(QualityProfileId::new(profile_id))
-            .await
-        {
-            Ok(p) => p,
-            Err(CoreError::NotFound(_)) => return Ok(true),
-            Err(err) => {
-                tracing::warn!(
-                    pending_grab_id = row.id,
-                    quality_profile_id = profile_id,
-                    error = %err,
-                    "Failed loading quality profile for delayed grab upgrade check"
-                );
-                return Ok(true);
-            }
-        };
-        let ruleset = match self.quality.compiled_ruleset().await {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!(
-                    pending_grab_id = row.id,
-                    error = %err,
-                    "Failed loading compiled ruleset for delayed grab upgrade check"
-                );
-                return Ok(true);
-            }
-        };
+            .get_effective_domain_profile(QualityProfileId::new(profile_id))
+            .await?;
+        let ruleset = self.quality.compiled_ruleset().await?;
 
         let bad_groups = self.quality.active_bad_groups().await;
+        let cand_size = row
+            .size_bytes
+            .and_then(|b| u64::try_from(b).ok())
+            .filter(|&b| b > 0)
+            .map(|b| {
+                if ep_ids.len() > 1 {
+                    (b / (ep_ids.len() as u64)).max(1)
+                } else {
+                    b
+                }
+            });
         let cand_ctx = marquee_domain::quality::ScoreContext {
-            size_bytes: row
-                .size_bytes
-                .and_then(|b| u64::try_from(b).ok())
-                .filter(|&b| b > 0),
+            size_bytes: cand_size,
             runtime_mins: item.runtime_mins,
             indexer_flags: &[],
             original_language: item.original_language.as_deref(),
@@ -587,6 +797,12 @@ impl AcquisitionService {
             &ruleset,
             &cand_ctx,
         );
+        if !cand_eval.accepted {
+            return Ok(false);
+        }
+        if files.is_empty() {
+            return Ok(true);
+        }
         Ok(super::super::search::is_candidate_upgrade_over_target(
             &cand_eval,
             &super::super::search::UpgradeTargetContext {
@@ -596,6 +812,7 @@ impl AcquisitionService {
                 target_ep_mon: &target_ep_mon,
                 runtime_mins: item.runtime_mins,
                 original_language: item.original_language.as_deref(),
+                community_bad_groups: &bad_groups,
                 profile: &profile,
                 ruleset: &ruleset,
             },
@@ -603,28 +820,57 @@ impl AcquisitionService {
     }
 
     pub async fn process_due_delayed_grabs(&self) -> Result<DelayedProcessSummary, CoreError> {
-        let now = Utc::now().fixed_offset();
-        let due_ids: Vec<PendingDelayedGrabId> = pending_delayed_grabs::Entity::find()
+        if crate::media_fs::load_media_management_config(&self.config_store)
+            .await?
+            .read_only_mode
+        {
+            tracing::warn!("Read-Only Safe Mode is enabled; skipping due delayed grabs");
+            return Ok(DelayedProcessSummary::default());
+        }
+
+        let now_utc = Utc::now();
+        let now = now_utc.fixed_offset();
+        let due_rows = pending_delayed_grabs::Entity::find()
             .filter(pending_delayed_grabs::Column::State.eq(DelayedGrabState::Pending.as_str()))
             .filter(pending_delayed_grabs::Column::GrabAfterAt.lte(now))
             .order_by_asc(pending_delayed_grabs::Column::GrabAfterAt)
             .order_by_asc(pending_delayed_grabs::Column::Id)
             .limit(500)
             .all(self.db.read().conn())
-            .await?
-            .into_iter()
-            .map(|r| PendingDelayedGrabId::new(r.id))
-            .collect();
+            .await?;
 
         let mut summary = DelayedProcessSummary {
-            checked: due_ids.len(),
+            checked: due_rows.len(),
             ..Default::default()
         };
+        let mut failed_protocols: HashSet<String> = HashSet::new();
 
-        for id in due_ids {
-            match self.grab_delayed_now(id).await {
+        for row in due_rows {
+            let id = PendingDelayedGrabId::new(row.id);
+            let proto_key = row.protocol.to_ascii_lowercase();
+            if failed_protocols.contains(&proto_key) {
+                summary.skipped += 1;
+                let defer_until = Utc::now() + Duration::minutes(DELAYED_GRAB_CIRCUIT_SKIP_MINS);
+                if let Err(defer_err) = self
+                    .schedule_delayed_grab_retry(id, None, defer_until)
+                    .await
+                {
+                    tracing::warn!(
+                        pending_grab_id = row.id,
+                        error = %defer_err,
+                        "Failed deferring delayed grab for unreachable protocol"
+                    );
+                }
+                continue;
+            }
+
+            match self.execute_delayed_grab(id, false).await {
                 Ok(_) => summary.grabbed += 1,
                 Err(CoreError::Conflict(_)) => summary.skipped += 1,
+                Err(CoreError::Forbidden(_)) => {
+                    summary.skipped += 1;
+                    break;
+                }
                 Err(CoreError::Validation { message: msg, .. }) | Err(CoreError::NotFound(msg)) => {
                     summary.failed += 1;
                     let reason_msg = format!(
@@ -648,11 +894,65 @@ impl AcquisitionService {
                 }
                 Err(err) => {
                     summary.failed += 1;
-                    tracing::warn!(
-                        pending_grab_id = id.as_i64(),
-                        error = %redact_urls_in_text(&err.to_string()),
-                        "Transient failure executing due delayed grab"
-                    );
+                    failed_protocols.insert(proto_key);
+                    let safe_err = redact_urls_in_text(&err.to_string());
+                    let next_retry = row.retry_count.saturating_add(1);
+                    let overdue_hours = Utc::now()
+                        .signed_duration_since(row.grab_after_at.with_timezone(&Utc))
+                        .num_hours();
+                    if next_retry >= DELAYED_GRAB_MAX_RETRIES
+                        || overdue_hours >= DELAYED_GRAB_MAX_OVERDUE_HOURS
+                    {
+                        let reason_msg = if overdue_hours >= DELAYED_GRAB_MAX_OVERDUE_HOURS {
+                            format!(
+                                "Cancelled after delayed grab overdue >{DELAYED_GRAB_MAX_OVERDUE_HOURS}h: {safe_err}"
+                            )
+                        } else {
+                            format!("Exceeded max retry attempts ({next_retry}): {safe_err}")
+                        };
+                        tracing::warn!(
+                            pending_grab_id = id.as_i64(),
+                            retry_count = next_retry,
+                            overdue_hours,
+                            error = %safe_err,
+                            "Cancelling delayed grab after transient retries exhausted"
+                        );
+                        if let Err(mark_err) = self
+                            .mark_delayed_grab_terminal_with_retry(
+                                id,
+                                DelayedGrabState::Cancelled,
+                                Some(reason_msg),
+                                Some(next_retry),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                pending_grab_id = id.as_i64(),
+                                error = %mark_err,
+                                "Failed marking retry-exhausted delayed grab as cancelled"
+                            );
+                        }
+                    } else {
+                        let backoff_mins = delayed_grab_backoff_minutes(next_retry);
+                        let next_after = Utc::now() + Duration::minutes(backoff_mins);
+                        tracing::warn!(
+                            pending_grab_id = id.as_i64(),
+                            retry_count = next_retry,
+                            backoff_mins,
+                            error = %safe_err,
+                            "Transient failure executing due delayed grab; scheduling backoff retry"
+                        );
+                        if let Err(sched_err) = self
+                            .schedule_delayed_grab_retry(id, Some(next_retry), next_after)
+                            .await
+                        {
+                            tracing::warn!(
+                                pending_grab_id = id.as_i64(),
+                                error = %sched_err,
+                                "Failed persisting retry backoff for delayed grab"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -687,4 +987,19 @@ async fn load_delayed_episodes_map(
         v.sort_by_key(|e| e.as_i64());
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delayed_grab_backoff_minutes;
+
+    #[test]
+    fn delayed_grab_backoff_schedule_grows_exponentially_and_caps_at_60m() {
+        assert_eq!(delayed_grab_backoff_minutes(1), 2);
+        assert_eq!(delayed_grab_backoff_minutes(2), 5);
+        assert_eq!(delayed_grab_backoff_minutes(3), 15);
+        assert_eq!(delayed_grab_backoff_minutes(4), 30);
+        assert_eq!(delayed_grab_backoff_minutes(5), 60);
+        assert_eq!(delayed_grab_backoff_minutes(10), 60);
+    }
 }

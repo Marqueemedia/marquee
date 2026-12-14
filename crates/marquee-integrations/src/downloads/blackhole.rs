@@ -13,6 +13,40 @@ use crate::downloads::{
 use crate::http::{read_limited_bytes, reject_cloud_metadata_url};
 
 const MAX_BLACKHOLE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const KNOWN_VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "flv", "mpg", "mpeg",
+];
+
+/// Strips a trailing known video extension (case-insensitive) when a non-empty stem precedes it.
+pub fn strip_known_video_extension(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && KNOWN_VIDEO_EXTENSIONS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(ext))
+    {
+        return stem;
+    }
+    trimmed
+}
+
+/// Returns `true` when a Blackhole completed-folder entry name matches a tracked download's
+/// `external_id` either by exact filename (case-insensitive) or by normalized stem (stripping a
+/// trailing known video extension and applying filename stem sanitization).
+pub fn matches_external_id(entry_name: &str, external_id: &str) -> bool {
+    let entry_trimmed = entry_name.trim();
+    let ext_trimmed = external_id.trim();
+    if entry_trimmed.is_empty() || ext_trimmed.is_empty() {
+        return false;
+    }
+    if entry_trimmed.eq_ignore_ascii_case(ext_trimmed) {
+        return true;
+    }
+    let entry_stem = sanitize_filename_stem(strip_known_video_extension(entry_trimmed));
+    let ext_stem = sanitize_filename_stem(strip_known_video_extension(ext_trimmed));
+    entry_stem.eq_ignore_ascii_case(&ext_stem)
+}
 
 struct DirHealth {
     exists: bool,
@@ -435,17 +469,42 @@ pub async fn remove_download(
         bail!("Refusing to delete path outside Blackhole completed folder");
     }
     let candidate = base.join(external_id);
-    let meta = match tokio::fs::symlink_metadata(&candidate).await {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let (target_path, meta) = match tokio::fs::symlink_metadata(&candidate).await {
+        Ok(m) => (candidate, m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Single-file Blackhole outputs (e.g. `Movie.2025.mkv`) may be tracked by stem
+            // (`Movie.2025`); fall back to matching a single-level non-symlink entry by stem.
+            let mut entries = tokio::fs::read_dir(&base).await?;
+            let mut found = None;
+            while let Some(entry) = entries.next_entry().await? {
+                let entry_name = entry.file_name().to_string_lossy().to_string();
+                if entry_name.starts_with('.') {
+                    continue;
+                }
+                if !matches_external_id(&entry_name, external_id) {
+                    continue;
+                }
+                let p = entry.path();
+                if let Ok(m) = tokio::fs::symlink_metadata(&p).await
+                    && !m.file_type().is_symlink()
+                {
+                    found = Some((p, m));
+                    break;
+                }
+            }
+            match found {
+                Some(pair) => pair,
+                None => return Ok(()),
+            }
+        }
         Err(e) => return Err(e.into()),
     };
     if meta.file_type().is_symlink() {
         // Remove the symlink itself rather than following it to a target outside completed_path.
-        tokio::fs::remove_file(&candidate).await?;
+        tokio::fs::remove_file(&target_path).await?;
         return Ok(());
     }
-    let resolved = tokio::fs::canonicalize(&candidate).await?;
+    let resolved = tokio::fs::canonicalize(&target_path).await?;
     if !resolved.starts_with(&base) || resolved == base {
         bail!("Refusing to delete path outside Blackhole completed folder");
     }
@@ -496,5 +555,41 @@ mod tests {
         let items = fetch_queue(&conn, "1", "bh").await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Real.Movie.2026.mkv");
+    }
+
+    #[test]
+    fn matches_external_id_handles_exact_filename_and_single_file_video_stem() {
+        assert!(matches_external_id("Movie.2025.mkv", "Movie.2025"));
+        assert!(matches_external_id("Movie.2025.MKV", "movie.2025"));
+        assert!(matches_external_id("Movie.2025.mp4", "Movie.2025"));
+        assert!(matches_external_id("Movie.2025.mkv", "Movie.2025.mkv"));
+        assert!(matches_external_id("Movie.2025", "Movie.2025"));
+        // Non-video sidecars must not collide with the tracked release stem.
+        assert!(!matches_external_id("Movie.2025.nfo", "Movie.2025"));
+        assert!(!matches_external_id("Other.2025.mkv", "Movie.2025"));
+    }
+
+    #[tokio::test]
+    async fn remove_download_removes_single_file_when_tracked_by_stem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let watch = tmp.path().join("watch");
+        let completed = tmp.path().join("completed");
+        std::fs::create_dir_all(&watch).unwrap();
+        std::fs::create_dir_all(&completed).unwrap();
+
+        let video_file = completed.join("Movie.2025.mkv");
+        std::fs::write(&video_file, b"video").unwrap();
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: watch.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: Some(completed.to_string_lossy().to_string()),
+        };
+
+        remove_download(&conn, "Movie.2025", true).await.unwrap();
+        assert!(!video_file.exists());
     }
 }

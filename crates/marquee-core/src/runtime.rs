@@ -181,7 +181,8 @@ impl AppRuntime {
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();
-        let settings = SettingsService::new(config_store.clone(), http_factory.clone());
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
+            .with_http_resilience(http_resilience.clone());
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),

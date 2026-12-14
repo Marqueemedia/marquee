@@ -1,42 +1,81 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, Utc};
-use marquee_db::entities::{job_schedules, jobs};
-use marquee_domain::{JobId, JobState, LibraryId, QueueClass};
+use marquee_db::entities::{job_schedules, jobs, outbox_events, pending_delayed_grabs};
+use marquee_domain::{DelayedGrabState, JobId, JobState, LibraryId, OutboxState, QueueClass};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::JobEngine;
 use super::types::{EnqueueJobRequest, JobContext};
+use super::{JobEngine, advance_schedule_from_payload_in_tx, canonical_schedule_dedup_key};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::runtime::AppRuntime;
 
 const LEASE_DURATION_SECS: i64 = 60;
 const LEASE_RENEW_INTERVAL_SECS: u64 = 20;
+const HOUSEKEEPING_BATCH_SIZE: u64 = 500;
+const HOUSEKEEPING_JOBS_RETENTION_DAYS: i64 = 14;
+const HOUSEKEEPING_OUTBOX_SENT_RETENTION_DAYS: i64 = 14;
+const HOUSEKEEPING_OUTBOX_DEAD_RETENTION_DAYS: i64 = 60;
+const HOUSEKEEPING_DELAYED_GRABS_RETENTION_DAYS: i64 = 30;
+const HEALTH_NOTIFICATION_INTERVAL_SECS: u64 = 300;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct HousekeepingPruneSummary {
+    pub jobs_pruned: u64,
+    pub outbox_sent_pruned: u64,
+    pub outbox_dead_pruned: u64,
+    pub delayed_grabs_pruned: u64,
+}
 
 impl JobEngine {
+    /// Unconditionally reclaim ALL jobs left in `running` state on single-instance server startup.
+    pub async fn recover_all_in_flight_on_startup(&self) -> Result<u64, CoreError> {
+        self.recover_running_jobs(false).await
+    }
+
     /// Recover any jobs left in `running` state with expired or missing leases.
     pub async fn recover_stale_leases(&self) -> Result<u64, CoreError> {
+        self.recover_running_jobs(true).await
+    }
+
+    async fn recover_running_jobs(&self, only_expired: bool) -> Result<u64, CoreError> {
         let now = Utc::now().fixed_offset();
+        let retry_msg = if only_expired {
+            "Recovered after stale lease"
+        } else {
+            "Recovered in-flight job on server startup"
+        };
+        let fail_msg = if only_expired {
+            "Interrupted by stale lease / server restart"
+        } else {
+            "Interrupted by server restart"
+        };
+
         let recovered_jobs = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     let mut q = jobs::Entity::find()
-                        .filter(jobs::Column::State.eq(JobState::Running.as_str()))
-                        .filter(
+                        .filter(jobs::Column::State.eq(JobState::Running.as_str()));
+                    if only_expired {
+                        q = q.filter(
                             Condition::any()
                                 .add(jobs::Column::LeasedUntil.is_null())
                                 .add(jobs::Column::LeasedUntil.lte(now)),
                         );
+                    }
                     if tx.get_database_backend() == DatabaseBackend::Postgres {
                         q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
                     }
@@ -48,6 +87,7 @@ impl JobEngine {
                         let row_id = row.id;
                         let row_kind = row.kind;
                         let row_attempts = row.attempts;
+                        let row_payload = row.payload_json;
                         let mut upd = jobs::Entity::update_many().col_expr(
                             jobs::Column::LeasedUntil,
                             Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
@@ -61,7 +101,7 @@ impl JobEngine {
                                 .col_expr(jobs::Column::RunAfter, Expr::value(now))
                                 .col_expr(
                                     jobs::Column::ErrorMessage,
-                                    Expr::value(Some("Recovered after stale lease".to_string())),
+                                    Expr::value(Some(retry_msg.to_string())),
                                 );
                         } else {
                             upd = upd
@@ -72,23 +112,32 @@ impl JobEngine {
                                 .col_expr(jobs::Column::FinishedAt, Expr::value(Some(now)))
                                 .col_expr(
                                     jobs::Column::ErrorMessage,
-                                    Expr::value(Some(
-                                        "Interrupted by stale lease / server restart".to_string(),
-                                    )),
+                                    Expr::value(Some(fail_msg.to_string())),
                                 );
                         }
-                        let res = upd
+                        let mut filter_q = upd
                             .filter(jobs::Column::Id.eq(row_id))
                             .filter(jobs::Column::State.eq(JobState::Running.as_str()))
-                            .filter(jobs::Column::Attempts.eq(row_attempts))
-                            .filter(
+                            .filter(jobs::Column::Attempts.eq(row_attempts));
+                        if only_expired {
+                            filter_q = filter_q.filter(
                                 Condition::any()
                                     .add(jobs::Column::LeasedUntil.is_null())
                                     .add(jobs::Column::LeasedUntil.lte(now)),
-                            )
-                            .exec(tx)
-                            .await?;
+                            );
+                        }
+                        let res = filter_q.exec(tx).await?;
                         if res.rows_affected > 0 {
+                            if !can_retry {
+                                advance_schedule_from_payload_in_tx(
+                                    tx,
+                                    &row_payload,
+                                    now,
+                                    "error",
+                                    Some(fail_msg.to_string()),
+                                )
+                                .await?;
+                            }
                             recovered.push((JobId::new(row_id), row_kind, can_retry));
                         }
                     }
@@ -108,16 +157,188 @@ impl JobEngine {
                     self.events.publish(DomainEvent::JobFailed {
                         job_id: *jid,
                         kind: kind.clone(),
-                        error: "Interrupted by stale lease / server restart".to_string(),
+                        error: fail_msg.to_string(),
                     });
                 }
             }
-            tracing::warn!(recovered, "recovered stale running jobs");
+            if only_expired {
+                tracing::warn!(recovered, "recovered stale running jobs");
+            } else {
+                tracing::warn!(recovered, "reclaimed in-flight running jobs on startup");
+            }
             if any_requeued {
                 self.notify.notify_one();
             }
         }
         Ok(recovered)
+    }
+
+    /// Delete aged terminal `jobs`, `outbox_events`, and `pending_delayed_grabs` in bounded
+    /// 500-row transactions so database tables stay bounded without holding long write locks.
+    pub async fn prune_housekeeping(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<HousekeepingPruneSummary, CoreError> {
+        let now = Utc::now();
+        let jobs_cutoff = (now - Duration::days(HOUSEKEEPING_JOBS_RETENTION_DAYS)).fixed_offset();
+        let outbox_sent_cutoff =
+            (now - Duration::days(HOUSEKEEPING_OUTBOX_SENT_RETENTION_DAYS)).fixed_offset();
+        let outbox_dead_cutoff =
+            (now - Duration::days(HOUSEKEEPING_OUTBOX_DEAD_RETENTION_DAYS)).fixed_offset();
+        let delayed_cutoff =
+            (now - Duration::days(HOUSEKEEPING_DELAYED_GRABS_RETENTION_DAYS)).fixed_offset();
+
+        let mut summary = HousekeepingPruneSummary::default();
+
+        // 1. Terminal jobs older than 14 days
+        while !cancel.is_cancelled() {
+            let deleted = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let ids: Vec<i64> = jobs::Entity::find()
+                            .select_only()
+                            .column(jobs::Column::Id)
+                            .filter(jobs::Column::State.is_in([
+                                JobState::Succeeded.as_str(),
+                                JobState::Failed.as_str(),
+                                JobState::Cancelled.as_str(),
+                            ]))
+                            .filter(
+                                Condition::any()
+                                    .add(jobs::Column::FinishedAt.lt(jobs_cutoff))
+                                    .add(
+                                        Condition::all()
+                                            .add(jobs::Column::FinishedAt.is_null())
+                                            .add(jobs::Column::CreatedAt.lt(jobs_cutoff)),
+                                    ),
+                            )
+                            .order_by_asc(jobs::Column::Id)
+                            .limit(HOUSEKEEPING_BATCH_SIZE)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let res = jobs::Entity::delete_many()
+                            .filter(jobs::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                        Ok(res.rows_affected)
+                    })
+                })
+                .await?;
+            summary.jobs_pruned += deleted;
+            if deleted < HOUSEKEEPING_BATCH_SIZE {
+                break;
+            }
+        }
+
+        // 2. Sent outbox events older than 14 days
+        while !cancel.is_cancelled() {
+            let deleted = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let ids: Vec<i64> = outbox_events::Entity::find()
+                            .select_only()
+                            .column(outbox_events::Column::Id)
+                            .filter(outbox_events::Column::State.eq(OutboxState::Sent.as_str()))
+                            .filter(outbox_events::Column::CreatedAt.lt(outbox_sent_cutoff))
+                            .order_by_asc(outbox_events::Column::Id)
+                            .limit(HOUSEKEEPING_BATCH_SIZE)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let res = outbox_events::Entity::delete_many()
+                            .filter(outbox_events::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                        Ok(res.rows_affected)
+                    })
+                })
+                .await?;
+            summary.outbox_sent_pruned += deleted;
+            if deleted < HOUSEKEEPING_BATCH_SIZE {
+                break;
+            }
+        }
+
+        // 3. Dead outbox events older than 60 days
+        while !cancel.is_cancelled() {
+            let deleted = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let ids: Vec<i64> = outbox_events::Entity::find()
+                            .select_only()
+                            .column(outbox_events::Column::Id)
+                            .filter(outbox_events::Column::State.eq(OutboxState::Dead.as_str()))
+                            .filter(outbox_events::Column::CreatedAt.lt(outbox_dead_cutoff))
+                            .order_by_asc(outbox_events::Column::Id)
+                            .limit(HOUSEKEEPING_BATCH_SIZE)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let res = outbox_events::Entity::delete_many()
+                            .filter(outbox_events::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                        Ok(res.rows_affected)
+                    })
+                })
+                .await?;
+            summary.outbox_dead_pruned += deleted;
+            if deleted < HOUSEKEEPING_BATCH_SIZE {
+                break;
+            }
+        }
+
+        // 4. Terminal pending_delayed_grabs older than 30 days
+        while !cancel.is_cancelled() {
+            let deleted = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let ids: Vec<i64> = pending_delayed_grabs::Entity::find()
+                            .select_only()
+                            .column(pending_delayed_grabs::Column::Id)
+                            .filter(pending_delayed_grabs::Column::State.is_in([
+                                DelayedGrabState::Grabbed.as_str(),
+                                DelayedGrabState::Superseded.as_str(),
+                                DelayedGrabState::Cancelled.as_str(),
+                            ]))
+                            .filter(pending_delayed_grabs::Column::UpdatedAt.lt(delayed_cutoff))
+                            .order_by_asc(pending_delayed_grabs::Column::Id)
+                            .limit(HOUSEKEEPING_BATCH_SIZE)
+                            .into_tuple::<i64>()
+                            .all(tx)
+                            .await?;
+                        if ids.is_empty() {
+                            return Ok::<u64, CoreError>(0);
+                        }
+                        let res = pending_delayed_grabs::Entity::delete_many()
+                            .filter(pending_delayed_grabs::Column::Id.is_in(ids))
+                            .exec(tx)
+                            .await?;
+                        Ok(res.rows_affected)
+                    })
+                })
+                .await?;
+            summary.delayed_grabs_pruned += deleted;
+            if deleted < HOUSEKEEPING_BATCH_SIZE {
+                break;
+            }
+        }
+
+        Ok(summary)
     }
 
     /// Process all currently due queued jobs across worker pools (useful in tests and tick loops).
@@ -195,6 +416,11 @@ impl JobEngine {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut lease_reaper = tokio::time::interval(StdDuration::from_secs(30));
             lease_reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut health_tick =
+                tokio::time::interval(StdDuration::from_secs(HEALTH_NOTIFICATION_INTERVAL_SECS));
+            health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate boot tick so startup finishes before health alert evaluation.
+            health_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = sched_rt.shutdown.cancelled() => break,
@@ -206,6 +432,11 @@ impl JobEngine {
                     _ = ticker.tick() => {
                         if let Err(err) = enqueue_due_schedules(&sched_rt).await {
                             tracing::warn!(error = ?err, "schedule ticker failed");
+                        }
+                    }
+                    _ = health_tick.tick() => {
+                        if let Err(err) = sched_rt.system.check_health_and_notify().await {
+                            tracing::warn!(error = ?err, "periodic health notification check failed");
                         }
                     }
                 }
@@ -400,14 +631,25 @@ impl JobEngine {
                         .and_then(|v| v.get("message").and_then(Value::as_str))
                         .map(str::to_string);
                     let rjson = val.as_ref().and_then(|v| serde_json::to_string(v).ok());
-                    (
-                        JobState::Succeeded,
-                        None,
-                        rjson,
-                        None,
-                        "ok".to_string(),
-                        msg,
-                    )
+                    if cancelled {
+                        (
+                            JobState::Cancelled,
+                            None,
+                            rjson,
+                            Some("Job cancelled".to_string()),
+                            "cancelled".to_string(),
+                            msg.or_else(|| Some("Job cancelled".to_string())),
+                        )
+                    } else {
+                        (
+                            JobState::Succeeded,
+                            None,
+                            rjson,
+                            None,
+                            "ok".to_string(),
+                            msg,
+                        )
+                    }
                 }
                 Err(err) => {
                     let err_str = err.to_string();
@@ -598,6 +840,22 @@ async fn run_builtin_job(ctx: JobContext) -> Result<Option<Value>, anyhow::Error
                 "message": format!("Pruned {removed} audit log entry(ies) older than 90 days"),
             })))
         }
+        "housekeeping_pruning" => {
+            let summary = ctx.runtime.jobs.prune_housekeeping(&ctx.cancel).await?;
+            Ok(Some(json!({
+                "jobs_pruned": summary.jobs_pruned,
+                "outbox_sent_pruned": summary.outbox_sent_pruned,
+                "outbox_dead_pruned": summary.outbox_dead_pruned,
+                "delayed_grabs_pruned": summary.delayed_grabs_pruned,
+                "message": format!(
+                    "Pruned {} jobs, {} sent + {} dead outbox events, {} delayed grabs",
+                    summary.jobs_pruned,
+                    summary.outbox_sent_pruned,
+                    summary.outbox_dead_pruned,
+                    summary.delayed_grabs_pruned
+                ),
+            })))
+        }
         other => anyhow::bail!("Unknown job kind '{other}' (no handler registered)"),
     }
 }
@@ -610,14 +868,40 @@ async fn enqueue_due_schedules(runtime: &Arc<AppRuntime>) -> Result<(), CoreErro
         .all(runtime.db.read().conn())
         .await?;
 
+    if due.is_empty() {
+        return Ok(());
+    }
+
+    // Pre-check active queued/running dedup keys on ReadDb to avoid repetitive
+    // unique-violation rollback churn on PostgreSQL every 15s while a job is still running.
+    let candidate_keys: Vec<String> = due
+        .iter()
+        .map(|s| canonical_schedule_dedup_key(&s.task_key))
+        .collect();
+    let active_keys: HashSet<String> = jobs::Entity::find()
+        .select_only()
+        .column(jobs::Column::DedupKey)
+        .filter(jobs::Column::State.is_in([JobState::Queued.as_str(), JobState::Running.as_str()]))
+        .filter(jobs::Column::DedupKey.is_in(candidate_keys))
+        .into_tuple::<Option<String>>()
+        .all(runtime.db.read().conn())
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+
     for sched in due {
+        let dedup_key = canonical_schedule_dedup_key(&sched.task_key);
+        if active_keys.contains(&dedup_key) {
+            continue;
+        }
         if let Err(err) = runtime
             .jobs
             .enqueue(EnqueueJobRequest {
                 kind: sched.task_key.clone(),
                 queue_class: schedule_queue_class(&sched.task_key),
-                dedup_key: Some(format!("schedule:{}", sched.task_key)),
-                priority: 0,
+                dedup_key: Some(dedup_key),
+                priority: schedule_priority(&sched.task_key),
                 payload: json!({ "schedule_task_key": sched.task_key }),
                 max_attempts: 1,
                 created_by_user_id: None,
@@ -634,9 +918,20 @@ async fn enqueue_due_schedules(runtime: &Arc<AppRuntime>) -> Result<(), CoreErro
     Ok(())
 }
 
+pub(super) fn schedule_priority(task_key: &str) -> i32 {
+    match task_key {
+        "completed_download_handling" | "process_delayed_grabs" => 10,
+        "rss_sync" | "missing_upgrade_sweep" => 5,
+        _ => 0,
+    }
+}
+
 pub(super) fn schedule_queue_class(task_key: &str) -> QueueClass {
     match task_key {
-        "library_rescan" | "config_backup" | "recycle_bin_cleanup" => QueueClass::DiskIo,
+        "library_rescan"
+        | "config_backup"
+        | "recycle_bin_cleanup"
+        | "completed_download_handling" => QueueClass::DiskIo,
         "rss_sync"
         | "missing_upgrade_sweep"
         | "profile_sync"
@@ -644,7 +939,6 @@ pub(super) fn schedule_queue_class(task_key: &str) -> QueueClass {
         | "anime_mapping_sync"
         | "metadata_refresh"
         | "collection_sync"
-        | "completed_download_handling"
         | "process_delayed_grabs" => QueueClass::ExternalApi,
         _ => QueueClass::Fast,
     }

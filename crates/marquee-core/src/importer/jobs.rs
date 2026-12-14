@@ -10,9 +10,18 @@ pub struct RecycleBinCleanupJobHandler;
 #[async_trait]
 impl JobHandler for RecycleBinCleanupJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Recycle bin cleanup cancelled");
+        }
         ctx.report_progress(0, 1, Some("Cleaning up recycle bin".to_string()))
             .await?;
-        let summary = ctx.runtime.importer.cleanup_recycle_bin().await?;
+        let summary = tokio::select! {
+            _ = ctx.cancel.cancelled() => anyhow::bail!("Recycle bin cleanup cancelled"),
+            res = ctx.runtime.importer.cleanup_recycle_bin() => res?,
+        };
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Recycle bin cleanup cancelled");
+        }
         ctx.report_progress(
             1,
             1,
@@ -38,6 +47,9 @@ pub struct OrganizeApplyJobHandler;
 #[async_trait]
 impl JobHandler for OrganizeApplyJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Organize apply cancelled");
+        }
         let target_id = ctx
             .payload
             .get("target_id")

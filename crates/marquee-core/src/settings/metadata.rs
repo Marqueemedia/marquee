@@ -1,9 +1,12 @@
 use std::str::FromStr;
 
 use async_trait::async_trait;
+use chrono::{Duration, Utc};
+use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 
+use marquee_db::entities::http_metadata_cache;
 use marquee_domain::EpisodeOrdering;
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use marquee_integrations::metadata::{
@@ -19,6 +22,9 @@ use super::{
     MetadataSettingsView, SCHEMA_VERSION, SettingsService, TvMazeTestOutcome,
     UpdateMetadataSettingsInput, validate_clean_url,
 };
+
+const CACHE_KEY_FRIBB_ANIME_MAPPINGS: &str = "anime:fribb_mappings";
+const FRIBB_ETAG_TTL_DAYS: i64 = 30;
 
 impl SettingsService {
     pub async fn get_metadata_secrets(&self) -> Result<MetadataSecrets, CoreError> {
@@ -227,6 +233,7 @@ impl SettingsService {
             SecretString::from(key),
             prefs,
         )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
         .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))
     }
 
@@ -275,6 +282,7 @@ impl SettingsService {
             include_adult: meta.settings.include_adult,
         };
         let client = TmdbClient::new(self.http.clone(), base_url, SecretString::from(key), prefs)
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
             .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?;
         client
             .test_connection()
@@ -340,6 +348,7 @@ impl SettingsService {
             SecretString::from(key),
             pin.map(SecretString::from),
         )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
         .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))?;
         client
             .test_connection()
@@ -349,6 +358,7 @@ impl SettingsService {
 
     pub async fn test_tvmaze(&self) -> Result<TvMazeTestOutcome, CoreError> {
         let client = TvMazeClient::new(self.http.clone(), "")
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
             .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
         let latency_ms = client
             .test_connection()
@@ -359,6 +369,65 @@ impl SettingsService {
             latency_ms,
         })
     }
+
+    /// Read a non-expired cached HTTP ETag from `http_metadata_cache` (read-only).
+    pub async fn load_cached_etag(&self, cache_key: &str) -> Result<Option<String>, CoreError> {
+        let row = http_metadata_cache::Entity::find_by_id(cache_key)
+            .one(self.config.db().read().conn())
+            .await?;
+        let now = Utc::now().fixed_offset();
+        Ok(row
+            .filter(|r| r.expires_at > now)
+            .and_then(|r| r.etag)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Upsert an HTTP ETag into `http_metadata_cache` (dual SQLite + PostgreSQL compatible).
+    pub async fn store_cached_etag(
+        &self,
+        cache_key: &str,
+        etag: &str,
+        ttl: Duration,
+    ) -> Result<(), CoreError> {
+        let clean_etag = etag.trim();
+        if clean_etag.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let now_fixed = now.fixed_offset();
+        let expires_at = (now + ttl).fixed_offset();
+        let key_owned = cache_key.to_string();
+        let etag_owned = clean_etag.to_string();
+        self.config
+            .db()
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let model = http_metadata_cache::ActiveModel {
+                        cache_key: Set(key_owned),
+                        etag: Set(Some(etag_owned)),
+                        payload_json: Set("{}".to_string()),
+                        expires_at: Set(expires_at),
+                        updated_at: Set(now_fixed),
+                    };
+                    http_metadata_cache::Entity::insert(model)
+                        .on_conflict(
+                            OnConflict::column(http_metadata_cache::Column::CacheKey)
+                                .update_columns([
+                                    http_metadata_cache::Column::Etag,
+                                    http_metadata_cache::Column::PayloadJson,
+                                    http_metadata_cache::Column::ExpiresAt,
+                                    http_metadata_cache::Column::UpdatedAt,
+                                ])
+                                .to_owned(),
+                        )
+                        .exec_without_returning(tx)
+                        .await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await
+    }
 }
 
 /// Scheduled/on-demand job handler for syncing Fribb anime ID mappings into `anime_id_mappings`.
@@ -367,8 +436,24 @@ pub struct AnimeMappingSyncJobHandler;
 #[async_trait]
 impl JobHandler for AnimeMappingSyncJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let anime_client = AnimeClient::new(ctx.runtime.http_factory.clone(), "", "", "")?;
-        let sync_res = anime_client.sync_fribb_index(None).await?;
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Anime mapping sync cancelled");
+        }
+        let anime_client = AnimeClient::new(ctx.runtime.http_factory.clone(), "", "", "")?
+            .with_resilience(ctx.runtime.http_resilience.clone());
+        let cached_etag = ctx
+            .runtime
+            .settings
+            .load_cached_etag(CACHE_KEY_FRIBB_ANIME_MAPPINGS)
+            .await
+            .unwrap_or(None);
+        let sync_res = tokio::select! {
+            _ = ctx.cancel.cancelled() => anyhow::bail!("Anime mapping sync cancelled"),
+            r = anime_client.sync_fribb_index(cached_etag.as_deref()) => r?,
+        };
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Anime mapping sync cancelled");
+        }
         match sync_res {
             marquee_integrations::metadata::FribbSyncResult::Updated {
                 etag,
@@ -397,6 +482,19 @@ impl JobHandler for AnimeMappingSyncJobHandler {
                     .catalog
                     .replace_fribb_mappings(index.entries())
                     .await?;
+                if let Some(ref new_etag) = etag
+                    && let Err(err) = ctx
+                        .runtime
+                        .settings
+                        .store_cached_etag(
+                            CACHE_KEY_FRIBB_ANIME_MAPPINGS,
+                            new_etag,
+                            Duration::days(FRIBB_ETAG_TTL_DAYS),
+                        )
+                        .await
+                {
+                    tracing::warn!(error = %err, "failed persisting Fribb anime mapping ETag");
+                }
                 Ok(Some(json!({
                     "status": "updated",
                     "total_parsed": total_parsed,
@@ -411,5 +509,84 @@ impl JobHandler for AnimeMappingSyncJobHandler {
                 "upserted": 0,
             }))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use marquee_db::DbPools;
+    use marquee_integrations::http::HttpClientFactory;
+    use marquee_integrations::resilience::HttpResilience;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config_store::ConfigStore;
+    use crate::crypto::SecretKey;
+
+    #[tokio::test]
+    async fn http_metadata_cache_etag_round_trip_and_expiry() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("meta_etag.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let key = Arc::new(SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools, key);
+        let svc = SettingsService::new(cfg, HttpClientFactory::new_default())
+            .with_http_resilience(HttpResilience::new());
+
+        assert_eq!(
+            svc.load_cached_etag(CACHE_KEY_FRIBB_ANIME_MAPPINGS)
+                .await
+                .unwrap(),
+            None
+        );
+
+        svc.store_cached_etag(
+            CACHE_KEY_FRIBB_ANIME_MAPPINGS,
+            "\"v1-etag\"",
+            Duration::days(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.load_cached_etag(CACHE_KEY_FRIBB_ANIME_MAPPINGS)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("\"v1-etag\"")
+        );
+
+        // Upsert replaces existing ETag.
+        svc.store_cached_etag(
+            CACHE_KEY_FRIBB_ANIME_MAPPINGS,
+            "\"v2-etag\"",
+            Duration::days(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.load_cached_etag(CACHE_KEY_FRIBB_ANIME_MAPPINGS)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("\"v2-etag\"")
+        );
+
+        // Expired entry is ignored.
+        svc.store_cached_etag(
+            CACHE_KEY_FRIBB_ANIME_MAPPINGS,
+            "\"expired\"",
+            Duration::seconds(-10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.load_cached_etag(CACHE_KEY_FRIBB_ANIME_MAPPINGS)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

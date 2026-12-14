@@ -338,6 +338,16 @@ pub async fn fetch_queue(
     Ok(items)
 }
 
+fn sab_delete_matched(val: &Value, nzo_id: &str) -> bool {
+    let status_ok = val.get("status").and_then(Value::as_bool).unwrap_or(false);
+    if !status_ok {
+        return false;
+    }
+    val.get("nzo_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| id == nzo_id))
+}
+
 pub async fn remove_download(
     http: &reqwest::Client,
     conn: &ClientConnection,
@@ -357,12 +367,14 @@ pub async fn remove_download(
         ],
     )
     .await;
-    let queue_ok = queue_res
+    // SABnzbd returns `{"status": true, "nzo_ids": []}` when `nzo_id` is absent from the
+    // active queue (e.g. already moved to history). Only short-circuit when `nzo_ids`
+    // actually confirms `nzo_id` was removed from the queue.
+    let queue_deleted = queue_res
         .as_ref()
         .ok()
-        .and_then(|v| v.get("status").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if queue_ok {
+        .is_some_and(|v| sab_delete_matched(v, nzo_id));
+    if queue_deleted {
         return Ok(());
     }
 
@@ -482,5 +494,97 @@ mod tests {
         assert_eq!(parse_sab_action_progress("Repairing: 62.5%"), Some(62.5));
         assert_eq!(parse_sab_action_progress("Verifying..."), None);
         assert_eq!(parse_sab_timeleft("9999999999999999:1:0"), Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn remove_download_falls_through_to_history_when_queue_returns_empty_nzo_ids() {
+        use serde_json::json;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("mode=queue"))
+            .and(body_string_contains("name=delete"))
+            .and(body_string_contains("value=SABnzbd_nzo_hist1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": true,
+                "nzo_ids": []
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("mode=history"))
+            .and(body_string_contains("name=delete"))
+            .and(body_string_contains("value=SABnzbd_nzo_hist1"))
+            .and(body_string_contains("del_files=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": true,
+                "nzo_ids": ["SABnzbd_nzo_hist1"]
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("test-api-key".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        remove_download(&http, &conn, "SABnzbd_nzo_hist1", true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_download_short_circuits_when_queue_confirms_nzo_id() {
+        use serde_json::json;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("mode=queue"))
+            .and(body_string_contains("name=delete"))
+            .and(body_string_contains("value=SABnzbd_nzo_q1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": true,
+                "nzo_ids": ["SABnzbd_nzo_q1"]
+            })))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(body_string_contains("mode=history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": true })))
+            .expect(0)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: srv.uri(),
+            username: None,
+            secret: Some("test-api-key".to_string()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        remove_download(&http, &conn, "SABnzbd_nzo_q1", false)
+            .await
+            .unwrap();
     }
 }

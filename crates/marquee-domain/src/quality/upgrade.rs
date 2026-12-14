@@ -17,6 +17,27 @@ pub struct UpgradeDecision {
     pub reason: String,
 }
 
+/// Normalize a release title or filename to a case-insensitive trimmed stem without container
+/// extension or leading directory path so identical releases can never trigger upgrade loops.
+pub fn normalize_release_stem(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let lower = base.to_ascii_lowercase();
+    for ext in [
+        ".mkv", ".mp4", ".avi", ".m4v", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".flv", ".mpg",
+        ".mpeg", ".iso",
+    ] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.trim().to_string();
+        }
+    }
+    lower
+}
+
 /// Decide whether `candidate` should upgrade `current` under `profile`.
 pub fn is_upgrade(
     current: &ReleaseEvaluation,
@@ -58,6 +79,22 @@ pub fn is_upgrade(
     let cur_rank = current.quality_rank.unwrap_or(usize::MAX);
     let cand_rank = candidate.quality_rank.unwrap_or(usize::MAX);
 
+    // Exact-same-release guard: if the currently held file already matches the candidate's
+    // normalized release stem at the same or better quality/revision, never treat it as an
+    // upgrade (prevents churn from non-persisted signals or scoring drift).
+    let cur_stem = normalize_release_stem(&current.raw_title);
+    let cand_stem = normalize_release_stem(&candidate.raw_title);
+    if !cur_stem.is_empty()
+        && cur_stem == cand_stem
+        && cur_rank <= cand_rank
+        && !candidate.parsed.revision.outranks(&current.parsed.revision)
+    {
+        return UpgradeDecision {
+            should_upgrade: false,
+            reason: "Candidate matches existing release already in library".to_string(),
+        };
+    }
+
     // Lower rank index = higher quality.
     let current_meets_quality_cutoff = cutoff_rank.is_some_and(|c| cur_rank <= c);
 
@@ -94,7 +131,13 @@ pub fn is_upgrade(
             };
         }
 
-        let effective_cf_cutoff = profile.effective_cutoff_format_score();
+        let seadex_active = current
+            .matched_formats
+            .iter()
+            .chain(candidate.matched_formats.iter())
+            .any(|m| m.id == "simple:seadex_best" || m.id == "simple:seadex_alt");
+        let effective_cf_cutoff =
+            profile.effective_cutoff_format_score_with_seadex(seadex_active);
         if current.custom_format_score >= effective_cf_cutoff {
             return UpgradeDecision {
                 should_upgrade: false,
@@ -208,7 +251,7 @@ pub fn select_best_matching_simple_profile(
         };
 
         let cutoff_rank = effective_quality_rank(&profile.qualities, &profile.cutoff_quality);
-        let cutoff_cf = profile.effective_cutoff_format_score();
+        let cutoff_cf = profile.effective_cutoff_format_score_with_seadex(false);
 
         let mut accepted_count: usize = 0;
         let mut cutoff_met_count: usize = 0;
@@ -310,4 +353,111 @@ pub fn select_best_matching_simple_profile(
     }
 
     best.map(|(_, id)| id).or(preferred_default_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::quality::{ScoreContext, default_all_tiers, score_release_with_context};
+
+    #[test]
+    fn exact_same_release_stem_is_never_treated_as_upgrade() {
+        let mut profile = QualityProfile {
+            id: QualityProfileId::new(501),
+            name: "CF Profile".to_string(),
+            media_type: "movie".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 500,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::from([(crate::CustomFormatId::new(1), 50)]),
+            source: "custom".to_string(),
+            external_id: None,
+            simple_config: None,
+        };
+        let ruleset = CompiledRuleset::default();
+        let mut cur = score_release_with_context(
+            "Dune.Part.Two.2024.1080p.BluRay.x264-GRP.mkv",
+            &profile,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        let mut cand = score_release_with_context(
+            "Dune.Part.Two.2024.1080p.BluRay.x264-GRP",
+            &profile,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        // Simulate a transient non-persisted score bump on the identical release
+        cur.custom_format_score = 0;
+        cand.custom_format_score = 100;
+        let dec = is_upgrade(&cur, &cand, &profile);
+        assert!(!dec.should_upgrade, "identical stem must not upgrade: {}", dec.reason);
+
+        // Even with a directory prefix on the existing file
+        cur.raw_title = "Season 01/Dune.Part.Two.2024.1080p.BluRay.x264-GRP.MKV".to_string();
+        assert!(!is_upgrade(&cur, &cand, &profile).should_upgrade);
+
+        // Revision upgrade (REPACK) has a different stem and still upgrades
+        let repack = score_release_with_context(
+            "Dune.Part.Two.2024.REPACK.1080p.BluRay.x264-GRP",
+            &profile,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        profile.cutoff_format_score = 0;
+        assert!(is_upgrade(&cur, &repack, &profile).should_upgrade);
+    }
+
+    #[test]
+    fn archival_bd_without_live_seadex_does_not_loop_and_respects_prefer_seadex_false() {
+        let mut archival_cfg = crate::quality::SimpleProfileConfig::for_anime_preset("archival_bd").unwrap();
+        let archival_prof = QualityProfile {
+            id: QualityProfileId::new(502),
+            name: "Anime Archival".to_string(),
+            media_type: "anime".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            source: "simple".to_string(),
+            external_id: None,
+            simple_config: Some(archival_cfg.clone()),
+        };
+        assert_eq!(archival_prof.effective_cutoff_format_score_with_seadex(false), 0);
+        assert_eq!(archival_prof.effective_cutoff_format_score_with_seadex(true), 3000);
+
+        let ruleset = CompiledRuleset::default();
+        let bd_a = score_release_with_context(
+            "[GroupA] Frieren - 01 [1080p BluRay 10bit].mkv",
+            &archival_prof,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        let bd_b = score_release_with_context(
+            "[GroupB] Frieren - 01 [1080p BluRay 10bit FLAC].mkv",
+            &archival_prof,
+            &ruleset,
+            &ScoreContext::default(),
+        );
+        assert!(
+            !is_upgrade(&bd_a, &bd_b, &archival_prof).should_upgrade,
+            "without live SeaDex match, Bluray-1080p should meet cutoff and avoid endless churn"
+        );
+
+        // When user explicitly disables prefer_seadex on archival_bd, even seadex_active=true returns 0
+        archival_cfg.prefer_seadex = false;
+        let archival_no_seadex = QualityProfile {
+            simple_config: Some(archival_cfg),
+            ..archival_prof
+        };
+        assert_eq!(archival_no_seadex.effective_cutoff_format_score(), 0);
+    }
 }

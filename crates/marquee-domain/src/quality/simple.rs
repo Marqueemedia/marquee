@@ -700,11 +700,7 @@ pub fn evaluate_simple_rules(
         }
     }
 
-    let boost_seadex = cfg.prefer_seadex
-        || cfg
-            .anime_preset
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"));
+    let boost_seadex = cfg.prefer_seadex;
     // In `dual_audio` preset, only grant SeaDex bonuses to Dual Audio releases so a subbed-only
     // SeaDex Best release never outranks or prematurely cuts off a true Dual Audio upgrade.
     let allow_seadex_boost = boost_seadex && (!is_dual_audio_preset || effective_dual_audio);
@@ -868,5 +864,34 @@ mod tests {
             dual_score >= 5000,
             "SeaDex dual_audio=true must award both Dual Audio and SeaDex Best ({dual_score})"
         );
+    }
+
+    #[test]
+    fn archival_bd_honors_unchecked_prefer_seadex() {
+        let mut archival_cfg = SimpleProfileConfig::for_anime_preset("archival_bd").unwrap();
+        archival_cfg.prefer_seadex = false;
+
+        let seadex_best = SeaDexMatch {
+            is_best: true,
+            dual_audio: false,
+            release_group: Some("SCY".to_string()),
+            matched_by: "group".to_string(),
+            notes: None,
+        };
+        let parsed = parse_release_name("[SCY] Frieren - 01 [1080p BluRay 10bit FLAC].mkv");
+        let (score, matched, rejections) = evaluate_simple_rules(
+            "[SCY] Frieren - 01 [1080p BluRay 10bit FLAC].mkv",
+            &parsed,
+            &archival_cfg,
+            &[],
+            None,
+            Some(&seadex_best),
+        );
+        assert!(rejections.is_empty());
+        assert!(
+            !matched.iter().any(|m| m.id.starts_with("simple:seadex_")),
+            "archival_bd with prefer_seadex=false must not award SeaDex bonus"
+        );
+        assert!(score < 1000, "unexpected SeaDex boost: {score}");
     }
 }

@@ -31,6 +31,9 @@ pub struct TargetSearchJobHandler;
 #[async_trait]
 impl JobHandler for TargetSearchJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Target search cancelled");
+        }
         let raw_target_id = ctx
             .payload
             .get("version_target_id")
@@ -58,6 +61,10 @@ impl JobHandler for TargetSearchJobHandler {
             .get_item(target.summary.media_item_id)
             .await?;
 
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Target search cancelled");
+        }
+
         // Populate TMDB metadata (imdb_id, runtime, collection, TV seasons/episodes) if not synced yet.
         if item.last_metadata_sync_at.is_none()
             && let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await
@@ -69,12 +76,11 @@ impl JobHandler for TargetSearchJobHandler {
                     Some(format!("Syncing TMDB metadata for {}", item.title)),
                 )
                 .await;
-            if let Err(err) = ctx
-                .runtime
-                .catalog
-                .refresh_metadata_with_tmdb(item.id, &tmdb, None)
-                .await
-            {
+            let meta_res = tokio::select! {
+                _ = ctx.cancel.cancelled() => anyhow::bail!("Target search cancelled"),
+                r = ctx.runtime.catalog.refresh_metadata_with_tmdb(item.id, &tmdb, None) => r,
+            };
+            if let Err(err) = meta_res {
                 tracing::warn!(
                     media_item_id = %item.id,
                     version_target_id = %target_id,
@@ -92,11 +98,10 @@ impl JobHandler for TargetSearchJobHandler {
             .report_progress(1, 2, Some(format!("Searching indexers for {}", item.title)))
             .await;
 
-        let outcome = ctx
-            .runtime
-            .acquisition
-            .auto_search_and_grab_detailed(target_id, season, episode)
-            .await?;
+        let outcome = tokio::select! {
+            _ = ctx.cancel.cancelled() => anyhow::bail!("Target search cancelled"),
+            r = ctx.runtime.acquisition.auto_search_and_grab_detailed(target_id, season, episode) => r?,
+        };
         let acceptable = outcome.search.releases.iter().filter(|r| r.accepted).count();
         let message = if outcome.grabbed > 0 {
             format!(
@@ -201,13 +206,18 @@ pub struct ProcessDelayedGrabsJobHandler;
 #[async_trait]
 impl JobHandler for ProcessDelayedGrabsJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Process delayed grabs cancelled");
+        }
         ctx.report_progress(0, 1, Some("Processing due delayed grabs".to_string()))
             .await?;
-        let summary = ctx
-            .runtime
-            .acquisition
-            .process_due_delayed_grabs()
-            .await?;
+        let summary = tokio::select! {
+            _ = ctx.cancel.cancelled() => anyhow::bail!("Process delayed grabs cancelled"),
+            r = ctx.runtime.acquisition.process_due_delayed_grabs() => r?,
+        };
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Process delayed grabs cancelled");
+        }
         ctx.report_progress(
             1,
             1,
@@ -228,12 +238,18 @@ pub struct ProwlarrSyncJobHandler;
 #[async_trait]
 impl JobHandler for ProwlarrSyncJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Prowlarr sync cancelled");
+        }
         let cfg = ctx.runtime.acquisition.get_prowlarr_config().await?;
         if !cfg.has_api_key || cfg.base_url.trim().is_empty() {
             return Ok(Some(json!({
                 "skipped": true,
                 "message": "Prowlarr sync skipped (not configured)",
             })));
+        }
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Prowlarr sync cancelled");
         }
         ctx.report_progress(
             0,
@@ -246,11 +262,13 @@ impl JobHandler for ProwlarrSyncJobHandler {
             .payload
             .get("sync_download_clients")
             .and_then(Value::as_bool);
-        let summary = ctx
-            .runtime
-            .acquisition
-            .sync_prowlarr(None, None, sync_indexers, sync_download_clients)
-            .await?;
+        let summary = tokio::select! {
+            _ = ctx.cancel.cancelled() => anyhow::bail!("Prowlarr sync cancelled"),
+            r = ctx.runtime.acquisition.sync_prowlarr(None, None, sync_indexers, sync_download_clients) => r?,
+        };
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Prowlarr sync cancelled");
+        }
         tracing::info!(
             indexers_created = summary.indexers_created,
             indexers_updated = summary.indexers_updated,

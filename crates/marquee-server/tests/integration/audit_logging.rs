@@ -277,6 +277,26 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
     assert_eq!(lib_logs.items.len(), 1);
 
     // 4a. CSRF rejection records security.csrf_rejected and is rate-limited on flood (burst 3).
+    let wait_for_event = |event_type: &'static str| {
+        let iam = runtime.iam.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let logs = iam
+                    .list_audit_logs(marquee_core::AuditLogFilter {
+                        event_type: Some(event_type.to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                if !logs.items.is_empty() || tokio::time::Instant::now() >= deadline {
+                    return logs;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        }
+    };
+
     for _ in 0..8 {
         let csrf_resp = app
             .clone()
@@ -292,14 +312,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
             .unwrap();
         assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
     }
-    let csrf_logs = runtime
-        .iam
-        .list_audit_logs(marquee_core::AuditLogFilter {
-            event_type: Some("security.csrf_rejected".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let csrf_logs = wait_for_event("security.csrf_rejected").await;
     assert!(
         (1..=3).contains(&csrf_logs.items.len()),
         "expected 1..=3 rate-limited CSRF audit entries, got {}",
@@ -331,14 +344,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
         .unwrap();
     assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
 
-    let perm_logs = runtime
-        .iam
-        .list_audit_logs(marquee_core::AuditLogFilter {
-            event_type: Some("security.permission_denied".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let perm_logs = wait_for_event("security.permission_denied").await;
     assert_eq!(perm_logs.items.len(), 1);
     assert_eq!(
         perm_logs.items[0].user_id.as_deref(),
@@ -374,14 +380,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
     }
     assert!(saw_429, "expected auth rate limiter to return 429");
 
-    let rl_logs = runtime
-        .iam
-        .list_audit_logs(marquee_core::AuditLogFilter {
-            event_type: Some("security.rate_limited".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let rl_logs = wait_for_event("security.rate_limited").await;
     assert_eq!(rl_logs.items.len(), 1);
 }
 

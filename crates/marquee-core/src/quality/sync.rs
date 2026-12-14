@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{
-    custom_formats, profile_sync_sources, quality_profile_format_scores, quality_profiles,
+    custom_formats, profile_sync_sources, quality_profile_format_scores, quality_profile_items,
+    quality_profiles,
 };
+use marquee_domain::quality::QualityTierConfig;
 use marquee_domain::{
     CustomFormatId, ProfileMode, ProfileSyncSourceId, QualityProfileId, VirtualMediaType,
 };
@@ -129,27 +131,64 @@ impl QualityService {
     /// Persist a fetched TRaSH/Profilarr sync bundle transactionally (custom formats, profiles,
     /// tier items, format score mappings, and optional sync source status), invalidating the
     /// compiled ruleset cache and scheduling cutoff recomputation jobs for updated profiles.
+    ///
+    /// Pre-loads existing synced records on `ReadDb` outside any write transaction and filters
+    /// out unchanged no-op rows so periodic syncs hold the SQLite write lock only for actual deltas.
     pub async fn apply_sync_bundle(
         &self,
         source_id: Option<ProfileSyncSourceId>,
         bundle: &QualitySyncResult,
     ) -> Result<SyncApplySummary, CoreError> {
         let now = Utc::now().fixed_offset();
-        let (cf_count, profile_ids, recompute_ids) = self
+
+        // 1. Pre-load existing state on ReadDb outside write_tx and filter out unchanged rows.
+        let plan = prefilter_sync_bundle_on_read(self.db.read().conn(), bundle).await?;
+
+        if plan.cf_delta.is_empty() && plan.profile_delta.is_empty() {
+            if let Some(src_id) = source_id {
+                let warnings = bundle.warnings.clone();
+                self.db
+                    .write_tx(|tx| {
+                        let warnings = warnings.clone();
+                        Box::pin(async move {
+                            record_sync_source_outcome_in_tx(tx, src_id, &warnings, now).await
+                        })
+                    })
+                    .await?;
+            }
+            return Ok(SyncApplySummary {
+                custom_formats_upserted: plan.unchanged_cf_count,
+                profiles_upserted: plan.unchanged_profile_count,
+                recompute_job_ids: Vec::new(),
+            });
+        }
+
+        let warnings = bundle.warnings.clone();
+        let (cf_written, written_profile_ids, recompute_ids) = self
             .db
             .write_tx(|tx| {
-                let bundle = bundle.clone();
+                let cf_delta = plan.cf_delta.clone();
+                let profile_delta = plan.profile_delta.clone();
+                let mut ext_id_to_cf_id = plan.ext_id_to_cf_id.clone();
+                let warnings = warnings.clone();
                 Box::pin(async move {
-                    let (cf_upserted, touched_cf_ids, ext_id_to_cf_id) =
-                        upsert_synced_custom_formats_in_tx(tx, bundle.custom_formats, now).await?;
-                    let profile_ids =
-                        upsert_synced_profiles_in_tx(tx, bundle.profiles, &ext_id_to_cf_id, now)
-                            .await?;
+                    let (cf_upserted, touched_cf_ids) = if cf_delta.is_empty() {
+                        (0usize, Vec::new())
+                    } else {
+                        upsert_synced_custom_formats_in_tx(tx, cf_delta, &mut ext_id_to_cf_id, now)
+                            .await?
+                    };
+                    let profile_ids = if profile_delta.is_empty() {
+                        Vec::new()
+                    } else {
+                        upsert_synced_profiles_in_tx(tx, profile_delta, &ext_id_to_cf_id, now)
+                            .await?
+                    };
                     let recompute_ids =
                         collect_recompute_profile_ids_in_tx(tx, &profile_ids, &touched_cf_ids)
                             .await?;
                     if let Some(src_id) = source_id {
-                        record_sync_source_outcome_in_tx(tx, src_id, &bundle.warnings, now).await?;
+                        record_sync_source_outcome_in_tx(tx, src_id, &warnings, now).await?;
                     }
                     Ok::<_, CoreError>((cf_upserted, profile_ids, recompute_ids))
                 })
@@ -165,8 +204,8 @@ impl QualityService {
         }
 
         Ok(SyncApplySummary {
-            custom_formats_upserted: cf_count,
-            profiles_upserted: profile_ids.len(),
+            custom_formats_upserted: plan.unchanged_cf_count + cf_written,
+            profiles_upserted: plan.unchanged_profile_count + written_profile_ids.len(),
             recompute_job_ids,
         })
     }
@@ -207,12 +246,370 @@ impl QualityService {
     }
 }
 
+struct SyncDeltaPlan {
+    cf_delta: Vec<SyncedCustomFormat>,
+    unchanged_cf_count: usize,
+    profile_delta: Vec<SyncedQualityProfile>,
+    unchanged_profile_count: usize,
+    ext_id_to_cf_id: HashMap<String, i64>,
+}
+
+fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn tiers_match_models(
+    existing: &[quality_profile_items::Model],
+    incoming: &[QualityTierConfig],
+) -> bool {
+    if existing.len() != incoming.len() {
+        return false;
+    }
+    existing.iter().zip(incoming.iter()).all(|(m, q)| {
+        m.quality_name == q.name
+            && m.group_name == q.group
+            && m.allowed == q.allowed
+            && opt_f64_eq(m.min_mb_per_min, q.min_mb_per_min)
+            && opt_f64_eq(m.max_mb_per_min, q.max_mb_per_min)
+    })
+}
+
+async fn prefilter_sync_bundle_on_read(
+    read_conn: &sea_orm::DatabaseConnection,
+    bundle: &QualitySyncResult,
+) -> Result<SyncDeltaPlan, CoreError> {
+    let existing_cfs = custom_formats::Entity::find().all(read_conn).await?;
+    let mut ext_id_to_cf_id: HashMap<String, i64> = HashMap::new();
+    let mut cf_by_source_ext: HashMap<(String, String), custom_formats::Model> = HashMap::new();
+    let mut cf_by_source_name: HashMap<(String, String), custom_formats::Model> = HashMap::new();
+    let mut cf_names_in_use: HashSet<String> = HashSet::new();
+    for row in existing_cfs {
+        cf_names_in_use.insert(row.name.clone());
+        if let Some(ref ext) = row.external_id {
+            ext_id_to_cf_id.insert(format!("{}:{}", row.source, ext), row.id);
+            ext_id_to_cf_id.entry(ext.clone()).or_insert(row.id);
+            cf_by_source_ext.insert((row.source.clone(), ext.clone()), row.clone());
+        }
+        cf_by_source_name.insert((row.source.clone(), row.name.clone()), row);
+    }
+
+    let mut cf_delta = Vec::new();
+    let mut unchanged_cf_count = 0usize;
+    let mut pending_new_cf_ext_keys: HashSet<String> = HashSet::new();
+    let sentinel_ts = Utc::now().fixed_offset();
+
+    for cf in &bundle.custom_formats {
+        let raw_name = cf.name.trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let name = truncate_chars(raw_name, 128);
+        let source = normalize_sync_source_col(&cf.source);
+        let cond_json =
+            serde_json::to_string(&cf.conditions).map_err(|e| CoreError::Internal(e.into()))?;
+        let ext_opt = (!cf.external_id.trim().is_empty())
+            .then(|| truncate_chars(cf.external_id.trim(), 128));
+
+        let matched = ext_opt
+            .as_ref()
+            .and_then(|ext| cf_by_source_ext.get(&(source.clone(), ext.clone())).cloned())
+            .or_else(|| cf_by_source_name.get(&(source.clone(), name.clone())).cloned());
+
+        if let Some(existing) = matched {
+            let mut effective_name = name.clone();
+            if effective_name != existing.name && cf_names_in_use.contains(&effective_name) {
+                effective_name = existing.name.clone();
+            }
+
+            let is_unchanged = existing.id != 0
+                && existing.name == effective_name
+                && existing.description == cf.description
+                && existing.include_when_renaming == cf.include_when_renaming
+                && existing.conditions_json == cond_json
+                && existing.source == source
+                && existing.external_id == ext_opt;
+
+            if is_unchanged {
+                if let Some(ref ext) = ext_opt {
+                    ext_id_to_cf_id.insert(format!("{source}:{ext}"), existing.id);
+                    ext_id_to_cf_id.insert(ext.clone(), existing.id);
+                }
+                unchanged_cf_count += 1;
+                continue;
+            }
+
+            if effective_name != existing.name {
+                cf_names_in_use.remove(&existing.name);
+                cf_names_in_use.insert(effective_name.clone());
+            }
+            let updated_sim = custom_formats::Model {
+                id: existing.id,
+                name: effective_name,
+                description: cf.description.clone(),
+                include_when_renaming: cf.include_when_renaming,
+                conditions_json: cond_json,
+                source: source.clone(),
+                external_id: ext_opt.clone(),
+                created_at: existing.created_at,
+                updated_at: sentinel_ts,
+            };
+            cf_by_source_name.insert(
+                (source.clone(), updated_sim.name.clone()),
+                updated_sim.clone(),
+            );
+            if let Some(ref ext) = ext_opt {
+                if updated_sim.id != 0 {
+                    ext_id_to_cf_id.insert(format!("{source}:{ext}"), updated_sim.id);
+                    ext_id_to_cf_id.insert(ext.clone(), updated_sim.id);
+                }
+                cf_by_source_ext.insert((source, ext.clone()), updated_sim);
+            }
+            cf_delta.push(cf.clone());
+        } else {
+            let effective_name = if cf_names_in_use.contains(&name) {
+                let candidate = disambiguate_sync_name(&name, &source, 128);
+                if cf_names_in_use.contains(&candidate) {
+                    continue;
+                }
+                candidate
+            } else {
+                name.clone()
+            };
+            cf_names_in_use.insert(effective_name.clone());
+            let inserted_sim = custom_formats::Model {
+                id: 0,
+                name: effective_name,
+                description: cf.description.clone(),
+                include_when_renaming: cf.include_when_renaming,
+                conditions_json: cond_json,
+                source: source.clone(),
+                external_id: ext_opt.clone(),
+                created_at: sentinel_ts,
+                updated_at: sentinel_ts,
+            };
+            cf_by_source_name.insert(
+                (source.clone(), inserted_sim.name.clone()),
+                inserted_sim.clone(),
+            );
+            if let Some(ref ext) = ext_opt {
+                pending_new_cf_ext_keys.insert(format!("{source}:{ext}"));
+                pending_new_cf_ext_keys.insert(ext.clone());
+                cf_by_source_ext.insert((source, ext.clone()), inserted_sim);
+            }
+            cf_delta.push(cf.clone());
+        }
+    }
+
+    if bundle.profiles.is_empty() {
+        return Ok(SyncDeltaPlan {
+            cf_delta,
+            unchanged_cf_count,
+            profile_delta: Vec::new(),
+            unchanged_profile_count: 0,
+            ext_id_to_cf_id,
+        });
+    }
+
+    let existing_profiles = quality_profiles::Entity::find().all(read_conn).await?;
+    let existing_items = quality_profile_items::Entity::find()
+        .order_by_asc(quality_profile_items::Column::QualityProfileId)
+        .order_by_asc(quality_profile_items::Column::Position)
+        .all(read_conn)
+        .await?;
+    let existing_scores = quality_profile_format_scores::Entity::find()
+        .all(read_conn)
+        .await?;
+
+    let mut items_by_prof: HashMap<i64, Vec<quality_profile_items::Model>> = HashMap::new();
+    for item in existing_items {
+        items_by_prof
+            .entry(item.quality_profile_id)
+            .or_default()
+            .push(item);
+    }
+
+    let mut scores_by_prof: HashMap<i64, BTreeMap<CustomFormatId, i32>> = HashMap::new();
+    for score in existing_scores {
+        scores_by_prof
+            .entry(score.quality_profile_id)
+            .or_default()
+            .insert(CustomFormatId::new(score.custom_format_id), score.score);
+    }
+
+    let mut prof_by_source_ext: HashMap<(String, String), quality_profiles::Model> = HashMap::new();
+    let mut prof_by_source_name: HashMap<(String, String), quality_profiles::Model> =
+        HashMap::new();
+    let mut prof_names_in_use: HashSet<String> = HashSet::new();
+    for row in existing_profiles {
+        prof_names_in_use.insert(row.name.clone());
+        if let Some(ref ext) = row.external_id {
+            prof_by_source_ext.insert((row.source.clone(), ext.clone()), row.clone());
+        }
+        prof_by_source_name.insert((row.source.clone(), row.name.clone()), row);
+    }
+
+    let mut profile_delta = Vec::new();
+    let mut unchanged_profile_count = 0usize;
+
+    for prof in &bundle.profiles {
+        let raw_name = prof.name.trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let name = truncate_chars(raw_name, 128);
+        let source = normalize_sync_source_col(&prof.source);
+        let norm_media = normalize_profile_media_type(&prof.media_type);
+        let ext_opt = (!prof.external_id.trim().is_empty())
+            .then(|| truncate_chars(prof.external_id.trim(), 128));
+
+        let references_pending_new_cf = prof.format_scores.keys().any(|ext_key| {
+            pending_new_cf_ext_keys.contains(&format!("{source}:{ext_key}"))
+                || pending_new_cf_ext_keys.contains(ext_key)
+        });
+
+        let mut clean_scores: BTreeMap<CustomFormatId, i32> = BTreeMap::new();
+        for (ext_key, score) in &prof.format_scores {
+            let resolved = ext_id_to_cf_id
+                .get(&format!("{source}:{ext_key}"))
+                .or_else(|| ext_id_to_cf_id.get(ext_key))
+                .copied();
+            if let Some(cf_id) = resolved {
+                clean_scores.insert(CustomFormatId::new(cf_id), *score);
+            }
+        }
+
+        let clean_qualities = sanitize_tiers(prof.qualities.clone());
+        let cutoff_quality = if prof.cutoff_quality.trim().is_empty() {
+            "Bluray-1080p".to_string()
+        } else {
+            truncate_chars(prof.cutoff_quality.trim(), 64)
+        };
+        let min_upgrade_increment = prof.min_upgrade_increment.max(1);
+
+        let matched = ext_opt
+            .as_ref()
+            .and_then(|ext| prof_by_source_ext.get(&(source.clone(), ext.clone())).cloned())
+            .or_else(|| prof_by_source_name.get(&(source.clone(), name.clone())).cloned());
+
+        if let Some(existing) = matched {
+            let mut effective_name = name.clone();
+            if effective_name != existing.name && prof_names_in_use.contains(&effective_name) {
+                effective_name = existing.name.clone();
+            }
+
+            let existing_item_slice = items_by_prof
+                .get(&existing.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let empty_scores = BTreeMap::new();
+            let existing_score_map = scores_by_prof.get(&existing.id).unwrap_or(&empty_scores);
+
+            let is_unchanged = existing.id != 0
+                && !references_pending_new_cf
+                && existing.name == effective_name
+                && existing.media_type == norm_media.as_str()
+                && existing.mode == ProfileMode::Advanced.as_str()
+                && existing.upgrade_allowed == prof.upgrade_allowed
+                && existing.cutoff_quality == cutoff_quality
+                && existing.min_format_score == prof.min_format_score
+                && existing.cutoff_format_score == prof.cutoff_format_score
+                && existing.min_upgrade_increment == min_upgrade_increment
+                && existing.simple_config_json.is_none()
+                && existing.source == source
+                && existing.external_id == ext_opt
+                && tiers_match_models(existing_item_slice, &clean_qualities)
+                && *existing_score_map == clean_scores;
+
+            if is_unchanged {
+                unchanged_profile_count += 1;
+                continue;
+            }
+
+            if effective_name != existing.name {
+                prof_names_in_use.remove(&existing.name);
+                prof_names_in_use.insert(effective_name.clone());
+            }
+            let updated_sim = quality_profiles::Model {
+                id: 0,
+                name: effective_name,
+                media_type: norm_media.as_str().to_string(),
+                mode: ProfileMode::Advanced.as_str().to_string(),
+                upgrade_allowed: prof.upgrade_allowed,
+                cutoff_quality,
+                min_format_score: prof.min_format_score,
+                cutoff_format_score: prof.cutoff_format_score,
+                min_upgrade_increment,
+                simple_config_json: None,
+                source: source.clone(),
+                external_id: ext_opt.clone(),
+                created_at: existing.created_at,
+                updated_at: sentinel_ts,
+            };
+            prof_by_source_name.insert(
+                (source.clone(), updated_sim.name.clone()),
+                updated_sim.clone(),
+            );
+            if let Some(ref ext) = ext_opt {
+                prof_by_source_ext.insert((source, ext.clone()), updated_sim);
+            }
+            profile_delta.push(prof.clone());
+        } else {
+            let effective_name = if prof_names_in_use.contains(&name) {
+                let candidate = disambiguate_sync_name(&name, &source, 128);
+                if prof_names_in_use.contains(&candidate) {
+                    continue;
+                }
+                candidate
+            } else {
+                name.clone()
+            };
+            prof_names_in_use.insert(effective_name.clone());
+            let inserted_sim = quality_profiles::Model {
+                id: 0,
+                name: effective_name,
+                media_type: norm_media.as_str().to_string(),
+                mode: ProfileMode::Advanced.as_str().to_string(),
+                upgrade_allowed: prof.upgrade_allowed,
+                cutoff_quality,
+                min_format_score: prof.min_format_score,
+                cutoff_format_score: prof.cutoff_format_score,
+                min_upgrade_increment,
+                simple_config_json: None,
+                source: source.clone(),
+                external_id: ext_opt.clone(),
+                created_at: sentinel_ts,
+                updated_at: sentinel_ts,
+            };
+            prof_by_source_name.insert(
+                (source.clone(), inserted_sim.name.clone()),
+                inserted_sim.clone(),
+            );
+            if let Some(ref ext) = ext_opt {
+                prof_by_source_ext.insert((source, ext.clone()), inserted_sim);
+            }
+            profile_delta.push(prof.clone());
+        }
+    }
+
+    Ok(SyncDeltaPlan {
+        cf_delta,
+        unchanged_cf_count,
+        profile_delta,
+        unchanged_profile_count,
+        ext_id_to_cf_id,
+    })
+}
+
 async fn upsert_synced_custom_formats_in_tx(
     tx: &DatabaseTransaction,
     incoming: Vec<SyncedCustomFormat>,
+    ext_id_to_cf_id: &mut HashMap<String, i64>,
     now: DateTime<FixedOffset>,
-) -> Result<(usize, Vec<i64>, HashMap<String, i64>), CoreError> {
-    let mut ext_id_to_cf_id: HashMap<String, i64> = HashMap::new();
+) -> Result<(usize, Vec<i64>), CoreError> {
     let existing_cfs = custom_formats::Entity::find().all(tx).await?;
     let mut cf_by_source_ext: HashMap<(String, String), custom_formats::Model> = HashMap::new();
     let mut cf_by_source_name: HashMap<(String, String), custom_formats::Model> = HashMap::new();
@@ -302,7 +699,7 @@ async fn upsert_synced_custom_formats_in_tx(
         cf_upserted += 1;
     }
 
-    Ok((cf_upserted, touched_cf_ids, ext_id_to_cf_id))
+    Ok((cf_upserted, touched_cf_ids))
 }
 
 async fn upsert_synced_profiles_in_tx(
@@ -646,5 +1043,166 @@ impl JobHandler for ProfileSyncJobHandler {
             "errors": errors,
             "message": format!("Synced {synced} profile source(s)"),
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventBus;
+    use crate::jobs::JobEngine;
+    use marquee_db::DbPools;
+    use marquee_domain::quality::FormatCondition;
+
+    fn sample_bundle(score: i32, desc: &str) -> QualitySyncResult {
+        QualitySyncResult {
+            kind: "trash".to_string(),
+            skipped_not_modified: false,
+            etag: Some("\"v1\"".to_string()),
+            custom_formats: vec![SyncedCustomFormat {
+                external_id: "trash:cf-hdr".to_string(),
+                name: "HDR10+".to_string(),
+                description: Some(desc.to_string()),
+                include_when_renaming: false,
+                conditions: vec![FormatCondition {
+                    name: "HDR10+".to_string(),
+                    condition_type: "hdr".to_string(),
+                    pattern: "HDR10\\+".to_string(),
+                    negate: false,
+                    required: true,
+                }],
+                source: "trash".to_string(),
+            }],
+            profiles: vec![SyncedQualityProfile {
+                external_id: "trash:prof-4k".to_string(),
+                name: "TRaSH 4K".to_string(),
+                media_type: "movies".to_string(),
+                upgrade_allowed: true,
+                cutoff_quality: "Bluray-2160p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 500,
+                min_upgrade_increment: 1,
+                qualities: vec![QualityTierConfig {
+                    name: "Bluray-2160p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                }],
+                format_scores: BTreeMap::from([("trash:cf-hdr".to_string(), score)]),
+                source: "trash".to_string(),
+            }],
+            warnings: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_sync_bundle_skips_unchanged_noop_updates_and_writes_only_deltas() {
+        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let jobs = JobEngine::new(db.clone(), EventBus::new());
+        let quality = QualityService::new(db.clone()).with_jobs(jobs);
+
+        let src = quality
+            .create_sync_source(SaveProfileSyncSourceInput {
+                name: "TRaSH Sync".to_string(),
+                kind: "trash".to_string(),
+                repo_url: "https://github.com/TRaSH-Guides/Guides".to_string(),
+                branch: "master".to_string(),
+                media_type: "movies".to_string(),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let bundle = sample_bundle(1000, "Initial HDR10+");
+        let first = quality
+            .apply_sync_bundle(Some(src.id), &bundle)
+            .await
+            .unwrap();
+        assert_eq!(first.custom_formats_upserted, 1);
+        assert_eq!(first.profiles_upserted, 1);
+        assert_eq!(first.recompute_job_ids.len(), 1);
+
+        let cf_after_first = quality
+            .list_custom_formats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.external_id.as_deref() == Some("trash:cf-hdr"))
+            .unwrap();
+        let prof_after_first = quality
+            .list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.external_id.as_deref() == Some("trash:prof-4k"))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // Re-applying identical bundle must skip CF & profile writes (timestamps unchanged, no recompute jobs).
+        let noop = quality
+            .apply_sync_bundle(Some(src.id), &bundle)
+            .await
+            .unwrap();
+        assert_eq!(noop.custom_formats_upserted, 1);
+        assert_eq!(noop.profiles_upserted, 1);
+        assert!(
+            noop.recompute_job_ids.is_empty(),
+            "unchanged sync must not enqueue cutoff recomputation jobs"
+        );
+
+        let cf_after_noop = quality
+            .list_custom_formats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.external_id.as_deref() == Some("trash:cf-hdr"))
+            .unwrap();
+        let prof_after_noop = quality
+            .list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.external_id.as_deref() == Some("trash:prof-4k"))
+            .unwrap();
+        assert_eq!(cf_after_noop.updated_at, cf_after_first.updated_at);
+        assert_eq!(prof_after_noop.updated_at, prof_after_first.updated_at);
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // Changing ONLY the profile score must update the profile without rewriting the unchanged CF.
+        let score_changed = sample_bundle(1500, "Initial HDR10+");
+        let delta_prof = quality
+            .apply_sync_bundle(Some(src.id), &score_changed)
+            .await
+            .unwrap();
+        assert_eq!(delta_prof.custom_formats_upserted, 1);
+        assert_eq!(delta_prof.profiles_upserted, 1);
+        assert_eq!(delta_prof.recompute_job_ids.len(), 1);
+
+        let cf_after_prof_delta = quality
+            .list_custom_formats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.external_id.as_deref() == Some("trash:cf-hdr"))
+            .unwrap();
+        let prof_after_prof_delta = quality
+            .list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.external_id.as_deref() == Some("trash:prof-4k"))
+            .unwrap();
+        assert_eq!(cf_after_prof_delta.updated_at, cf_after_first.updated_at);
+        assert!(prof_after_prof_delta.updated_at > prof_after_first.updated_at);
+        assert_eq!(
+            prof_after_prof_delta
+                .format_scores
+                .get(&cf_after_first.id)
+                .copied(),
+            Some(1500)
+        );
     }
 }

@@ -145,7 +145,8 @@ async fn job_engine_dedup_execution_events_and_lease_recovery() {
 async fn outbox_coalesces_dedup_keys_and_dead_letters_after_five_failures() {
     let (_dir, rt) = test_runtime().await;
 
-    // 1. Enqueue 3 events with same dedup_key inside one transaction
+    // 1. Enqueue 3 media_server.refresh_path events with same dedup_key inside one transaction;
+    //    they coalesce in-place at enqueue time so only 1 outbox row is persisted and dispatched.
     rt.db
         .write_tx(|tx| {
             Box::pin(async move {
@@ -171,9 +172,34 @@ async fn outbox_coalesces_dedup_keys_and_dead_letters_after_five_failures() {
         fail: false,
     };
     let summary = rt.outbox.process_batch(&ok_handler).await.unwrap();
-    assert_eq!(summary.coalesced, 2);
     assert_eq!(summary.sent, 1);
+    assert_eq!(summary.coalesced, 0);
     assert_eq!(ok_handler.calls.load(Ordering::SeqCst), 1);
+
+    // 1b. Non-debounced topics with identical dedup_key coalesce at batch dispatch time.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                for ep in [1, 2, 3] {
+                    OutboxDispatcher::enqueue_in_tx(
+                        tx,
+                        OutboxEventInput {
+                            topic: "test.batch_coalesce".to_string(),
+                            dedup_key: Some("batch:/tv/Frieren".to_string()),
+                            payload: json!({ "episode": ep }),
+                        },
+                    )
+                    .await?;
+                }
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let batch_summary = rt.outbox.process_batch(&ok_handler).await.unwrap();
+    assert_eq!(batch_summary.coalesced, 2);
+    assert_eq!(batch_summary.sent, 1);
+    assert_eq!(ok_handler.calls.load(Ordering::SeqCst), 2);
 
     // 2. Enqueue failing event and drive to dead-letter after 5 failures
     let failing_id = rt
@@ -199,7 +225,8 @@ async fn outbox_coalesces_dedup_keys_and_dead_letters_after_five_failures() {
         fail: true,
     };
 
-    for attempt in 1..=5 {
+    let max_attempts = marquee_core::outbox::MAX_OUTBOX_ATTEMPTS;
+    for attempt in 1..=max_attempts {
         // Reset next_attempt_at so we don't sleep for exponential backoff in tests.
         let past = (Utc::now() - chrono::Duration::seconds(10)).fixed_offset();
         rt.db
@@ -218,7 +245,7 @@ async fn outbox_coalesces_dedup_keys_and_dead_letters_after_five_failures() {
             .unwrap();
 
         let s = rt.outbox.process_batch(&fail_handler).await.unwrap();
-        if attempt < 5 {
+        if attempt < max_attempts {
             assert_eq!(s.retried, 1);
         } else {
             assert_eq!(s.dead_lettered, 1);
@@ -231,7 +258,7 @@ async fn outbox_coalesces_dedup_keys_and_dead_letters_after_five_failures() {
         .unwrap()
         .unwrap();
     assert_eq!(final_row.state, OutboxState::Dead.as_str());
-    assert_eq!(final_row.attempts, 5);
+    assert_eq!(final_row.attempts, max_attempts);
 }
 
 #[tokio::test]

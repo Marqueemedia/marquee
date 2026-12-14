@@ -11,6 +11,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::{DEDUP_LIBRARY_SCAN_ALL, library_scan_dedup_key};
 use marquee_core::{
     CreateLibraryInput, EnqueueJobRequest, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryTagRef,
     LibraryView, RootFolderView, UpdateLibraryInput,
@@ -453,7 +454,7 @@ async fn scan_library(
         .enqueue(EnqueueJobRequest {
             kind: JOB_LIBRARY_SCAN.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some(format!("scan:library:{id}")),
+            dedup_key: Some(library_scan_dedup_key(id)),
             priority: 5,
             payload: json!({ "library_id": lib_id }),
             max_attempts: 1,
@@ -483,7 +484,7 @@ async fn scan_all_libraries(
         .enqueue(EnqueueJobRequest {
             kind: JOB_LIBRARY_SCAN_ALL.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some("scan:all".to_string()),
+            dedup_key: Some(DEDUP_LIBRARY_SCAN_ALL.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 1,

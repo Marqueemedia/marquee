@@ -274,18 +274,27 @@ impl QualityProfile {
     /// Simple Lifecycle Mode profiles do not expose a user-configurable CF score cutoff and only
     /// award small preference bonuses (historically seeded with `10000` from TRaSH defaults), so
     /// once the target quality tier is met they should be considered cutoff-met (`0`), except for:
-    /// - SeaDex-enabled Simple profiles (`prefer_seadex` or `archival_bd`), which target SeaDex
-    ///   Best (`+3000`);
-    /// - Anime `dual_audio` without SeaDex preference, which targets Dual Audio (`+2000`).
+    /// - SeaDex-enabled Simple profiles (`prefer_seadex == true`) when live SeaDex matching is
+    ///   active, which target SeaDex Best (`+3000`);
+    /// - Anime `dual_audio` (without active SeaDex matching), which targets Dual Audio (`+2000`).
     ///
     /// In Custom Format Mode, if no positive Custom Format scores are configured on the profile,
     /// an unreachable positive `cutoff_format_score` is also clamped to `0`.
     pub fn effective_cutoff_format_score(&self) -> i32 {
+        self.effective_cutoff_format_score_with_seadex(true)
+    }
+
+    /// Variant of [`Self::effective_cutoff_format_score`] that allows callers to indicate whether
+    /// live SeaDex matching is active (`seadex_active`).
+    ///
+    /// When `seadex_active` is `false` (offline rollups or live acquisition paths where
+    /// `seadex_match` is not populated), Simple Mode profiles do not require the unreachable
+    /// `+3000` SeaDex Best score to satisfy `cutoff_met`, preventing permanent cutoff-unmet
+    /// sweep loops on Anime profiles.
+    pub fn effective_cutoff_format_score_with_seadex(&self, seadex_active: bool) -> i32 {
         if let Some(simple_cfg) = self.simple_config.as_ref().filter(|c| c.enabled) {
             let preset = simple_cfg.anime_preset.as_deref().map(str::trim);
-            if simple_cfg.prefer_seadex
-                || preset.is_some_and(|p| p.eq_ignore_ascii_case("archival_bd"))
-            {
+            if seadex_active && simple_cfg.prefer_seadex {
                 return 3000;
             }
             if preset.is_some_and(|p| p.eq_ignore_ascii_case("dual_audio")) {

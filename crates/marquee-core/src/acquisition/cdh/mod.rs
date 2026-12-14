@@ -72,15 +72,17 @@ pub(super) async fn load_tracked_episodes_map(
         return Ok(HashMap::new());
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let joins = tracked_download_episodes::Entity::find()
-        .filter(tracked_download_episodes::Column::TrackedDownloadId.is_in(ids))
-        .all(conn)
-        .await?;
     let mut map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
-    for j in joins {
-        map.entry(j.tracked_download_id)
-            .or_default()
-            .push(EpisodeId::new(j.episode_id));
+    for chunk in ids.chunks(500) {
+        let joins = tracked_download_episodes::Entity::find()
+            .filter(tracked_download_episodes::Column::TrackedDownloadId.is_in(chunk.to_vec()))
+            .all(conn)
+            .await?;
+        for j in joins {
+            map.entry(j.tracked_download_id)
+                .or_default()
+                .push(EpisodeId::new(j.episode_id));
+        }
     }
     for v in map.values_mut() {
         v.sort_by_key(|e| e.as_i64());
@@ -222,19 +224,35 @@ pub(super) fn category_matches(
         c.map(str::trim)
             .filter(|s| !s.is_empty() && *s != "*" && !s.eq_ignore_ascii_case("default"))
     }
+    fn label_eq(expected_cat: &str, candidate: &str) -> bool {
+        if expected_cat.eq_ignore_ascii_case(candidate) {
+            return true;
+        }
+        match (
+            marquee_integrations::downloads::deluge::sanitize_deluge_label(expected_cat),
+            marquee_integrations::downloads::deluge::sanitize_deluge_label(candidate),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
     let Some(expected_cat) = norm(expected) else {
         return true;
     };
-    if !labels.is_empty() {
-        return labels
-            .iter()
-            .filter_map(|l| norm(Some(l.as_str())))
-            .any(|l| expected_cat.eq_ignore_ascii_case(l));
+    let actual_norm = norm(actual);
+    let label_norms: Vec<&str> = labels
+        .iter()
+        .filter_map(|l| norm(Some(l.as_str())))
+        .collect();
+    if actual_norm.is_none() && label_norms.is_empty() {
+        return true;
     }
-    match norm(actual) {
-        Some(actual_cat) => expected_cat.eq_ignore_ascii_case(actual_cat),
-        None => true,
+    if let Some(actual_cat) = actual_norm
+        && label_eq(expected_cat, actual_cat)
+    {
+        return true;
     }
+    label_norms.iter().any(|l| label_eq(expected_cat, l))
 }
 
 #[cfg(test)]
@@ -267,6 +285,35 @@ mod tests {
         assert!(!category_matches(
             Some("marquee-tv"),
             Some("marquee-movies"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn category_matches_checks_actual_category_even_when_labels_non_empty_and_normalizes_deluge() {
+        // qBittorrent: category matches while labels (tags) hold unrelated values.
+        let qbit_tags = vec!["4k-seed".to_string(), "private".to_string()];
+        assert!(category_matches(
+            Some("movies"),
+            Some("movies"),
+            &qbit_tags
+        ));
+        assert!(!category_matches(Some("tv"), Some("movies"), &qbit_tags));
+
+        // Deluge sanitized label comparison (spaces/punctuation stripped, lowercased).
+        assert!(category_matches(
+            Some("Marquee Movies!"),
+            Some("marqueemovies"),
+            &[]
+        ));
+        assert!(category_matches(
+            Some("Marquee Movies!"),
+            Some("other"),
+            &["marqueemovies".to_string()]
+        ));
+        assert!(!category_matches(
+            Some("Marquee TV"),
+            Some("marqueemovies"),
             &[]
         ));
     }
@@ -411,5 +458,90 @@ mod tests {
             &cfg,
             Some(&indexer)
         ));
+    }
+
+    #[tokio::test]
+    async fn load_tracked_episodes_map_chunks_over_500_ids() {
+        use chrono::Utc;
+        use marquee_db::DbPools;
+        use marquee_db::entities::{
+            episodes, media_items, seasons, tracked_download_episodes, tracked_downloads,
+        };
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("chunk_test.db").display()
+        );
+        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let now = Utc::now().fixed_offset();
+
+        let (rows, ep_id) = db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let media = media_items::ActiveModel {
+                        media_type: Set("series".to_string()),
+                        title: Set("Chunk Show".to_string()),
+                        sort_title: Set("chunk show".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let season = seasons::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_number: Set(1),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let ep = episodes::ActiveModel {
+                        media_item_id: Set(media.id),
+                        season_id: Set(season.id),
+                        season_number: Set(1),
+                        episode_number: Set(1),
+                        title: Set(Some("Pilot".to_string())),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+
+                    let mut tds = Vec::with_capacity(550);
+                    for i in 0..550 {
+                        let td = tracked_downloads::ActiveModel {
+                            media_item_id: Set(Some(media.id)),
+                            protocol: Set("torrent".to_string()),
+                            release_title: Set(format!("Chunk.Show.S01E01.{i}")),
+                            state: Set("queued".to_string()),
+                            grabbed_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                        if i == 0 || i == 549 {
+                            tracked_download_episodes::ActiveModel {
+                                tracked_download_id: Set(td.id),
+                                episode_id: Set(ep.id),
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                        tds.push(td);
+                    }
+                    Ok::<_, CoreError>((tds, ep.id))
+                })
+            })
+            .await
+            .unwrap();
+
+        let map = load_tracked_episodes_map(db.read().conn(), &rows)
+            .await
+            .unwrap();
+        assert_eq!(map.get(&rows[0].id), Some(&vec![EpisodeId::new(ep_id)]));
+        assert_eq!(map.get(&rows[549].id), Some(&vec![EpisodeId::new(ep_id)]));
+        assert_eq!(map.len(), 2);
     }
 }

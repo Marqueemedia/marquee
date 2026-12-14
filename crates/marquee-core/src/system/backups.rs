@@ -1218,8 +1218,14 @@ pub struct ConfigBackupJobHandler;
 #[async_trait]
 impl JobHandler for ConfigBackupJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Config backup cancelled");
+        }
         let label = ctx.payload.get("label").and_then(Value::as_str);
         let entry = ctx.runtime.system.create_backup(label).await?;
+        if ctx.cancel.is_cancelled() {
+            anyhow::bail!("Config backup cancelled");
+        }
         Ok(Some(json!({
             "filename": entry.filename,
             "size_bytes": entry.size_bytes,

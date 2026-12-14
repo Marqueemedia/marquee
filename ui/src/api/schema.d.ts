@@ -2820,6 +2820,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/outbox/dead": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_dead_outbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/outbox/dead/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["dismiss_dead_outbox"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/outbox/dead/{id}/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["replay_dead_outbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/status": {
         parameters: {
             query?: never;
@@ -3575,6 +3623,19 @@ export interface components {
         };
         /** @enum {string} */
         DbEngine: "sqlite" | "postgres";
+        DeadOutboxEventResponse: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: date-time */
+            created_at: string;
+            dedup_key?: string | null;
+            id: components["schemas"]["OutboxEventId"];
+            last_error?: string | null;
+            /** Format: date-time */
+            next_attempt_at: string;
+            payload: unknown;
+            topic: string;
+        };
         /** @example 1 */
         DelayProfileId: string;
         DelayProfileResponse: {
@@ -4605,6 +4666,8 @@ export interface components {
             media_file_id: components["schemas"]["MediaFileId"];
             proposed_relative_path: string;
         };
+        /** @example 1 */
+        OutboxEventId: string;
         Paginated_ActivityHistoryResponse: {
             has_more: boolean;
             items: {
@@ -12725,6 +12788,99 @@ export interface operations {
             };
             /** @description Missing system.settings permission */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_dead_outbox: {
+        parameters: {
+            query?: {
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List dead-lettered outbox events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeadOutboxEventResponse"][];
+                };
+            };
+            /** @description Missing system.settings permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    dismiss_dead_outbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dead outbox event ID */
+                id: components["schemas"]["OutboxEventId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dead outbox event dismissed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    replay_dead_outbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dead outbox event ID */
+                id: components["schemas"]["OutboxEventId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dead outbox event re-queued for delivery */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeadOutboxEventResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

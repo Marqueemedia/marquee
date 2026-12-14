@@ -60,7 +60,7 @@ RUN : "${RUNTIME_APT_CACHE_BUST}" \
     && export DEBIAN_FRONTEND=noninteractive \
     && apt-get update \
     && apt-get dist-upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata gosu curl ffmpeg \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata gosu ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 marquee \
     && useradd -u 1000 -g 1000 -d /config -s /usr/sbin/nologin marquee \
@@ -81,8 +81,8 @@ ENV CONFIG_DIR=/config \
 VOLUME ["/config"]
 EXPOSE 9898
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${MARQUEE_BIND##*:}/healthz" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/marquee", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["serve"]

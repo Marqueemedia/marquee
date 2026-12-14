@@ -8,6 +8,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::DEDUP_ANIME_MAPPING_SYNC;
 use marquee_core::{
     EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, MetadataSettings, MetadataSettingsView,
     TvMazeTestOutcome, UpdateMetadataSettingsInput,
@@ -320,7 +321,7 @@ async fn trigger_anime_mapping_sync(
         .enqueue(EnqueueJobRequest {
             kind: JOB_ANIME_MAPPING_SYNC.to_string(),
             queue_class: QueueClass::ExternalApi,
-            dedup_key: Some("anime_mapping_sync".to_string()),
+            dedup_key: Some(DEDUP_ANIME_MAPPING_SYNC.to_string()),
             priority: 5,
             payload: json!({}),
             max_attempts: 2,

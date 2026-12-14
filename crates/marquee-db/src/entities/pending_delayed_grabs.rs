@@ -22,6 +22,8 @@ pub struct Model {
     pub published_at: DateTimeWithTimeZone,
     pub grab_after_at: DateTimeWithTimeZone,
     pub state: String,
+    pub retry_count: i32,
+    pub fallback_triggered: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

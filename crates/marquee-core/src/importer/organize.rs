@@ -19,11 +19,12 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::jobs::JobContext;
 use crate::media_fs::{
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, TransferMode, atomic_transfer_file, ensure_within_root,
-    extract_file_metadata, hash_dedup_key, load_media_management_config, normalize_rel_path,
-    prune_empty_dirs_up_to, resolve_target_base_dir,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, TransferMode,
+    atomic_transfer_file, ensure_within_root, extract_file_metadata, hash_dedup_key,
+    load_media_management_config, normalize_rel_path, prune_empty_dirs_up_to,
+    resolve_target_base_dir,
 };
-use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 
 use super::naming::{build_naming_context, render_relative_path};
 use super::{
@@ -416,6 +417,7 @@ impl ImportService {
                     ctx.target.id,
                     ctx.media_item.id,
                     ctx.target.library_id,
+                    &ctx.media_item.title,
                     &planned_moves,
                     updated_standalone_folder_path.as_deref(),
                     enqueue_per_file_refresh,
@@ -628,8 +630,9 @@ impl ImportService {
             }
         }
 
-        // Coalesce media server refreshes: enqueue ONE rename refresh per touched root folder.
-        if !touched_roots.is_empty() {
+        // Coalesce media server refreshes (1 per touched root folder) and emit one coalesced
+        // batch `on_rename` notification when files were renamed.
+        if !touched_roots.is_empty() || renamed_files > 0 {
             let roots_to_refresh: Vec<(i64, String)> = touched_roots.into_values().collect();
             let _ = self
                 .db
@@ -637,7 +640,7 @@ impl ImportService {
                     let roots = roots_to_refresh.clone();
                     Box::pin(async move {
                         for (library_id, root_path) in roots {
-                            OutboxDispatcher::enqueue_in_tx(
+                            OutboxDispatcher::enqueue_in_tx_debounced(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -649,6 +652,26 @@ impl ImportService {
                                         "event": "rename",
                                         "library_id": LibraryId::new(library_id),
                                         "path": root_path,
+                                    }),
+                                },
+                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
+                            )
+                            .await?;
+                        }
+                        if renamed_files > 0 {
+                            OutboxDispatcher::enqueue_in_tx(
+                                tx,
+                                OutboxEventInput {
+                                    topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                    dedup_key: None,
+                                    payload: json!({
+                                        "event": "rename",
+                                        "title": "Bulk Organize Completed",
+                                        "message": format!(
+                                            "Renamed {renamed_files} file(s) across {renamed_targets} title(s)"
+                                        ),
+                                        "renamed": renamed_files,
+                                        "renamed_targets": renamed_targets,
                                     }),
                                 },
                             )
@@ -702,11 +725,13 @@ impl ImportService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_organize_tx(
         &self,
         target_id_i64: i64,
         media_item_id: i64,
         library_id: i64,
+        media_title: &str,
         planned_moves: &[PlannedOrganizeMove],
         updated_standalone_folder_path: Option<&str>,
         enqueue_media_server_refresh: bool,
@@ -714,10 +739,12 @@ impl ImportService {
         let now = Utc::now().fixed_offset();
         let moves_for_tx = planned_moves.to_vec();
         let standalone_path = updated_standalone_folder_path.map(str::to_string);
+        let title_owned = media_title.to_string();
 
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let renamed_len = moves_for_tx.len();
                     for mv in &moves_for_tx {
                         let Some(file_row) = media_files::Entity::find_by_id(mv.media_file_id)
                             .one(tx)
@@ -765,7 +792,7 @@ impl ImportService {
                         .await?;
 
                         if enqueue_media_server_refresh {
-                            OutboxDispatcher::enqueue_in_tx(
+                            OutboxDispatcher::enqueue_in_tx_debounced(
                                 tx,
                                 OutboxEventInput {
                                     topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
@@ -778,9 +805,30 @@ impl ImportService {
                                         "path": mv.dest_parent_str,
                                     }),
                                 },
+                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
                             )
                             .await?;
                         }
+                    }
+                    if enqueue_media_server_refresh && renamed_len > 0 {
+                        OutboxDispatcher::enqueue_in_tx(
+                            tx,
+                            OutboxEventInput {
+                                topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                dedup_key: Some(format!("rename:target:{target_id_i64}")),
+                                payload: json!({
+                                    "event": "rename",
+                                    "title": title_owned,
+                                    "message": format!(
+                                        "Renamed {renamed_len} file(s) for '{title_owned}'"
+                                    ),
+                                    "media_item_id": MediaItemId::new(media_item_id),
+                                    "version_target_id": VersionTargetId::new(target_id_i64),
+                                    "renamed": renamed_len,
+                                }),
+                            },
+                        )
+                        .await?;
                     }
                     if let Some(ref new_folder_path) = standalone_path
                         && let Some(target_row) =

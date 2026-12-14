@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -7,6 +7,7 @@ use marquee_domain::NotificationChannelType;
 use crate::http::{
     HttpClientFactory, read_limited_text, redact_urls_in_text, reject_cloud_metadata_url,
 };
+use crate::resilience::{ClassifiedHttpError, parse_rate_limit_retry_after};
 
 use super::{ChannelPublicConfig, ChannelSecretConfig, NotificationPayload, hmac_sha256_hex};
 
@@ -50,8 +51,9 @@ async fn send_discord(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Discord webhook URL is required")?;
-    reject_cloud_metadata_url(url)?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Discord webhook URL is required")))?;
+    reject_cloud_metadata_url(url)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
 
     let detail_fields = extract_detail_fields(payload.details.as_ref());
     let discord_title: String = payload.title.chars().take(256).collect();
@@ -116,12 +118,12 @@ async fn send_discord(
                     .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(str::to_string))
             })
             .unwrap_or_default();
-        let err_msg = if token_seg.is_empty() {
-            format_http_error("Discord", res, &[url]).await
+        let err = if token_seg.is_empty() {
+            classified_http_error("Discord", res, &[url]).await
         } else {
-            format_http_error("Discord", res, &[url, &token_seg]).await
+            classified_http_error("Discord", res, &[url, &token_seg]).await
         };
-        bail!("{err_msg}");
+        return Err(err.into());
     }
     Ok(())
 }
@@ -137,16 +139,21 @@ async fn send_ntfy(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("ntfy topic URL is required")?;
-    reject_cloud_metadata_url(raw_url)?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("ntfy topic URL is required")))?;
+    reject_cloud_metadata_url(raw_url)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
 
-    let parsed = Url::parse(raw_url).context("Invalid ntfy topic URL")?;
+    let parsed = Url::parse(raw_url)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(format!("Invalid ntfy topic URL: {e}"))))?;
     let segments: Vec<&str> = parsed
         .path_segments()
         .map(|s| s.filter(|seg| !seg.is_empty()).collect())
         .unwrap_or_default();
     let Some(raw_topic) = segments.last().copied() else {
-        bail!("ntfy URL must include a topic path segment (e.g. https://ntfy.sh/my-topic)");
+        return Err(ClassifiedHttpError::permanent(
+            "ntfy URL must include a topic path segment (e.g. https://ntfy.sh/my-topic)",
+        )
+        .into());
     };
     let topic_name = percent_decode_segment(raw_topic);
 
@@ -193,7 +200,7 @@ async fn send_ntfy(
         if let Some(tok) = token {
             secrets.push(tok);
         }
-        bail!("{}", format_http_error("ntfy", res, &secrets).await);
+        return Err(classified_http_error("ntfy", res, &secrets).await.into());
     }
     Ok(())
 }
@@ -209,9 +216,11 @@ async fn send_gotify(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Gotify server URL is required")?;
-    reject_cloud_metadata_url(raw_base)?;
-    let mut parsed = Url::parse(raw_base).context("Invalid Gotify server URL")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Gotify server URL is required")))?;
+    reject_cloud_metadata_url(raw_base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
+    let mut parsed = Url::parse(raw_base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(format!("Invalid Gotify server URL: {e}"))))?;
     let trimmed_path = parsed.path().trim_end_matches('/').to_string();
     if !trimmed_path.ends_with("/message") {
         let next_path = if trimmed_path.is_empty() {
@@ -228,7 +237,7 @@ async fn send_gotify(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Gotify app token is required")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Gotify app token is required")))?;
 
     let body = json!({
         "title": payload.title,
@@ -246,7 +255,7 @@ async fn send_gotify(
         .context("Failed to deliver Gotify notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Gotify", res, &[token, url]).await);
+        return Err(classified_http_error("Gotify", res, &[token, url]).await.into());
     }
     Ok(())
 }
@@ -263,20 +272,21 @@ async fn send_pushover(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_PUSHOVER_URL);
-    reject_cloud_metadata_url(url)?;
+    reject_cloud_metadata_url(url)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
 
     let token = sec_cfg
         .token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Pushover API token is required")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Pushover API token is required")))?;
     let user_key = sec_cfg
         .user_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Pushover user key is required")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Pushover user key is required")))?;
 
     let pushover_title: String = payload.title.chars().take(250).collect();
     let pushover_msg: String = format_plain_message(&payload.message, payload.details.as_ref())
@@ -300,10 +310,7 @@ async fn send_pushover(
         .context("Failed to deliver Pushover notification")?;
 
     if !res.status().is_success() {
-        bail!(
-            "{}",
-            format_http_error("Pushover", res, &[token, user_key, url]).await
-        );
+        return Err(classified_http_error("Pushover", res, &[token, user_key, url]).await.into());
     }
     Ok(())
 }
@@ -320,8 +327,10 @@ async fn send_telegram(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_TELEGRAM_API_BASE);
-    reject_cloud_metadata_url(raw_base)?;
-    let mut parsed_base = Url::parse(raw_base).context("Invalid Telegram API base URL")?;
+    reject_cloud_metadata_url(raw_base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
+    let mut parsed_base = Url::parse(raw_base)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(format!("Invalid Telegram API base URL: {e}"))))?;
     parsed_base.set_query(None);
     parsed_base.set_fragment(None);
 
@@ -330,20 +339,23 @@ async fn send_telegram(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Telegram bot token is required")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Telegram bot token is required")))?;
     if token.contains("..")
         || token
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\'))
     {
-        bail!("Telegram bot token contains invalid URL characters");
+        return Err(ClassifiedHttpError::permanent(
+            "Telegram bot token contains invalid URL characters",
+        )
+        .into());
     }
     let chat_id = pub_cfg
         .chat_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Telegram chat ID is required")?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Telegram chat ID is required")))?;
 
     let text = format_telegram_html(&payload.title, &payload.message, payload.details.as_ref());
     let bot_seg = format!("bot{token}");
@@ -369,7 +381,7 @@ async fn send_telegram(
         .context("Failed to deliver Telegram notification")?;
 
     if !res.status().is_success() {
-        bail!("{}", format_http_error("Telegram", res, &[token]).await);
+        return Err(classified_http_error("Telegram", res, &[token]).await.into());
     }
     Ok(())
 }
@@ -385,8 +397,9 @@ async fn send_webhook(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .context("Webhook URL is required")?;
-    reject_cloud_metadata_url(url)?;
+        .ok_or_else(|| anyhow::Error::new(ClassifiedHttpError::permanent("Webhook URL is required")))?;
+    reject_cloud_metadata_url(url)
+        .map_err(|e| anyhow::Error::new(ClassifiedHttpError::permanent(e.to_string())))?;
 
     let body_bytes = serde_json::to_vec(payload).context("Failed to serialize webhook payload")?;
     let sig_header = sec_cfg
@@ -422,7 +435,7 @@ async fn send_webhook(
         {
             secrets.push(sec);
         }
-        bail!("{}", format_http_error("Webhook", res, &secrets).await);
+        return Err(classified_http_error("Webhook", res, &secrets).await.into());
     }
     Ok(())
 }
@@ -485,6 +498,22 @@ fn format_plain_message(message: &str, details: Option<&Value>) -> String {
         out.push_str(&format!("\n{k}: {v}"));
     }
     out
+}
+
+async fn classified_http_error(
+    provider: &str,
+    res: reqwest::Response,
+    secrets: &[&str],
+) -> ClassifiedHttpError {
+    let status = res.status();
+    let retry_after = matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    )
+    .then(|| parse_rate_limit_retry_after(res.headers()))
+    .flatten();
+    let msg = format_http_error(provider, res, secrets).await;
+    ClassifiedHttpError::from_status_and_retry(status, retry_after, msg)
 }
 
 async fn format_http_error(provider: &str, res: reqwest::Response, secrets: &[&str]) -> String {

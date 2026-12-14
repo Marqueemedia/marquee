@@ -10985,6 +10985,162 @@
         ]
       }
     },
+    "/api/v1/system/outbox/dead": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "list_dead_outbox",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List dead-lettered outbox events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DeadOutboxEventResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/outbox/dead/{id}": {
+      "delete": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "dismiss_dead_outbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dead outbox event ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/OutboxEventId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Dead outbox event dismissed"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/outbox/dead/{id}/replay": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "replay_dead_outbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dead outbox event ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/OutboxEventId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dead outbox event re-queued for delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadOutboxEventResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/status": {
       "get": {
         "tags": [
@@ -14293,6 +14449,50 @@
           "sqlite",
           "postgres"
         ]
+      },
+      "DeadOutboxEventResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "topic",
+          "payload",
+          "attempts",
+          "created_at",
+          "next_attempt_at"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dedup_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/OutboxEventId"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_attempt_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "payload": {},
+          "topic": {
+            "type": "string"
+          }
+        }
       },
       "DelayProfileId": {
         "type": "string",
@@ -18216,6 +18416,10 @@
             "type": "string"
           }
         }
+      },
+      "OutboxEventId": {
+        "type": "string",
+        "example": "1"
       },
       "Paginated_ActivityHistoryResponse": {
         "type": "object",
