@@ -18,7 +18,7 @@ use crate::config_store::ConfigStore;
 use crate::events::EventBus;
 use crate::quality::QualityService;
 use crate::settings::SettingsService;
-use crate::targets::TargetService;
+use crate::targets::{TargetLockRegistry, TargetService};
 
 pub const JOB_LIBRARY_SCAN: &str = "library_scan";
 pub const JOB_LIBRARY_RESCAN: &str = "library_rescan";
@@ -43,6 +43,7 @@ pub struct ScannerService {
     pub(super) settings: SettingsService,
     pub(super) events: EventBus,
     pub(super) prober: MediaInfoProber,
+    pub(super) target_locks: Arc<TargetLockRegistry>,
 }
 
 impl ScannerService {
@@ -57,6 +58,7 @@ impl ScannerService {
         events: EventBus,
         ffprobe_semaphore: Arc<Semaphore>,
     ) -> Self {
+        let target_locks = targets.target_locks();
         Self {
             db,
             config_store,
@@ -66,6 +68,12 @@ impl ScannerService {
             settings,
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
+            target_locks,
         }
+    }
+
+    pub fn with_target_locks(mut self, target_locks: Arc<TargetLockRegistry>) -> Self {
+        self.target_locks = target_locks;
+        self
     }
 }

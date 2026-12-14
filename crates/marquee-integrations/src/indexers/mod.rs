@@ -37,6 +37,7 @@ pub struct IndexerConfig {
     pub additional_params: Option<String>,
     pub retention_days: Option<i32>,
     pub allow_insecure_tls: bool,
+    pub proxy_url: Option<String>,
 }
 
 impl std::fmt::Debug for IndexerConfig {
@@ -59,6 +60,10 @@ impl std::fmt::Debug for IndexerConfig {
             )
             .field("retention_days", &self.retention_days)
             .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_url_secrets),
+            )
             .finish()
     }
 }

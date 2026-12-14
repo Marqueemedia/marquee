@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -43,7 +43,11 @@ fn validate_library_name(raw: &str) -> Result<String, CoreError> {
     Ok(clean.to_string())
 }
 
-fn validate_root_folder_path(raw: &str, field: &str) -> Result<String, CoreError> {
+fn validate_root_folder_path(
+    raw: &str,
+    data_dir: Option<&Path>,
+    field: &str,
+) -> Result<String, CoreError> {
     let clean = raw.trim();
     let chars = clean.chars().count();
     if chars == 0 || chars > 512 {
@@ -52,35 +56,7 @@ fn validate_root_folder_path(raw: &str, field: &str) -> Result<String, CoreError
             Some(field),
         ));
     }
-    if clean.chars().any(char::is_control) {
-        return Err(CoreError::validation(
-            "Root folder path must not contain control characters",
-            Some(field),
-        ));
-    }
-    if clean
-        .split(['/', '\\'])
-        .any(|seg| seg == "..")
-    {
-        return Err(CoreError::validation(
-            "Root folder path must not contain '..' traversal segments",
-            Some(field),
-        ));
-    }
-    let bytes = clean.as_bytes();
-    let is_windows_abs = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\');
-    let is_unc = clean.starts_with("\\\\");
-    let is_unix_abs = clean.starts_with('/') || Path::new(clean).components().next() == Some(Component::RootDir);
-    if !is_unix_abs && !is_windows_abs && !is_unc {
-        return Err(CoreError::validation(
-            "Root folder path must be an absolute path",
-            Some(field),
-        ));
-    }
-    Ok(clean.to_string())
+    crate::media_fs::validate_non_root_non_system_path(clean, data_dir, field)
 }
 
 async fn load_configured_recycle_bin_path(db: &DbPools) -> Result<Option<String>, CoreError> {
@@ -168,11 +144,17 @@ pub struct UpdateLibraryInput {
 #[derive(Clone)]
 pub struct LibraryService {
     db: DbPools,
+    data_dir: Option<PathBuf>,
 }
 
 impl LibraryService {
     pub fn new(db: DbPools) -> Self {
-        Self { db }
+        Self { db, data_dir: None }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     pub async fn list(&self) -> Result<Vec<LibraryView>, CoreError> {
@@ -226,7 +208,8 @@ impl LibraryService {
             if trimmed.is_empty() {
                 continue;
             }
-            let validated = validate_root_folder_path(trimmed, "root_folders")?;
+            let validated =
+                validate_root_folder_path(trimmed, self.data_dir.as_deref(), "root_folders")?;
             if seen_roots.insert(validated.clone()) {
                 clean_roots.push(validated);
             }
@@ -495,7 +478,7 @@ impl LibraryService {
         path: &str,
         is_default: bool,
     ) -> Result<RootFolderView, CoreError> {
-        let clean = validate_root_folder_path(path, "path")?;
+        let clean = validate_root_folder_path(path, self.data_dir.as_deref(), "path")?;
         if let Some(ref bin) = load_configured_recycle_bin_path(&self.db).await? {
             crate::media_fs::ensure_recycle_bin_disjoint_from_root_async(
                 Path::new(bin),
@@ -796,10 +779,21 @@ mod tests {
         assert!(validate_library_name(&format!("{cjk}一")).is_err());
         assert!(validate_library_name("Bad\nLib").is_err());
 
-        assert!(validate_root_folder_path("/data/movies", "path").is_ok());
-        assert!(validate_root_folder_path("/data/movies\n", "path").is_ok()); // trimmed trailing newline
-        assert!(validate_root_folder_path("/data/mov\nies", "path").is_err());
-        assert!(validate_root_folder_path("/data/../etc", "path").is_err());
-        assert!(validate_root_folder_path("relative/path", "path").is_err());
+        assert!(validate_root_folder_path("/data/movies", None, "path").is_ok());
+        assert!(validate_root_folder_path("/data/movies\n", None, "path").is_ok()); // trimmed trailing newline
+        assert!(validate_root_folder_path("/data/mov\nies", None, "path").is_err());
+        assert!(validate_root_folder_path("/data/../etc", None, "path").is_err());
+        assert!(validate_root_folder_path("relative/path", None, "path").is_err());
+        assert!(validate_root_folder_path("/", None, "path").is_err());
+        assert!(validate_root_folder_path("/etc", None, "path").is_err());
+        assert!(validate_root_folder_path("/etc/nginx", None, "path").is_err());
+        assert!(validate_root_folder_path("/proc/self", None, "path").is_err());
+        assert!(
+            validate_root_folder_path("/config/backups", Some(Path::new("/config")), "path")
+                .is_err()
+        );
+        assert!(
+            validate_root_folder_path("/media/movies", Some(Path::new("/config")), "path").is_ok()
+        );
     }
 }

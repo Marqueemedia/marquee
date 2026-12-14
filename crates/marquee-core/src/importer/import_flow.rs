@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -21,7 +21,8 @@ use crate::events::DomainEvent;
 use crate::media_fs::{
     ExtractedFileMetadata, OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
     OUTBOX_TOPIC_NOTIFICATION_DISPATCH, TransferMode, TransferOutcome, extract_file_metadata,
-    hash_dedup_key, load_hygiene_policy, load_media_management_config, resolve_target_base_dir,
+    hash_dedup_key, is_forbidden_system_path, is_within_data_dir, load_hygiene_policy,
+    load_media_management_config, reject_ancestor_symlinks_for_field, resolve_target_base_dir,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
@@ -82,7 +83,7 @@ impl ImportService {
         }
         let hygiene = load_hygiene_policy(&self.config_store).await?;
 
-        let size_bytes = validate_source_file(&req.source_path).await?;
+        let size_bytes = validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
         let ctx = self.load_target_context(req.version_target_id).await?;
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
         let src_file_name = self
@@ -308,7 +309,26 @@ impl ImportService {
             .unwrap_or_else(|| src_str.clone());
 
         match compiled_hygiene.inspect(&[src_str.as_str()]) {
-            HygieneVerdict::Clean => Ok(src_file_name),
+            HygieneVerdict::Clean => {
+                if !marquee_domain::parser::is_video_file(&req.source_path) {
+                    self.record_import_failed(
+                        ctx,
+                        req,
+                        req.source_title.as_deref().unwrap_or(&src_file_name),
+                        "not_a_video_file",
+                        &src_str,
+                    )
+                    .await;
+                    return Err(CoreError::validation(
+                        format!(
+                            "Source file '{}' is not a supported video file",
+                            req.source_path.display()
+                        ),
+                        Some("source_path"),
+                    ));
+                }
+                Ok(src_file_name)
+            }
             HygieneVerdict::Blocked {
                 reason,
                 offending_file,
@@ -613,7 +633,63 @@ impl ImportService {
     }
 }
 
-async fn validate_source_file(source_path: &Path) -> Result<i64, CoreError> {
+async fn validate_source_file(
+    source_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<i64, CoreError> {
+    let raw = source_path.to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "source_path must be a non-empty path without control characters",
+            Some("source_path"),
+        ));
+    }
+    if !source_path.is_absolute() {
+        return Err(CoreError::validation(
+            format!("Source path '{}' must be an absolute path", source_path.display()),
+            Some("source_path"),
+        ));
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..")
+        || source_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::validation(
+            "source_path must not contain '..' traversal segments",
+            Some("source_path"),
+        ));
+    }
+
+    let check_path = source_path.to_path_buf();
+    let check_data_dir = data_dir.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        if is_forbidden_system_path(&check_path) {
+            return Err(CoreError::validation(
+                format!(
+                    "Importing from protected system path '{}' is not permitted",
+                    check_path.display()
+                ),
+                Some("source_path"),
+            ));
+        }
+        reject_ancestor_symlinks_for_field(&check_path, "source_path")?;
+        if let Some(ref dd) = check_data_dir
+            && is_within_data_dir(&check_path, dd)
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Importing files from Marquee's data directory '{}' is not permitted",
+                    check_path.display()
+                ),
+                Some("source_path"),
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(anyhow::anyhow!("source path check panicked: {e}")))??;
+
     let src_meta = tokio::fs::symlink_metadata(source_path).await.map_err(|e| {
         CoreError::validation(
             format!(
@@ -632,6 +708,30 @@ async fn validate_source_file(source_path: &Path) -> Result<i64, CoreError> {
             Some("source_path"),
         ));
     }
+
+    if let Ok(canon) = tokio::fs::canonicalize(source_path).await {
+        if is_forbidden_system_path(&canon) {
+            return Err(CoreError::validation(
+                format!(
+                    "Importing from protected system path '{}' is not permitted",
+                    source_path.display()
+                ),
+                Some("source_path"),
+            ));
+        }
+        if let Some(dd) = data_dir
+            && is_within_data_dir(&canon, dd)
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "Importing files from Marquee's data directory '{}' is not permitted",
+                    source_path.display()
+                ),
+                Some("source_path"),
+            ));
+        }
+    }
+
     Ok(i64::try_from(src_meta.len()).unwrap_or(i64::MAX))
 }
 

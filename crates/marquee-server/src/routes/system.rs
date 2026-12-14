@@ -13,9 +13,9 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest, FsBrowseResult,
-    FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
-    SystemDiagnosticsView, SystemStatusView,
+    AuthMethod, BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest,
+    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView,
+    LogTailView, SystemDiagnosticsView, SystemStatusView,
 };
 use marquee_domain::QueueClass;
 
@@ -469,9 +469,10 @@ async fn reload_runtime_after_restore(state: &ServerState) {
     path = "/system/backups/{filename}/restore",
     tag = "System",
     params(("filename" = String, Path, description = "Backup snapshot filename")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Backup restored", body = BackupRestoreResponse),
+        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]
@@ -482,6 +483,12 @@ async fn restore_backup(
     Path(filename): Path<String>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Restoring a configuration backup requires an interactive session login".to_string(),
+        ));
+    }
     let res = state.runtime.system.restore_backup(&filename).await?;
     reload_runtime_after_restore(&state).await;
     state
@@ -541,10 +548,11 @@ async fn download_backup(
     path = "/system/backups/restore-upload",
     tag = "System",
     request_body = RestoreBackupUploadBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Uploaded backup restored", body = BackupRestoreResponse),
-        (status = 400, description = "Invalid backup payload", body = ErrorEnvelope)
+        (status = 400, description = "Invalid backup payload", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope)
     )
 )]
 async fn restore_backup_upload(
@@ -554,6 +562,12 @@ async fn restore_backup_upload(
     Json(body): Json<RestoreBackupUploadBody>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Restoring a configuration backup requires an interactive session login".to_string(),
+        ));
+    }
     let size_bytes = body.content.len();
     let res = state
         .runtime

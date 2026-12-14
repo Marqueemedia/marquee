@@ -63,9 +63,9 @@ export function startOidcLogin(redirectUri: string): Promise<OidcStartDto> {
   return api.post('/api/v1/auth/oidc/start', { body: { redirect_uri: redirectUri } });
 }
 
-/** Completes the OIDC flow with the `state`/`code` pair from the IdP redirect. */
+/** Completes the OIDC flow with the `state`/`code` pair from the IdP redirect via POST. */
 export function completeOidcCallback(state: string, code: string): Promise<PrincipalResponse> {
-  return api.get('/api/v1/auth/oidc/callback', { query: { state, code } });
+  return api.post('/api/v1/auth/oidc/callback', { body: { state, code } });
 }
 
 /** Creates a Plex PIN for "Sign in with Plex"; open its auth URL then poll. */

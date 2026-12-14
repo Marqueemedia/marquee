@@ -995,6 +995,92 @@ async fn part_6b_system_health_rbac_and_route_validation_bounds() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn wave_1b_general_settings_preserves_env_proxy_defaults() {
+    let env_proxy = ProxyConfig::from_env_values_and_general(
+        Some("https://marquee.env.test/sub"),
+        Some("172.16.0.0/12"),
+        Some("'self' https://dash.env.test"),
+        false,
+        None,
+    );
+    let (_dir, _rt, app, _admin, admin_key) =
+        boot_admin_env("proxy_env_preserve.sqlite", env_proxy).await;
+
+    // 1. GET /sub/api/v1/settings/general exposes active env defaults before any DB save.
+    let (st, initial) = send_json(
+        &app,
+        Method::GET,
+        "/sub/api/v1/settings/general",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(initial["public_url"], "https://marquee.env.test/sub");
+    assert_eq!(initial["trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(initial["frame_ancestors"], "'self' https://dash.env.test");
+
+    // 2. PUT /sub/api/v1/settings/general changing only log_level (omitting proxy fields) preserves all env defaults!
+    let (st, updated_omit) = send_json(
+        &app,
+        Method::PUT,
+        "/sub/api/v1/settings/general",
+        Some(&admin_key),
+        Some(json!({
+            "instance_name": "Marquee Env",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "debug",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT omitting proxy fields failed: {updated_omit}");
+    assert_eq!(updated_omit["log_level"], "debug");
+    assert_eq!(updated_omit["public_url"], "https://marquee.env.test/sub");
+    assert_eq!(updated_omit["trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(updated_omit["frame_ancestors"], "'self' https://dash.env.test");
+
+    // 3. PUT /sub/api/v1/settings/general sending empty/default proxy fields ALSO preserves env defaults!
+    let (st, updated_empty) = send_json(
+        &app,
+        Method::PUT,
+        "/sub/api/v1/settings/general",
+        Some(&admin_key),
+        Some(json!({
+            "instance_name": "Marquee Env 2",
+            "public_url": "",
+            "trusted_proxies": [],
+            "frame_ancestors": "'self'",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "warn",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT with empty proxy fields failed: {updated_empty}");
+    assert_eq!(updated_empty["log_level"], "warn");
+    assert_eq!(updated_empty["public_url"], "https://marquee.env.test/sub");
+    assert_eq!(updated_empty["trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(updated_empty["frame_ancestors"], "'self' https://dash.env.test");
+
+    // 4. Diagnostics still reflect all env defaults.
+    let (st, diag) = send_json(
+        &app,
+        Method::GET,
+        "/sub/api/v1/settings/general/proxy-diagnostics",
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diag["active_public_url"], "https://marquee.env.test/sub");
+    assert_eq!(diag["active_trusted_proxies"], json!(["172.16.0.0/12"]));
+    assert_eq!(diag["active_frame_ancestors"], "'self' https://dash.env.test");
+}
+
 
 
 

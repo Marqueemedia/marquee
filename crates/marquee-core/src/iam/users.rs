@@ -54,6 +54,86 @@ async fn ensure_roles_exist_tx(
     Ok(())
 }
 
+/// Resolve the acting principal's effective permissions inside the write transaction.
+///
+/// When `actor_id` is `Some`, reloads the actor's live DB permissions (rejecting missing or
+/// disabled actors) and intersects with `actor_permissions_cap` when provided (e.g. scoped API
+/// keys). Returns `Ok(None)` only for system/CLI operations where both are `None`.
+pub(super) async fn resolve_actor_permissions_tx(
+    tx: &DatabaseTransaction,
+    actor_id: Option<UserId>,
+    actor_permissions_cap: Option<&BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>, CoreError> {
+    match actor_id {
+        Some(aid) => {
+            let actor_user = users::Entity::find_by_id(aid.to_string())
+                .one(tx)
+                .await?
+                .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
+            if actor_user.disabled {
+                return Err(CoreError::Forbidden("Acting user is disabled".into()));
+            }
+            let mut perms = load_principal_conn(tx, &actor_user).await?.permissions;
+            if let Some(cap) = actor_permissions_cap {
+                perms.retain(|p| cap.contains(p));
+            }
+            Ok(Some(perms))
+        }
+        None => Ok(actor_permissions_cap.cloned()),
+    }
+}
+
+pub(super) fn ensure_perms_subset(
+    actor_perms: &BTreeSet<String>,
+    required: &BTreeSet<String>,
+    message: &str,
+) -> Result<(), CoreError> {
+    if required.iter().any(|p| !actor_perms.contains(p)) {
+        return Err(CoreError::Forbidden(message.to_string()));
+    }
+    Ok(())
+}
+
+async fn load_role_policies_tx(
+    tx: &DatabaseTransaction,
+    role_ids: &[i64],
+) -> Result<Vec<RolePolicy>, CoreError> {
+    if role_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let role_rows = roles::Entity::find()
+        .filter(roles::Column::Id.is_in(role_ids.to_vec()))
+        .all(tx)
+        .await?;
+    let perm_rows = role_permissions::Entity::find()
+        .filter(role_permissions::Column::RoleId.is_in(role_ids.to_vec()))
+        .all(tx)
+        .await?;
+    let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
+    for rp in perm_rows {
+        perms_by_role
+            .entry(rp.role_id)
+            .or_default()
+            .push(rp.permission);
+    }
+    Ok(role_rows
+        .into_iter()
+        .map(|r| RolePolicy {
+            name: r.name,
+            is_system: r.is_system,
+            permissions: perms_by_role.remove(&r.id).unwrap_or_default(),
+        })
+        .collect())
+}
+
+async fn load_roles_effective_permissions_tx(
+    tx: &DatabaseTransaction,
+    role_ids: &[i64],
+) -> Result<BTreeSet<String>, CoreError> {
+    let policies = load_role_policies_tx(tx, role_ids).await?;
+    Ok(compute_effective_permissions(&policies, &[]))
+}
+
 impl IamService {
     async fn build_user_view(&self, user: &users::Model) -> Result<UserView, CoreError> {
         let conn = self.db.read().conn();
@@ -241,6 +321,17 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<UserView, CoreError> {
+        self.create_user_with_actor_permissions(input, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn create_user_with_actor_permissions(
+        &self,
+        input: CreateUserInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<UserView, CoreError> {
         let username = validate_username(&input.username, "username")?;
         let email = normalize_and_validate_email(input.email.as_deref(), "email")?;
         let password_hash = match input.password.as_deref().filter(|s| !s.is_empty()) {
@@ -257,6 +348,7 @@ impl IamService {
             .filter(|rid| seen_roles.insert(*rid))
             .collect();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
 
         let saved = self
             .db
@@ -266,9 +358,20 @@ impl IamService {
                 let password_hash = password_hash.clone();
                 let role_ids = role_ids.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     ensure_roles_exist_tx(tx, &role_ids).await?;
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let assigned_perms = load_roles_effective_permissions_tx(tx, &role_ids).await?;
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &assigned_perms,
+                            "Cannot assign roles granting permissions you do not hold",
+                        )?;
+                    }
 
                     let row = users::ActiveModel {
                         id: Set(new_id.to_string()),
@@ -326,6 +429,18 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<UserView, CoreError> {
+        self.update_user_with_actor_permissions(id, input, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn update_user_with_actor_permissions(
+        &self,
+        id: UserId,
+        input: UpdateUserInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<UserView, CoreError> {
         // Validate input upfront before burning Argon2 CPU or acquiring the DB write lock.
         let validated_username = match input.username {
             Some(ref u) => Some(validate_username(u, "username")?),
@@ -350,6 +465,7 @@ impl IamService {
         };
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
         let uid_str = id.to_string();
 
         let saved = self
@@ -362,6 +478,7 @@ impl IamService {
                 let input_disabled = input.disabled;
                 let new_pw_hash = new_pw_hash.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let uid_str = uid_str.clone();
                 Box::pin(async move {
                     let existing = users::Entity::find_by_id(&uid_str)
@@ -369,9 +486,29 @@ impl IamService {
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
 
+                    let actor_perms =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?;
+                    if let Some(ref ap) = actor_perms {
+                        let target_principal = load_principal_conn(tx, &existing).await?;
+                        ensure_perms_subset(
+                            ap,
+                            &target_principal.permissions,
+                            "Cannot modify a user who holds permissions you do not hold",
+                        )?;
+                    }
+
                     let mut needs_last_admin_check = input_disabled == Some(true);
                     if let Some(ref new_roles) = deduped_role_ids {
                         ensure_roles_exist_tx(tx, new_roles).await?;
+                        if let Some(ref ap) = actor_perms {
+                            let assigned_perms =
+                                load_roles_effective_permissions_tx(tx, new_roles).await?;
+                            ensure_perms_subset(
+                                ap,
+                                &assigned_perms,
+                                "Cannot assign roles granting permissions you do not hold",
+                            )?;
+                        }
                         if !needs_last_admin_check {
                             let admin_role_id = roles::Entity::find()
                                 .filter(roles::Column::Name.eq(ROLE_ADMIN))
@@ -474,14 +611,41 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<(), CoreError> {
+        self.delete_user_with_actor_permissions(id, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn delete_user_with_actor_permissions(
+        &self,
+        id: UserId,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<(), CoreError> {
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    let existing = users::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let target_principal = load_principal_conn(tx, &existing).await?;
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &target_principal.permissions,
+                            "Cannot delete a user who holds permissions you do not hold",
+                        )?;
+                    }
                     ensure_not_last_admin(tx, id).await?;
                     let res = users::Entity::delete_by_id(&uid_str).exec(tx).await?;
                     if res.rows_affected == 0 {
@@ -512,6 +676,20 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<UserView, CoreError> {
+        self.set_user_permission_overrides_with_actor_permissions(
+            id, overrides, actor_id, None, audit,
+        )
+        .await
+    }
+
+    pub async fn set_user_permission_overrides_with_actor_permissions(
+        &self,
+        id: UserId,
+        overrides: Vec<PermissionOverrideInput>,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<UserView, CoreError> {
         let mut deduped = BTreeMap::new();
         for ov in overrides {
             let trimmed = ov.permission.trim();
@@ -533,19 +711,60 @@ impl IamService {
             .collect();
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
         self.db
             .write_tx(|tx| {
                 let uid_str = uid_str.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let overrides = overrides.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let exists = users::Entity::find_by_id(&uid_str)
+                    let existing = users::Entity::find_by_id(&uid_str)
                         .one(tx)
                         .await?
-                        .is_some();
-                    if !exists {
-                        return Err(CoreError::NotFound(format!("User {id} not found")));
+                        .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let target_principal = load_principal_conn(tx, &existing).await?;
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &target_principal.permissions,
+                            "Cannot modify permission overrides for a user who holds permissions you do not hold",
+                        )?;
+                        for ov in &overrides {
+                            if ov.effect == PermissionEffect::Grant
+                                && !actor_perms.contains(&ov.permission)
+                            {
+                                return Err(CoreError::Forbidden(format!(
+                                    "Cannot grant permission '{}' that you do not hold",
+                                    ov.permission
+                                )));
+                            }
+                        }
+                        let target_role_ids: Vec<i64> = user_roles::Entity::find()
+                            .filter(user_roles::Column::UserId.eq(&uid_str))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|ur| ur.role_id)
+                            .collect();
+                        let role_policies = load_role_policies_tx(tx, &target_role_ids).await?;
+                        let domain_overrides: Vec<PermissionOverride> = overrides
+                            .iter()
+                            .map(|ov| PermissionOverride {
+                                permission: ov.permission.clone(),
+                                effect: ov.effect,
+                            })
+                            .collect();
+                        let resulting_perms =
+                            compute_effective_permissions(&role_policies, &domain_overrides);
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &resulting_perms,
+                            "Cannot grant permissions you do not hold",
+                        )?;
                     }
                     if denies_critical_admin {
                         ensure_not_last_admin(tx, id).await?;

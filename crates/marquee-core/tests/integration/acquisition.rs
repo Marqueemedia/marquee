@@ -3619,14 +3619,28 @@ async fn prowlarr_sync_honors_tag_filter_and_preserves_local_overrides() {
     assert_eq!(idx_after.rate_limit_per_min, 12);
     assert_eq!(idx_after.retention_days, Some(365));
     assert!(idx_after.allow_insecure_tls);
+    assert_eq!(idx_after.additional_params.as_deref(), Some("passkey=REDACTED"));
     let raw_idx = indexers::Entity::find_by_id(idxs[0].id.as_i64())
         .one(rt.db.read().conn())
         .await
         .unwrap()
         .unwrap();
+    let enc_params = raw_idx
+        .additional_params
+        .as_deref()
+        .expect("encrypted additional_params");
+    assert!(enc_params.starts_with("enc:"));
+    assert!(!enc_params.contains("rawsecret123"));
+    let decrypted = rt
+        .secret_key
+        .decrypt_with_aad(
+            enc_params.strip_prefix("enc:").unwrap(),
+            format!("indexers:additional_params:{}", raw_idx.id).as_bytes(),
+        )
+        .expect("decrypt preserved additional_params");
     assert_eq!(
-        raw_idx.additional_params.as_deref(),
-        Some("passkey=rawsecret123")
+        secrecy::ExposeSecret::expose_secret(&decrypted),
+        "passkey=rawsecret123"
     );
 
     let dc_after = rt.acquisition.get_download_client(dcs[0].id).await.unwrap();
@@ -4043,5 +4057,450 @@ async fn delete_download_client_blocks_active_and_allows_terminal_tracked_downlo
         .unwrap()
         .expect("terminal tracked download row must remain preserved");
     assert_eq!(preserved.client_id, None);
+}
+
+#[tokio::test]
+async fn cdh_paused_100pct_torrent_never_bypasses_seed_limits() {
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("movies_hnr");
+    let dl_dir = dir.path().join("dl_hnr");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(
+        dl_dir.join("Dune.2021.2160p.WEB-DL.x265-GRP.mkv"),
+        b"dune-video-bytes",
+    )
+    .unwrap();
+
+    let (_, _, _, target) = setup_movie_target(&rt, &lib_root).await;
+
+    let mut auto_cfg = rt.settings.get_automation().await.unwrap();
+    auto_cfg.default_seed_ratio_limit = Some(1.0);
+    auto_cfg.default_seed_time_limit_mins = Some(1440);
+    rt.settings.update_automation(auto_cfg).await.unwrap();
+
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit_srv)
+        .await;
+
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_c = Arc::clone(&delete_calls);
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(move |_req: &Request| {
+            delete_calls_c.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        })
+        .mount(&qbit_srv)
+        .await;
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_c = Arc::clone(&phase);
+    let dl_str = dl_dir.to_string_lossy().to_string();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(move |_req: &Request| {
+            let (ratio, seed_time) = match phase_c.load(Ordering::SeqCst) {
+                0 => (0.2, 600), // Paused at 100%, under both limits!
+                _ => (1.0, 600), // Ratio limit satisfied!
+            };
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "hash": "1111111111111111111111111111111111111111",
+                "name": "Dune.2021.2160p.WEB-DL",
+                "category": "movies",
+                "state": "pausedUP",
+                "size": 100,
+                "amount_left": 0,
+                "progress": 1.0,
+                "dlspeed": 0,
+                "eta": 8640000,
+                "ratio": ratio,
+                "seeding_time": seed_time,
+                "num_seeds": 3,
+                "content_path": dl_str,
+                "save_path": dl_str
+            }]))
+        })
+        .mount(&qbit_srv)
+        .await;
+
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit HnR Guard".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let td = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Dune.2021.2160p.WEB-DL".to_string(),
+            download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(dc.id),
+            quality: Some("WEBDL-2160p".to_string()),
+            custom_format_score: Some(50),
+            size_bytes: Some(100),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+        })
+        .await
+        .unwrap();
+
+    // Tick 1: pausedUP at 100%, ratio 0.2 < 1.0, time 10m < 1440m -> imports into ImportedSeeding, ZERO delete calls.
+    let s1 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s1.imported, 1);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+    let r1 = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.state, DownloadState::ImportedSeeding.as_str());
+
+    // Tick 2: still pausedUP under limits -> stays ImportedSeeding, STILL ZERO delete calls.
+    let s2 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s2.seeding_completed, 0);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+
+    // Tick 3: ratio reaches 1.0 -> removes torrent and transitions to Imported.
+    phase.store(1, Ordering::SeqCst);
+    let s3 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s3.seeding_completed, 1);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    let r3 = tracked_downloads::Entity::find_by_id(td.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r3.state, DownloadState::Imported.as_str());
+}
+
+#[tokio::test]
+async fn cdh_never_deletes_already_in_place_library_file_or_shared_hash_while_sibling_active() {
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("movies_safe_rm");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (lib, item, prof, target1) = setup_movie_target(&rt, &lib_root).await;
+
+    // Disable movie renaming so destination filename matches source filename exactly (AlreadyInPlace).
+    let mut mm = rt.importer.get_media_management_config().await.unwrap();
+    mm.rename_movies = false;
+    rt.importer.update_media_management_config(mm).await.unwrap();
+
+    let target1_dir = lib_root.join(&target1.summary.folder_path);
+    std::fs::create_dir_all(&target1_dir).unwrap();
+    let in_place_file = target1_dir.join("Inception.2010.1080p.WEB-DL.mkv");
+    std::fs::write(&in_place_file, b"live-library-file-bytes").unwrap();
+
+    // Separate download dir for the shared-hash sibling test.
+    let shared_dl_dir = dir.path().join("shared_dl");
+    std::fs::create_dir_all(&shared_dl_dir).unwrap();
+    std::fs::write(
+        shared_dl_dir.join("Inception.2010.2160p.WEB-DL.mkv"),
+        b"shared-torrent-bytes",
+    )
+    .unwrap();
+
+    let target2 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "4K Sibling".to_string(),
+            edition: None,
+            folder_path: "Inception (2010) [4K]".to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit_srv)
+        .await;
+
+    let deleted_hashes: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deleted_hashes_c = Arc::clone(&deleted_hashes);
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/delete"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            deleted_hashes_c.lock().unwrap().push(body);
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        })
+        .mount(&qbit_srv)
+        .await;
+
+    let in_place_str = target1_dir.to_string_lossy().to_string();
+    let shared_str = shared_dl_dir.to_string_lossy().to_string();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(move |_req: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "hash": "2222222222222222222222222222222222222222",
+                    "name": "Inception.2010.1080p.WEB-DL",
+                    "category": "movies",
+                    "state": "pausedUP",
+                    "size": 100,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "ratio": 5.0,
+                    "seeding_time": 99999,
+                    "num_seeds": 3,
+                    "content_path": in_place_str,
+                    "save_path": in_place_str
+                },
+                {
+                    "hash": "333333333333333333333333333333333333abcd",
+                    "name": "Inception.2010.2160p.WEB-DL",
+                    "category": "movies",
+                    "state": "pausedUP",
+                    "size": 100,
+                    "amount_left": 0,
+                    "progress": 1.0,
+                    "dlspeed": 0,
+                    "eta": 8640000,
+                    "ratio": 5.0,
+                    "seeding_time": 99999,
+                    "num_seeds": 3,
+                    "content_path": shared_str,
+                    "save_path": shared_str
+                }
+            ]))
+        })
+        .mount(&qbit_srv)
+        .await;
+
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit Safe Remove".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().fixed_offset();
+    let (td_inplace_id, td_shared_a_id, td_shared_b_id) = rt
+        .db
+        .write_tx(|tx| {
+            let cid = dc.id.as_i64();
+            let mid = item.id.as_i64();
+            let t1 = target1.summary.id.as_i64();
+            let t2 = target2.summary.id.as_i64();
+            Box::pin(async move {
+                // Case A: AlreadyInPlace tracked download
+                let a = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(t1)),
+                    client_id: Set(Some(cid)),
+                    external_id: Set(Some("2222222222222222222222222222222222222222".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Inception.2010.1080p.WEB-DL".to_string()),
+                    state: Set(DownloadState::Downloading.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(true),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+
+                // Case B: Two tracked downloads sharing the same infohash with different casing
+                // (bypassing case-sensitive DB unique index). Sibling A is ImportedSeeding (ready to
+                // clean up), Sibling B is NeedsManualImport (still non-terminal).
+                let b1 = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(t2)),
+                    client_id: Set(Some(cid)),
+                    external_id: Set(Some("333333333333333333333333333333333333abcd".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Inception.2010.2160p.WEB-DL".to_string()),
+                    state: Set(DownloadState::ImportedSeeding.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(true),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let b2 = tracked_downloads::ActiveModel {
+                    media_item_id: Set(Some(mid)),
+                    version_target_id: Set(Some(t2)),
+                    client_id: Set(Some(cid)),
+                    external_id: Set(Some("333333333333333333333333333333333333ABCD".to_string())),
+                    protocol: Set(DownloadProtocol::Torrent.as_str().to_string()),
+                    release_title: Set("Inception.2010.2160p.WEB-DL (sibling)".to_string()),
+                    state: Set(DownloadState::NeedsManualImport.as_str().to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(true),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, CoreError>((a.id, b1.id, b2.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Tick 1:
+    // - AlreadyInPlace transitions directly to Imported WITHOUT calling delete!
+    // - Shared hash Sibling A sees non-terminal Sibling B -> transitions to Imported WITHOUT calling delete!
+    let _s1 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert!(
+        deleted_hashes.lock().unwrap().is_empty(),
+        "neither AlreadyInPlace nor shared-hash with active sibling may invoke delete: {:?}",
+        deleted_hashes.lock().unwrap()
+    );
+    assert!(
+        in_place_file.exists(),
+        "live library file imported AlreadyInPlace must remain intact"
+    );
+
+    let r_inplace = tracked_downloads::Entity::find_by_id(td_inplace_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r_inplace.state,
+        DownloadState::Imported.as_str(),
+        "AlreadyInPlace must skip ImportedSeeding and transition directly to Imported (msg={:?})",
+        r_inplace.status_message
+    );
+    assert!(
+        r_inplace
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("already in place"),
+        "expected already-in-place status message, got {:?}",
+        r_inplace.status_message
+    );
+    let r_shared_a = tracked_downloads::Entity::find_by_id(td_shared_a_id)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r_shared_a.state, DownloadState::Imported.as_str());
+
+    // Now move Sibling B to ImportedSeeding (while Sibling A is now terminal Imported).
+    // Tick 2 MUST delete hash 3333... (and STILL never 2222...).
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = tracked_downloads::Entity::find_by_id(td_shared_b_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut act: tracked_downloads::ActiveModel = row.into();
+                act.state = Set(DownloadState::ImportedSeeding.as_str().to_string());
+                act.update(tx).await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let _s2 = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+
+    let deletes = deleted_hashes.lock().unwrap().clone();
+    assert_eq!(deletes.len(), 1);
+    assert!(
+        deletes[0]
+            .to_ascii_lowercase()
+            .contains("333333333333333333333333333333333333abcd")
+    );
+    assert!(!deletes[0].contains("2222222222222222222222222222222222222222"));
 }
 

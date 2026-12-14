@@ -148,6 +148,48 @@ pub fn is_ssrf_blocked_error(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Rejects any resolved socket address in a blocked cloud metadata / link-local range.
+pub fn reject_blocked_metadata_addrs(addrs: &[SocketAddr]) -> Result<()> {
+    for addr in addrs {
+        if is_blocked_metadata_ip(addr.ip()) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Resolved address is in a blocked cloud metadata / link-local range".to_string(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flight DNS SSRF check for requests routed through an outbound HTTP/SOCKS proxy.
+///
+/// When a request uses a proxy, `reqwest` sends the target hostname to the proxy instead of
+/// invoking `MetadataSafeDnsResolver` on the target host. This helper checks literal metadata
+/// hosts/IPs and resolves domain names locally via `tokio::net::lookup_host`, failing closed
+/// with `SsrfBlockedError` if any resolved A/AAAA record is a blocked cloud metadata / link-local IP.
+pub async fn check_proxy_target_ssrf(raw_url: &str) -> Result<()> {
+    reject_cloud_metadata_url(raw_url).map_err(|e| anyhow::Error::new(SsrfBlockedError(e.to_string())))?;
+    let parsed = Url::parse(raw_url.trim()).context("Invalid URL")?;
+    let host = parsed
+        .host_str()
+        .context("URL is missing a host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(anyhow::Error::new(SsrfBlockedError(
+                "Proxy target is in a blocked cloud metadata / link-local range".to_string(),
+            )));
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(resolved) = tokio::net::lookup_host((host, port)).await {
+        let addrs: Vec<SocketAddr> = resolved.collect();
+        reject_blocked_metadata_addrs(&addrs)?;
+    }
+    Ok(())
+}
+
 /// Custom DNS resolver that enforces cloud metadata IP blocking on resolved addresses
 /// (preventing DNS-rebinding bypasses of `reject_cloud_metadata_url`).
 #[derive(Debug, Default)]
@@ -346,6 +388,15 @@ pub fn redact_url_secrets(raw: &str) -> String {
             && segments[2].eq_ignore_ascii_case("webhooks")
         {
             next_segs[4] = "REDACTED".to_string();
+            modified = true;
+        } else if segments.len() >= 4
+            && segments[0].eq_ignore_ascii_case("services")
+            && segments[1].len() > 1
+            && segments[2].len() > 1
+            && segments[1].starts_with('T')
+            && segments[2].starts_with('B')
+        {
+            next_segs[3] = "REDACTED".to_string();
             modified = true;
         }
         if modified {
@@ -747,6 +798,10 @@ impl HttpClientFactory {
                 .map_err(|e| e.without_url())
                 .context("Invalid outbound proxy URL")?;
             builder = builder.proxy(proxy);
+        } else {
+            // Never allow ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars to hijack
+            // direct/LAN clients (media servers, download clients, or indexers with use_proxy = false).
+            builder = builder.no_proxy();
         }
 
         builder.build().context("Failed to build outbound HTTP client")
@@ -926,6 +981,14 @@ mod tests {
             redact_url_secrets("https://api.telegram.org/bot12345:AAZZ/sendMessage"),
             "https://api.telegram.org/botREDACTED/sendMessage"
         );
+        let slack_url = format!(
+            "https://hooks.slack.com/services/{}/{}/{}",
+            "T00000000", "B00000000", "placeholder_token_value"
+        );
+        assert_eq!(
+            redact_url_secrets(&slack_url),
+            "https://hooks.slack.com/services/T00000000/B00000000/REDACTED"
+        );
         assert_eq!(
             redact_url_secrets("not a valid url with secret=1"),
             "[unparseable URL redacted]"
@@ -957,5 +1020,35 @@ mod tests {
         );
         assert!(!redacted_magnet.contains("mysecret"));
         assert!(redacted_magnet.contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn proxy_target_ssrf_blocks_metadata_addrs_and_allows_loopback() {
+        let meta_err = reject_blocked_metadata_addrs(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        ])
+        .unwrap_err();
+        assert!(is_ssrf_blocked_error(meta_err.as_ref()));
+
+        assert!(
+            reject_blocked_metadata_addrs(&[SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                8080
+            )])
+            .is_ok()
+        );
+
+        let literal_err = check_proxy_target_ssrf("http://169.254.169.254/latest/meta-data/")
+            .await
+            .unwrap_err();
+        assert!(is_ssrf_blocked_error(literal_err.as_ref()));
+
+        let ipv6_err = check_proxy_target_ssrf("http://[fd00:ec2::254]/latest/")
+            .await
+            .unwrap_err();
+        assert!(is_ssrf_blocked_error(ipv6_err.as_ref()));
+
+        assert!(check_proxy_target_ssrf("http://127.0.0.1:9117/api").await.is_ok());
     }
 }

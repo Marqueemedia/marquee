@@ -245,13 +245,7 @@ pub async fn fetch_queue(
             if raw_status.starts_with("DELETED") {
                 continue;
             }
-            let status = if raw_status.starts_with("FAILURE") {
-                "failed"
-            } else if raw_status.starts_with("SUCCESS") || raw_status.starts_with("WARNING") {
-                "completed"
-            } else {
-                "queued"
-            };
+            let status = map_nzbget_history_status(raw_status);
             let total_bytes = nzbget_size_bytes(h, "FileSizeHi", "FileSizeLo", "FileSizeMB");
 
             items.push(QueueItem {
@@ -272,7 +266,7 @@ pub async fn fetch_queue(
                     .map(str::to_string),
                 labels: Vec::new(),
                 status: status.to_string(),
-                status_detail: if raw_status.starts_with("WARNING") {
+                status_detail: if raw_status.trim().to_ascii_uppercase().starts_with("WARNING") {
                     Some(raw_status.to_string())
                 } else {
                     None
@@ -339,6 +333,17 @@ pub async fn remove_download(
     Ok(())
 }
 
+fn map_nzbget_history_status(raw_status: &str) -> &'static str {
+    let upper = raw_status.trim().to_ascii_uppercase();
+    if upper.starts_with("SUCCESS") {
+        "completed"
+    } else if upper.starts_with("FAILURE") || upper.starts_with("WARNING") {
+        "failed"
+    } else {
+        "queued"
+    }
+}
+
 fn map_nzbget_group_status(raw: &str) -> (&'static str, Option<&'static str>) {
     match raw.trim().to_ascii_uppercase().as_str() {
         "PAUSED" => ("paused", None),
@@ -380,13 +385,17 @@ fn format_nzbget_failure_reason(h: &Value, raw_status: &str) -> String {
         .trim();
     let health = h.get("Health").and_then(Value::as_u64);
 
-    if unpack.eq_ignore_ascii_case("PASSWORD") {
+    if unpack.eq_ignore_ascii_case("PASSWORD") || raw_status.eq_ignore_ascii_case("WARNING/PASSWORD")
+    {
         return format!("NZBGet unpack failed: archive is password-protected ({raw_status})");
     }
-    if unpack.eq_ignore_ascii_case("SPACE") {
+    if unpack.eq_ignore_ascii_case("SPACE") || raw_status.eq_ignore_ascii_case("WARNING/SPACE") {
         return format!("NZBGet unpack failed: insufficient disk space ({raw_status})");
     }
-    if del.eq_ignore_ascii_case("HEALTH") || raw_status.eq_ignore_ascii_case("FAILURE/HEALTH") {
+    if del.eq_ignore_ascii_case("HEALTH")
+        || raw_status.eq_ignore_ascii_case("FAILURE/HEALTH")
+        || raw_status.eq_ignore_ascii_case("WARNING/HEALTH")
+    {
         if let Some(hp) = health {
             return format!(
                 "NZBGet aborted: article health dropped to {:.1}% (missing articles / DMCA)",
@@ -394,6 +403,11 @@ fn format_nzbget_failure_reason(h: &Value, raw_status: &str) -> String {
             );
         }
         return "NZBGet aborted: article health too low (missing articles / DMCA)".to_string();
+    }
+    if raw_status.eq_ignore_ascii_case("WARNING/DAMAGED")
+        || raw_status.eq_ignore_ascii_case("WARNING/REPAIRABLE")
+    {
+        return format!("NZBGet download is damaged or incomplete ({raw_status})");
     }
     if par.eq_ignore_ascii_case("FAILURE") {
         if let Some(hp) = health
@@ -454,5 +468,39 @@ mod tests {
 
         let par_fail = json!({ "Status": "FAILURE/PAR", "ParStatus": "FAILURE", "Health": 910 });
         assert!(format_nzbget_failure_reason(&par_fail, "FAILURE/PAR").contains("PAR2 repair failed"));
+    }
+
+    #[test]
+    fn maps_nzbget_history_statuses_and_rejects_warnings_as_failed() {
+        assert_eq!(map_nzbget_history_status("SUCCESS/ALL"), "completed");
+        assert_eq!(map_nzbget_history_status("SUCCESS/UNPACK"), "completed");
+        assert_eq!(map_nzbget_history_status("SUCCESS/PAR"), "completed");
+
+        for warn in [
+            "WARNING/DAMAGED",
+            "WARNING/HEALTH",
+            "WARNING/REPAIRABLE",
+            "WARNING/PASSWORD",
+            "WARNING/SPACE",
+            "WARNING/UNPACK",
+            "WARNING/SCRIPT",
+        ] {
+            assert_eq!(
+                map_nzbget_history_status(warn),
+                "failed",
+                "expected {warn} to map to failed"
+            );
+        }
+        assert_eq!(map_nzbget_history_status("FAILURE/HEALTH"), "failed");
+        assert_eq!(map_nzbget_history_status("FAILURE/UNPACK"), "failed");
+
+        let dmg = json!({ "Status": "WARNING/DAMAGED" });
+        assert!(format_nzbget_failure_reason(&dmg, "WARNING/DAMAGED").contains("damaged"));
+        let pw = json!({ "Status": "WARNING/PASSWORD" });
+        assert!(format_nzbget_failure_reason(&pw, "WARNING/PASSWORD").contains("password-protected"));
+        let space = json!({ "Status": "WARNING/SPACE" });
+        assert!(format_nzbget_failure_reason(&space, "WARNING/SPACE").contains("disk space"));
+        let health = json!({ "Status": "WARNING/HEALTH", "Health": 880 });
+        assert!(format_nzbget_failure_reason(&health, "WARNING/HEALTH").contains("88.0%"));
     }
 }

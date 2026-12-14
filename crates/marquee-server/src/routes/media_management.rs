@@ -748,9 +748,15 @@ async fn import_file(
         return Err(ApiError::BadRequest("Invalid source_path".to_string()));
     }
     let source_path = PathBuf::from(body.source_path.trim());
-    if source_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+    if !source_path.is_absolute() {
+        return Err(ApiError::BadRequest(
+            "source_path must be an absolute path".to_string(),
+        ));
+    }
+    if body.source_path.split(['/', '\\']).any(|seg| seg == "..")
+        || source_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(ApiError::BadRequest(
             "source_path must not contain '..' segments".to_string(),
@@ -768,9 +774,18 @@ async fn import_file(
         if let Ok(mappings) = state.runtime.acquisition.list_remote_path_mappings().await {
             allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
         }
-        let within_allowed = allowed_roots
-            .iter()
-            .any(|root| !root.as_os_str().is_empty() && source_path.starts_with(root));
+        let check_source = source_path.clone();
+        let within_allowed = tokio::task::spawn_blocking(move || {
+            if marquee_core::media_fs::reject_ancestor_symlinks(&check_source).is_err() {
+                return false;
+            }
+            allowed_roots.iter().any(|root| {
+                !root.as_os_str().is_empty()
+                    && marquee_core::media_fs::ensure_within_root(root, &check_source).is_ok()
+            })
+        })
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("path confinement check failed: {e}")))?;
         if !within_allowed {
             return Err(ApiError::Forbidden(
                 "Importing files outside configured library root folders or download path mappings requires system.settings permission"

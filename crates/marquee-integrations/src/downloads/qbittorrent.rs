@@ -334,13 +334,7 @@ pub async fn fetch_queue(
             let is_metadata_stalled = matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
             let is_stalled = t.state == "stalledDL";
             let status = map_state(&t.state, t.progress);
-            let output_path = if !t.content_path.is_empty() {
-                Some(t.content_path)
-            } else if !t.save_path.is_empty() {
-                Some(t.save_path)
-            } else {
-                None
-            };
+            let output_path = resolve_output_path(&t.content_path, &t.save_path, &t.name);
             let error_message = if status == "failed" {
                 Some(format!("qBittorrent state: {}", t.state))
             } else {
@@ -520,6 +514,38 @@ pub async fn set_seed_limits(
     Ok(())
 }
 
+fn resolve_output_path(content_path: &str, save_path: &str, name: &str) -> Option<String> {
+    let primary = content_path.trim();
+    if !primary.is_empty() {
+        return Some(primary.to_string());
+    }
+    let dir = save_path.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let leaf = name.trim();
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+    {
+        return None;
+    }
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean_dir = dir.trim_end_matches(['/', '\\']);
+    if clean_dir.is_empty() {
+        Some(format!("{sep}{leaf}"))
+    } else {
+        Some(format!("{clean_dir}{sep}{leaf}"))
+    }
+}
+
 fn map_state(state: &str, progress: f64) -> &'static str {
     match state {
         "error" | "missingFiles" => "failed",
@@ -532,5 +558,44 @@ fn map_state(state: &str, progress: f64) -> &'static str {
         "downloading" | "forcedDL" | "stalledDL" => "downloading",
         _ if progress >= 1.0 => "completed",
         _ => "downloading",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_output_path_prefers_content_path_and_joins_safe_name() {
+        assert_eq!(
+            resolve_output_path("/downloads/Movie (2025)", "/downloads", "Other").as_deref(),
+            Some("/downloads/Movie (2025)")
+        );
+        assert_eq!(
+            resolve_output_path("", "/downloads/", "Movie.2025.1080p.mkv").as_deref(),
+            Some("/downloads/Movie.2025.1080p.mkv")
+        );
+        assert_eq!(
+            resolve_output_path("  ", r"C:\downloads\", "Movie.2025.1080p.mkv").as_deref(),
+            Some(r"C:\downloads\Movie.2025.1080p.mkv")
+        );
+        // Legitimate ellipsis in release titles is allowed.
+        assert_eq!(
+            resolve_output_path("", "/downloads", "Once.Upon.a.Time...2019.mkv").as_deref(),
+            Some("/downloads/Once.Upon.a.Time...2019.mkv")
+        );
+    }
+
+    #[test]
+    fn resolve_output_path_never_falls_back_to_bare_save_path_on_empty_or_unsafe_name() {
+        assert_eq!(resolve_output_path("", "/downloads", ""), None);
+        assert_eq!(resolve_output_path("", "/downloads", "   "), None);
+        assert_eq!(resolve_output_path("", "/downloads", "."), None);
+        assert_eq!(resolve_output_path("", "/downloads", ".."), None);
+        assert_eq!(resolve_output_path("", "/downloads", "../escape"), None);
+        assert_eq!(resolve_output_path("", "/downloads", "sub/file.mkv"), None);
+        assert_eq!(resolve_output_path("", "/downloads", r"sub\file.mkv"), None);
+        assert_eq!(resolve_output_path("", "/downloads", "bad\0name.mkv"), None);
+        assert_eq!(resolve_output_path("", "", "Movie.mkv"), None);
     }
 }

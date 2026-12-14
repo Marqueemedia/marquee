@@ -98,7 +98,11 @@ impl AcquisitionService {
         input: SaveDownloadClientInput,
     ) -> Result<DownloadClientView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_client_url(input.client_type, &input.base_url)?;
+        let base_url = validate_client_url(
+            input.client_type,
+            &input.base_url,
+            self.data_dir.as_deref(),
+        )?;
         let protocol = client_protocol(input.client_type);
         let raw_secret = input
             .secret
@@ -106,7 +110,10 @@ impl AcquisitionService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
+        let seed_relocate = validate_optional_path(
+            input.seed_relocate_path.as_deref(),
+            self.data_dir.as_deref(),
+        )?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
@@ -184,7 +191,11 @@ impl AcquisitionService {
         input: SaveDownloadClientInput,
     ) -> Result<DownloadClientView, CoreError> {
         let name = validate_required_name(&input.name, 128, "name")?;
-        let base_url = validate_client_url(input.client_type, &input.base_url)?;
+        let base_url = validate_client_url(
+            input.client_type,
+            &input.base_url,
+            self.data_dir.as_deref(),
+        )?;
         let protocol = client_protocol(input.client_type);
         let new_secret_op: Option<Option<String>> = match input.secret.as_deref() {
             None => None,
@@ -194,7 +205,10 @@ impl AcquisitionService {
                     .encrypt_with_aad(raw.trim(), &aad_download_client(id.as_i64()))?,
             )),
         };
-        let seed_relocate = validate_optional_path(input.seed_relocate_path.as_deref())?;
+        let seed_relocate = validate_optional_path(
+            input.seed_relocate_path.as_deref(),
+            self.data_dir.as_deref(),
+        )?;
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
 
@@ -395,7 +409,7 @@ impl AcquisitionService {
         secret: Option<String>,
         ignore_tls_errors: bool,
     ) -> Result<ClientTestResult, CoreError> {
-        let clean_url = validate_client_url(client_type, base_url)?;
+        let clean_url = validate_client_url(client_type, base_url, self.data_dir.as_deref())?;
         let resolved_secret = match secret.filter(|s| !s.trim().is_empty()) {
             Some(s) => Some(s.trim().to_string()),
             None => match existing_id {
@@ -473,7 +487,11 @@ impl AcquisitionService {
     ) -> Result<RemotePathMappingView, CoreError> {
         let host = validate_required_name(&input.host, 255, "host")?;
         let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_local_path(&input.local_path, "local_path")?;
+        let local_path = validate_required_local_path(
+            &input.local_path,
+            "local_path",
+            self.data_dir.as_deref(),
+        )?;
         let now = Utc::now().fixed_offset();
 
         let saved = self
@@ -508,7 +526,11 @@ impl AcquisitionService {
     ) -> Result<RemotePathMappingView, CoreError> {
         let host = validate_required_name(&input.host, 255, "host")?;
         let remote_path = validate_required_remote_path(&input.remote_path, "remote_path")?;
-        let local_path = validate_required_local_path(&input.local_path, "local_path")?;
+        let local_path = validate_required_local_path(
+            &input.local_path,
+            "local_path",
+            self.data_dir.as_deref(),
+        )?;
         let now = Utc::now().fixed_offset();
 
         let saved = self

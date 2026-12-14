@@ -528,13 +528,7 @@ pub async fn fetch_queue(
             "downloading"
         };
 
-        let output_path = if !base_path.trim().is_empty() {
-            Some(base_path)
-        } else if !directory.trim().is_empty() {
-            Some(directory)
-        } else {
-            None
-        };
+        let output_path = resolve_output_path(&base_path, &directory, &name);
 
         let eta_seconds = if down_rate > 0 && left_bytes > 0 {
             Some((left_bytes / down_rate) as i64)
@@ -623,6 +617,38 @@ pub async fn relocate_download(
     _destination_path: &str,
 ) -> Result<()> {
     bail!("rTorrent XML-RPC relocate is unsupported (d.directory.set updates metadata without moving existing files)")
+}
+
+fn resolve_output_path(base_path: &str, directory: &str, name: &str) -> Option<String> {
+    let primary = base_path.trim();
+    if !primary.is_empty() {
+        return Some(primary.to_string());
+    }
+    let dir = directory.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let leaf = name.trim();
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+    {
+        return None;
+    }
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean_dir = dir.trim_end_matches(['/', '\\']);
+    if clean_dir.is_empty() {
+        Some(format!("{sep}{leaf}"))
+    } else {
+        Some(format!("{clean_dir}{sep}{leaf}"))
+    }
 }
 
 /// Returns true only for fatal local rTorrent errors (e.g. disk full / storage / hash errors),
@@ -741,5 +767,26 @@ mod tests {
         };
         assert_eq!(items[0].as_str(), "Movie & Bonus");
         assert!(matches!(items[1], XmlVal::Array(ref v) if v.is_empty()));
+    }
+
+    #[test]
+    fn resolve_output_path_joins_directory_with_safe_name_and_rejects_unsafe_names() {
+        assert_eq!(
+            resolve_output_path("/downloads/Movie.2025", "/downloads", "Other").as_deref(),
+            Some("/downloads/Movie.2025")
+        );
+        assert_eq!(
+            resolve_output_path("", "/downloads/", "Movie.2025.1080p").as_deref(),
+            Some("/downloads/Movie.2025.1080p")
+        );
+        assert_eq!(resolve_output_path("", "/downloads", ""), None);
+        assert_eq!(resolve_output_path("", "/downloads", "  "), None);
+        assert_eq!(resolve_output_path("", "/downloads", "."), None);
+        assert_eq!(resolve_output_path("", "/downloads", ".."), None);
+        assert_eq!(resolve_output_path("", "/downloads", "../escape"), None);
+        assert_eq!(resolve_output_path("", "/downloads", "nested/dir"), None);
+        assert_eq!(resolve_output_path("", "/downloads", r"nested\dir"), None);
+        assert_eq!(resolve_output_path("", "/downloads", "bad\0name"), None);
+        assert_eq!(resolve_output_path("", "", "Movie.2025"), None);
     }
 }

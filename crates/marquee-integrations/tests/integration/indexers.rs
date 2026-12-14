@@ -114,6 +114,7 @@ async fn torznab_caps_and_three_stage_tv_fallback_and_xml_parsing() {
             additional_params: Some("?t=evil&apikey=evil&custom=ok".to_string()),
             retention_days: None,
             allow_insecure_tls: false,
+            proxy_url: None,
         },
     );
 
@@ -198,6 +199,7 @@ async fn newznab_retention_torrent_rss_and_rate_limit_work() {
             additional_params: None,
             retention_days: Some(7),
             allow_insecure_tls: false,
+            proxy_url: None,
         },
     );
 
@@ -249,6 +251,7 @@ async fn newznab_retention_torrent_rss_and_rate_limit_work() {
             additional_params: None,
             retention_days: None,
             allow_insecure_tls: false,
+            proxy_url: None,
         },
     );
     let rss_hits = rss_client
@@ -427,6 +430,7 @@ async fn indexer_tag_routing_rss_xml_parsing_and_stage3_tv_fallback() {
         additional_params: Some("passkey=supersecret&free=1".to_string()),
         retention_days: None,
         allow_insecure_tls: false,
+        proxy_url: None,
     };
     let dbg = format!("{idx_cfg:?}");
     assert!(!dbg.contains("supersecret"));
@@ -521,6 +525,7 @@ async fn indexer_rate_limit_retry_after_and_per_attempt_rpm_gate() {
             additional_params: None,
             retention_days: None,
             allow_insecure_tls: false,
+            proxy_url: None,
         },
     );
     let started = Instant::now();
@@ -563,6 +568,7 @@ async fn indexer_rate_limit_retry_after_and_per_attempt_rpm_gate() {
             additional_params: None,
             retention_days: None,
             allow_insecure_tls: false,
+            proxy_url: None,
         },
     );
     let gate_err = gated_client
@@ -667,4 +673,76 @@ async fn prowlarr_subcategories_ipv6_and_url_injection_guards() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn indexer_explicit_proxy_routing_and_ssrf_guard() {
+    let proxy_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("t", "caps"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<caps><server title="ProxiedTracker"/><searching><search available="yes"/></searching></caps>"#,
+        ))
+        .expect(1)
+        .mount(&proxy_srv)
+        .await;
+
+    let cfg = IndexerConfig {
+        id: "proxied-1".to_string(),
+        name: "Proxied".to_string(),
+        protocol: IndexerProtocol::Torznab,
+        base_url: "http://proxied-target.invalid".to_string(),
+        api_path: None,
+        api_key: None,
+        categories: vec![2000],
+        rate_limit_per_min: None,
+        additional_params: None,
+        retention_days: None,
+        allow_insecure_tls: false,
+        proxy_url: Some(proxy_srv.uri()),
+    };
+
+    // Debug impl must redact proxy credentials.
+    let cred_cfg = IndexerConfig {
+        proxy_url: Some("http://proxyuser:proxypass@127.0.0.1:8888".to_string()),
+        ..cfg.clone()
+    };
+    let dbg = format!("{cred_cfg:?}");
+    assert!(!dbg.contains("proxypass"));
+
+    let client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        cfg,
+    );
+    let caps = client.capabilities().await.expect("proxied caps must succeed");
+    assert_eq!(caps.server_title.as_deref(), Some("ProxiedTracker"));
+
+    // Proxy target pointing at cloud metadata must be rejected before dialing proxy.
+    let ssrf_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "proxied-ssrf".to_string(),
+            name: "ProxiedSSRF".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: "http://169.254.169.254".to_string(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: Some(proxy_srv.uri()),
+        },
+    );
+    let err = ssrf_client
+        .capabilities()
+        .await
+        .expect_err("metadata target through proxy must be blocked");
+    assert!(matches!(
+        err.downcast_ref::<IndexerError>(),
+        Some(IndexerError::SsrfBlocked(_))
+    ));
 }

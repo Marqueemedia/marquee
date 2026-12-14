@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -110,7 +110,7 @@ pub async fn list_health(
     State(runtime): State<Arc<AppRuntime>>,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let checks = runtime.system.health().await?;
     let out: Vec<Value> = checks
         .into_iter()
@@ -133,11 +133,26 @@ pub async fn list_health(
 
 pub async fn list_diskspace(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let disks = runtime.system.diskspace().await?;
-    let out: Vec<Value> = disks
+    let filtered = if principal.has_permission("system.settings") {
+        disks
+    } else {
+        let libs = runtime.libraries.list().await?;
+        let allowed_paths: HashSet<String> = libs
+            .into_iter()
+            .filter(|l| scope.allows_library(l.id, l.media_type))
+            .flat_map(|l| l.root_folders.into_iter().map(|rf| rf.path))
+            .collect();
+        disks
+            .into_iter()
+            .filter(|d| allowed_paths.contains(&d.path))
+            .collect()
+    };
+    let out: Vec<Value> = filtered
         .into_iter()
         .map(|d| {
             json!({
@@ -184,8 +199,15 @@ pub async fn list_tag_details(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let tags = runtime.tags.list().await?;
-    let indexers = runtime.acquisition.list_indexers().await?;
-    let download_clients = runtime.acquisition.list_download_clients().await?;
+    let include_admin_refs = principal.has_permission("system.settings");
+    let (indexers, download_clients) = if include_admin_refs {
+        (
+            runtime.acquisition.list_indexers().await?,
+            runtime.acquisition.list_download_clients().await?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let out: Vec<Value> = tags
         .into_iter()
         .map(|t| {
@@ -199,7 +221,7 @@ pub async fn list_tag_details(
                 .filter(|c| c.tag_ids.contains(&t.id))
                 .map(|c| c.id.as_i64())
                 .collect();
-            json!({
+            let mut obj = json!({
                 "id": t.id.as_i64(),
                 "label": t.name,
                 "delayProfileIds": [],
@@ -208,9 +230,14 @@ pub async fn list_tag_details(
                 "importListIds": [],
                 "movieIds": [],
                 "seriesIds": [],
-                "indexerIds": indexer_ids,
-                "downloadClientIds": download_client_ids,
-            })
+            });
+            if include_admin_refs
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("indexerIds".to_string(), json!(indexer_ids));
+                map.insert("downloadClientIds".to_string(), json!(download_client_ids));
+            }
+            obj
         })
         .collect();
     Ok(Json(Value::Array(out)))
@@ -301,8 +328,24 @@ pub async fn delete_tag(
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
-    principal.require_permission("library.manage")?;
-    runtime.tags.delete(TagId::new(id)).await?;
+    principal.require_permission("library.delete")?;
+    let tag_id = TagId::new(id);
+    if !principal.has_permission("system.settings") {
+        let tags = runtime.tags.list().await?;
+        if let Some(summary) = tags.into_iter().find(|t| t.id == tag_id) {
+            let admin_usages = summary.indexers
+                + summary.download_clients
+                + summary.delay_profiles
+                + summary.release_profiles
+                + summary.routing_rules;
+            if admin_usages > 0 {
+                return Err(ArrError::forbidden(
+                    "Deleting a tag attached to indexers, download clients, quality profiles, or routing rules requires system.settings permission",
+                ));
+            }
+        }
+    }
+    runtime.tags.delete(tag_id).await?;
     Ok(StatusCode::OK)
 }
 

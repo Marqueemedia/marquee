@@ -2611,6 +2611,543 @@ async fn bulk_organize_preview_paginates_and_apply_coalesces_refreshes() {
     );
 }
 
+#[tokio::test]
+async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mass_prune() {
+    let (tmp, rt) = test_runtime().await;
+    let root = tmp.path().join("nas-movies");
+    let recycle = root.join(".marquee-recycle");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&recycle).unwrap();
+
+    // Enable unmonitor_deleted_media so any improper prune would also flip monitored=false.
+    let mut cfg = rt.importer.get_media_management_config().await.unwrap();
+    cfg.unmonitor_deleted_media = true;
+    cfg.recycle_bin_path = Some(recycle.to_string_lossy().to_string());
+    rt.importer.update_media_management_config(cfg).await.unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "NAS Movies".to_string(),
+            media_type: MediaType::Movie,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            default_tag_ids: vec![],
+            monitor_on_scan: true,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+        })
+        .await
+        .unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    // Create 5 movies with existing scanned media_files in the NAS root folder.
+    let mut target_ids = Vec::new();
+    let mut folder_paths = Vec::new();
+    for i in 1..=5 {
+        let title = format!("Movie {i}");
+        let year = 2020 + i;
+        let folder = format!("{title} ({year})");
+        let movie_dir = root.join(&folder);
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(
+            movie_dir.join(format!("Movie.{i}.{year}.1080p.WEB-DL.mkv")),
+            b"fake-video-content",
+        )
+        .unwrap();
+
+        let item = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title,
+                year: Some(year),
+                overview: None,
+                status: Some("released".to_string()),
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(100),
+                content_rating: None,
+                original_language: Some("en".to_string()),
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                collection_id: None,
+                external_ids: vec![],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: true,
+            })
+            .await
+            .unwrap();
+        let vt = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "Default".to_string(),
+                folder_path: folder.clone(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![],
+                inherit_library_defaults: false,
+            })
+            .await
+            .unwrap();
+        let scan = rt
+            .scanner
+            .scan_target(vt.summary.id, ScanOptions::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(scan.files_added, 1);
+        target_ids.push(vt.summary.id);
+        folder_paths.push(movie_dir);
+    }
+
+    // 1. Mass-prune circuit breaker: remove 4 of 5 movie folders (80% missing) while 1 remains.
+    //    scan_library MUST trip the circuit breaker, emit a warning, prune 0 files, and keep all 5 monitored!
+    for dir in &folder_paths[0..4] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let breaker_report = rt
+        .scanner
+        .scan_library(lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        breaker_report.files_pruned, 0,
+        "mass-prune circuit breaker must prevent pruning when >= 80% of targets disappear"
+    );
+    assert!(
+        breaker_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("circuit breaker")),
+        "expected circuit breaker warning, got {:?}",
+        breaker_report.warnings
+    );
+    for &tid in &target_ids {
+        let view = rt.targets.get_target(tid).await.unwrap();
+        assert_eq!(view.files.len(), 1);
+        assert!(view.summary.monitored, "target must remain monitored when breaker trips");
+    }
+
+    // 2. Unmounted root containing only OS/NAS sentinel entries + recycle bin:
+    //    Remove the 5th movie folder too and add `lost+found`, `.DS_Store`, `@eaDir`, `#recycle`.
+    //    Even a direct single `scan_target` must NOT prune or unmonitor!
+    std::fs::remove_dir_all(&folder_paths[4]).unwrap();
+    std::fs::create_dir_all(root.join("lost+found")).unwrap();
+    std::fs::create_dir_all(root.join("@eaDir")).unwrap();
+    std::fs::create_dir_all(root.join("#recycle")).unwrap();
+    std::fs::write(root.join(".DS_Store"), b"sentinel").unwrap();
+    std::fs::write(root.join(".keep"), b"").unwrap();
+
+    let single_sentinel_scan = rt
+        .scanner
+        .scan_target(
+            target_ids[4],
+            ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        single_sentinel_scan.files_pruned, 0,
+        "sentinel-only mountpoint must be treated as empty and never prune"
+    );
+    let t5 = rt.targets.get_target(target_ids[4]).await.unwrap();
+    assert_eq!(t5.files.len(), 1);
+    assert!(t5.summary.monitored);
+
+    // 3. Restore all 5 folders, then delete only 1 of 5 (20% missing < 80%):
+    //    Normal single-item deletion MUST prune cleanly.
+    for (idx, dir) in folder_paths.iter().enumerate() {
+        let i = idx + 1;
+        let year = 2020 + i;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("Movie.{i}.{year}.1080p.WEB-DL.mkv")),
+            b"fake-video-content",
+        )
+        .unwrap();
+    }
+    std::fs::remove_dir_all(&folder_paths[0]).unwrap();
+
+    let normal_report = rt
+        .scanner
+        .scan_library(lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        normal_report.files_pruned, 1,
+        "deleting 1 of 5 movies (20%) should prune normally without tripping circuit breaker"
+    );
+    assert_eq!(rt.targets.get_target(target_ids[0]).await.unwrap().files.len(), 0);
+    assert_eq!(rt.targets.get_target(target_ids[1]).await.unwrap().files.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scanner_disables_pruning_on_directory_walk_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip if running as root (chmod 000 does not deny root).
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() == "0");
+    if is_root {
+        return;
+    }
+
+    let (tmp, rt) = test_runtime().await;
+    let root = tmp.path().join("tv-nas");
+    let show_dir = root.join("Dark (2017)");
+    let s1_dir = show_dir.join("Season 01");
+    let s2_dir = show_dir.join("Season 02");
+    std::fs::create_dir_all(&s1_dir).unwrap();
+    std::fs::create_dir_all(&s2_dir).unwrap();
+    std::fs::write(s1_dir.join("Dark.S01E01.1080p.WEB-DL.mkv"), b"s01e01-bytes").unwrap();
+    std::fs::write(s2_dir.join("Dark.S02E01.1080p.WEB-DL.mkv"), b"s02e01-bytes").unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV NAS".to_string(),
+            media_type: MediaType::Series,
+            enabled: true,
+            root_folders: vec![root.to_string_lossy().to_string()],
+            default_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            default_tag_ids: vec![],
+            monitor_on_scan: true,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+        })
+        .await
+        .unwrap();
+
+    let series = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Dark".to_string(),
+            year: Some(2017),
+            overview: None,
+            status: Some("ended".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("de".to_string()),
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Secrets".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Beginnings and Endings".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    }],
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Dark (2017)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let initial = rt
+        .scanner
+        .scan_target(vt.summary.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(initial.files_added, 2);
+
+    // Make Season 02 unreadable (EACCES) so WalkDir encounters a directory walk error.
+    std::fs::set_permissions(&s2_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let lib_scan = rt
+        .scanner
+        .scan_library(lib.id, ScanOptions::default(), CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Restore permissions before assertions so tempdir cleanup succeeds even if assertions fail.
+    std::fs::set_permissions(&s2_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        lib_scan.files_pruned, 0,
+        "WalkDir permission/I/O error must disable pruning so Season 02 is NOT pruned"
+    );
+    assert!(
+        lib_scan
+            .warnings
+            .iter()
+            .any(|w| w.contains("directory walk error")),
+        "expected directory walk warning in LibraryScanReport, got {:?}",
+        lib_scan.warnings
+    );
+    let after = rt.targets.get_target(vt.summary.id).await.unwrap();
+    assert_eq!(after.files.len(), 2);
+}
+
+#[tokio::test]
+async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
+    let (tmp, rt) = test_runtime().await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let movies_root = tmp.path().join("movies");
+    let dl_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+
+    let (movie_prof, _) = create_movie_and_tv_profiles(&rt).await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Hardened Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(movie_prof),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Arrival".to_string(),
+            year: Some(2016),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(116),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            collection_id: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Arrival (2016)".to_string(),
+            quality_profile_id: Some(movie_prof),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let importer = rt.importer.clone().with_data_dir(data_dir.path().to_path_buf());
+
+    // Disable block_no_video_torrents in HygienePolicy to prove non-video files are STILL rejected unconditionally.
+    importer
+        .update_hygiene_policy(marquee_domain::hygiene::HygienePolicy {
+            blocked_extensions: vec![],
+            block_no_video_torrents: false,
+        })
+        .await
+        .unwrap();
+
+    let txt_file = dl_dir.join("secrets.txt");
+    std::fs::write(&txt_file, b"not-a-video").unwrap();
+    let err_non_video = importer
+        .import_file(ImportFileRequest {
+            source_path: txt_file,
+            version_target_id: vt.summary.id,
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            source_title: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await;
+    assert!(
+        matches!(err_non_video, Err(CoreError::Validation { .. })),
+        "non-video files must be rejected even when block_no_video_torrents is false"
+    );
+
+    // Reject importing a video file located inside Marquee's data_dir.
+    let data_dir_video = data_dir.path().join("sneaky.mkv");
+    std::fs::write(&data_dir_video, b"fake-video").unwrap();
+    assert!(matches!(
+        importer
+            .import_file(ImportFileRequest {
+                source_path: data_dir_video,
+                version_target_id: vt.summary.id,
+                episode_ids: vec![],
+                mode: ImportMode::Copy,
+                replace_existing: true,
+                tracked_download_id: None,
+                source_title: None,
+                protocol: None,
+                indexer_name: None,
+                download_client_name: None,
+            })
+            .await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    // Reject system path and relative path.
+    for bad_path in [
+        std::path::PathBuf::from("/etc/passwd"),
+        std::path::PathBuf::from("relative/movie.mkv"),
+    ] {
+        assert!(matches!(
+            importer
+                .import_file(ImportFileRequest {
+                    source_path: bad_path,
+                    version_target_id: vt.summary.id,
+                    episode_ids: vec![],
+                    mode: ImportMode::Copy,
+                    replace_existing: true,
+                    tracked_download_id: None,
+                    source_title: None,
+                    protocol: None,
+                    indexer_name: None,
+                    download_client_name: None,
+                })
+                .await,
+            Err(CoreError::Validation { .. })
+        ));
+    }
+
+    // Reject intermediate ancestor symlink pointing to a valid video file.
+    #[cfg(unix)]
+    {
+        let real_sub = dl_dir.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let real_video = real_sub.join("Arrival.2016.1080p.mkv");
+        std::fs::write(&real_video, b"fake-mkv-payload").unwrap();
+        let link_sub = dl_dir.join("link_sub");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+
+        assert!(matches!(
+            importer
+                .import_file(ImportFileRequest {
+                    source_path: link_sub.join("Arrival.2016.1080p.mkv"),
+                    version_target_id: vt.summary.id,
+                    episode_ids: vec![],
+                    mode: ImportMode::Copy,
+                    replace_existing: true,
+                    tracked_download_id: None,
+                    source_title: None,
+                    protocol: None,
+                    indexer_name: None,
+                    download_client_name: None,
+                })
+                .await,
+            Err(CoreError::Validation { .. })
+        ));
+    }
+}
+
 
 
 

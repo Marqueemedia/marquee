@@ -1,13 +1,23 @@
 use std::path::{Path, PathBuf};
 
 use marquee_db::entities::{
-    media_files, media_item_genres, root_folders, version_target_tags, version_targets,
+    media_files, media_item_genres, root_folders, tracked_downloads, version_target_tags,
+    version_targets,
 };
 use marquee_domain::{
     CollisionLevel, GenreId, ImportConflictPolicy, MediaItemId, MediaType, QualityProfileId,
     RoutingRuleId, RoutingStage, TagId, VersionTargetId,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
+    "submitting",
+    "queued",
+    "downloading",
+    "relocating",
+    "completed",
+    "importing",
+];
 
 use crate::error::CoreError;
 use crate::media_fs::{ExtractedFileMetadata, ensure_within_root, resolve_target_base_dir};
@@ -197,6 +207,22 @@ impl ImportService {
                 else {
                     return Ok(None);
                 };
+
+                let sib_active_downloads = tracked_downloads::Entity::find()
+                    .filter(tracked_downloads::Column::VersionTargetId.eq(sib_model.id))
+                    .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
+                    .count(conn)
+                    .await?;
+                if sib_active_downloads > 0 {
+                    tracing::warn!(
+                        target_id = ctx.target.id,
+                        sibling_target_id = sib_model.id,
+                        rule_id = rule_id.as_i64(),
+                        active_downloads = sib_active_downloads,
+                        "Import-time replace_existing skipped because destination sibling has an active download in progress; keeping current library"
+                    );
+                    return Ok(None);
+                }
 
                 let sib_rf = root_folders::Entity::find_by_id(sib_model.root_folder_id)
                     .one(conn)

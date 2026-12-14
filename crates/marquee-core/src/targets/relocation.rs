@@ -43,6 +43,15 @@ const SIDECAR_EXTENSIONS: &[&str] = &[
     "srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "nfo", "jpg", "jpeg", "png", "webp",
 ];
 
+const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
+    "submitting",
+    "queued",
+    "downloading",
+    "relocating",
+    "completed",
+    "importing",
+];
+
 fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     let Some(parent) = media_file.parent() else {
         return Vec::new();
@@ -108,7 +117,7 @@ fn disambiguate_dest_file_path(dest: &Path, label: &str) -> PathBuf {
             None => format!("{stem} [{safe_label}]"),
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -119,7 +128,7 @@ fn disambiguate_dest_file_path(dest: &Path, label: &str) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -182,22 +191,75 @@ struct DiskTransferOutcome {
     /// Staged `.marquee-bak-*` backups of replaced-target files: `(bak_path, logical_orig_path, rep_root)`.
     staged_backups: Vec<(PathBuf, PathBuf, PathBuf)>,
     updated_rel_paths: Vec<(i64, String)>,
+    updated_standalone_folder_path: Option<String>,
     files_moved: usize,
 }
 
 fn rollback_transferred_pairs(
     pairs: &[(PathBuf, PathBuf)],
     staged_backups: &[(PathBuf, PathBuf, PathBuf)],
-) {
+) -> Vec<String> {
+    let mut failures = Vec::new();
     for (src, dst) in pairs.iter().rev() {
-        if std::fs::symlink_metadata(dst).is_ok() && std::fs::symlink_metadata(src).is_err() {
-            let _ = atomic_transfer_file(dst, src, TransferMode::Move, None);
+        if std::fs::symlink_metadata(dst).is_ok()
+            && std::fs::symlink_metadata(src).is_err()
+            && let Err(e) = atomic_transfer_file(dst, src, TransferMode::Move, None)
+        {
+            tracing::error!(
+                source_path = %dst.display(),
+                dest_path = %src.display(),
+                error = %e,
+                "Failed rolling back moved file during target relocation"
+            );
+            failures.push(format!(
+                "restore '{}' -> '{}': {e}",
+                dst.display(),
+                src.display()
+            ));
         }
     }
     for (bak, orig, _) in staged_backups.iter().rev() {
-        if std::fs::symlink_metadata(bak).is_ok() && std::fs::symlink_metadata(orig).is_err() {
-            let _ = atomic_transfer_file(bak, orig, TransferMode::Move, None);
+        if std::fs::symlink_metadata(bak).is_ok()
+            && std::fs::symlink_metadata(orig).is_err()
+            && let Err(e) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
+        {
+            tracing::error!(
+                source_path = %bak.display(),
+                dest_path = %orig.display(),
+                error = %e,
+                "Failed restoring staged backup during target relocation rollback"
+            );
+            failures.push(format!(
+                "restore backup '{}' -> '{}': {e}",
+                bak.display(),
+                orig.display()
+            ));
         }
+    }
+    failures
+}
+
+fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> CoreError {
+    if rollback_failures.is_empty() {
+        return err;
+    }
+    let note = format!(
+        " (WARNING: partial disk rollback failed for {} item(s): {}; manual inspection required)",
+        rollback_failures.len(),
+        rollback_failures.join("; ")
+    );
+    match err {
+        CoreError::Conflict(msg) => CoreError::Conflict(format!("{msg}{note}")),
+        CoreError::Validation { message, field } => CoreError::Validation {
+            message: format!("{message}{note}"),
+            field,
+        },
+        CoreError::NotFound(msg) => CoreError::NotFound(format!("{msg}{note}")),
+        CoreError::Forbidden(msg) => CoreError::Forbidden(format!("{msg}{note}")),
+        CoreError::BadRequest(msg) => CoreError::BadRequest(format!("{msg}{note}")),
+        CoreError::Unauthorized(msg) => CoreError::Unauthorized(format!("{msg}{note}")),
+        CoreError::External(msg) => CoreError::External(format!("{msg}{note}")),
+        CoreError::Internal(inner) => CoreError::Internal(anyhow::anyhow!("{inner}{note}")),
     }
 }
 
@@ -229,6 +291,18 @@ impl TargetService {
             return Err(CoreError::Conflict("Target move cancelled".to_string()));
         }
 
+        // Acquire per-target lock(s) in ascending ID order across preflight, transfer,
+        // DB commit, and post-commit cleanup so concurrent relocations and scans cannot race.
+        let mut lock_ids = vec![req.version_target_id];
+        if let MoveCollisionAction::ReplaceExisting { replace_target_id } = req.collision_action {
+            lock_ids.push(replace_target_id);
+        }
+        let _target_lock = self.target_locks.lock_targets(lock_ids).await;
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Conflict("Target move cancelled".to_string()));
+        }
+
         // 1. Pre-flight validation, collision resolution, and free-space check (ReadDb only).
         let plan = self.preflight_move(&req, &cancel).await?;
 
@@ -244,15 +318,29 @@ impl TargetService {
             .commit_move_tx(&req, &plan, &transfer, replaced_id)
             .await
         {
-            if !transfer.transferred_pairs.is_empty() || !transfer.staged_backups.is_empty() {
+            let rollback_failures = if !transfer.transferred_pairs.is_empty()
+                || !transfer.staged_backups.is_empty()
+            {
                 let pairs = transfer.transferred_pairs;
                 let backups = transfer.staged_backups;
-                let _ = tokio::task::spawn_blocking(move || {
-                    rollback_transferred_pairs(&pairs, &backups);
+                match tokio::task::spawn_blocking(move || {
+                    rollback_transferred_pairs(&pairs, &backups)
                 })
-                .await;
-            }
-            return Err(err);
+                .await
+                {
+                    Ok(failures) => failures,
+                    Err(join_err) => {
+                        tracing::error!(
+                            error = %join_err,
+                            "Target move disk rollback task panicked"
+                        );
+                        vec![format!("rollback task panicked: {join_err}")]
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            return Err(append_rollback_warning(err, &rollback_failures));
         }
 
         // 4. Post-commit cleanup: retire staged backups & replaced sibling files, and optionally prune empty dirs.
@@ -271,6 +359,10 @@ impl TargetService {
             reason: "target.relocated".to_string(),
         });
 
+        let final_folder_path = transfer
+            .updated_standalone_folder_path
+            .unwrap_or(plan.dest_folder_path);
+
         Ok(MoveTargetResult {
             version_target_id: req.version_target_id,
             old_library_id: LibraryId::new(plan.target.library_id),
@@ -278,7 +370,7 @@ impl TargetService {
             old_root_folder_id: RootFolderId::new(plan.target.root_folder_id),
             new_root_folder_id: req.dest_root_folder_id,
             old_folder_path: plan.target.folder_path,
-            new_folder_path: plan.dest_folder_path,
+            new_folder_path: final_folder_path,
             label: plan.dest_label,
             files_moved: transfer.files_moved,
             replaced_target_id: replaced_id,
@@ -360,14 +452,7 @@ impl TargetService {
 
         let active_downloads = tracked_downloads::Entity::find()
             .filter(tracked_downloads::Column::VersionTargetId.eq(target.id))
-            .filter(
-                tracked_downloads::Column::State.is_in([
-                    "queued",
-                    "downloading",
-                    "completed",
-                    "importing",
-                ]),
-            )
+            .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
             .count(conn)
             .await?;
         if active_downloads > 0 {
@@ -486,12 +571,18 @@ impl TargetService {
         let old_library_id = LibraryId::new(plan.target.library_id);
         let old_root_folder_id = RootFolderId::new(plan.target.root_folder_id);
         let old_folder_path = plan.target.folder_path.clone();
+        let dest_folder_path = transfer
+            .updated_standalone_folder_path
+            .clone()
+            .unwrap_or_else(|| plan.dest_folder_path.clone());
         let old_abs_dir_str = plan.old_target_dir.to_string_lossy().to_string();
-        let new_abs_dir_str = plan.dest_target_dir.to_string_lossy().to_string();
+        let new_abs_dir_str = resolve_target_dir(&plan.dest_root_path, &dest_folder_path)
+            .unwrap_or_else(|_| plan.dest_target_dir.clone())
+            .to_string_lossy()
+            .to_string();
 
         let dest_lib_id = plan.dest_library_id;
         let dest_rf_id = plan.dest_root_folder_id;
-        let dest_folder_path = plan.dest_folder_path.clone();
         let dest_label = plan.dest_label.clone();
         let dest_edition = plan.dest_edition.clone();
         let clean_tags = plan.clean_tags.clone();
@@ -690,6 +781,17 @@ async fn resolve_move_collision(
                     replace_target_id.as_i64()
                 )));
             };
+            let rep_active_downloads = tracked_downloads::Entity::find()
+                .filter(tracked_downloads::Column::VersionTargetId.eq(rep_model.id))
+                .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
+                .count(conn)
+                .await?;
+            if rep_active_downloads > 0 {
+                return Err(CoreError::Conflict(format!(
+                    "Cannot replace destination target {} while an active download is in progress",
+                    rep_model.id
+                )));
+            }
             let rep_rf = root_folders::Entity::find_by_id(rep_model.root_folder_id)
                 .one(conn)
                 .await?
@@ -795,6 +897,7 @@ async fn transfer_target_files_on_disk(
             transferred_pairs: Vec::new(),
             staged_backups: Vec::new(),
             updated_rel_paths: Vec::new(),
+            updated_standalone_folder_path: None,
             files_moved: 0,
         });
     }
@@ -826,6 +929,7 @@ async fn transfer_target_files_on_disk(
     let dest_root = plan.dest_root_path.clone();
     let old_dir = plan.old_target_dir.clone();
     let dest_dir = plan.dest_target_dir.clone();
+    let dest_folder_path_was_abs = Path::new(&plan.dest_folder_path).is_absolute();
     let dest_label = plan.dest_label.clone();
     let cancel_c = cancel.clone();
 
@@ -833,6 +937,7 @@ async fn transfer_target_files_on_disk(
         let mut transferred_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut staged_backups: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         let mut updated_rel_paths: Vec<(i64, String)> = Vec::new();
+        let mut updated_standalone_folder_path: Option<String> = None;
         let mut files_moved: usize = 0;
 
         // Collect canonical paths owned by the replaced target (and its regular sidecars)
@@ -887,8 +992,11 @@ async fn transfer_target_files_on_disk(
 
         for (file_id, rel_path) in files_to_move {
             if cancel_c.is_cancelled() {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(CoreError::Conflict("Target move cancelled".to_string()));
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(
+                    CoreError::Conflict("Target move cancelled".to_string()),
+                    &rb_fail,
+                ));
             }
 
             let src_abs = if is_standalone {
@@ -900,18 +1008,21 @@ async fn transfer_target_files_on_disk(
                 continue;
             };
             if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(CoreError::validation(
-                    format!(
-                        "Refusing to move non-regular or symlink source path '{}'",
-                        src_abs.display()
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(
+                    CoreError::validation(
+                        format!(
+                            "Refusing to move non-regular or symlink source path '{}'",
+                            src_abs.display()
+                        ),
+                        Some("folder_path"),
                     ),
-                    Some("folder_path"),
+                    &rb_fail,
                 ));
             }
             if let Err(e) = ensure_within_root(&old_root, &src_abs) {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(e);
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(e, &rb_fail));
             }
 
             let mut dst_abs = if is_standalone {
@@ -941,32 +1052,43 @@ async fn transfer_target_files_on_disk(
                         let bak =
                             parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
                         if let Err(e) = std::fs::rename(&dst_abs, &bak) {
-                            rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                            return Err(CoreError::Internal(anyhow::anyhow!(
-                                "Failed staging backup of replaced file '{}': {e}",
-                                dst_abs.display()
-                            )));
+                            let rb_fail =
+                                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                            return Err(append_rollback_warning(
+                                CoreError::Internal(anyhow::anyhow!(
+                                    "Failed staging backup of replaced file '{}': {e}",
+                                    dst_abs.display()
+                                )),
+                                &rb_fail,
+                            ));
                         }
                         staged_backups.push((bak, dst_abs.clone(), rep_root.clone()));
                     } else {
-                        rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                        return Err(CoreError::Conflict(format!(
-                            "Destination file '{}' already exists on disk",
-                            dst_abs.display()
-                        )));
+                        let rb_fail =
+                            rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                        return Err(append_rollback_warning(
+                            CoreError::Conflict(format!(
+                                "Destination file '{}' already exists on disk",
+                                dst_abs.display()
+                            )),
+                            &rb_fail,
+                        ));
                     }
                 }
             }
             if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(CoreError::Conflict(format!(
-                    "Destination file '{}' already exists on disk",
-                    dst_abs.display()
-                )));
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(
+                    CoreError::Conflict(format!(
+                        "Destination file '{}' already exists on disk",
+                        dst_abs.display()
+                    )),
+                    &rb_fail,
+                ));
             }
             if let Err(e) = ensure_within_root(&dest_root, &dst_abs) {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(e);
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(e, &rb_fail));
             }
 
             let sidecars = collect_matching_sidecars(&src_abs);
@@ -974,14 +1096,14 @@ async fn transfer_target_files_on_disk(
             if let Some(parent) = dst_abs.parent()
                 && let Err(e) = create_dir_all_with_perms(parent, folder_mode.as_deref())
             {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(e);
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(e, &rb_fail));
             }
 
             if let Err(e) = atomic_transfer_file(&src_abs, &dst_abs, TransferMode::Move, perms_ref)
             {
-                rollback_transferred_pairs(&transferred_pairs, &staged_backups);
-                return Err(e);
+                let rb_fail = rollback_transferred_pairs(&transferred_pairs, &staged_backups);
+                return Err(append_rollback_warning(e, &rb_fail));
             }
             transferred_pairs.push((src_abs.clone(), dst_abs.clone()));
             files_moved += 1;
@@ -1034,8 +1156,29 @@ async fn transfer_target_files_on_disk(
                 }
             }
 
-            if !is_standalone
-                && let Ok(new_rel) = dst_abs.strip_prefix(&dest_dir)
+            if is_standalone {
+                if dst_abs != dest_dir {
+                    let dest_root_canon =
+                        std::fs::canonicalize(&dest_root).unwrap_or_else(|_| dest_root.clone());
+                    let new_folder = if dest_folder_path_was_abs {
+                        Some(dst_abs.to_string_lossy().to_string())
+                    } else {
+                        dst_abs
+                            .strip_prefix(&dest_root)
+                            .or_else(|_| dst_abs.strip_prefix(&dest_root_canon))
+                            .ok()
+                            .and_then(|p| normalize_rel_path(p).ok())
+                    };
+                    if let Some(nf) = new_folder {
+                        updated_standalone_folder_path = Some(nf);
+                    }
+                    if let Some(leaf) = dst_abs.file_name().and_then(|n| n.to_str())
+                        && leaf != rel_path
+                    {
+                        updated_rel_paths.push((file_id, leaf.to_string()));
+                    }
+                }
+            } else if let Ok(new_rel) = dst_abs.strip_prefix(&dest_dir)
                 && let Ok(norm) = normalize_rel_path(new_rel)
                 && norm != rel_path
             {
@@ -1047,6 +1190,7 @@ async fn transfer_target_files_on_disk(
             transferred_pairs,
             staged_backups,
             updated_rel_paths,
+            updated_standalone_folder_path,
             files_moved,
         })
     })
@@ -1169,6 +1313,30 @@ impl JobHandler for TargetMoveJobHandler {
             .await;
 
         Ok(Some(serde_json::to_value(result)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_transferred_pairs_reports_failures_and_appends_warning() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("moved.mkv");
+        std::fs::write(&dst, b"video").unwrap();
+        // Make src point inside a regular file so moving dst back to src fails reliably.
+        let blocking_file = tmp.path().join("not-a-dir");
+        std::fs::write(&blocking_file, b"blocker").unwrap();
+        let impossible_src = blocking_file.join("orig.mkv");
+
+        let failures = rollback_transferred_pairs(&[(impossible_src, dst.clone())], &[]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("restore"));
+        assert!(dst.exists());
+
+        let err = append_rollback_warning(CoreError::Conflict("Commit failed".into()), &failures);
+        assert!(err.to_string().contains("partial disk rollback failed"));
     }
 }
 

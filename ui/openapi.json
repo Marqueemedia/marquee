@@ -371,29 +371,21 @@
       }
     },
     "/api/v1/auth/oidc/callback": {
-      "get": {
+      "post": {
         "tags": [
           "Auth"
         ],
         "operationId": "oidc_callback",
-        "parameters": [
-          {
-            "name": "state",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcCallbackBody"
+              }
             }
           },
-          {
-            "name": "code",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "OIDC login completed",
@@ -401,6 +393,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PrincipalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing state or code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -10237,7 +10239,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/GeneralSettingsDto"
+                "$ref": "#/components/schemas/UpdateGeneralSettingsBody"
               }
             }
           },
@@ -10660,17 +10662,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -10790,6 +10796,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Not found",
             "content": {
@@ -10804,12 +10820,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -18102,6 +18112,21 @@
           }
         }
       },
+      "OidcCallbackBody": {
+        "type": "object",
+        "required": [
+          "state",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "OidcPublicConfigDto": {
         "type": "object",
         "properties": {
@@ -23586,6 +23611,54 @@
               "boolean",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateGeneralSettingsBody": {
+        "type": "object",
+        "required": [
+          "instance_name",
+          "timezone",
+          "language",
+          "log_level",
+          "analytics_enabled"
+        ],
+        "properties": {
+          "analytics_enabled": {
+            "type": "boolean"
+          },
+          "frame_ancestors": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_name": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "log_level": {
+            "type": "string"
+          },
+          "public_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "trusted_proxies": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

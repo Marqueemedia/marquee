@@ -27,6 +27,9 @@ onMounted(async () => {
 
   const state = typeof route.query.state === 'string' ? route.query.state : '';
   const code = typeof route.query.code === 'string' ? route.query.code : '';
+  if (typeof window !== 'undefined' && window.history?.replaceState) {
+    window.history.replaceState({}, '', window.location.pathname);
+  }
   if (!state || !code) {
     status.value = 'error';
     errorMessage.value = 'Missing OIDC state or authorization code in callback URL.';

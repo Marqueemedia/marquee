@@ -423,15 +423,29 @@ impl MediaServerService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
-                    if new_token_enc.is_none()
+                    let reusing_stored_token = new_token_enc.is_none()
                         && existing
                             .api_token_enc
                             .as_deref()
-                            .is_some_and(|s| !s.is_empty())
-                        && !same_url_origin(&existing.base_url, &base_url)
-                    {
+                            .is_some_and(|s| !s.is_empty());
+                    if reusing_stored_token && !same_url_origin(&existing.base_url, &base_url) {
                         return Err(CoreError::validation(
                             "Changing media server base_url origin requires providing a new api_token or clearing it explicitly",
+                            Some("api_token"),
+                        ));
+                    }
+                    if reusing_stored_token && existing.server_type != input.server_type.as_str() {
+                        return Err(CoreError::validation(
+                            "Changing media server type requires providing a new api_token or clearing it explicitly",
+                            Some("api_token"),
+                        ));
+                    }
+                    if reusing_stored_token
+                        && !existing.allow_insecure_tls
+                        && input.allow_insecure_tls
+                    {
+                        return Err(CoreError::validation(
+                            "Enabling allow_insecure_tls requires providing a new api_token or clearing it explicitly",
                             Some("api_token"),
                         ));
                     }
@@ -574,14 +588,25 @@ impl MediaServerService {
                     .one(self.db.read().conn())
                     .await?
                     .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
-                if existing
+                let has_stored_token = existing
                     .api_token_enc
                     .as_deref()
-                    .is_some_and(|s| !s.is_empty())
-                    && !same_url_origin(&existing.base_url, &base_url)
-                {
+                    .is_some_and(|s| !s.is_empty());
+                if has_stored_token && !same_url_origin(&existing.base_url, &base_url) {
                     return Err(CoreError::validation(
                         "Changing media server base_url origin requires providing a new api_token",
+                        Some("api_token"),
+                    ));
+                }
+                if has_stored_token && existing.server_type != input.server_type.as_str() {
+                    return Err(CoreError::validation(
+                        "Testing media server with a different server_type requires providing a new api_token",
+                        Some("api_token"),
+                    ));
+                }
+                if has_stored_token && !existing.allow_insecure_tls && input.allow_insecure_tls {
+                    return Err(CoreError::validation(
+                        "Enabling allow_insecure_tls requires providing a new api_token",
                         Some("api_token"),
                     ));
                 }

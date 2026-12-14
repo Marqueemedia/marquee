@@ -123,9 +123,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["oidc_callback"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["oidc_callback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4574,6 +4574,10 @@ export interface components {
             x_forwarded_host?: string | null;
             x_forwarded_proto?: string | null;
         };
+        OidcCallbackBody: {
+            code: string;
+            state: string;
+        };
         OidcPublicConfigDto: {
             allow_insecure_tls?: boolean;
             auto_provision?: boolean;
@@ -5994,6 +5998,16 @@ export interface components {
             root_folder_id?: components["schemas"]["RootFolderId"] | null;
             search_on_add?: boolean | null;
         };
+        UpdateGeneralSettingsBody: {
+            analytics_enabled: boolean;
+            frame_ancestors?: string | null;
+            instance_name: string;
+            language: string;
+            log_level: string;
+            public_url?: string | null;
+            timezone: string;
+            trusted_proxies?: string[] | null;
+        };
         UpdateLibraryBody: {
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
             default_monitor_preset?: components["schemas"]["MonitorPreset"] | null;
@@ -6640,15 +6654,16 @@ export interface operations {
     };
     oidc_callback: {
         parameters: {
-            query: {
-                state: string;
-                code: string;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OidcCallbackBody"];
+            };
+        };
         responses: {
             /** @description OIDC login completed */
             200: {
@@ -6657,6 +6672,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PrincipalResponse"];
+                };
+            };
+            /** @description Missing state or code */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Invalid or expired OIDC state */
@@ -12253,7 +12277,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["GeneralSettingsDto"];
+                "application/json": components["schemas"]["UpdateGeneralSettingsBody"];
             };
         };
         responses: {
@@ -12513,6 +12537,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     delete_backup: {
@@ -12587,6 +12620,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BackupRestoreResponse"];
+                };
+            };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Not found */

@@ -11,9 +11,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use marquee_core::{
-    ActivityHistoryFilter, AppRuntime, CoreError, EnqueueJobRequest,
-    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN,
-    JOB_MISSING_UPGRADE_SWEEP, JOB_RSS_SYNC, JobView, PageRequest, WantedFilter,
+    ActivityHistoryFilter, AppRuntime, AuthPrincipal, CoreError, EnqueueJobRequest,
+    JOB_COLLECTION_SYNC, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN,
+    JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, JOB_METADATA_REFRESH, JOB_MISSING_UPGRADE_SWEEP,
+    JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_ROUTING_RECONCILE_APPLY, JOB_RSS_SYNC,
+    JOB_TARGET_MOVE, JOB_TARGET_SEARCH, JobView, PageRequest, WantedFilter,
 };
 use marquee_domain::{JobId, JobState, LibraryId, MediaType, QueueClass, VersionTargetId};
 
@@ -43,6 +45,43 @@ fn scope_media_types(scope: ArrScope) -> Option<Vec<MediaType>> {
         ArrScope::Sonarr => Some(vec![MediaType::Series, MediaType::Anime]),
         ArrScope::Unified | ArrScope::Library(_) => None,
     }
+}
+
+fn is_library_job_kind(kind: &str) -> bool {
+    kind.starts_with("library.")
+        || matches!(
+            kind,
+            JOB_LIBRARY_SCAN
+                | JOB_LIBRARY_RESCAN
+                | JOB_LIBRARY_SCAN_ALL
+                | JOB_ORGANIZE_APPLY
+                | JOB_ORGANIZE_APPLY_BULK
+                | JOB_ROUTING_RECONCILE_APPLY
+                | JOB_TARGET_MOVE
+                | JOB_TARGET_SEARCH
+                | JOB_COLLECTION_SYNC
+                | JOB_METADATA_REFRESH
+        )
+}
+
+fn is_queue_job_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        JOB_RSS_SYNC | JOB_COMPLETED_DOWNLOAD_HANDLING | JOB_MISSING_UPGRADE_SWEEP
+    )
+}
+
+fn job_visible_to_principal(job: &JobView, principal: &AuthPrincipal) -> bool {
+    if principal.has_permission("system.settings") {
+        return true;
+    }
+    if is_library_job_kind(&job.kind) {
+        return true;
+    }
+    if is_queue_job_kind(&job.kind) {
+        return principal.has_permission("queue.view");
+    }
+    false
 }
 
 fn job_visible_in_scope(job: &JobView, scope: ArrScope) -> bool {
@@ -123,10 +162,23 @@ pub async fn run_command(
         return Err(ArrError::bad_request("Invalid command 'name'"));
     }
 
-    if name == "Backup" {
-        principal.require_permission("system.settings")?;
-    } else {
-        principal.require_permission("library.manage")?;
+    match name {
+        "Backup" => principal.require_permission("system.settings")?,
+        "DownloadedMoviesScan"
+        | "DownloadedEpisodesScan"
+        | "RefreshMonitoredDownloads"
+        | "RssSync"
+        | "MoviesSearch"
+        | "SeriesSearch"
+        | "SeasonSearch"
+        | "EpisodeSearch"
+        | "MissingMoviesSearch"
+        | "MissingEpisodeSearch"
+        | "CutoffUnmetMoviesSearch"
+        | "CutoffUnmetEpisodeSearch" => {
+            principal.require_permission("queue.manage")?;
+        }
+        _ => principal.require_permission("library.manage")?,
     }
 
     let (job_kind, queue_class) = match name {
@@ -223,7 +275,7 @@ pub async fn list_commands(
             )
             .await?;
         for job in &page.items {
-            if job_visible_in_scope(job, scope) {
+            if job_visible_in_scope(job, scope) && job_visible_to_principal(job, &principal) {
                 out.push(job_to_arr_command(job));
                 if out.len() >= MAX_COMMAND_LIST_RESULTS {
                     return Ok(Json(Value::Array(out)));
@@ -245,7 +297,7 @@ pub async fn get_command(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let job = runtime.jobs.get(JobId::new(id)).await?;
-    if !job_visible_in_scope(&job, scope) {
+    if !job_visible_in_scope(&job, scope) || !job_visible_to_principal(&job, &principal) {
         return Err(ArrError::not_found(format!("Command {id} not found")));
     }
     Ok(Json(job_to_arr_command(&job)))

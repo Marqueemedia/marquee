@@ -556,6 +556,57 @@ describe('Settings — Media & Acquisition', () => {
     expect(wrapper.text()).toContain('Recycle Bin is not configured.');
   });
 
+  it('MediaManagementSettingsView preserves recycle_bin_cleanup_days = 0 and normalizes cleared minimum_free_space_mb', async () => {
+    const mmApi = await import('@/api/mediaManagement');
+    vi.mocked(mmApi.putMediaManagementConfig).mockClear();
+
+    const wrapper = mount(MediaManagementSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+
+    const importingTab = wrapper.findAll('button').find((b) => b.text().includes('Importing & Safety'));
+    expect(importingTab).toBeDefined();
+    await importingTab!.trigger('click');
+    await flushPromises();
+
+    // Set recycle_bin_cleanup_days to 0 ("keep indefinitely") and clear minimum_free_space_mb
+    const cleanupDaysInput = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Recycle Bin Cleanup (Days)'))!
+      .find('input');
+    await cleanupDaysInput.setValue('0');
+
+    const minFreeInput = wrapper
+      .findAll('label')
+      .find((l) => l.text().includes('Minimum Free Space (MB)'))!
+      .find('input');
+    await minFreeInput.setValue('');
+
+    const form = wrapper.find('form');
+    await form.trigger('submit');
+    await flushPromises();
+
+    expect(mmApi.putMediaManagementConfig).toHaveBeenCalledTimes(1);
+    expect(mmApi.putMediaManagementConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recycle_bin_cleanup_days: 0,
+        minimum_free_space_mb: 100,
+      }),
+    );
+
+    // Explicitly setting minimum_free_space_mb to 0 disables the check and must not fall back to 100
+    vi.mocked(mmApi.putMediaManagementConfig).mockClear();
+    await minFreeInput.setValue('0');
+    await form.trigger('submit');
+    await flushPromises();
+
+    expect(mmApi.putMediaManagementConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recycle_bin_cleanup_days: 0,
+        minimum_free_space_mb: 0,
+      }),
+    );
+  });
+
   it('Bulk Organize tab uses server-side paginated preview, tracks exclusions, and queues a single cancellable bulk job', async () => {
     const mmApi = await import('@/api/mediaManagement');
     const sysApi = await import('@/api/system');

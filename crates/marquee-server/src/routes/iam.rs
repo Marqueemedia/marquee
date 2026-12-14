@@ -229,7 +229,7 @@ async fn create_user(
     let saved = state
         .runtime
         .iam
-        .create_user(
+        .create_user_with_actor_permissions(
             CreateUserInput {
                 username: body.username,
                 email: body.email,
@@ -238,6 +238,7 @@ async fn create_user(
                 disabled: body.disabled,
             },
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;
@@ -288,7 +289,7 @@ async fn update_user(
     let updated = state
         .runtime
         .iam
-        .update_user(
+        .update_user_with_actor_permissions(
             UserId::new(id),
             UpdateUserInput {
                 username: body.username,
@@ -298,6 +299,7 @@ async fn update_user(
                 disabled: body.disabled,
             },
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;
@@ -325,7 +327,12 @@ async fn delete_user(
     state
         .runtime
         .iam
-        .delete_user(UserId::new(id), Some(principal.user_id), ctx.audit_context())
+        .delete_user_with_actor_permissions(
+            UserId::new(id),
+            Some(principal.user_id),
+            Some(&principal.permissions),
+            ctx.audit_context(),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -350,10 +357,11 @@ async fn set_user_overrides(
     let updated = state
         .runtime
         .iam
-        .set_user_permission_overrides(
+        .set_user_permission_overrides_with_actor_permissions(
             UserId::new(id),
             body.overrides.into_iter().map(Into::into).collect(),
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;
@@ -394,13 +402,14 @@ async fn create_role(
     let saved = state
         .runtime
         .iam
-        .create_role(
+        .create_role_with_actor_permissions(
             SaveRoleInput {
                 name: body.name,
                 description: body.description,
                 permissions: body.permissions,
             },
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;
@@ -427,7 +436,7 @@ async fn update_role(
     let updated = state
         .runtime
         .iam
-        .update_role(
+        .update_role_with_actor_permissions(
             RoleId::new(id),
             SaveRoleInput {
                 name: body.name,
@@ -435,6 +444,7 @@ async fn update_role(
                 permissions: body.permissions,
             },
             Some(principal.user_id),
+            Some(&principal.permissions),
             ctx.audit_context(),
         )
         .await?;
@@ -459,7 +469,12 @@ async fn delete_role(
     state
         .runtime
         .iam
-        .delete_role(RoleId::new(id), Some(principal.user_id), ctx.audit_context())
+        .delete_role_with_actor_permissions(
+            RoleId::new(id),
+            Some(principal.user_id),
+            Some(&principal.permissions),
+            ctx.audit_context(),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

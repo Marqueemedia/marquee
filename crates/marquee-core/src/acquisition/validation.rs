@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use marquee_db::entities::{
@@ -12,7 +12,7 @@ use marquee_domain::{
 };
 use marquee_integrations::downloads::{client_protocol, is_blackhole};
 use marquee_integrations::http::{
-    redact_additional_params, reject_cloud_metadata_url, validate_base_url,
+    redact_additional_params, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
 };
 use marquee_integrations::indexers::IndexerError;
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
@@ -167,38 +167,181 @@ pub(crate) fn is_cross_platform_abs(raw: &str) -> bool {
             && matches!(raw.as_bytes()[2], b'/' | b'\\'))
 }
 
+pub(crate) fn redact_display_url(raw: &str) -> String {
+    let redacted = redact_url_secrets(raw);
+    if !raw.trim().ends_with('/') && !redacted.contains('?') && !redacted.contains('#') {
+        redacted.trim_end_matches('/').to_string()
+    } else {
+        redacted
+    }
+}
+
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_nearest_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+}
+
+fn is_windows_drive_root_str(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let rest = &raw[2..];
+        return rest.bytes().all(|c| c == b'/' || c == b'\\');
+    }
+    false
+}
+
+fn is_forbidden_system_dir(norm: &Path) -> bool {
+    const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/boot", "/root",
+    ];
+    FORBIDDEN_SYSTEM_DIRS
+        .iter()
+        .any(|prefix| norm == Path::new(prefix) || norm.starts_with(Path::new(prefix)))
+}
+
+fn has_symlink_in_path_or_ancestors(path: &Path) -> bool {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return true;
+    }
+    for anc in path.ancestors().skip(1) {
+        if anc.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_safe_local_dir(
+    raw: &str,
+    field: &str,
+    data_dir: Option<&Path>,
+) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || has_traversal_or_control(trimmed)
+        || is_windows_drive_root_str(trimmed)
+        || !Path::new(trimmed).is_absolute()
+    {
+        return Err(CoreError::validation(
+            format!(
+                "{field} must be a valid absolute non-root local path up to 512 characters without '..'"
+            ),
+            Some(field),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    let norm = lexical_normalize_abs(path);
+    if norm.parent().is_none() {
+        return Err(CoreError::validation(
+            format!("{field} cannot be a filesystem root"),
+            Some(field),
+        ));
+    }
+    if is_forbidden_system_dir(&norm) {
+        return Err(CoreError::validation(
+            format!("{field} cannot target a protected system directory"),
+            Some(field),
+        ));
+    }
+    if has_symlink_in_path_or_ancestors(path) {
+        return Err(CoreError::validation(
+            format!("{field} must not be or traverse a symbolic link"),
+            Some(field),
+        ));
+    }
+
+    let resolved = canonicalize_or_nearest_ancestor(path);
+    if let Some(ref canon) = resolved {
+        if canon.parent().is_none() {
+            return Err(CoreError::validation(
+                format!("{field} cannot resolve to a filesystem root"),
+                Some(field),
+            ));
+        }
+        if is_forbidden_system_dir(canon) {
+            return Err(CoreError::validation(
+                format!("{field} cannot resolve into a protected system directory"),
+                Some(field),
+            ));
+        }
+    }
+
+    if let Some(dd) = data_dir {
+        let dd_norm = lexical_normalize_abs(dd);
+        let lexical_overlap =
+            norm == dd_norm || norm.starts_with(&dd_norm) || dd_norm.starts_with(&norm);
+        let dd_canon = canonicalize_or_nearest_ancestor(dd);
+        let canon_overlap = matches!(
+            (resolved.as_deref(), dd_canon.as_deref()),
+            (Some(p), Some(d)) if p == d || p.starts_with(d) || d.starts_with(p)
+        );
+        if lexical_overlap || canon_overlap {
+            return Err(CoreError::validation(
+                format!(
+                    "{field} cannot equal, be inside, or be an ancestor of Marquee's data directory"
+                ),
+                Some(field),
+            ));
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn validate_client_url(
     client_type: DownloadClientType,
     raw: &str,
+    data_dir: Option<&Path>,
 ) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if is_blackhole(client_type) {
-        if trimmed.is_empty()
-            || trimmed.chars().count() > 512
-            || has_traversal_or_control(trimmed)
-            || !Path::new(trimmed).is_absolute()
-        {
-            return Err(CoreError::validation(
-                "Blackhole watch folder path must be an absolute path without '..'",
-                Some("base_url"),
-            ));
-        }
-        return Ok(trimmed.to_string());
+        return validate_safe_local_dir(trimmed, "base_url", data_dir);
     }
     validate_http_url_no_creds(trimmed, "base_url")
 }
 
-pub(crate) fn validate_optional_path(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+pub(crate) fn validate_optional_path(
+    raw: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<Option<String>, CoreError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if s.chars().count() > 512 || has_traversal_or_control(s) || !Path::new(s).is_absolute() {
-        return Err(CoreError::validation(
-            "seed_relocate_path must be an absolute path without '..' or control bytes",
-            Some("seed_relocate_path"),
-        ));
-    }
-    Ok(Some(s.to_string()))
+    validate_safe_local_dir(s, "seed_relocate_path", data_dir).map(Some)
 }
 
 pub(crate) fn validate_required_remote_path(raw: &str, field: &str) -> Result<String, CoreError> {
@@ -216,21 +359,12 @@ pub(crate) fn validate_required_remote_path(raw: &str, field: &str) -> Result<St
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn validate_required_local_path(raw: &str, field: &str) -> Result<String, CoreError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > 512
-        || has_traversal_or_control(trimmed)
-        || !Path::new(trimmed).is_absolute()
-    {
-        return Err(CoreError::validation(
-            format!(
-                "{field} must be a valid absolute local path up to 512 characters without '..'"
-            ),
-            Some(field),
-        ));
-    }
-    Ok(trimmed.to_string())
+pub(crate) fn validate_required_local_path(
+    raw: &str,
+    field: &str,
+    data_dir: Option<&Path>,
+) -> Result<String, CoreError> {
+    validate_safe_local_dir(raw, field, data_dir)
 }
 
 pub(crate) fn normalize_seed_ratio_limit(raw: Option<f64>) -> Option<f64> {
@@ -346,7 +480,12 @@ pub(crate) fn model_to_mapping_view(r: remote_path_mappings::Model) -> RemotePat
     }
 }
 
-pub(crate) fn model_to_indexer_view(r: indexers::Model, tag_ids: Vec<TagId>) -> IndexerView {
+pub(crate) fn model_to_indexer_view(
+    r: indexers::Model,
+    decrypted_base_url: String,
+    decrypted_additional_params: Option<String>,
+    tag_ids: Vec<TagId>,
+) -> IndexerView {
     let protocol = r
         .protocol
         .parse::<IndexerProtocol>()
@@ -360,7 +499,7 @@ pub(crate) fn model_to_indexer_view(r: indexers::Model, tag_ids: Vec<TagId>) -> 
         id: IndexerId::new(r.id),
         name: r.name,
         protocol,
-        base_url: r.base_url,
+        base_url: redact_display_url(&decrypted_base_url),
         has_api_key: r.api_key_enc.is_some(),
         categories,
         enabled: r.enabled,
@@ -373,8 +512,7 @@ pub(crate) fn model_to_indexer_view(r: indexers::Model, tag_ids: Vec<TagId>) -> 
         use_proxy: r.use_proxy,
         download_client_id: r.download_client_id.map(DownloadClientId::new),
         api_path: r.api_path,
-        additional_params: r
-            .additional_params
+        additional_params: decrypted_additional_params
             .as_deref()
             .map(redact_additional_params),
         retention_days: r.retention_days,
@@ -521,5 +659,115 @@ mod tests {
         ));
         assert!(!matches_prowlarr_tag_filter(&filters, &["sonarr".to_string()]));
         assert!(!matches_prowlarr_tag_filter(&filters, &[]));
+    }
+
+    #[test]
+    fn local_path_validation_blocks_roots_system_dirs_symlinks_and_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let valid_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&valid_dir).unwrap();
+
+        // Valid directory outside data_dir passes across all 3 validators.
+        assert!(
+            validate_client_url(
+                DownloadClientType::TorrentBlackhole,
+                valid_dir.to_str().unwrap(),
+                Some(&data_dir),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_optional_path(Some(valid_dir.to_str().unwrap()), Some(&data_dir)).is_ok()
+        );
+        assert!(
+            validate_required_local_path(
+                valid_dir.to_str().unwrap(),
+                "local_path",
+                Some(&data_dir),
+            )
+            .is_ok()
+        );
+
+        // Filesystem roots & protected system dirs are rejected.
+        for bad in [
+            "/",
+            "C:\\",
+            "C:/",
+            "/etc",
+            "/etc/cron.d",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/dev",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/usr/local",
+            "/boot",
+            "/root",
+            "/root/.ssh",
+        ] {
+            assert!(
+                validate_client_url(DownloadClientType::TorrentBlackhole, bad, Some(&data_dir))
+                    .is_err(),
+                "blackhole must reject {bad}"
+            );
+            assert!(
+                validate_optional_path(Some(bad), Some(&data_dir)).is_err(),
+                "seed_relocate_path must reject {bad}"
+            );
+            assert!(
+                validate_required_local_path(bad, "local_path", Some(&data_dir)).is_err(),
+                "RPM local_path must reject {bad}"
+            );
+        }
+
+        // Exact data_dir, inside data_dir, and ancestor of data_dir are all rejected.
+        let inside_data = data_dir.join("backups");
+        assert!(
+            validate_client_url(
+                DownloadClientType::TorrentBlackhole,
+                data_dir.to_str().unwrap(),
+                Some(&data_dir),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_optional_path(Some(inside_data.to_str().unwrap()), Some(&data_dir)).is_err()
+        );
+        assert!(
+            validate_required_local_path(
+                tmp.path().to_str().unwrap(),
+                "local_path",
+                Some(&data_dir),
+            )
+            .is_err()
+        );
+
+        // Direct symlink and ancestor symlink are rejected.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("link_to_downloads");
+            std::os::unix::fs::symlink(&valid_dir, &link_path).unwrap();
+            assert!(
+                validate_client_url(
+                    DownloadClientType::TorrentBlackhole,
+                    link_path.to_str().unwrap(),
+                    Some(&data_dir),
+                )
+                .is_err()
+            );
+            let child_under_link = link_path.join("subdir");
+            assert!(
+                validate_required_local_path(
+                    child_under_link.to_str().unwrap(),
+                    "local_path",
+                    Some(&data_dir),
+                )
+                .is_err()
+            );
+        }
     }
 }

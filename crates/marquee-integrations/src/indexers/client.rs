@@ -13,8 +13,8 @@ use marquee_domain::{DownloadProtocol, IndexerProtocol, MediaType};
 
 use crate::downloads::{extract_magnet_infohash, normalize_infohash};
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, is_ssrf_blocked_error, read_limited_text,
-    redact_url_secrets, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, check_proxy_target_ssrf, is_ssrf_blocked_error,
+    read_limited_text, redact_url_secrets, reject_cloud_metadata_url,
 };
 use crate::resilience::{GatedRetryError, HttpResilience, is_transient_status, parse_retry_after};
 
@@ -147,8 +147,19 @@ async fn send_indexer_get(
 ) -> std::result::Result<String, IndexerError> {
     reject_cloud_metadata_url(url).map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
 
+    let proxy_url = config
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if proxy_url.is_some() {
+        check_proxy_target_ssrf(url)
+            .await
+            .map_err(|e| IndexerError::SsrfBlocked(e.to_string()))?;
+    }
+
     let client = http
-        .get_or_build_no_redirects(config.allow_insecure_tls, None)
+        .get_or_build_no_redirects(config.allow_insecure_tls, proxy_url)
         .await
         .map_err(IndexerError::Other)?;
 

@@ -5,26 +5,85 @@ use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, indexer_tags, indexers};
 use marquee_domain::{DownloadClientId, IndexerId, IndexerProtocol, TagId};
 use marquee_integrations::http::{
-    configured_env_proxy_url, redact_urls_in_text, same_url_origin,
+    configured_env_proxy_url, redact_additional_params, redact_url_secrets, redact_urls_in_text,
+    same_url_origin,
 };
 use marquee_integrations::indexers::{
     HttpIndexerClient, IndexerCapabilities, IndexerClient, IndexerConfig,
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
+use crate::crypto::SecretKey;
 use crate::error::{CoreError, is_unique_violation};
 
 use super::types::{IndexerView, SaveIndexerInput};
 use super::validation::{
     SQL_IN_CHUNK_SIZE, classify_indexer_error, dedup_tag_ids, ensure_tags_exist,
     is_prowlarr_indexer, model_to_indexer_view, normalize_seed_ratio_limit,
-    normalized_prowlarr_prefix, validate_additional_params, validate_api_path,
+    normalized_prowlarr_prefix, redact_display_url, validate_additional_params, validate_api_path,
     validate_indexer_url, validate_required_name,
 };
-use super::{AcquisitionService, aad_indexer};
+use super::{
+    AcquisitionService, aad_indexer, aad_indexer_additional_params, aad_indexer_base_url,
+};
+
+const ENC_PREFIX: &str = "enc:";
+
+fn encrypt_prefixed(secret_key: &SecretKey, plaintext: &str, aad: &[u8]) -> Result<String, CoreError> {
+    Ok(format!("{ENC_PREFIX}{}", secret_key.encrypt_with_aad(plaintext, aad)?))
+}
+
+fn decrypt_prefixed(secret_key: &SecretKey, stored: &str, aad: &[u8]) -> Result<String, CoreError> {
+    if let Some(ciphertext) = stored.strip_prefix(ENC_PREFIX) {
+        Ok(secret_key
+            .decrypt_with_aad(ciphertext, aad)?
+            .expose_secret()
+            .to_string())
+    } else {
+        Ok(stored.to_string())
+    }
+}
+
+fn decrypt_optional_prefixed(
+    secret_key: &SecretKey,
+    stored: Option<&str>,
+    aad: &[u8],
+) -> Result<Option<String>, CoreError> {
+    stored.map(|s| decrypt_prefixed(secret_key, s, aad)).transpose()
+}
 
 impl AcquisitionService {
+    fn indexer_model_to_view(&self, r: indexers::Model, tag_ids: Vec<TagId>) -> IndexerView {
+        let dec_base_url = match decrypt_prefixed(&self.secret_key, &r.base_url, &aad_indexer_base_url(r.id)) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::warn!(
+                    indexer_id = r.id,
+                    error = %err,
+                    "Failed to decrypt indexer base_url when building view"
+                );
+                String::new()
+            }
+        };
+        let dec_additional = match decrypt_optional_prefixed(
+            &self.secret_key,
+            r.additional_params.as_deref(),
+            &aad_indexer_additional_params(r.id),
+        ) {
+            Ok(params) => params,
+            Err(err) => {
+                tracing::warn!(
+                    indexer_id = r.id,
+                    error = %err,
+                    "Failed to decrypt indexer additional_params when building view"
+                );
+                None
+            }
+        };
+        model_to_indexer_view(r, dec_base_url, dec_additional, tag_ids)
+    }
+
     pub async fn list_indexers(&self) -> Result<Vec<IndexerView>, CoreError> {
         let conn = self.db.read().conn();
         let rows = indexers::Entity::find()
@@ -55,7 +114,7 @@ impl AcquisitionService {
             .into_iter()
             .map(|r| {
                 let tag_ids = tags_map.remove(&r.id).unwrap_or_default();
-                let mut v = model_to_indexer_view(r, tag_ids);
+                let mut v = self.indexer_model_to_view(r, tag_ids);
                 if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
                     v.source = "prowlarr".to_string();
                 }
@@ -80,7 +139,7 @@ impl AcquisitionService {
             .collect();
         let prowlarr = self.load_prowlarr_stored().await;
         let prowlarr_prefix = normalized_prowlarr_prefix(&prowlarr.base_url);
-        let mut v = model_to_indexer_view(row, tag_ids);
+        let mut v = self.indexer_model_to_view(row, tag_ids);
         if is_prowlarr_indexer(&v, &prowlarr.synced_indexer_ids, &prowlarr_prefix) {
             v.source = "prowlarr".to_string();
         }
@@ -99,6 +158,15 @@ impl AcquisitionService {
         let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
         let api_path = validate_api_path(input.api_path.as_deref())?;
         let additional_params = validate_additional_params(input.additional_params.as_deref())?;
+        if additional_params
+            .as_deref()
+            .is_some_and(|s| s.starts_with(ENC_PREFIX))
+        {
+            return Err(CoreError::validation(
+                "additional_params must not start with reserved prefix 'enc:'",
+                Some("additional_params"),
+            ));
+        }
         let seed_ratio_limit = normalize_seed_ratio_limit(input.seed_ratio_limit);
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
@@ -129,10 +197,16 @@ impl AcquisitionService {
                     }
                     ensure_tags_exist(tx, &dedup_tags).await?;
 
+                    let initial_base_url = if input.protocol == IndexerProtocol::TorrentRss {
+                        String::new()
+                    } else {
+                        base_url.clone()
+                    };
+
                     let mut inserted = indexers::ActiveModel {
                         name: Set(name),
                         protocol: Set(input.protocol.as_str().to_string()),
-                        base_url: Set(base_url),
+                        base_url: Set(initial_base_url),
                         api_key_enc: Set(None),
                         categories_json: Set(cats_json),
                         enabled: Set(input.enabled),
@@ -145,7 +219,7 @@ impl AcquisitionService {
                         use_proxy: Set(input.use_proxy),
                         download_client_id: Set(input.download_client_id.map(DownloadClientId::as_i64)),
                         api_path: Set(api_path),
-                        additional_params: Set(additional_params),
+                        additional_params: Set(None),
                         retention_days: Set(input.retention_days.filter(|&d| d >= 0)),
                         allow_insecure_tls: Set(input.allow_insecure_tls),
                         total_queries: Set(0),
@@ -178,10 +252,32 @@ impl AcquisitionService {
                         }
                     })?;
 
-                    if let Some(key) = raw_key {
-                        let enc = secret_key.encrypt_with_aad(&key, &aad_indexer(inserted.id))?;
+                    let needs_enc_update = raw_key.is_some()
+                        || input.protocol == IndexerProtocol::TorrentRss
+                        || additional_params.is_some();
+                    if needs_enc_update {
+                        let row_id = inserted.id;
                         let mut active: indexers::ActiveModel = inserted.into();
-                        active.api_key_enc = Set(Some(enc));
+                        if let Some(key) = raw_key {
+                            let enc = secret_key.encrypt_with_aad(&key, &aad_indexer(row_id))?;
+                            active.api_key_enc = Set(Some(enc));
+                        }
+                        if input.protocol == IndexerProtocol::TorrentRss {
+                            let enc_url = encrypt_prefixed(
+                                &secret_key,
+                                &base_url,
+                                &aad_indexer_base_url(row_id),
+                            )?;
+                            active.base_url = Set(enc_url);
+                        }
+                        if let Some(params) = additional_params {
+                            let enc_params = encrypt_prefixed(
+                                &secret_key,
+                                &params,
+                                &aad_indexer_additional_params(row_id),
+                            )?;
+                            active.additional_params = Set(Some(enc_params));
+                        }
                         inserted = active.update(tx).await?;
                     }
                     insert_indexer_tags(tx, inserted.id, &dedup_tags).await?;
@@ -190,7 +286,7 @@ impl AcquisitionService {
             })
             .await?;
 
-        Ok(model_to_indexer_view(saved, dedup_tags))
+        Ok(self.indexer_model_to_view(saved, dedup_tags))
     }
 
     pub async fn update_indexer(
@@ -210,10 +306,24 @@ impl AcquisitionService {
         };
         let cats_json = serde_json::to_string(&input.categories).unwrap_or_else(|_| "[]".into());
         let api_path = validate_api_path(input.api_path.as_deref())?;
-        let additional_params = validate_additional_params(input.additional_params.as_deref())?;
+        let submitted_raw_additional = input
+            .additional_params
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let submitted_is_enc = submitted_raw_additional
+            .as_deref()
+            .is_some_and(|s| s.starts_with(ENC_PREFIX));
+        let validated_additional_params = if submitted_is_enc {
+            None
+        } else {
+            validate_additional_params(submitted_raw_additional.as_deref())?
+        };
         let seed_ratio_limit = normalize_seed_ratio_limit(input.seed_ratio_limit);
         let dedup_tags = dedup_tag_ids(&input.tag_ids);
         let now = Utc::now().fixed_offset();
+        let secret_key = self.secret_key.clone();
 
         let saved = self
             .db
@@ -223,8 +333,10 @@ impl AcquisitionService {
                 let new_key_op = new_key_op.clone();
                 let cats_json = cats_json.clone();
                 let api_path = api_path.clone();
-                let additional_params = additional_params.clone();
+                let submitted_raw_additional = submitted_raw_additional.clone();
+                let validated_additional_params = validated_additional_params.clone();
                 let dedup_tags = dedup_tags.clone();
+                let secret_key = secret_key.clone();
                 Box::pin(async move {
                     let Some(row) = indexers::Entity::find_by_id(id.as_i64()).one(tx).await? else {
                         return Err(CoreError::NotFound(format!(
@@ -232,9 +344,30 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
+                    let existing_base_url = decrypt_prefixed(
+                        &secret_key,
+                        &row.base_url,
+                        &aad_indexer_base_url(row.id),
+                    )?;
+                    let existing_additional_params = decrypt_optional_prefixed(
+                        &secret_key,
+                        row.additional_params.as_deref(),
+                        &aad_indexer_additional_params(row.id),
+                    )?;
+
+                    let origin_matches = same_url_origin(&existing_base_url, &base_url);
+                    let effective_base_url = if origin_matches
+                        && (base_url == redact_url_secrets(&existing_base_url)
+                            || base_url == redact_display_url(&existing_base_url))
+                    {
+                        existing_base_url.clone()
+                    } else {
+                        base_url.clone()
+                    };
+
                     if new_key_op.is_none()
                         && row.api_key_enc.is_some()
-                        && !same_url_origin(&row.base_url, &base_url)
+                        && !same_url_origin(&existing_base_url, &effective_base_url)
                     {
                         return Err(CoreError::validation(
                             "Changing indexer base_url origin requires providing a new api_key or clearing it explicitly",
@@ -254,20 +387,61 @@ impl AcquisitionService {
                     }
                     ensure_tags_exist(tx, &dedup_tags).await?;
 
-                    let effective_additional_params = match (&additional_params, &row.additional_params) {
-                        (Some(submitted), Some(existing_raw))
-                            if marquee_integrations::http::redact_additional_params(existing_raw)
-                                == *submitted =>
-                        {
-                            Some(existing_raw.clone())
+                    let effective_additional_plain = if submitted_is_enc {
+                        if submitted_raw_additional != row.additional_params {
+                            return Err(CoreError::validation(
+                                "additional_params must not start with reserved prefix 'enc:'",
+                                Some("additional_params"),
+                            ));
                         }
-                        _ => additional_params.clone(),
+                        if !same_url_origin(&existing_base_url, &effective_base_url) {
+                            return Err(CoreError::validation(
+                                "Changing indexer base_url origin requires re-entering or clearing additional_params",
+                                Some("additional_params"),
+                            ));
+                        }
+                        existing_additional_params.clone()
+                    } else {
+                        match (&validated_additional_params, &existing_additional_params) {
+                            (Some(submitted), Some(existing_plain))
+                                if redact_additional_params(existing_plain) == *submitted =>
+                            {
+                                if !same_url_origin(&existing_base_url, &effective_base_url) {
+                                    return Err(CoreError::validation(
+                                        "Changing indexer base_url origin requires re-entering or clearing additional_params",
+                                        Some("additional_params"),
+                                    ));
+                                }
+                                Some(existing_plain.clone())
+                            }
+                            _ => validated_additional_params.clone(),
+                        }
                     };
+
+                    let stored_base_url = if input.protocol == IndexerProtocol::TorrentRss {
+                        encrypt_prefixed(
+                            &secret_key,
+                            &effective_base_url,
+                            &aad_indexer_base_url(row.id),
+                        )?
+                    } else {
+                        effective_base_url
+                    };
+                    let stored_additional_params = effective_additional_plain
+                        .as_deref()
+                        .map(|p| {
+                            encrypt_prefixed(
+                                &secret_key,
+                                p,
+                                &aad_indexer_additional_params(row.id),
+                            )
+                        })
+                        .transpose()?;
 
                     let mut active: indexers::ActiveModel = row.into();
                     active.name = Set(name);
                     active.protocol = Set(input.protocol.as_str().to_string());
-                    active.base_url = Set(base_url);
+                    active.base_url = Set(stored_base_url);
                     if let Some(key_opt) = new_key_op {
                         active.api_key_enc = Set(key_opt);
                     }
@@ -283,7 +457,7 @@ impl AcquisitionService {
                     active.download_client_id =
                         Set(input.download_client_id.map(DownloadClientId::as_i64));
                     active.api_path = Set(api_path);
-                    active.additional_params = Set(effective_additional_params);
+                    active.additional_params = Set(stored_additional_params);
                     active.retention_days = Set(input.retention_days.filter(|&d| d >= 0));
                     active.allow_insecure_tls = Set(input.allow_insecure_tls);
                     active.seed_ratio_limit = Set(seed_ratio_limit);
@@ -312,7 +486,7 @@ impl AcquisitionService {
             })
             .await?;
 
-        Ok(model_to_indexer_view(saved, dedup_tags))
+        Ok(self.indexer_model_to_view(saved, dedup_tags))
     }
 
     pub async fn delete_indexer(&self, id: IndexerId) -> Result<(), CoreError> {
@@ -382,48 +556,106 @@ impl AcquisitionService {
         let clean_url = validate_indexer_url(protocol, base_url)?;
         let clean_api_path = validate_api_path(api_path.as_deref())?;
         let clean_additional_params = validate_additional_params(additional_params.as_deref())?;
+        let existing_row = if let Some(id) = existing_id {
+            indexers::Entity::find_by_id(id.as_i64())
+                .one(self.db.read().conn())
+                .await?
+        } else {
+            None
+        };
+
+        let existing_decrypted = if let Some(ref row) = existing_row {
+            let dec_url = decrypt_prefixed(
+                &self.secret_key,
+                &row.base_url,
+                &aad_indexer_base_url(row.id),
+            )?;
+            let dec_params = decrypt_optional_prefixed(
+                &self.secret_key,
+                row.additional_params.as_deref(),
+                &aad_indexer_additional_params(row.id),
+            )?;
+            Some((dec_url, dec_params))
+        } else {
+            None
+        };
+
+        let effective_url = match existing_decrypted.as_ref() {
+            Some((existing_url, _))
+                if same_url_origin(existing_url, &clean_url)
+                    && (clean_url == redact_url_secrets(existing_url)
+                        || clean_url == redact_display_url(existing_url)) =>
+            {
+                existing_url.clone()
+            }
+            _ => clean_url,
+        };
+
+        let effective_additional_params = match (
+            clean_additional_params.as_deref(),
+            existing_decrypted.as_ref(),
+        ) {
+            (Some(submitted), Some((existing_url, Some(existing_params))))
+                if redact_additional_params(existing_params) == submitted =>
+            {
+                if !same_url_origin(existing_url, &effective_url) {
+                    return Err(CoreError::validation(
+                        "Testing indexer against a different base_url origin requires re-entering additional_params",
+                        Some("additional_params"),
+                    ));
+                }
+                Some(existing_params.clone())
+            }
+            _ => clean_additional_params,
+        };
+
         let resolved_key = match api_key.filter(|k| !k.trim().is_empty()) {
             Some(k) => Some(SecretString::new(k.trim().to_string().into())),
-            None => match existing_id {
-                Some(id) => {
-                    if let Some(row) = indexers::Entity::find_by_id(id.as_i64())
-                        .one(self.db.read().conn())
-                        .await?
-                    {
-                        match row.api_key_enc.as_deref() {
-                            Some(enc) => {
-                                if !same_url_origin(&row.base_url, &clean_url) {
-                                    return Err(CoreError::validation(
-                                        "Testing indexer against a different base_url origin requires providing a new api_key",
-                                        Some("api_key"),
-                                    ));
-                                }
-                                Some(
-                                    self.secret_key
-                                        .decrypt_with_aad(enc, &aad_indexer(row.id))?,
-                                )
-                            }
-                            None => None,
+            None => match (existing_row.as_ref(), existing_decrypted.as_ref()) {
+                (Some(row), Some((existing_url, _))) => match row.api_key_enc.as_deref() {
+                    Some(enc) => {
+                        if !same_url_origin(existing_url, &effective_url) {
+                            return Err(CoreError::validation(
+                                "Testing indexer against a different base_url origin requires providing a new api_key",
+                                Some("api_key"),
+                            ));
                         }
-                    } else {
-                        None
+                        Some(
+                            self.secret_key
+                                .decrypt_with_aad(enc, &aad_indexer(row.id))?,
+                        )
                     }
-                }
-                None => None,
+                    None => None,
+                },
+                _ => None,
             },
         };
+
+        let proxy_url = if existing_row.as_ref().is_some_and(|r| r.use_proxy) {
+            let Some(url) = configured_env_proxy_url() else {
+                return Err(CoreError::validation(
+                    "Indexer requires proxy (use_proxy = true) but no outbound proxy URL is configured",
+                    Some("use_proxy"),
+                ));
+            };
+            Some(url)
+        } else {
+            None
+        };
+
         let cfg = IndexerConfig {
             id: "test".to_string(),
             name: "test".to_string(),
             protocol,
-            base_url: clean_url,
+            base_url: effective_url,
             api_path: Some(clean_api_path),
             api_key: resolved_key,
             categories: Vec::new(),
             rate_limit_per_min: Some(60),
-            additional_params: clean_additional_params,
+            additional_params: effective_additional_params,
             retention_days: None,
             allow_insecure_tls,
+            proxy_url,
         };
         let client = HttpIndexerClient::new(
             self.http_factory.clone(),
@@ -465,15 +697,20 @@ impl AcquisitionService {
         &self,
         row: &indexers::Model,
     ) -> Result<HttpIndexerClient, CoreError> {
-        if row.use_proxy && configured_env_proxy_url().is_none() {
-            return Err(CoreError::validation(
-                format!(
-                    "Indexer '{}' requires proxy (use_proxy = true) but no outbound proxy URL is configured",
-                    row.name
-                ),
-                Some("use_proxy"),
-            ));
-        }
+        let proxy_url = if row.use_proxy {
+            let Some(url) = configured_env_proxy_url() else {
+                return Err(CoreError::validation(
+                    format!(
+                        "Indexer '{}' requires proxy (use_proxy = true) but no outbound proxy URL is configured",
+                        row.name
+                    ),
+                    Some("use_proxy"),
+                ));
+            };
+            Some(url)
+        } else {
+            None
+        };
         let protocol = row.protocol.parse::<IndexerProtocol>()?;
         let api_key = match row.api_key_enc.as_deref() {
             Some(enc) => Some(
@@ -482,19 +719,30 @@ impl AcquisitionService {
             ),
             None => None,
         };
+        let decrypted_base_url = decrypt_prefixed(
+            &self.secret_key,
+            &row.base_url,
+            &aad_indexer_base_url(row.id),
+        )?;
+        let decrypted_additional_params = decrypt_optional_prefixed(
+            &self.secret_key,
+            row.additional_params.as_deref(),
+            &aad_indexer_additional_params(row.id),
+        )?;
         let categories: Vec<i32> = serde_json::from_str(&row.categories_json).unwrap_or_default();
         let cfg = IndexerConfig {
             id: row.id.to_string(),
             name: row.name.clone(),
             protocol,
-            base_url: row.base_url.clone(),
+            base_url: decrypted_base_url,
             api_path: Some(row.api_path.clone()),
             api_key,
             categories,
             rate_limit_per_min: u32::try_from(row.rate_limit_per_min.max(1)).ok(),
-            additional_params: row.additional_params.clone(),
+            additional_params: decrypted_additional_params,
             retention_days: row.retention_days,
             allow_insecure_tls: row.allow_insecure_tls,
+            proxy_url,
         };
         Ok(HttpIndexerClient::new(
             self.http_factory.clone(),

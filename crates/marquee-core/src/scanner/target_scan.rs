@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -22,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::media_fs::{
-    ExtractedFileMetadata, extract_file_metadata, load_media_management_config, resolve_target_dir,
+    ExtractedFileMetadata, extract_file_metadata, is_within_recycle_bin,
+    load_media_management_config, resolve_target_dir,
 };
 use super::{
     PROBE_FAILED_SENTINEL, SCAN_DB_BATCH_CHUNK, ScannerService, is_probe_failed_sentinel,
@@ -60,6 +62,18 @@ impl ScannerService {
         opts: ScanOptions,
         cancel: CancellationToken,
     ) -> Result<TargetScanReport, CoreError> {
+        let (report, _warnings) = self.scan_target_inner(target_id, opts, cancel).await?;
+        Ok(report)
+    }
+
+    pub(super) async fn scan_target_inner(
+        &self,
+        target_id: VersionTargetId,
+        opts: ScanOptions,
+        cancel: CancellationToken,
+    ) -> Result<(TargetScanReport, Vec<String>), CoreError> {
+        let _target_lock = self.target_locks.lock_target(target_id).await;
+
         let ctx = self.load_target_scan_context(target_id).await?;
         let cfg = load_media_management_config(&self.config_store).await?;
         let profile = match ctx.target.quality_profile_id {
@@ -83,26 +97,60 @@ impl ScannerService {
             files_pruned: 0,
             unmapped_video_files: Vec::new(),
         };
+        let mut warnings = Vec::new();
 
         let root_path = PathBuf::from(&ctx.root_folder.path);
-        let (target_dir, root_is_empty, target_exists) =
-            resolve_target_scan_fs(root_path.clone(), ctx.target.folder_path.clone()).await?;
+        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
+        let fs_res = resolve_target_scan_fs(
+            root_path.clone(),
+            ctx.target.folder_path.clone(),
+            recycle_bin.clone(),
+        )
+        .await?;
 
-        let can_prune = opts.prune_missing && !(root_is_empty && !ctx.existing_files.is_empty());
+        let mut can_prune =
+            opts.prune_missing && !(fs_res.root_is_empty && !ctx.existing_files.is_empty());
 
-        if !target_exists {
-            if can_prune && !ctx.existing_files.is_empty() {
-                self.prune_missing_target_folder(
-                    target_id,
-                    &ctx,
-                    cfg.unmonitor_deleted_media,
-                    &profile,
-                    &ruleset,
-                    &mut report,
-                )
-                .await?;
+        match fs_res.target_status {
+            TargetFsStatus::Inaccessible(reason) => {
+                tracing::warn!(
+                    target_id = %target_id,
+                    folder = %ctx.target.folder_path,
+                    error = %reason,
+                    "aborting target scan with zero pruning due to filesystem/mount error"
+                );
+                warnings.push(format!(
+                    "Target {} ('{}') inaccessible ({reason}); aborted scan with zero pruning",
+                    target_id, ctx.target.label
+                ));
+                return Ok((report, warnings));
             }
-            return Ok(report);
+            TargetFsStatus::NotFound => {
+                if can_prune && !ctx.existing_files.is_empty() {
+                    self.prune_missing_target_folder(
+                        target_id,
+                        &ctx,
+                        cfg.unmonitor_deleted_media,
+                        &profile,
+                        &ruleset,
+                        &mut report,
+                    )
+                    .await?;
+                } else if opts.prune_missing && !ctx.existing_files.is_empty() && !can_prune {
+                    tracing::warn!(
+                        target_id = %target_id,
+                        root_folder = %ctx.root_folder.path,
+                        folder = %ctx.target.folder_path,
+                        "skipping target pruning because root folder appears empty or unmounted"
+                    );
+                    warnings.push(format!(
+                        "Root folder '{}' appears empty or unmounted; skipped pruning target {} ('{}')",
+                        ctx.root_folder.path, target_id, ctx.target.label
+                    ));
+                }
+                return Ok((report, warnings));
+            }
+            TargetFsStatus::Present => {}
         }
 
         let ffprobe_ok = if cfg.use_ffprobe {
@@ -111,9 +159,25 @@ impl ScannerService {
             false
         };
 
-        let recycle_bin = cfg.recycle_bin_path.as_deref().map(PathBuf::from);
-        let discovered =
-            discover_video_files_in_dir(root_path, target_dir, recycle_bin).await?;
+        let discovery =
+            discover_video_files_in_dir(root_path, fs_res.target_dir, recycle_bin).await?;
+        if !discovery.walk_errors.is_empty() {
+            can_prune = false;
+            let sample = discovery.walk_errors[0].as_str();
+            tracing::warn!(
+                target_id = %target_id,
+                folder = %ctx.target.folder_path,
+                walk_error_count = discovery.walk_errors.len(),
+                first_error = %sample,
+                "directory walk encountered I/O or permission errors; disabling pruning for this target scan"
+            );
+            warnings.push(format!(
+                "Target {} ('{}') encountered {} directory walk error(s) (first: {sample}); pruning disabled for safety",
+                target_id,
+                ctx.target.label,
+                discovery.walk_errors.len()
+            ));
+        }
 
         let mut existing_by_path: HashMap<String, &media_files::Model> = ctx
             .existing_files
@@ -122,9 +186,10 @@ impl ScannerService {
             .collect();
 
         let discovered: Vec<DiscoveredVideoFile> = if ctx.sibling_owned_paths.is_empty() {
-            discovered
+            discovery.files
         } else {
-            discovered
+            discovery
+                .files
                 .into_iter()
                 .filter(|f| {
                     existing_by_path.contains_key(&f.relative_path)
@@ -166,7 +231,7 @@ impl ScannerService {
             .await?;
         }
 
-        Ok(report)
+        Ok((report, warnings))
     }
 
     async fn load_target_scan_context(
@@ -566,22 +631,142 @@ impl ScannerService {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TargetFsStatus {
+    Present,
+    NotFound,
+    Inaccessible(String),
+}
+
+struct TargetScanFsResolution {
+    target_dir: PathBuf,
+    root_is_empty: bool,
+    target_status: TargetFsStatus,
+}
+
+fn is_root_sentinel_entry(
+    entry_name: &str,
+    entry_path: &Path,
+    root_path: &Path,
+    recycle_bin: Option<&Path>,
+) -> bool {
+    let lower = entry_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "lost+found"
+            | ".keep"
+            | ".gitkeep"
+            | "@eadir"
+            | "#recycle"
+            | "@recycle"
+            | ".ds_store"
+            | "thumbs.db"
+    ) {
+        return true;
+    }
+    if let Some(bin) = recycle_bin {
+        if is_within_recycle_bin(entry_path, Some(bin)) {
+            return true;
+        }
+        if let (Some(bin_parent), Some(bin_name)) = (bin.parent(), bin.file_name()) {
+            let same_parent = bin_parent == root_path
+                || matches!(
+                    (
+                        std::fs::canonicalize(bin_parent),
+                        std::fs::canonicalize(root_path),
+                    ),
+                    (Ok(bp), Ok(rp)) if bp == rp
+                );
+            if same_parent && entry_path.file_name() == Some(bin_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn root_has_only_sentinel_or_no_entries(root_path: &Path, recycle_bin: Option<&Path>) -> bool {
+    let Ok(rd) = std::fs::read_dir(root_path) else {
+        return true;
+    };
+    for entry_res in rd {
+        let Ok(entry) = entry_res else {
+            // Read error while enumerating root -> treat as degraded/empty to prevent pruning.
+            return true;
+        };
+        let entry_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !is_root_sentinel_entry(&name_str, &entry_path, root_path, recycle_bin) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn resolve_target_scan_fs(
     root_path: PathBuf,
     target_folder_rel: String,
-) -> Result<(PathBuf, bool, bool), CoreError> {
+    recycle_bin: Option<PathBuf>,
+) -> Result<TargetScanFsResolution, CoreError> {
     tokio::task::spawn_blocking(move || {
-        let root_exists = root_path.exists() && root_path.is_dir();
-        let root_is_empty = if root_exists {
-            std::fs::read_dir(&root_path)
-                .map(|mut rd| rd.next().is_none())
-                .unwrap_or(true)
-        } else {
-            true
+        let root_meta = match std::fs::metadata(&root_path) {
+            Ok(m) if m.is_dir() => m,
+            Ok(_) => {
+                return Ok(TargetScanFsResolution {
+                    target_dir: root_path.join(&target_folder_rel),
+                    root_is_empty: true,
+                    target_status: TargetFsStatus::Inaccessible(format!(
+                        "root folder '{}' is not a directory",
+                        root_path.display()
+                    )),
+                });
+            }
+            Err(e) => {
+                return Ok(TargetScanFsResolution {
+                    target_dir: root_path.join(&target_folder_rel),
+                    root_is_empty: true,
+                    target_status: TargetFsStatus::Inaccessible(format!(
+                        "root folder '{}': {e}",
+                        root_path.display()
+                    )),
+                });
+            }
         };
-        let target_dir = resolve_target_dir(&root_path, &target_folder_rel)?;
-        let target_exists = target_dir.exists();
-        Ok::<_, CoreError>((target_dir, root_is_empty, target_exists))
+        let _ = root_meta;
+
+        let root_is_empty =
+            root_has_only_sentinel_or_no_entries(&root_path, recycle_bin.as_deref());
+
+        let target_dir = match resolve_target_dir(&root_path, &target_folder_rel) {
+            Ok(dir) => dir,
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("cannot be inspected:") || msg.contains("is not accessible:") {
+                    return Ok(TargetScanFsResolution {
+                        target_dir: root_path.join(&target_folder_rel),
+                        root_is_empty,
+                        target_status: TargetFsStatus::Inaccessible(msg),
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let target_status = match std::fs::metadata(&target_dir) {
+            Ok(_) => TargetFsStatus::Present,
+            Err(e) if e.kind() == ErrorKind::NotFound => TargetFsStatus::NotFound,
+            Err(e) => TargetFsStatus::Inaccessible(format!(
+                "target path '{}': {e}",
+                target_dir.display()
+            )),
+        };
+
+        Ok::<_, CoreError>(TargetScanFsResolution {
+            target_dir,
+            root_is_empty,
+            target_status,
+        })
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Scan dir resolution panicked: {e}")))?
@@ -782,4 +967,74 @@ async fn prune_target_media_files_in_tx(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_target_scan_fs_ignores_mountpoint_sentinels_and_recycle_bin() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("nas-movies");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Populate mountpoint with only OS/NAS sentinel entries and an in-root recycle bin.
+        std::fs::create_dir_all(root.join("lost+found")).unwrap();
+        std::fs::create_dir_all(root.join("@eaDir")).unwrap();
+        std::fs::create_dir_all(root.join("#recycle")).unwrap();
+        std::fs::create_dir_all(root.join("@Recycle")).unwrap();
+        std::fs::create_dir_all(root.join(".marquee-trash")).unwrap();
+        std::fs::write(root.join(".keep"), b"").unwrap();
+        std::fs::write(root.join(".gitkeep"), b"").unwrap();
+        std::fs::write(root.join(".DS_Store"), b"").unwrap();
+        std::fs::write(root.join("Thumbs.db"), b"").unwrap();
+
+        let res = resolve_target_scan_fs(
+            root.clone(),
+            "Inception (2010)".to_string(),
+            Some(root.join(".marquee-trash")),
+        )
+        .await
+        .expect("resolved");
+        assert!(
+            res.root_is_empty,
+            "mountpoint containing only sentinel entries and recycle bin must be treated as empty"
+        );
+        assert_eq!(res.target_status, TargetFsStatus::NotFound);
+
+        // Adding one real media directory marks root non-empty.
+        std::fs::create_dir_all(root.join("Interstellar (2014)")).unwrap();
+        let res2 = resolve_target_scan_fs(
+            root.clone(),
+            "Inception (2010)".to_string(),
+            Some(root.join(".marquee-trash")),
+        )
+        .await
+        .expect("resolved");
+        assert!(!res2.root_is_empty);
+        assert_eq!(res2.target_status, TargetFsStatus::NotFound);
+    }
+
+    #[tokio::test]
+    async fn resolve_target_scan_fs_classifies_non_notfound_os_error_as_inaccessible() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("nas-movies");
+        std::fs::create_dir_all(&root).unwrap();
+        // Create a regular file where an intermediate path component is expected -> ENOTDIR (not NotFound).
+        std::fs::write(root.join("Collection"), b"not-a-dir").unwrap();
+
+        let res = resolve_target_scan_fs(
+            root,
+            "Collection/Inception (2010)".to_string(),
+            None,
+        )
+        .await
+        .expect("resolved");
+        assert!(
+            matches!(res.target_status, TargetFsStatus::Inaccessible(_)),
+            "non-NotFound OS error must be classified as Inaccessible, got {:?}",
+            res.target_status
+        );
+    }
 }

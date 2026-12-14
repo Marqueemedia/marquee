@@ -64,7 +64,9 @@ use crate::settings::{
 };
 use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
-use crate::targets::{JOB_TARGET_MOVE, TargetMoveJobHandler, TargetService};
+use crate::targets::{
+    JOB_TARGET_MOVE, TargetLockRegistry, TargetMoveJobHandler, TargetService,
+};
 
 struct RecomputeProfileCutoffsHandler;
 
@@ -163,9 +165,10 @@ impl AppRuntime {
             .with_jobs(jobs.clone())
             .with_config_store(config_store.clone());
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
-        let libraries = LibraryService::new(db.clone());
+        let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let catalog = CatalogService::new(db.clone(), events.clone());
+        let target_locks = Arc::new(TargetLockRegistry::new());
         let targets = TargetService::new(
             db.clone(),
             quality.clone(),
@@ -173,7 +176,8 @@ impl AppRuntime {
             events.clone(),
         )
         .with_routing(routing.clone())
-        .with_jobs(jobs.clone());
+        .with_jobs(jobs.clone())
+        .with_target_locks(target_locks.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();
@@ -187,7 +191,8 @@ impl AppRuntime {
             settings.clone(),
             events.clone(),
             ffprobe_semaphore.clone(),
-        );
+        )
+        .with_target_locks(target_locks);
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -195,7 +200,8 @@ impl AppRuntime {
             events.clone(),
             ffprobe_semaphore.clone(),
         )
-        .with_routing(routing.clone());
+        .with_routing(routing.clone())
+        .with_data_dir(data_dir.clone());
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -205,7 +211,8 @@ impl AppRuntime {
             events.clone(),
             http_factory.clone(),
             http_resilience.clone(),
-        );
+        )
+        .with_data_dir(data_dir.clone());
         let media_servers =
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
         let notifications =

@@ -41,12 +41,14 @@ pub async fn boot_runtime_with_data_dir(db_name: &str) -> (AppRuntime, TempDir) 
         .expect("connect_and_migrate");
     let key = Arc::new(SecretKey::ephemeral_for_tests());
     let http = HttpClientFactory::new_default();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create test data_dir");
     let runtime = AppRuntime::with_options(
         db,
         key.clone(),
         key.source,
         http,
-        dir.path().to_path_buf(),
+        data_dir,
     );
     let mut cfg = MediaManagementConfig::preset_trash();
     cfg.use_ffprobe = false;

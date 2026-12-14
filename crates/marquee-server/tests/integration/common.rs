@@ -32,12 +32,14 @@ pub async fn boot_test_env_with_proxy(
         .await
         .expect("connect and migrate");
     let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create test data_dir");
     let runtime = Arc::new(AppRuntime::with_options(
         db,
         key.clone(),
         key.source,
         HttpClientFactory::new_default(),
-        dir.path().to_path_buf(),
+        data_dir,
     ));
     let app = build_router(runtime.clone(), proxy);
     (dir, runtime, app)

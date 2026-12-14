@@ -131,6 +131,14 @@ pub async fn add_movie(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("library.manage")?;
+    let search_for_movie = body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMovie"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if search_for_movie {
+        principal.require_permission("queue.manage")?;
+    }
     if !scope.allows_media_type(MediaType::Movie) {
         return Err(ArrError::bad_request(
             "This Arr endpoint is not a Radarr/movie scope",
@@ -282,12 +290,7 @@ pub async fn add_movie(
         )
         .await?;
 
-    if body
-        .get("addOptions")
-        .and_then(|o| o.get("searchForMovie"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if search_for_movie {
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {

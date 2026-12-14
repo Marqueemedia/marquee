@@ -133,6 +133,19 @@ pub async fn add_series(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("library.manage")?;
+    let search_for_missing = body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForMissingEpisodes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let search_for_cutoff = body
+        .get("addOptions")
+        .and_then(|o| o.get("searchForCutoffUnmetEpisodes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if search_for_missing || search_for_cutoff {
+        principal.require_permission("queue.manage")?;
+    }
     if !scope.allows_media_type(MediaType::Series) {
         return Err(ArrError::bad_request(
             "This Arr endpoint is not a Sonarr/series scope",
@@ -340,12 +353,7 @@ pub async fn add_series(
         }
     }
 
-    if body
-        .get("addOptions")
-        .and_then(|o| o.get("searchForMissingEpisodes"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if search_for_missing || search_for_cutoff {
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {

@@ -17,7 +17,7 @@ use marquee_domain::{
     VersionTargetId,
 };
 use marquee_integrations::metadata::TmdbClient;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
@@ -27,7 +27,7 @@ use crate::error::CoreError;
 use crate::jobs::JobContext;
 use crate::media_fs::{load_media_management_config, resolve_target_dir};
 use crate::targets::{CreateVersionTargetInput, UpdateVersionTargetInput};
-use super::{MAX_UNMATCHED_FILES, ScannerService};
+use super::{MAX_UNMATCHED_FILES, SCAN_DB_BATCH_CHUNK, ScannerService};
 use super::discovery::{
     discover_unmatched_files, extract_embedded_tmdb_id, format_resolution_label,
     group_discovered_candidates,
@@ -145,6 +145,12 @@ impl ScannerService {
         }
 
         // 1. Rescan existing targets (retrying TMDB match for any unmatched items when TMDB is configured).
+        let prune_disabled_roots = if opts.prune_missing && !ctx.targets.is_empty() {
+            self.probe_mass_prune_circuit_breaker(&ctx, &mut report)
+                .await?
+        } else {
+            HashSet::new()
+        };
         let tmdb_matched_items = if tmdb_client.is_some() && !ctx.targets.is_empty() {
             self.load_tmdb_matched_item_ids(&ctx.targets).await
         } else {
@@ -186,11 +192,22 @@ impl ScannerService {
                 )
                 .await;
             }
+            let target_opts = if prune_disabled_roots.contains(&target.root_folder_id) {
+                ScanOptions {
+                    prune_missing: false,
+                    ..opts
+                }
+            } else {
+                opts
+            };
             match self
-                .scan_target(VersionTargetId::new(target.id), opts, cancel.clone())
+                .scan_target_inner(VersionTargetId::new(target.id), target_opts, cancel.clone())
                 .await
             {
-                Ok(target_report) => merge_target_scan_report(&mut report, target_report),
+                Ok((target_report, target_warnings)) => {
+                    merge_target_scan_report(&mut report, target_report);
+                    report.warnings.extend(target_warnings);
+                }
                 Err(err) => {
                     if cancel.is_cancelled() {
                         return Err(err);
@@ -362,6 +379,115 @@ impl ScannerService {
             resolved_scan_profile_id,
             best_match_ctx,
         })
+    }
+
+    /// Library-level mass-prune circuit breaker: for any root folder owning >= 5
+    /// targets with existing `media_files`, probe expected target paths before
+    /// scanning. If >= 80% appear missing/inaccessible in a single pass, disable
+    /// pruning for that root folder so a degraded/unmounted NAS share cannot wipe
+    /// or unmonitor the library.
+    async fn probe_mass_prune_circuit_breaker(
+        &self,
+        ctx: &LibraryScanContext,
+        report: &mut LibraryScanReport,
+    ) -> Result<HashSet<i64>, CoreError> {
+        const MIN_TARGETS_FOR_BREAKER: usize = 5;
+        const MISSING_THRESHOLD_PCT: usize = 80;
+
+        let target_ids: Vec<i64> = ctx.targets.iter().map(|t| t.id).collect();
+        let targets_with_files: HashSet<i64> = {
+            let conn = self.db.read().conn();
+            let mut with_files = HashSet::new();
+            for chunk in target_ids.chunks(SCAN_DB_BATCH_CHUNK) {
+                let rows: Vec<i64> = media_files::Entity::find()
+                    .select_only()
+                    .column(media_files::Column::VersionTargetId)
+                    .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
+                    .into_tuple()
+                    .all(conn)
+                    .await?;
+                with_files.extend(rows);
+            }
+            with_files
+        };
+
+        let rf_path_by_id: HashMap<i64, String> = ctx
+            .root_folders
+            .iter()
+            .map(|rf| (rf.id, rf.path.clone()))
+            .collect();
+        let mut by_root: HashMap<i64, Vec<String>> = HashMap::new();
+        for t in &ctx.targets {
+            if targets_with_files.contains(&t.id) {
+                by_root
+                    .entry(t.root_folder_id)
+                    .or_default()
+                    .push(t.folder_path.clone());
+            }
+        }
+
+        let probe_specs: Vec<(i64, String, Vec<String>)> = by_root
+            .into_iter()
+            .filter(|(_, folders)| folders.len() >= MIN_TARGETS_FOR_BREAKER)
+            .filter_map(|(rf_id, folders)| {
+                rf_path_by_id
+                    .get(&rf_id)
+                    .map(|rf_path| (rf_id, rf_path.clone(), folders))
+            })
+            .collect();
+
+        if probe_specs.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let tripped = tokio::task::spawn_blocking(move || {
+            let mut tripped_roots = Vec::new();
+            for (rf_id, rf_path, folders) in probe_specs {
+                let total = folders.len();
+                let root = Path::new(&rf_path);
+                let mut missing_or_error = 0usize;
+                for folder_rel in &folders {
+                    let accessible = resolve_target_dir(root, folder_rel)
+                        .ok()
+                        .and_then(|dir| std::fs::metadata(&dir).ok())
+                        .is_some();
+                    if !accessible {
+                        missing_or_error += 1;
+                    }
+                }
+                if missing_or_error.saturating_mul(100)
+                    >= total.saturating_mul(MISSING_THRESHOLD_PCT)
+                {
+                    tripped_roots.push((rf_id, rf_path, missing_or_error, total));
+                }
+            }
+            tripped_roots
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Mass-prune circuit breaker probe panicked: {e}"
+            ))
+        })?;
+
+        let mut prune_disabled_roots = HashSet::new();
+        for (rf_id, rf_path, missing_count, total) in tripped {
+            tracing::error!(
+                library_id = ctx.library.id,
+                library = %ctx.library.name,
+                root_folder_id = rf_id,
+                root_folder = %rf_path,
+                missing_targets = missing_count,
+                total_targets_with_files = total,
+                "mass-prune circuit breaker tripped: >= 80% of targets with media files appear missing or inaccessible; disabling pruning for this root folder"
+            );
+            report.warnings.push(format!(
+                "Mass-prune circuit breaker tripped for root folder '{rf_path}': {missing_count}/{total} targets with media files appear missing or inaccessible; pruning disabled for safety"
+            ));
+            prune_disabled_roots.insert(rf_id);
+        }
+
+        Ok(prune_disabled_roots)
     }
 
     async fn load_tmdb_matched_item_ids(&self, targets: &[version_targets::Model]) -> HashSet<i64> {
@@ -1087,20 +1213,23 @@ async fn discover_library_candidates(
         }
         let rf_path = PathBuf::from(&rf.path);
         let rf_check_path = rf_path.clone();
-        let rf_accessible = tokio::task::spawn_blocking(move || {
-            rf_check_path.exists() && rf_check_path.is_dir()
+        let rf_check = tokio::task::spawn_blocking(move || match std::fs::metadata(&rf_check_path) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err("path is not a directory".to_string()),
+            Err(e) => Err(e.to_string()),
         })
         .await
-        .unwrap_or(false);
-        if !rf_accessible {
+        .unwrap_or_else(|e| Err(format!("probe panicked: {e}")));
+        if let Err(reason) = rf_check {
             tracing::warn!(
                 library_id = ctx.library.id,
                 library = %ctx.library.name,
                 root_folder = %rf.path,
+                error = %reason,
                 "root folder missing or inaccessible during library scan"
             );
             report.warnings.push(format!(
-                "Root folder '{}' does not exist or is not a directory",
+                "Root folder '{}' is missing or inaccessible ({reason})",
                 rf.path
             ));
             continue;

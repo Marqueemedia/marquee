@@ -104,21 +104,17 @@ pub(super) fn is_seeding_finished(
     indexer: Option<&indexers::Model>,
 ) -> bool {
     let status = item.status.to_ascii_lowercase();
-    if status == "completed" || (status == "paused" && item.progress_pct >= 100.0) {
-        return true;
-    }
-    if status != "seeding" || item.progress_pct < 100.0 {
+    let is_paused_or_completed_100 =
+        status == "completed" || (status == "paused" && item.progress_pct >= 100.0);
+    let is_seeding_100 = status == "seeding" && item.progress_pct >= 100.0;
+    if !is_paused_or_completed_100 && !is_seeding_100 {
         return false;
     }
 
     let ratio_limit = indexer
         .and_then(|i| i.seed_ratio_limit)
-        .or(cfg.default_seed_ratio_limit);
-    if let Some(limit) = ratio_limit.filter(|r| r.is_finite() && *r >= 0.0)
-        && item.seed_ratio.is_some_and(|r| r >= limit)
-    {
-        return true;
-    }
+        .or(cfg.default_seed_ratio_limit)
+        .filter(|r| r.is_finite() && *r >= 0.0);
 
     let is_season_pack = episode_ids.len() > 1;
     let time_limit_mins = if is_season_pack {
@@ -130,8 +126,21 @@ pub(super) fn is_seeding_finished(
         indexer
             .and_then(|i| i.seed_time_limit_mins)
             .or(cfg.default_seed_time_limit_mins)
-    };
-    if let Some(mins) = time_limit_mins.filter(|m| *m >= 0) {
+    }
+    .filter(|m| *m >= 0);
+
+    let has_explicit_limits = ratio_limit.is_some() || time_limit_mins.is_some();
+    if !has_explicit_limits {
+        return is_paused_or_completed_100;
+    }
+
+    if let Some(limit) = ratio_limit
+        && item.seed_ratio.is_some_and(|r| r >= limit)
+    {
+        return true;
+    }
+
+    if let Some(mins) = time_limit_mins {
         let limit_secs = i64::from(mins).saturating_mul(60);
         if item.seed_time_secs.is_some_and(|s| s >= limit_secs) {
             return true;
@@ -272,6 +281,135 @@ mod tests {
         assert!(!path_is_within(
             "/array/downloads2/Movie",
             "/array/downloads"
+        ));
+    }
+
+    fn sample_torrent_item(
+        status: &str,
+        progress_pct: f64,
+        seed_ratio: Option<f64>,
+        seed_time_secs: Option<i64>,
+    ) -> QueueItem {
+        QueueItem {
+            client_id: "1".to_string(),
+            client_name: "qBit".to_string(),
+            client_type: marquee_domain::DownloadClientType::Qbittorrent,
+            protocol: DownloadProtocol::Torrent,
+            external_id: "abc123".to_string(),
+            title: "Movie.2025.2160p".to_string(),
+            category: Some("movies".to_string()),
+            labels: Vec::new(),
+            status: status.to_string(),
+            status_detail: None,
+            size_bytes: 1_000_000,
+            remaining_bytes: 0,
+            progress_pct,
+            download_speed_bps: 0,
+            eta_seconds: None,
+            seed_ratio,
+            seed_time_secs,
+            is_metadata_stalled: false,
+            is_stalled: false,
+            seeder_count: Some(5),
+            remote_output_path: Some("/downloads/Movie.2025.2160p".to_string()),
+            mapped_output_path: None,
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn paused_or_completed_100pct_torrent_must_satisfy_configured_seed_limits() {
+        let cfg = AutomationSettings {
+            default_seed_ratio_limit: Some(1.0),
+            default_seed_time_limit_mins: Some(1440),
+            ..Default::default()
+        };
+
+        // Paused or stopped/completed at 100% with ratio 0.2 < 1.0 and time 10m < 1440m -> NOT finished!
+        let paused_under = sample_torrent_item("paused", 100.0, Some(0.2), Some(600));
+        assert!(!is_seeding_finished(&paused_under, &[], &cfg, None));
+        let completed_under = sample_torrent_item("completed", 100.0, Some(0.2), Some(600));
+        assert!(!is_seeding_finished(&completed_under, &[], &cfg, None));
+
+        // Meeting ratio threshold -> finished.
+        let paused_ratio_met = sample_torrent_item("paused", 100.0, Some(1.0), Some(600));
+        assert!(is_seeding_finished(&paused_ratio_met, &[], &cfg, None));
+
+        // Meeting seed time threshold -> finished.
+        let completed_time_met =
+            sample_torrent_item("completed", 100.0, Some(0.2), Some(1440 * 60));
+        assert!(is_seeding_finished(&completed_time_met, &[], &cfg, None));
+
+        // No explicit limits configured -> paused/completed 100% is finished, seeding is not.
+        let no_limits = AutomationSettings::default();
+        assert!(is_seeding_finished(&paused_under, &[], &no_limits, None));
+        assert!(is_seeding_finished(&completed_under, &[], &no_limits, None));
+        let seeding_no_limits = sample_torrent_item("seeding", 100.0, Some(0.2), Some(600));
+        assert!(!is_seeding_finished(
+            &seeding_no_limits,
+            &[],
+            &no_limits,
+            None
+        ));
+    }
+
+    #[test]
+    fn paused_season_pack_respects_indexer_season_pack_seed_time_limit() {
+        let cfg = AutomationSettings::default();
+        let now = chrono::Utc::now().fixed_offset();
+        let indexer = indexers::Model {
+            id: 1,
+            name: "PrivateTracker".to_string(),
+            protocol: "torznab".to_string(),
+            base_url: "https://tracker.example".to_string(),
+            api_key_enc: None,
+            categories_json: "[]".to_string(),
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 25,
+            rate_limit_per_min: 30,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: "/api".to_string(),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            total_queries: 0,
+            total_failures: 0,
+            consecutive_failures: 0,
+            avg_response_ms: 0,
+            last_error: None,
+            backoff_until: None,
+            last_checked_at: None,
+            seed_ratio_limit: Some(2.0),
+            seed_time_limit_mins: Some(1440),
+            season_pack_seed_time_mins: Some(2880),
+            freeleech_mode: "none".to_string(),
+            skip_stalled_strikes: false,
+            last_rss_guid: None,
+            last_rss_pub_date: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let season_eps = vec![EpisodeId::new(1), EpisodeId::new(2)];
+        // 1500m satisfies single-ep limit (1440m) but NOT season pack limit (2880m).
+        let under_pack = sample_torrent_item("completed", 100.0, Some(0.5), Some(1500 * 60));
+        assert!(!is_seeding_finished(
+            &under_pack,
+            &season_eps,
+            &cfg,
+            Some(&indexer)
+        ));
+        // 2880m satisfies season pack limit.
+        let met_pack = sample_torrent_item("completed", 100.0, Some(0.5), Some(2880 * 60));
+        assert!(is_seeding_finished(
+            &met_pack,
+            &season_eps,
+            &cfg,
+            Some(&indexer)
         ));
     }
 }

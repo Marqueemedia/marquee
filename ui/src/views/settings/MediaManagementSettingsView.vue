@@ -154,8 +154,11 @@ async function saveConfig(): Promise<void> {
         .filter(Boolean),
       recycle_bin_path: config.value.recycle_bin_path?.trim() || null,
       recycle_bin_cleanup_days: toFiniteInt(config.value.recycle_bin_cleanup_days, 7, {
-        min: 1,
+        min: 0,
         max: 3650,
+      }),
+      minimum_free_space_mb: toFiniteInt(config.value.minimum_free_space_mb, 100, {
+        min: 0,
       }),
     };
     config.value = await putMediaManagementConfig(body);

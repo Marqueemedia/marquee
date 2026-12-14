@@ -472,6 +472,8 @@ pub async fn csrf_guard_middleware(
             | "/api/v1/auth/plex/poll"
             | "/auth/oidc/start"
             | "/api/v1/auth/oidc/start"
+            | "/auth/oidc/callback"
+            | "/api/v1/auth/oidc/callback"
             | "/auth/forward"
             | "/api/v1/auth/forward"
     );

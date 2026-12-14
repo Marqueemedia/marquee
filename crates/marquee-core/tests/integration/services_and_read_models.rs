@@ -2682,3 +2682,825 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
         Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "scan_quality_profile_id"
     ));
 }
+
+#[tokio::test]
+async fn backup_restore_semantic_validation_and_library_root_boundaries() {
+    let (runtime, data_dir) = boot_runtime().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let movies_root = media_dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+
+    // 1. LibraryService with data_dir configured rejects root, system dirs, symlinks, and data_dir overlaps.
+    let lib_svc = runtime
+        .libraries
+        .clone()
+        .with_data_dir(data_dir.path().to_path_buf());
+    let valid_lib = lib_svc
+        .create(CreateLibraryInput {
+            name: "Bounded Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("sibling media dir outside data_dir must succeed");
+
+    for bad_root in [
+        "/".to_string(),
+        "/etc".to_string(),
+        "/proc/self".to_string(),
+        data_dir.path().to_string_lossy().to_string(),
+        data_dir.path().join("backups").to_string_lossy().to_string(),
+        data_dir
+            .path()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ] {
+        assert!(
+            matches!(
+                lib_svc.add_root_folder(valid_lib.id, &bad_root, false).await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "expected root folder '{bad_root}' to be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let symlink_root = media_dir.path().join("sym_movies");
+        std::os::unix::fs::symlink(&movies_root, &symlink_root).unwrap();
+        assert!(matches!(
+            lib_svc
+                .add_root_folder(valid_lib.id, symlink_root.to_str().unwrap(), false)
+                .await,
+            Err(marquee_core::CoreError::Validation { .. })
+        ));
+    }
+
+    // 2. Backup restore rejects unknown keys, plaintext prowlarr.api_key, >64 settings,
+    //    lockout auth settings, unknown roles, wildcard CIDRs, bad chmod, and conflicting recycle_bin_path.
+    let make_snapshot = |rows: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "created_at": Utc::now(),
+            "marquee_version": "2.0.0",
+            "settings": rows
+        }))
+        .unwrap()
+    };
+
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "unknown-key.json",
+            json!([{ "key": "arbitrary.injected", "schema_version": 1, "value_text": "x", "encrypted": false }]),
+        ),
+        (
+            "plaintext-prowlarr.json",
+            json!([{ "key": "prowlarr.api_key", "schema_version": 1, "value_text": "plain-secret", "encrypted": false }]),
+        ),
+        (
+            "auth-lockout.json",
+            json!([{ "key": "settings.auth", "schema_version": 1, "value_text": "{\"local_auth_enabled\":false,\"session_lifetime_days\":30}", "encrypted": false }]),
+        ),
+        (
+            "auth-unknown-role.json",
+            json!([{ "key": "settings.auth", "schema_version": 1, "value_text": "{\"local_auth_enabled\":true,\"session_lifetime_days\":30,\"oidc\":{\"default_role\":\"NonExistentRole\"}}", "encrypted": false }]),
+        ),
+        (
+            "general-wildcard-cidr.json",
+            json!([{ "key": "settings.general", "schema_version": 1, "value_text": "{\"instance_name\":\"Bad\",\"trusted_proxies\":[\"0.0.0.0/0\"]}", "encrypted": false }]),
+        ),
+        (
+            "mm-bad-chmod.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": "{\"set_permissions\":true,\"chmod_folder\":\"4777\",\"chmod_file\":\"644\"}", "encrypted": false }]),
+        ),
+        (
+            "mm-recycle-overlap-root.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": serde_json::to_string(&json!({"recycle_bin_path": movies_root.to_string_lossy()})).unwrap(), "encrypted": false }]),
+        ),
+        (
+            "mm-recycle-in-data-dir.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": serde_json::to_string(&json!({"recycle_bin_path": data_dir.path().join("data").join("recycle").to_string_lossy()})).unwrap(), "encrypted": false }]),
+        ),
+    ];
+
+    for (fname, rows) in cases {
+        let payload = make_snapshot(rows);
+        assert!(
+            matches!(
+                runtime.system.restore_backup_bytes(fname, &payload).await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "expected backup '{fname}' to be rejected"
+        );
+    }
+
+    // Over 64 settings rejected
+    let too_many: Vec<serde_json::Value> = (0..65)
+        .map(|i| json!({ "key": format!("settings.k{i}"), "schema_version": 1, "value_text": "{}", "encrypted": false }))
+        .collect();
+    let too_many_payload = make_snapshot(serde_json::Value::Array(too_many));
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("too-many.json", &too_many_payload)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+}
+
+#[tokio::test]
+async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() {
+    use marquee_core::{
+        AuditContext, AutomationSettings, CreateUserInput, PermissionOverrideInput,
+        SaveDownloadClientInput, SaveIndexerInput, SaveMediaServerInput,
+        SaveNotificationChannelInput, SaveRemotePathMappingInput, SaveRoleInput, SetupRequest,
+        UpdateAuthSettingsInput, UpdateAutomationSettingsInput, UpdateUserInput,
+    };
+    use marquee_db::entities::{indexers, notification_channels};
+    use marquee_domain::{
+        DownloadClientType, FreeleechMode, IndexerProtocol, MediaServerType,
+        NotificationChannelType, PermissionEffect,
+    };
+    use sea_orm::EntityTrait;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (runtime, data_dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            SetupRequest {
+                username: "admin".to_string(),
+                email: Some("admin@example.com".to_string()),
+                password: "StrongPassword123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Audit 01 #3: AcquisitionService::with_data_dir rejects root, system dirs, symlinks, and data_dir overlaps.
+    let acq = runtime
+        .acquisition
+        .clone()
+        .with_data_dir(data_dir.path().to_path_buf());
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let ok_watch = outside_tmp.path().join("watch");
+    std::fs::create_dir_all(&ok_watch).unwrap();
+
+    for bad_path in [
+        "/".to_string(),
+        "C:\\".to_string(),
+        "/etc".to_string(),
+        "/proc/self".to_string(),
+        data_dir.path().to_string_lossy().to_string(),
+        data_dir.path().join("sub").to_string_lossy().to_string(),
+        data_dir
+            .path()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ] {
+        assert!(
+            matches!(
+                acq.create_download_client(SaveDownloadClientInput {
+                    name: "Bad BH".to_string(),
+                    client_type: DownloadClientType::TorrentBlackhole,
+                    base_url: bad_path.clone(),
+                    username: None,
+                    secret: None,
+                    category_movies: None,
+                    category_tv: None,
+                    category_anime: None,
+                    priority: 1,
+                    enabled: true,
+                    remove_completed: false,
+                    remove_failed: false,
+                    add_paused: false,
+                    ignore_tls_errors: false,
+                    seed_relocate_path: None,
+                    tag_ids: vec![],
+                })
+                .await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "blackhole must reject {bad_path}"
+        );
+        assert!(
+            matches!(
+                acq.create_remote_path_mapping(SaveRemotePathMappingInput {
+                    host: "seedbox".to_string(),
+                    remote_path: "/downloads".to_string(),
+                    local_path: bad_path.clone(),
+                })
+                .await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "RPM local_path must reject {bad_path}"
+        );
+    }
+
+    // 2. Audit 04 #1: Two-step same_url_origin secret exfiltration blocked in auth & automation settings.
+    let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
+    auth_cfg.oidc.issuer_url = "https://idp.trusted.example".to_string();
+    auth_cfg.oidc.client_id = "marquee-client".to_string();
+    let saved_auth = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg.clone(),
+            oidc_client_secret: Some("oidc-super-secret".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(saved_auth.has_oidc_client_secret);
+
+    // Step 1: clearing issuer_url while omitting secret MUST clear the stored secret automatically.
+    let mut cleared_issuer_cfg = auth_cfg.clone();
+    cleared_issuer_cfg.oidc.issuer_url = String::new();
+    let after_clear = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: cleared_issuer_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    assert!(!after_clear.has_oidc_client_secret);
+    assert!(
+        runtime
+            .settings
+            .get_auth_secrets()
+            .await
+            .unwrap()
+            .oidc_client_secret
+            .is_none()
+    );
+
+    // Also setting a secret with empty issuer_url then setting issuer_url without secret MUST fail.
+    let mut no_issuer = auth_cfg.clone();
+    no_issuer.oidc.issuer_url = String::new();
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: no_issuer,
+            oidc_client_secret: Some("orphan-secret".to_string()),
+        })
+        .await
+        .unwrap();
+    let mut evil_issuer = auth_cfg.clone();
+    evil_issuer.oidc.issuer_url = "https://attacker.example".to_string();
+    assert!(matches!(
+        runtime
+            .settings
+            .update_auth(UpdateAuthSettingsInput {
+                settings: evil_issuer,
+                oidc_client_secret: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "oidc_client_secret"
+    ));
+
+    // Automation cross_seed_webhook_url two-step check.
+    let auto = AutomationSettings {
+        cross_seed_webhook_url: Some("http://127.0.0.1:2468/api/webhook".to_string()),
+        ..Default::default()
+    };
+    let saved_auto = runtime
+        .settings
+        .update_automation_with_secrets(UpdateAutomationSettingsInput {
+            settings: auto.clone(),
+            cross_seed_api_key: Some("cs-secret-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(saved_auto.has_cross_seed_api_key);
+
+    let mut cleared_auto = auto.clone();
+    cleared_auto.cross_seed_webhook_url = None;
+    let after_clear_auto = runtime
+        .settings
+        .update_automation_with_secrets(UpdateAutomationSettingsInput {
+            settings: cleared_auto,
+            cross_seed_api_key: None,
+        })
+        .await
+        .unwrap();
+    assert!(!after_clear_auto.has_cross_seed_api_key);
+
+    // 3. DELTA-2: Cross-type and TLS downgrade guards on MediaServerService & NotificationService.
+    let ms = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Plex Guard".to_string(),
+                server_type: MediaServerType::Plex,
+                base_url: "https://plex.local:32400".to_string(),
+                api_token: Some("plex-tok-secret".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Cross-type update without re-entering token must fail.
+    assert!(matches!(
+        runtime
+            .media_servers
+            .update(
+                ms.id,
+                SaveMediaServerInput {
+                    name: "Plex Guard".to_string(),
+                    server_type: MediaServerType::Jellyfin,
+                    base_url: "https://plex.local:32400".to_string(),
+                    api_token: None,
+                    plex_discovery_token: None,
+                    plex_machine_id: None,
+                    allow_insecure_tls: false,
+                    enabled: false,
+                    notify_on_import: true,
+                    notify_on_upgrade: true,
+                    notify_on_rename: true,
+                    notify_on_delete: true,
+                    path_mappings: vec![],
+                },
+                None,
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // TLS downgrade in test_unsaved without re-entering token must fail.
+    assert!(matches!(
+        runtime
+            .media_servers
+            .test_unsaved(
+                SaveMediaServerInput {
+                    name: "Plex Guard".to_string(),
+                    server_type: MediaServerType::Plex,
+                    base_url: "https://plex.local:32400".to_string(),
+                    api_token: None,
+                    plex_discovery_token: None,
+                    plex_machine_id: None,
+                    allow_insecure_tls: true,
+                    enabled: false,
+                    notify_on_import: true,
+                    notify_on_upgrade: true,
+                    notify_on_rename: true,
+                    notify_on_delete: true,
+                    path_mappings: vec![],
+                },
+                Some(ms.id),
+                None,
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // 4. Audit 04 #2: Encrypt & redact TorrentRss base_url, additional_params, and Slack webhook config.url.
+    let rss_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rss"))
+        .and(query_param("passkey", "tracker-secret-999"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel><item><title>Movie.2025.1080p</title><link>https://ex/1.torrent</link></item></channel></rss>"#,
+        ))
+        .expect(2)
+        .mount(&rss_srv)
+        .await;
+
+    let rss_url_raw = format!("{}/rss?passkey=tracker-secret-999&freeleech=1", rss_srv.uri());
+    let created_rss = acq
+        .create_indexer(SaveIndexerInput {
+            name: "Private RSS".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: rss_url_raw.clone(),
+            api_key: None,
+            categories: vec![],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: false,
+            enable_automatic_search: false,
+            priority: 10,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: None,
+            additional_params: Some("passkey=param-secret-777&freeleech=1".to_string()),
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // View redacts both base_url and additional_params.
+    assert!(!created_rss.base_url.contains("tracker-secret-999"));
+    assert!(created_rss.base_url.contains("passkey=REDACTED"));
+    assert_eq!(
+        created_rss.additional_params.as_deref(),
+        Some("passkey=REDACTED&freeleech=1")
+    );
+
+    // Raw DB row stores both encrypted with `enc:` prefix.
+    let raw_idx = indexers::Entity::find_by_id(created_rss.id.as_i64())
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_idx.base_url.starts_with("enc:"));
+    assert!(!raw_idx.base_url.contains("tracker-secret-999"));
+    assert!(
+        raw_idx
+            .additional_params
+            .as_deref()
+            .is_some_and(|s| s.starts_with("enc:") && !s.contains("param-secret-777"))
+    );
+
+    // Updating with the redacted URL & additional_params on same origin preserves the real secrets!
+    let updated_rss = acq
+        .update_indexer(
+            created_rss.id,
+            SaveIndexerInput {
+                name: "Private RSS Renamed".to_string(),
+                protocol: IndexerProtocol::TorrentRss,
+                base_url: created_rss.base_url.clone(),
+                api_key: None,
+                categories: vec![],
+                enabled: true,
+                enable_rss: true,
+                enable_interactive_search: false,
+                enable_automatic_search: false,
+                priority: 5,
+                rate_limit_per_min: 60,
+                minimum_seeders: 0,
+                use_proxy: false,
+                download_client_id: None,
+                api_path: None,
+                additional_params: created_rss.additional_params.clone(),
+                retention_days: None,
+                allow_insecure_tls: false,
+                seed_ratio_limit: None,
+                seed_time_limit_mins: None,
+                season_pack_seed_time_mins: None,
+                freeleech_mode: FreeleechMode::None,
+                skip_stalled_strikes: false,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated_rss.base_url.contains("passkey=REDACTED"));
+
+    // Live test_indexer & test_indexer_config with redacted URL both send the real decrypted passkey.
+    acq.test_indexer(created_rss.id).await.unwrap();
+    acq.test_indexer_config(
+        Some(created_rss.id),
+        IndexerProtocol::TorrentRss,
+        &updated_rss.base_url,
+        None,
+        None,
+        false,
+        updated_rss.additional_params.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Notification channel with secret webhook URL is encrypted in DB, redacted in view, and guarded on type/TLS change.
+    let hook_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/services/T11111/B22222/super-slack-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&hook_srv)
+        .await;
+    let slack_url = format!("{}/services/T11111/B22222/super-slack-secret", hook_srv.uri());
+    let notif = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Slack Secret Hook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some(slack_url),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        notif
+            .config
+            .url
+            .as_deref()
+            .is_some_and(|u| u.ends_with("/services/T11111/B22222/REDACTED"))
+    );
+    let raw_notif = notification_channels::Entity::find_by_id(notif.id.as_i64())
+        .one(runtime.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw_notif.config_json.contains("\"enc:"));
+    assert!(!raw_notif.config_json.contains("super-slack-secret"));
+
+    // Cross-type change or TLS downgrade while submitting the redacted secret URL must be rejected.
+    assert!(matches!(
+        runtime
+            .notifications
+            .update(
+                notif.id,
+                SaveNotificationChannelInput {
+                    name: "Slack Secret Hook".to_string(),
+                    channel_type: NotificationChannelType::Ntfy,
+                    enabled: true,
+                    allow_insecure_tls: false,
+                    on_grab: true,
+                    on_import: true,
+                    on_upgrade: true,
+                    on_rename: false,
+                    on_delete: false,
+                    on_download_failed: true,
+                    on_health_issue: true,
+                    config: notif.config.clone(),
+                    secrets: None,
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+    assert!(matches!(
+        runtime
+            .notifications
+            .test_unsaved(
+                SaveNotificationChannelInput {
+                    name: "Slack Secret Hook".to_string(),
+                    channel_type: NotificationChannelType::Webhook,
+                    enabled: true,
+                    allow_insecure_tls: true,
+                    on_grab: true,
+                    on_import: true,
+                    on_upgrade: true,
+                    on_rename: false,
+                    on_delete: false,
+                    on_download_failed: true,
+                    on_health_issue: true,
+                    config: notif.config.clone(),
+                    secrets: None,
+                },
+                Some(notif.id),
+            )
+            .await,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+
+    // Same-origin test_unsaved with the redacted URL preserves and delivers to the real URL.
+    runtime
+        .notifications
+        .test_unsaved(
+            SaveNotificationChannelInput {
+                name: "Slack Secret Hook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: notif.config.clone(),
+                secrets: None,
+            },
+            Some(notif.id),
+        )
+        .await
+        .unwrap();
+
+    // 5. Audit 02 #3: Delegated system.users anti-escalation checks.
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let admin_role_id = roles.iter().find(|r| r.name == "Admin").unwrap().id;
+    let viewer_role_id = roles.iter().find(|r| r.name == "Viewer").unwrap().id;
+
+    let user_mgr_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "UserAdminDelegated".to_string(),
+                description: Some("Delegated user manager".to_string()),
+                permissions: vec!["system.users".to_string(), "library.view".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let delegated = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "delegated_mgr".to_string(),
+                email: None,
+                password: Some("DelegatedPass123!".to_string()),
+                role_ids: vec![user_mgr_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Delegated user CANNOT assign Admin role when creating a user.
+    assert!(matches!(
+        runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: "escalated_admin".to_string(),
+                    email: None,
+                    password: Some("EscPass123!".to_string()),
+                    role_ids: vec![admin_role_id],
+                    disabled: false,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CANNOT create a role with system.settings.
+    assert!(matches!(
+        runtime
+            .iam
+            .create_role(
+                SaveRoleInput {
+                    name: "SneakyAdmin".to_string(),
+                    description: None,
+                    permissions: vec!["system.settings".to_string()],
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CANNOT modify, reset password of, override, or delete the Admin user.
+    assert!(matches!(
+        runtime
+            .iam
+            .update_user(
+                admin.user_id,
+                UpdateUserInput {
+                    username: None,
+                    email: None,
+                    password: Some("HijackedPass123!".to_string()),
+                    role_ids: None,
+                    disabled: None,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .iam
+            .delete_user(admin.user_id, Some(delegated.id), AuditContext::default())
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        runtime
+            .iam
+            .set_user_permission_overrides(
+                admin.user_id,
+                vec![],
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CAN create a Viewer user (subset of its permissions: wait — Viewer has calendar.view
+    // which delegated does NOT hold! So Viewer must also be rejected, while a role with only library.view succeeds!).
+    assert!(matches!(
+        runtime
+            .iam
+            .create_user(
+                CreateUserInput {
+                    username: "viewer_attempt".to_string(),
+                    email: None,
+                    password: Some("ViewerPass123!".to_string()),
+                    role_ids: vec![viewer_role_id],
+                    disabled: false,
+                },
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    let lib_only_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "LibViewerOnly".to_string(),
+                description: None,
+                permissions: vec!["library.view".to_string()],
+            },
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let lower_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "lower_user".to_string(),
+                email: None,
+                password: Some("LowerPass123!".to_string()),
+                role_ids: vec![lib_only_role.id],
+                disabled: false,
+            },
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Delegated user CANNOT grant system.settings override to lower_user.
+    assert!(matches!(
+        runtime
+            .iam
+            .set_user_permission_overrides(
+                lower_user.id,
+                vec![PermissionOverrideInput {
+                    permission: "system.settings".to_string(),
+                    effect: PermissionEffect::Grant,
+                }],
+                Some(delegated.id),
+                AuditContext::default(),
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Delegated user CAN delete lower_user and lib_only_role.
+    runtime
+        .iam
+        .delete_user(lower_user.id, Some(delegated.id), AuditContext::default())
+        .await
+        .unwrap();
+    runtime
+        .iam
+        .delete_role(
+            lib_only_role.id,
+            Some(delegated.id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+}

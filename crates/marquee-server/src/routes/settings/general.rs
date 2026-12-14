@@ -101,6 +101,45 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateGeneralSettingsBody {
+    pub instance_name: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub trusted_proxies: Option<Vec<String>>,
+    #[serde(default)]
+    pub frame_ancestors: Option<String>,
+    pub timezone: String,
+    pub language: String,
+    pub log_level: String,
+    pub analytics_enabled: bool,
+}
+
+fn merge_effective_proxy_defaults(
+    mut cfg: GeneralSettings,
+    proxy: &crate::proxy::ProxyConfig,
+) -> GeneralSettings {
+    if cfg.public_url.trim().is_empty()
+        && let Some(url) = proxy.public_url_string()
+    {
+        cfg.public_url = url;
+    }
+    if cfg.trusted_proxies.is_empty() && !proxy.trusted_proxies.is_empty() {
+        cfg.trusted_proxies = proxy
+            .trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
+    if (cfg.frame_ancestors.trim().is_empty() || cfg.frame_ancestors.trim() == "'self'")
+        && proxy.frame_ancestors != "'self'"
+    {
+        cfg.frame_ancestors = proxy.frame_ancestors.clone();
+    }
+    cfg
+}
+
 #[utoipa::path(
     get,
     path = "/settings/general",
@@ -113,25 +152,14 @@ async fn get_general(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
-    let cfg = match state.runtime.settings.get_general_saved().await? {
-        Some(saved) => saved,
-        None => {
-            let proxy_snap = state.proxy.snapshot();
-            let mut defaults = GeneralSettings::default();
-            if let Some(url) = proxy_snap.public_url_string() {
-                defaults.public_url = url;
-            }
-            if !proxy_snap.trusted_proxies.is_empty() {
-                defaults.trusted_proxies = proxy_snap
-                    .trusted_proxies
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-            }
-            defaults.frame_ancestors = proxy_snap.frame_ancestors.clone();
-            defaults
-        }
-    };
+    let proxy_snap = state.proxy.snapshot();
+    let saved = state
+        .runtime
+        .settings
+        .get_general_saved()
+        .await?
+        .unwrap_or_default();
+    let cfg = merge_effective_proxy_defaults(saved, &proxy_snap);
     Ok(Json(cfg.into()))
 }
 
@@ -139,7 +167,7 @@ async fn get_general(
     put,
     path = "/settings/general",
     tag = "Settings",
-    request_body = GeneralSettingsDto,
+    request_body = UpdateGeneralSettingsBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses((status = 200, description = "General settings updated", body = GeneralSettingsDto))
 )]
@@ -147,31 +175,55 @@ async fn update_general(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
-    Json(mut body): Json<GeneralSettingsDto>,
+    Json(body): Json<UpdateGeneralSettingsBody>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
-
-    // Validate reverse-proxy fields before persisting so invalid CIDRs/URLs/CSP
-    // never get saved or leave runtime state diverged from the database.
-    parse_public_url_strict(&body.public_url).map_err(ApiError::BadRequest)?;
-    let parsed_proxies =
-        parse_trusted_proxies_strict(&body.trusted_proxies).map_err(ApiError::BadRequest)?;
-    body.trusted_proxies = parsed_proxies.iter().map(ToString::to_string).collect();
-    body.frame_ancestors =
-        validate_frame_ancestors(&body.frame_ancestors).map_err(ApiError::BadRequest)?;
 
     // Serialize DB write + ProxyConfigHandle/log-level reload so concurrent PUTs cannot
     // leave runtime state diverged from the database.
     let _reload_guard = state.general_settings_lock.lock().await;
 
-    let current_proxies: Vec<String> = state
-        .proxy
-        .snapshot()
+    let proxy_snap = state.proxy.snapshot();
+    let existing_saved = state
+        .runtime
+        .settings
+        .get_general_saved()
+        .await?
+        .unwrap_or_default();
+
+    let public_url = match body.public_url {
+        Some(raw) => raw,
+        None => existing_saved.public_url.clone(),
+    };
+    let raw_trusted_proxies = match body.trusted_proxies {
+        Some(list) => list,
+        None => existing_saved.trusted_proxies.clone(),
+    };
+    let raw_frame_ancestors = match body.frame_ancestors {
+        Some(fa) => fa,
+        None => existing_saved.frame_ancestors.clone(),
+    };
+
+    // Validate reverse-proxy fields before persisting so invalid CIDRs/URLs/CSP
+    // never get saved or leave runtime state diverged from the database.
+    parse_public_url_strict(&public_url).map_err(ApiError::BadRequest)?;
+    let parsed_proxies =
+        parse_trusted_proxies_strict(&raw_trusted_proxies).map_err(ApiError::BadRequest)?;
+    let trusted_proxies: Vec<String> = parsed_proxies.iter().map(ToString::to_string).collect();
+    let frame_ancestors =
+        validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?;
+
+    let effective_next_proxies: Vec<String> = if trusted_proxies.is_empty() {
+        proxy_snap.env_trusted_proxies_strings()
+    } else {
+        trusted_proxies.clone()
+    };
+    let current_proxies: Vec<String> = proxy_snap
         .trusted_proxies
         .iter()
         .map(ToString::to_string)
         .collect();
-    if body.trusted_proxies != current_proxies {
+    if effective_next_proxies != current_proxies {
         principal.require_permission("system.users")?;
         if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
             return Err(ApiError::Forbidden(
@@ -180,8 +232,19 @@ async fn update_general(
         }
     }
 
-    let updated = state.runtime.settings.update_general(body.into()).await?;
-    state.proxy.reload_from_general(&updated);
+    let next_settings = GeneralSettings {
+        instance_name: body.instance_name,
+        public_url,
+        trusted_proxies,
+        frame_ancestors,
+        timezone: body.timezone,
+        language: body.language,
+        log_level: body.log_level,
+        analytics_enabled: body.analytics_enabled,
+    };
+
+    let updated = state.runtime.settings.update_general(next_settings).await?;
+    let reloaded_proxy = state.proxy.reload_from_general(&updated);
     if !crate::logging::is_rust_log_overridden() {
         if !crate::logging::apply_log_level(&updated.log_level) {
             tracing::debug!(
@@ -196,9 +259,10 @@ async fn update_general(
         );
     }
     drop(_reload_guard);
+    let effective_view = merge_effective_proxy_defaults(updated, &reloaded_proxy);
     tracing::info!(
-        public_url = %updated.public_url,
-        trusted_proxies = updated.trusted_proxies.len(),
+        public_url = %effective_view.public_url,
+        trusted_proxies = effective_view.trusted_proxies.len(),
         "runtime reverse-proxy settings updated"
     );
     state
@@ -208,15 +272,15 @@ async fn update_general(
             None,
             &ctx,
             json!({
-                "instance_name": updated.instance_name,
-                "log_level": updated.log_level,
-                "public_url": updated.public_url,
-                "trusted_proxies": updated.trusted_proxies,
-                "frame_ancestors": updated.frame_ancestors,
+                "instance_name": effective_view.instance_name,
+                "log_level": effective_view.log_level,
+                "public_url": effective_view.public_url,
+                "trusted_proxies": effective_view.trusted_proxies,
+                "frame_ancestors": effective_view.frame_ancestors,
             }),
         )
         .await;
-    Ok(Json(updated.into()))
+    Ok(Json(effective_view.into()))
 }
 
 #[utoipa::path(

@@ -28,6 +28,11 @@ pub struct ProxyConfig {
     pub csp_header: HeaderValue,
     pub frame_options_header: Option<HeaderValue>,
     pub trust_cf_connecting_ip: bool,
+    env_trusted_proxies: Vec<IpNet>,
+    env_public_origin: Option<String>,
+    env_base_path: String,
+    env_public_is_https: bool,
+    env_frame_ancestors: Option<String>,
     warned_missing_connect_info: Arc<AtomicBool>,
 }
 
@@ -79,6 +84,11 @@ impl Default for ProxyConfig {
             csp_header,
             frame_options_header,
             trust_cf_connecting_ip: false,
+            env_trusted_proxies: Vec::new(),
+            env_public_origin: None,
+            env_base_path: String::new(),
+            env_public_is_https: false,
+            env_frame_ancestors: None,
             warned_missing_connect_info: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -284,23 +294,12 @@ impl ProxyConfig {
     }
 
     /// Builds startup `ProxyConfig` from environment variables merged with persisted
-    /// `GeneralSettings` (DB values take precedence when explicitly configured).
+    /// `GeneralSettings` (DB values take precedence when explicitly configured, while
+    /// empty/default persisted fields preserve non-empty environment defaults).
     pub fn from_env_and_general(general: Option<&GeneralSettings>) -> Self {
-        let env_trusted_proxies: Vec<IpNet> = std::env::var("TRUSTED_PROXIES")
-            .ok()
-            .map(|raw| parse_trusted_proxies(raw.split(',')))
-            .unwrap_or_default();
-
-        let (env_public_origin, env_base_path, env_public_is_https) = std::env::var("PUBLIC_URL")
-            .ok()
-            .map(|raw| parse_public_url(&raw))
-            .unwrap_or((None, String::new(), false));
-
-        let env_frame_ancestors = std::env::var("FRAME_ANCESTORS")
-            .ok()
-            .map(|s| sanitize_frame_ancestors(&s))
-            .unwrap_or_else(|| "'self'".to_string());
-
+        let env_trusted_raw = std::env::var("TRUSTED_PROXIES").ok();
+        let env_public_raw = std::env::var("PUBLIC_URL").ok();
+        let env_frame_raw = std::env::var("FRAME_ANCESTORS").ok();
         let trust_cf_connecting_ip = std::env::var("TRUST_CF_CONNECTING_IP")
             .ok()
             .is_some_and(|v| {
@@ -310,46 +309,103 @@ impl ProxyConfig {
                 )
             });
 
+        Self::from_env_values_and_general(
+            env_public_raw.as_deref(),
+            env_trusted_raw.as_deref(),
+            env_frame_raw.as_deref(),
+            trust_cf_connecting_ip,
+            general,
+        )
+    }
+
+    /// Deterministic builder taking explicit env var values (used by `from_env_and_general`
+    /// and unit/integration tests without mutating process-global environment variables).
+    pub fn from_env_values_and_general(
+        env_public_url: Option<&str>,
+        env_trusted_proxies_raw: Option<&str>,
+        env_frame_ancestors_raw: Option<&str>,
+        trust_cf_connecting_ip: bool,
+        general: Option<&GeneralSettings>,
+    ) -> Self {
+        let env_trusted_proxies: Vec<IpNet> = env_trusted_proxies_raw
+            .map(|raw| parse_trusted_proxies(raw.split(',')))
+            .unwrap_or_default();
+
+        let (env_public_origin, env_base_path, env_public_is_https) = env_public_url
+            .map(parse_public_url)
+            .unwrap_or((None, String::new(), false));
+
+        let env_frame_ancestors = env_frame_ancestors_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_frame_ancestors);
+
+        let effective_env_fa = env_frame_ancestors
+            .clone()
+            .unwrap_or_else(|| "'self'".to_string());
+
         let (trusted_proxies, public_origin, base_path, public_is_https, frame_ancestors) =
             if let Some(g) = general {
-                let trusted = match parse_trusted_proxies_strict(&g.trusted_proxies) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Ignoring invalid persisted trusted_proxies on startup; keeping env defaults"
-                        );
-                        env_trusted_proxies
+                let trusted = if g.trusted_proxies.iter().all(|s| s.trim().is_empty()) {
+                    env_trusted_proxies.clone()
+                } else {
+                    match parse_trusted_proxies_strict(&g.trusted_proxies) {
+                        Ok(v) if !v.is_empty() => v,
+                        Ok(_) => env_trusted_proxies.clone(),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Ignoring invalid persisted trusted_proxies on startup; keeping env defaults"
+                            );
+                            env_trusted_proxies.clone()
+                        }
                     }
                 };
-                let (origin, bp, is_https) = match parse_public_url_strict(&g.public_url) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Ignoring invalid persisted public_url on startup; keeping env defaults"
-                        );
-                        (env_public_origin, env_base_path, env_public_is_https)
+                let (origin, bp, is_https) = if g.public_url.trim().is_empty() {
+                    (
+                        env_public_origin.clone(),
+                        env_base_path.clone(),
+                        env_public_is_https,
+                    )
+                } else {
+                    match parse_public_url_strict(&g.public_url) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Ignoring invalid persisted public_url on startup; keeping env defaults"
+                            );
+                            (
+                                env_public_origin.clone(),
+                                env_base_path.clone(),
+                                env_public_is_https,
+                            )
+                        }
                     }
                 };
-                let fa = match validate_frame_ancestors(&g.frame_ancestors) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Ignoring invalid persisted frame_ancestors on startup; keeping env defaults"
-                        );
-                        env_frame_ancestors
+                let g_fa_trimmed = g.frame_ancestors.trim();
+                let fa = if g_fa_trimmed.is_empty() || g_fa_trimmed == "'self'" {
+                    effective_env_fa
+                } else {
+                    match validate_frame_ancestors(g_fa_trimmed) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Ignoring invalid persisted frame_ancestors on startup; keeping env defaults"
+                            );
+                            effective_env_fa
+                        }
                     }
                 };
                 (trusted, origin, bp, is_https, fa)
             } else {
                 (
-                    env_trusted_proxies,
-                    env_public_origin,
-                    env_base_path,
+                    env_trusted_proxies.clone(),
+                    env_public_origin.clone(),
+                    env_base_path.clone(),
                     env_public_is_https,
-                    env_frame_ancestors,
+                    effective_env_fa,
                 )
             };
 
@@ -370,19 +426,41 @@ impl ProxyConfig {
             csp_header,
             frame_options_header,
             trust_cf_connecting_ip,
+            env_trusted_proxies,
+            env_public_origin,
+            env_base_path,
+            env_public_is_https,
+            env_frame_ancestors,
             warned_missing_connect_info: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Produces a live-reloaded `ProxyConfig` from updated `GeneralSettings`,
-    /// preserving the startup `mounted_base_path` and `trust_cf_connecting_ip`.
+    /// preserving the startup `mounted_base_path`, `trust_cf_connecting_ip`, and any
+    /// non-empty environment defaults when the corresponding persisted field is empty/default.
     pub fn apply_general(&self, general: &GeneralSettings) -> Self {
-        let trusted_proxies = parse_trusted_proxies(&general.trusted_proxies);
-        let (public_origin, base_path, public_is_https) = parse_public_url(&general.public_url);
-        let frame_ancestors = if general.frame_ancestors.trim().is_empty() {
-            "'self'".to_string()
+        let parsed_trusted = parse_trusted_proxies(&general.trusted_proxies);
+        let trusted_proxies = if parsed_trusted.is_empty() {
+            self.env_trusted_proxies.clone()
         } else {
-            sanitize_frame_ancestors(&general.frame_ancestors)
+            parsed_trusted
+        };
+        let (public_origin, base_path, public_is_https) = if general.public_url.trim().is_empty() {
+            (
+                self.env_public_origin.clone(),
+                self.env_base_path.clone(),
+                self.env_public_is_https,
+            )
+        } else {
+            parse_public_url(&general.public_url)
+        };
+        let g_fa = general.frame_ancestors.trim();
+        let frame_ancestors = if g_fa.is_empty() || g_fa == "'self'" {
+            self.env_frame_ancestors
+                .clone()
+                .unwrap_or_else(|| "'self'".to_string())
+        } else {
+            sanitize_frame_ancestors(g_fa)
         };
         if public_is_https && trusted_proxies.is_empty() {
             tracing::warn!(
@@ -399,7 +477,39 @@ impl ProxyConfig {
             csp_header,
             frame_options_header,
             trust_cf_connecting_ip: self.trust_cf_connecting_ip,
+            env_trusted_proxies: self.env_trusted_proxies.clone(),
+            env_public_origin: self.env_public_origin.clone(),
+            env_base_path: self.env_base_path.clone(),
+            env_public_is_https: self.env_public_is_https,
+            env_frame_ancestors: self.env_frame_ancestors.clone(),
             warned_missing_connect_info: self.warned_missing_connect_info.clone(),
+        }
+    }
+
+    pub fn env_trusted_proxies_strings(&self) -> Vec<String> {
+        self.env_trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn env_public_url_string(&self) -> Option<String> {
+        self.env_public_origin
+            .as_deref()
+            .map(|origin| format!("{}{}", origin.trim_end_matches('/'), self.env_base_path))
+    }
+
+    pub fn env_frame_ancestors(&self) -> Option<&str> {
+        self.env_frame_ancestors.as_deref()
+    }
+
+    pub fn public_host(&self) -> Option<String> {
+        let origin = self.public_origin.as_deref()?;
+        let parsed = Url::parse(origin).ok()?;
+        let host = parsed.host_str()?;
+        match parsed.port() {
+            Some(port) => Some(format!("{host}:{port}")),
+            None => Some(host.to_string()),
         }
     }
 
@@ -482,26 +592,34 @@ impl RequestContext {
             }
         });
 
-        let client_ip = match (peer_ip, is_trusted_proxy) {
-            (Some(peer), true) => Some(resolve_trusted_client_ip(config, peer, headers)),
-            (Some(peer), false) => Some(peer),
-            (None, _) => None,
+        let (client_ip, trusted_hops) = match (peer_ip, is_trusted_proxy) {
+            (Some(peer), true) => {
+                let (ip, hops) = resolve_trusted_client_ip_and_hops(config, peer, headers);
+                (Some(ip), hops)
+            }
+            (Some(peer), false) => (Some(peer), 0),
+            (None, _) => (None, 0),
         };
 
         let effective_scheme = if is_trusted_proxy {
-            last_header_comma_item(headers, "x-forwarded-proto")
-                .map(|s| s.to_ascii_lowercase())
-                .filter(|s| s == "http" || s == "https")
-                .unwrap_or_else(|| "http".to_string())
+            resolve_trusted_scheme(headers, trusted_hops)
         } else {
             "http".to_string()
         };
 
+        // Prefer configured PUBLIC_URL host under trusted proxies; otherwise prefer `Host`
+        // over `X-Forwarded-Host` so client-injected `X-Forwarded-Host` headers cannot spoof
+        // origins behind proxies that preserve `Host` (e.g. Caddy/Nginx), falling back to
+        // `X-Forwarded-Host` only when `Host` is absent.
         let effective_host = if is_trusted_proxy {
-            last_header_comma_item(headers, "x-forwarded-host")
-                .as_deref()
-                .and_then(sanitize_host)
+            config
+                .public_host()
                 .or_else(|| raw_host.as_deref().and_then(sanitize_host))
+                .or_else(|| {
+                    last_header_comma_item(headers, "x-forwarded-host")
+                        .as_deref()
+                        .and_then(sanitize_host)
+                })
         } else {
             raw_host.as_deref().and_then(sanitize_host)
         };
@@ -548,28 +666,19 @@ pub async fn proxy_context_middleware(
     next.run(req).await
 }
 
-fn resolve_trusted_client_ip(
+fn resolve_trusted_client_ip_and_hops(
     config: &ProxyConfig,
     peer_ip: IpAddr,
     headers: &HeaderMap,
-) -> IpAddr {
-    // SECURITY NOTE: When `TRUST_CF_CONNECTING_IP=true`, any peer in `TRUSTED_PROXIES`
-    // is trusted to supply `CF-Connecting-IP` ahead of `X-Forwarded-For`. Operators
-    // running a mixed-traffic local reverse proxy (Cloudflare + direct LAN) must strip
-    // `CF-Connecting-IP` on non-Cloudflare listeners to prevent client IP spoofing.
-    if config.trust_cf_connecting_ip
-        && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
-        && let Ok(ip) = raw_cf.parse::<IpAddr>()
-    {
-        return ip.to_canonical();
-    }
-
+) -> (IpAddr, usize) {
     const MAX_XFF_HOPS: usize = 64;
 
     let mut raw_entries = Vec::new();
+    let mut xff_valid = true;
     for val in headers.get_all("x-forwarded-for") {
         let Ok(raw) = val.to_str() else {
-            return peer_ip;
+            xff_valid = false;
+            break;
         };
         for item in raw.split(',') {
             let trimmed = item.trim();
@@ -579,26 +688,74 @@ fn resolve_trusted_client_ip(
         }
     }
 
-    if !raw_entries.is_empty() {
+    let mut xff_trusted_hops: usize = 0;
+    let mut xff_client_ip: Option<IpAddr> = None;
+
+    if xff_valid && !raw_entries.is_empty() {
         let mut last_trusted: Option<IpAddr> = None;
         for entry in raw_entries.iter().rev().take(MAX_XFF_HOPS) {
             // Stop immediately on malformed entries rather than walking past attacker-injected
             // garbage into earlier spoofed entries.
             let Ok(parsed) = entry.parse::<IpAddr>() else {
-                return last_trusted.unwrap_or(peer_ip);
+                xff_client_ip = Some(last_trusted.unwrap_or(peer_ip));
+                break;
             };
             let canonical = parsed.to_canonical();
             if !config.is_trusted_proxy(canonical) {
-                return canonical;
+                xff_client_ip = Some(canonical);
+                break;
             }
+            xff_trusted_hops += 1;
             last_trusted = Some(canonical);
         }
-        if let Some(ip) = last_trusted {
-            return ip;
+        if xff_client_ip.is_none() {
+            xff_client_ip = last_trusted;
         }
     }
 
-    peer_ip
+    // Total trusted proxy hops: the immediate TCP peer (1) + any trailing trusted proxies in XFF.
+    let total_trusted_hops = 1usize.saturating_add(xff_trusted_hops);
+
+    // SECURITY NOTE: When `TRUST_CF_CONNECTING_IP=true`, any peer in `TRUSTED_PROXIES`
+    // is trusted to supply `CF-Connecting-IP` ahead of `X-Forwarded-For`. Operators
+    // running a mixed-traffic local reverse proxy (Cloudflare + direct LAN) must strip
+    // `CF-Connecting-IP` on non-Cloudflare listeners to prevent client IP spoofing.
+    if config.trust_cf_connecting_ip
+        && let Some(raw_cf) = last_header_str(headers, "cf-connecting-ip")
+        && let Ok(ip) = raw_cf.parse::<IpAddr>()
+    {
+        return (ip.to_canonical(), total_trusted_hops);
+    }
+
+    (xff_client_ip.unwrap_or(peer_ip), total_trusted_hops)
+}
+
+/// Resolves the client-facing scheme from `X-Forwarded-Proto`, aligned with the number of
+/// trusted proxy hops walked in `X-Forwarded-For`.
+///
+/// - For a 1-hop trusted proxy where a client spoofed `https` over plain HTTP (`https, http`),
+///   selects the rightmost 1st entry (`http`) so spoofing fails.
+/// - For a 2-hop trusted proxy chain (e.g. TLS-terminating CDN/ALB -> internal trusted HTTP
+///   proxy -> Marquee producing `https, http`), walks 2 hops from the right and selects `https`.
+fn resolve_trusted_scheme(headers: &HeaderMap, trusted_hops: usize) -> String {
+    let items: Vec<&str> = headers
+        .get_all("x-forwarded-proto")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return "http".to_string();
+    }
+    let idx = items.len().saturating_sub(trusted_hops.max(1));
+    let chosen = items[idx].to_ascii_lowercase();
+    if chosen == "http" || chosen == "https" {
+        chosen
+    } else {
+        "http".to_string()
+    }
 }
 
 fn canonicalize_ip_net(net: IpNet) -> IpNet {
@@ -920,5 +1077,122 @@ mod tests {
         assert_eq!(ctx.client_ip, Some(peer));
         assert_eq!(ctx.effective_host, None);
         assert_eq!(ctx.user_agent.as_deref(), Some("Mozilla/5.0Test"));
+    }
+
+    #[test]
+    fn env_proxy_defaults_are_preserved_when_general_settings_save_empty_fields() {
+        let startup = ProxyConfig::from_env_values_and_general(
+            Some("https://marquee.env.example/app"),
+            Some("172.16.0.0/12, 10.0.0.0/8"),
+            Some("'self' https://dash.env.example"),
+            false,
+            Some(&GeneralSettings {
+                log_level: "debug".to_string(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            startup.public_origin.as_deref(),
+            Some("https://marquee.env.example")
+        );
+        assert_eq!(startup.base_path, "/app");
+        assert_eq!(startup.trusted_proxies.len(), 2);
+        assert_eq!(startup.frame_ancestors, "'self' https://dash.env.example");
+
+        // Live reload with an unrelated settings update (empty proxy fields) must keep env defaults.
+        let reloaded = startup.apply_general(&GeneralSettings {
+            instance_name: "Renamed".to_string(),
+            log_level: "warn".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            reloaded.public_origin.as_deref(),
+            Some("https://marquee.env.example")
+        );
+        assert_eq!(reloaded.base_path, "/app");
+        assert_eq!(reloaded.trusted_proxies.len(), 2);
+        assert_eq!(reloaded.frame_ancestors, "'self' https://dash.env.example");
+    }
+
+    #[test]
+    fn effective_host_prefers_public_url_then_host_over_injected_xfh() {
+        let cfg_no_public = ProxyConfig::from_env_values_and_general(
+            None,
+            Some("172.16.0.0/12"),
+            None,
+            false,
+            None,
+        );
+        let peer = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2));
+
+        // Client injects X-Forwarded-Host: evil.com while Caddy/Nginx forwards real Host.
+        let mut h = HeaderMap::new();
+        h.insert("host", "media.local".parse().unwrap());
+        h.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        let ctx = RequestContext::from_headers(&cfg_no_public, peer, &h);
+        assert_eq!(ctx.effective_host.as_deref(), Some("media.local"));
+
+        // Only falls back to X-Forwarded-Host when Host is absent.
+        let mut no_host = HeaderMap::new();
+        no_host.insert("x-forwarded-host", "fallback.local".parse().unwrap());
+        no_host.insert("x-forwarded-proto", "https".parse().unwrap());
+        let ctx_fb = RequestContext::from_headers(&cfg_no_public, peer, &no_host);
+        assert_eq!(ctx_fb.effective_host.as_deref(), Some("fallback.local"));
+
+        // When PUBLIC_URL is configured, PUBLIC_URL host wins over internal Host and injected XFH.
+        let cfg_with_public = ProxyConfig::from_env_values_and_general(
+            Some("https://public.example.com:8443"),
+            Some("172.16.0.0/12"),
+            None,
+            false,
+            None,
+        );
+        let mut h2 = HeaderMap::new();
+        h2.insert("host", "marquee:9898".parse().unwrap());
+        h2.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
+        h2.insert("x-forwarded-proto", "https".parse().unwrap());
+        let ctx_pub = RequestContext::from_headers(&cfg_with_public, peer, &h2);
+        assert_eq!(
+            ctx_pub.effective_host.as_deref(),
+            Some("public.example.com:8443")
+        );
+    }
+
+    #[test]
+    fn x_forwarded_proto_aligns_with_trusted_proxy_hops_and_blocks_spoofing() {
+        let cfg = ProxyConfig::from_env_values_and_general(
+            None,
+            Some("172.16.0.0/12, 10.0.0.0/8"),
+            None,
+            false,
+            None,
+        );
+        let inner_proxy = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2));
+
+        // 2-hop trusted chain: edge proxy (10.0.0.5) terminated TLS -> inner HTTP proxy (172.18.0.2).
+        let mut two_hop = HeaderMap::new();
+        two_hop.insert("x-forwarded-for", "203.0.113.10, 10.0.0.5".parse().unwrap());
+        two_hop.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        let ctx_two = RequestContext::from_headers(&cfg, inner_proxy, &two_hop);
+        assert!(ctx_two.is_https);
+        assert_eq!(
+            ctx_two.client_ip,
+            Some("203.0.113.10".parse::<IpAddr>().unwrap())
+        );
+
+        // 1-hop trusted proxy: untrusted client spoofs `https` over plain HTTP -> `https, http`.
+        let mut spoofed_one_hop = HeaderMap::new();
+        spoofed_one_hop.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        spoofed_one_hop.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        let ctx_spoof_one = RequestContext::from_headers(&cfg, inner_proxy, &spoofed_one_hop);
+        assert!(!ctx_spoof_one.is_https);
+
+        // 2-hop trusted proxy: untrusted client spoofs `https` over plain HTTP -> `https, http, http`.
+        let mut spoofed_two_hop = HeaderMap::new();
+        spoofed_two_hop.insert("x-forwarded-for", "203.0.113.10, 10.0.0.5".parse().unwrap());
+        spoofed_two_hop.insert("x-forwarded-proto", "https, http, http".parse().unwrap());
+        let ctx_spoof_two = RequestContext::from_headers(&cfg, inner_proxy, &spoofed_two_hop);
+        assert!(!ctx_spoof_two.is_https);
     }
 }

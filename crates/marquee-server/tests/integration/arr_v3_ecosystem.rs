@@ -1133,6 +1133,16 @@ async fn arr_v3_part_5_hardening_and_parity() {
         Some(json!({ "name": "RssSync" })),
     )
     .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/command",
+        Some(&limited_key),
+        Some(json!({ "name": "RescanMovie" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
 
     let (st, _) = arr_req(
@@ -1486,5 +1496,290 @@ async fn arr_v3_part_5_hardening_and_parity() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn wave_1b_arr_v3_rbac_and_scope_isolation() {
+    use marquee_core::{EnqueueJobRequest, JOB_CONFIG_BACKUP, SaveIndexerInput};
+    use marquee_domain::{FreeleechMode, IndexerProtocol, QueueClass};
+
+    let (dir, runtime, app, admin, admin_key) =
+        boot_admin_env("arr_v3_wave1b.sqlite", ProxyConfig::default()).await;
+
+    let movies_root = dir.path().join("movies_w1b");
+    let tv_root = dir.path().join("tv_w1b");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    std::fs::create_dir_all(&tv_root).unwrap();
+
+    let _movie_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies W1B".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let _tv_lib = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV W1B".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Scoped key with library.view + library.manage + library.delete (NO queue.manage, NO system.settings).
+    let (_, lib_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "LibOnly",
+            Some(vec![
+                "library.view".to_string(),
+                "library.manage".to_string(),
+                "library.delete".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    // 1. Non-library system jobs (config_backup) are hidden from /command and /command/{id} without system.settings.
+    let backup_job = runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_CONFIG_BACKUP.to_string(),
+            queue_class: QueueClass::DiskIo,
+            dedup_key: None,
+            priority: 5,
+            payload: json!({ "arr_command": "Backup", "arr_scope": "radarr" }),
+            max_attempts: 1,
+            created_by_user_id: Some(admin.user_id),
+        })
+        .await
+        .unwrap();
+
+    let (st, cmds) = arr_req(&app, Method::GET, "/radarr/api/v3/command", Some(&lib_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        cmds.as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"].as_i64() != Some(backup_job.job_id.as_i64())),
+        "config_backup job must be hidden from non-system.settings callers"
+    );
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/command/{}", backup_job.job_id.as_i64()),
+        Some(&lib_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = arr_req(
+        &app,
+        Method::GET,
+        &format!("/radarr/api/v3/command/{}", backup_job.job_id.as_i64()),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Queue/search commands require queue.manage.
+    for cmd_name in [
+        "DownloadedMoviesScan",
+        "DownloadedEpisodesScan",
+        "RefreshMonitoredDownloads",
+        "RssSync",
+        "MoviesSearch",
+        "MissingMoviesSearch",
+        "SeriesSearch",
+        "SeasonSearch",
+        "EpisodeSearch",
+        "MissingEpisodeSearch",
+    ] {
+        let (st, _) = arr_req(
+            &app,
+            Method::POST,
+            "/radarr/api/v3/command",
+            Some(&lib_key),
+            Some(json!({ "name": cmd_name })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{cmd_name} must require queue.manage");
+    }
+
+    // 3. add_movie / add_series with searchFor* requires queue.manage.
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/radarr/api/v3/movie",
+        Some(&lib_key),
+        Some(json!({
+            "title": "Blocked Search Movie",
+            "year": 2024,
+            "tmdbId": 999111,
+            "rootFolderPath": movies_root.to_string_lossy(),
+            "addOptions": { "searchForMovie": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        Some(&lib_key),
+        Some(json!({
+            "title": "Blocked Search Series",
+            "year": 2024,
+            "tvdbId": 999222,
+            "rootFolderPath": tv_root.to_string_lossy(),
+            "addOptions": { "searchForCutoffUnmetEpisodes": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. /health requires system.settings; /diskspace omits data_dir & out-of-scope roots for non-admins.
+    let (st, _) = arr_req(&app, Method::GET, "/radarr/api/v3/health", Some(&lib_key), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = arr_req(&app, Method::GET, "/radarr/api/v3/health", Some(&admin_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, disks) =
+        arr_req(&app, Method::GET, "/radarr/api/v3/diskspace", Some(&lib_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let disk_paths: Vec<&str> = disks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["path"].as_str())
+        .collect();
+    assert!(disk_paths.contains(&movies_root.to_string_lossy().as_ref()));
+    assert!(!disk_paths.contains(&tv_root.to_string_lossy().as_ref()));
+    assert!(!disk_paths.contains(&dir.path().to_string_lossy().as_ref()));
+
+    // 5. /tag/detail omits indexerIds/downloadClientIds without system.settings; DELETE /tag/{id}
+    //    requires library.delete AND system.settings when attached to an indexer.
+    let tag = runtime.tags.create("indexer-tag").await.unwrap();
+    let free_tag = runtime.tags.create("free-tag").await.unwrap();
+    let _idx = runtime
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Tagged Indexer".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: "http://127.0.0.1:19117".to_string(),
+            api_key: None,
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![tag.id],
+        })
+        .await
+        .unwrap();
+
+    let (st, limited_tags) =
+        arr_req(&app, Method::GET, "/radarr/api/v3/tag/detail", Some(&lib_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let limited_tag_row = limited_tags
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_i64() == Some(tag.id.as_i64()))
+        .unwrap();
+    assert!(limited_tag_row.get("indexerIds").is_none());
+    assert!(limited_tag_row.get("downloadClientIds").is_none());
+
+    let (st, admin_tags) =
+        arr_req(&app, Method::GET, "/radarr/api/v3/tag/detail", Some(&admin_key), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_tag_row = admin_tags
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_i64() == Some(tag.id.as_i64()))
+        .unwrap();
+    assert_eq!(admin_tag_row["indexerIds"].as_array().unwrap().len(), 1);
+
+    // Deleting indexer-attached tag without system.settings is 403; unattached tag with library.delete is 200.
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/tag/{}", tag.id.as_i64()),
+        Some(&lib_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/tag/{}", free_tag.id.as_i64()),
+        Some(&lib_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Deleting without library.delete is 403 even on unattached tag.
+    let (_, manage_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "ManageOnly",
+            Some(vec!["library.view".to_string(), "library.manage".to_string()]),
+        )
+        .await
+        .unwrap();
+    let tag2 = runtime.tags.create("another-tag").await.unwrap();
+    let (st, _) = arr_req(
+        &app,
+        Method::DELETE,
+        &format!("/radarr/api/v3/tag/{}", tag2.id.as_i64()),
+        Some(&manage_only_key),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 }
 

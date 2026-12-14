@@ -32,6 +32,7 @@ pub(crate) use validation::{
     SQL_IN_CHUNK_SIZE, classify_indexer_error, clean_opt, validate_required_name,
 };
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use marquee_db::DbPools;
@@ -54,6 +55,14 @@ pub(crate) fn aad_indexer(id: i64) -> Vec<u8> {
     format!("indexers:api_key_enc:{id}").into_bytes()
 }
 
+pub(crate) fn aad_indexer_additional_params(id: i64) -> Vec<u8> {
+    format!("indexers:additional_params:{id}").into_bytes()
+}
+
+pub(crate) fn aad_indexer_base_url(id: i64) -> Vec<u8> {
+    format!("indexers:base_url:{id}").into_bytes()
+}
+
 pub(crate) fn aad_pending_grab(id: i64) -> Vec<u8> {
     format!("pending_delayed_grabs:download_url_enc:{id}").into_bytes()
 }
@@ -69,6 +78,7 @@ pub struct AcquisitionService {
     pub(crate) http_factory: HttpClientFactory,
     pub(crate) http_resilience: HttpResilience,
     pub(crate) grab_url_cache: moka::future::Cache<String, String>,
+    pub(crate) data_dir: Option<PathBuf>,
 }
 
 impl AcquisitionService {
@@ -97,7 +107,13 @@ impl AcquisitionService {
             http_factory,
             http_resilience,
             grab_url_cache,
+            data_dir: None,
         }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     /// Cache the unredacted download URL returned by an indexer search so interactive grabs

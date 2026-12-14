@@ -467,26 +467,43 @@ impl SettingsService {
 
         let prev_auth = self.get_auth().await?;
         let mut secrets = self.get_auth_secrets().await?;
-        if input.oidc_client_secret.is_none()
-            && secrets
-                .oidc_client_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            && !input.settings.oidc.issuer_url.is_empty()
-            && !prev_auth.settings.oidc.issuer_url.trim().is_empty()
-            && !same_url_origin(
-                prev_auth.settings.oidc.issuer_url.trim(),
-                &input.settings.oidc.issuer_url,
-            )
-        {
-            return Err(CoreError::validation(
-                "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
-                Some("oidc_client_secret"),
-            ));
+        let has_stored_secret = secrets
+            .oidc_client_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let prev_issuer = {
+            let t = prev_auth.settings.oidc.issuer_url.trim();
+            (!t.is_empty()).then_some(t)
+        };
+        let next_issuer = {
+            let t = input.settings.oidc.issuer_url.trim();
+            (!t.is_empty()).then_some(t)
+        };
+        let mut secret_changed = false;
+        if input.oidc_client_secret.is_none() && has_stored_secret {
+            match (prev_issuer, next_issuer) {
+                (Some(prev), Some(next)) if same_url_origin(prev, next) => {}
+                (None, None) => {}
+                (Some(_), None) => {
+                    // Clearing issuer_url while omitting the secret automatically clears the stored
+                    // secret so a subsequent update setting a new origin can never inherit it.
+                    secrets.oidc_client_secret = None;
+                    secret_changed = true;
+                }
+                (None, Some(_)) | (Some(_), Some(_)) => {
+                    return Err(CoreError::validation(
+                        "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
+                        Some("oidc_client_secret"),
+                    ));
+                }
+            }
         }
         if let Some(raw) = input.oidc_client_secret {
             let trimmed = raw.trim().to_string();
             secrets.oidc_client_secret = (!trimmed.is_empty()).then_some(trimmed);
+            secret_changed = true;
+        }
+        if secret_changed {
             self.config
                 .set_json_and_secret_json(
                     CONFIG_KEY_AUTH,
@@ -559,33 +576,46 @@ impl SettingsService {
         validate_and_normalize_automation(&mut input.settings)?;
         let prev = self.get_automation().await?;
         let mut secrets = self.get_automation_secrets().await?;
-        if input.cross_seed_api_key.is_none()
-            && secrets
-                .cross_seed_api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            && let (Some(prev_url), Some(next_url)) = (
-                prev.cross_seed_webhook_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                input
-                    .settings
-                    .cross_seed_webhook_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            )
-            && !same_url_origin(prev_url, next_url)
-        {
-            return Err(CoreError::validation(
-                "Changing cross_seed_webhook_url origin requires providing a new cross_seed_api_key or clearing it explicitly",
-                Some("cross_seed_api_key"),
-            ));
+        let has_stored_key = secrets
+            .cross_seed_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let prev_url = prev
+            .cross_seed_webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_url = input
+            .settings
+            .cross_seed_webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut secret_changed = false;
+        if input.cross_seed_api_key.is_none() && has_stored_key {
+            match (prev_url, next_url) {
+                (Some(prev_u), Some(next_u)) if same_url_origin(prev_u, next_u) => {}
+                (None, None) => {}
+                (Some(_), None) => {
+                    // Clearing cross_seed_webhook_url while omitting the API key automatically
+                    // clears the stored key so a subsequent update to a new URL cannot inherit it.
+                    secrets.cross_seed_api_key = None;
+                    secret_changed = true;
+                }
+                (None, Some(_)) | (Some(_), Some(_)) => {
+                    return Err(CoreError::validation(
+                        "Changing cross_seed_webhook_url origin requires providing a new cross_seed_api_key or clearing it explicitly",
+                        Some("cross_seed_api_key"),
+                    ));
+                }
+            }
         }
         if let Some(raw) = input.cross_seed_api_key {
             let trimmed = raw.trim().to_string();
             secrets.cross_seed_api_key = (!trimmed.is_empty()).then_some(trimmed);
+            secret_changed = true;
+        }
+        if secret_changed {
             self.config
                 .set_json_and_secret_json(
                     CONFIG_KEY_AUTOMATION,

@@ -23,7 +23,8 @@ use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::importer::{ImportFileRequest, ImportMode};
 use crate::media_fs::{
-    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, load_hygiene_policy, load_media_management_config,
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, TransferOutcome, load_hygiene_policy,
+    load_media_management_config,
 };
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
@@ -230,6 +231,14 @@ impl AcquisitionService {
                     summary.failed += 1;
                     if !media_cfg.read_only_mode
                         && client_row.remove_failed
+                        && !self
+                            .has_non_terminal_sibling_for_external_id(
+                                td.id,
+                                client_row.id,
+                                &ext_id,
+                            )
+                            .await
+                            .unwrap_or(true)
                         && let Ok(adapter) = self.build_client_adapter(client_row)
                     {
                         let _ = adapter.remove(&ext_id, true).await;
@@ -274,17 +283,33 @@ impl AcquisitionService {
                         );
                         continue;
                     }
-                    if client_row.remove_completed
-                        && let Ok(adapter) = self.build_client_adapter(client_row)
-                        && let Err(err) = adapter.remove(&ext_id, true).await
-                    {
-                        tracing::warn!(
-                            tracked_download_id = td.id,
-                            client_name = %client_row.name,
-                            error = %redact_urls_in_text(&err.to_string()),
-                            "CDH failed to remove finished seeding torrent; will retry next cycle"
-                        );
-                        continue;
+                    if client_row.remove_completed {
+                        if self
+                            .has_non_terminal_sibling_for_external_id(
+                                td.id,
+                                client_row.id,
+                                &ext_id,
+                            )
+                            .await?
+                        {
+                            tracing::info!(
+                                tracked_download_id = td.id,
+                                client_id = client_row.id,
+                                client_name = %client_row.name,
+                                external_id = %ext_id,
+                                "CDH skipping client removal of finished seeding torrent because another non-terminal tracked download shares the same external_id"
+                            );
+                        } else if let Ok(adapter) = self.build_client_adapter(client_row)
+                            && let Err(err) = adapter.remove(&ext_id, true).await
+                        {
+                            tracing::warn!(
+                                tracked_download_id = td.id,
+                                client_name = %client_row.name,
+                                error = %redact_urls_in_text(&err.to_string()),
+                                "CDH failed to remove finished seeding torrent; will retry next cycle"
+                            );
+                            continue;
+                        }
                     }
                     if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingCompleted)
                         && self
@@ -419,6 +444,14 @@ impl AcquisitionService {
                                         any_changed = true;
                                         summary.failed += 1;
                                         if !media_cfg.read_only_mode
+                                            && !self
+                                                .has_non_terminal_sibling_for_external_id(
+                                                    td.id,
+                                                    client_row.id,
+                                                    &ext_id,
+                                                )
+                                                .await
+                                                .unwrap_or(true)
                                             && let Ok(adapter) = self.build_client_adapter(client_row)
                                         {
                                             let _ = adapter.remove(&ext_id, true).await;
@@ -728,6 +761,14 @@ impl AcquisitionService {
                         summary.failed += 1;
                         if !read_only_mode
                             && client_row.remove_failed
+                            && !self
+                                .has_non_terminal_sibling_for_external_id(
+                                    td.id,
+                                    client_row.id,
+                                    ext_id,
+                                )
+                                .await
+                                .unwrap_or(true)
                             && let Ok(adapter) = self.build_client_adapter(client_row)
                         {
                             let _ = adapter.remove(ext_id, true).await;
@@ -1002,6 +1043,10 @@ impl AcquisitionService {
                     .await?;
                 summary.failed += 1;
                 if client_row.remove_failed
+                    && !self
+                        .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                        .await
+                        .unwrap_or(true)
                     && let Ok(adapter) = self.build_client_adapter(client_row)
                 {
                     let _ = adapter.remove(ext_id, true).await;
@@ -1045,6 +1090,7 @@ impl AcquisitionService {
         };
 
         let mut import_errors = Vec::new();
+        let mut any_already_in_place = false;
         for (video_path, file_eps) in import_plan {
             let mode = if protocol == DownloadProtocol::Torrent {
                 if media_cfg.use_hardlinks {
@@ -1055,7 +1101,7 @@ impl AcquisitionService {
             } else {
                 ImportMode::Move
             };
-            if let Err(e) = self
+            match self
                 .importer
                 .import_file(ImportFileRequest {
                     source_path: video_path.clone(),
@@ -1071,11 +1117,18 @@ impl AcquisitionService {
                 })
                 .await
             {
-                let name = video_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file");
-                import_errors.push(format!("{name}: {}", redact_urls_in_text(&e.to_string())));
+                Ok(res) => {
+                    if res.transfer_outcome == TransferOutcome::AlreadyInPlace {
+                        any_already_in_place = true;
+                    }
+                }
+                Err(e) => {
+                    let name = video_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file");
+                    import_errors.push(format!("{name}: {}", redact_urls_in_text(&e.to_string())));
+                }
             }
         }
 
@@ -1100,8 +1153,21 @@ impl AcquisitionService {
         }
 
         let seeding_done = is_seeding_finished(live, td_eps, auto_cfg, indexer_opt);
-        let (event, msg, should_remove_now) = if protocol == DownloadProtocol::Torrent
-            && status == "seeding"
+        let (event, msg, should_remove_now) = if any_already_in_place {
+            tracing::info!(
+                tracked_download_id = td.id,
+                client_id = client_row.id,
+                client_name = %client_row.name,
+                external_id = %ext_id,
+                "CDH imported file(s) already in place; skipping client deletion and ImportedSeeding to protect live library files"
+            );
+            (
+                DownloadEvent::ImportSucceededFinal,
+                "Imported (already in place; skipped client file deletion)",
+                false,
+            )
+        } else if protocol == DownloadProtocol::Torrent
+            && matches!(status, "seeding" | "completed")
             && client_row.remove_completed
             && !seeding_done
         {
@@ -1129,19 +1195,31 @@ impl AcquisitionService {
 
         let mut final_event = event;
         let mut final_msg = msg;
-        if should_remove_now
-            && let Ok(adapter) = self.build_client_adapter(client_row)
-            && let Err(err) = adapter.remove(ext_id, true).await
-        {
-            tracing::warn!(
-                tracked_download_id = td.id,
-                client_name = %client_row.name,
-                error = %redact_urls_in_text(&err.to_string()),
-                "CDH failed to remove completed download from client"
-            );
-            if protocol == DownloadProtocol::Torrent {
-                final_event = DownloadEvent::ImportSucceededSeeding;
-                final_msg = "Imported; client cleanup pending retry";
+        if should_remove_now {
+            if self
+                .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                .await?
+            {
+                tracing::info!(
+                    tracked_download_id = td.id,
+                    client_id = client_row.id,
+                    client_name = %client_row.name,
+                    external_id = %ext_id,
+                    "CDH skipping post-import client removal because another non-terminal tracked download shares the same external_id"
+                );
+            } else if let Ok(adapter) = self.build_client_adapter(client_row)
+                && let Err(err) = adapter.remove(ext_id, true).await
+            {
+                tracing::warn!(
+                    tracked_download_id = td.id,
+                    client_name = %client_row.name,
+                    error = %redact_urls_in_text(&err.to_string()),
+                    "CDH failed to remove completed download from client"
+                );
+                if protocol == DownloadProtocol::Torrent {
+                    final_event = DownloadEvent::ImportSucceededSeeding;
+                    final_msg = "Imported; client cleanup pending retry";
+                }
             }
         }
 
@@ -1192,6 +1270,36 @@ impl AcquisitionService {
             }
         }
         Ok(())
+    }
+
+    async fn has_non_terminal_sibling_for_external_id(
+        &self,
+        td_id: i64,
+        client_id: i64,
+        ext_id: &str,
+    ) -> Result<bool, CoreError> {
+        let ext_lower = ext_id.trim().to_ascii_lowercase();
+        if ext_lower.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.db.read().conn();
+        let siblings = tracked_downloads::Entity::find()
+            .filter(tracked_downloads::Column::ClientId.eq(client_id))
+            .filter(tracked_downloads::Column::Id.ne(td_id))
+            .filter(tracked_downloads::Column::State.is_not_in([
+                "imported",
+                "failed",
+                "removed",
+                "cancelled",
+            ]))
+            .filter(tracked_downloads::Column::ExternalId.is_not_null())
+            .all(conn)
+            .await?;
+        Ok(siblings.iter().any(|s| {
+            s.external_id
+                .as_deref()
+                .is_some_and(|e| e.trim().to_ascii_lowercase() == ext_lower)
+        }))
     }
 
     async fn mark_needs_manual(

@@ -1657,6 +1657,398 @@ async fn deleting_sole_tag_on_routing_rule_auto_disables_rule_and_fails_closed()
     );
 }
 
+#[tokio::test]
+async fn standalone_movie_keep_both_updates_folder_path_and_relative_path() {
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let movie = create_movie_item(&rt, "Inception", "27205").await;
+
+    // Put routing into SharedFolder layout so KeepBoth allows matching base filename on disk
+    // and relies on file-level disambiguation during transfer_target_files_on_disk.
+    rt.routing
+        .update_settings(VersionsSettings {
+            folder_layout: VersionFolderLayout::SharedFolder,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Existing standalone movie file in destination 4K library.
+    let uhd_file = std::path::Path::new(&uhd_rf.path).join("Inception (2010).mkv");
+    std::fs::write(&uhd_file, b"existing-uhd-standalone").unwrap();
+    let existing = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: uhd_lib.id,
+            root_folder_id: uhd_rf.id,
+            label: "1080p".to_string(),
+            folder_path: "Inception (2010).mkv".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Scan,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_target(
+            existing.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Moving standalone movie file with identical filename from Standard library.
+    let std_file = std::path::Path::new(&std_rf.path).join("Inception (2010).mkv");
+    std::fs::write(&std_file, b"moving-4k-standalone-bytes").unwrap();
+    let moving = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "4K".to_string(),
+            folder_path: "Inception (2010).mkv".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Scan,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    rt.scanner
+        .scan_target(
+            moving.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let moved = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: moving.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::KeepBoth,
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(moved.files_moved, 1);
+    assert_eq!(moved.new_folder_path, "Inception (2010) [4K].mkv");
+
+    // Verify DB folder_path AND media_files.relative_path both point to the disambiguated file.
+    let moved_view = rt.targets.get_target(moving.summary.id).await.unwrap();
+    assert_eq!(moved_view.summary.folder_path, "Inception (2010) [4K].mkv");
+    assert_eq!(moved_view.files.len(), 1);
+    assert_eq!(moved_view.files[0].relative_path, "Inception (2010) [4K].mkv");
+
+    let disambig_path = std::path::Path::new(&uhd_rf.path).join("Inception (2010) [4K].mkv");
+    assert!(disambig_path.exists());
+    assert_eq!(
+        std::fs::read(&disambig_path).unwrap(),
+        b"moving-4k-standalone-bytes"
+    );
+    assert_eq!(
+        std::fs::read(&uhd_file).unwrap(),
+        b"existing-uhd-standalone",
+        "existing sibling standalone file must remain untouched"
+    );
+
+    // Rescanning the moved target must see the file unchanged with zero pruning.
+    let rescan = rt
+        .scanner
+        .scan_target(
+            moving.summary.id,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rescan.files_scanned, 1);
+    assert_eq!(rescan.files_unchanged, 1);
+    assert_eq!(rescan.files_pruned, 0);
+}
+
+#[tokio::test]
+async fn relocation_blocks_submitting_and_relocating_downloads_on_moving_and_replaced_targets() {
+    use marquee_db::entities::tracked_downloads;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (dir, rt) = test_runtime().await;
+    let (std_lib, std_rf, uhd_lib, uhd_rf) = setup_two_movie_libraries(&rt, &dir).await;
+    let movie = create_movie_item(&rt, "Tenet", "577922").await;
+
+    let moving = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: std_lib.id,
+            root_folder_id: std_rf.id,
+            label: "Default".to_string(),
+            folder_path: "Tenet (2020)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let sibling = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: uhd_lib.id,
+            root_folder_id: uhd_rf.id,
+            label: "4K".to_string(),
+            folder_path: "Tenet (2020)".to_string(),
+            quality_profile_id: None,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let insert_td = |target_id: i64, state: &'static str| {
+        let db = rt.db.clone();
+        async move {
+            let now = chrono::Utc::now().fixed_offset();
+            db.write_tx(|tx| {
+                Box::pin(async move {
+                    let row = tracked_downloads::ActiveModel {
+                        version_target_id: Set(Some(target_id)),
+                        protocol: Set("torrent".to_string()),
+                        release_title: Set(format!("Tenet.{state}.mkv")),
+                        state: Set(state.to_string()),
+                        retry_count: Set(0),
+                        fallback_triggered: Set(false),
+                        files_checked: Set(false),
+                        grabbed_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, CoreError>(row.id)
+                })
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Active download in "submitting" and "relocating" on moving target blocks move_target.
+    for state in ["submitting", "relocating"] {
+        let td_id = insert_td(moving.summary.id.as_i64(), state).await;
+        let err = rt
+            .targets
+            .move_target(
+                MoveTargetRequest {
+                    version_target_id: moving.summary.id,
+                    dest_library_id: uhd_lib.id,
+                    dest_root_folder_id: uhd_rf.id,
+                    dest_folder_path: None,
+                    new_label: None,
+                    new_edition: None,
+                    new_tag_ids: None,
+                    move_files: false,
+                    collision_action: MoveCollisionAction::KeepBoth,
+                    routing_mode: None,
+                    routed_by_rule_id: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("active download on moving target must block relocation");
+        assert!(
+            matches!(err, CoreError::Conflict(_)),
+            "expected Conflict for state {state}, got {err:?}"
+        );
+        rt.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    tracked_downloads::Entity::delete_by_id(td_id).exec(tx).await?;
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    // 2. Active download in "submitting" / "relocating" on replaced sibling blocks ReplaceExisting
+    // in BOTH TargetService::move_target AND ImportService::import_file!
+    let _rule = rt
+        .routing
+        .create_rule(CreateRoutingRuleInput {
+            name: "4K Replace".to_string(),
+            priority: Some(10),
+            enabled: true,
+            media_type: MediaType::Movie,
+            target_library_id: uhd_lib.id,
+            target_root_folder_id: uhd_rf.id,
+            default_label: Some("4K".to_string()),
+            conditions: RoutingConditions {
+                resolutions: vec!["2160p".to_string()],
+                ..Default::default()
+            },
+            relocate_on_import: true,
+            auto_move_on_retag: false,
+            import_conflict_policy: ImportConflictPolicy::ReplaceExisting,
+            apply_to_unified_arr: false,
+        })
+        .await
+        .unwrap();
+
+    let sib_td_id = insert_td(sibling.summary.id.as_i64(), "relocating").await;
+
+    let rep_err = rt
+        .targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: moving.summary.id,
+                dest_library_id: uhd_lib.id,
+                dest_root_folder_id: uhd_rf.id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: sibling.summary.id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("active download on replace_target_id must block ReplaceExisting move");
+    assert!(matches!(rep_err, CoreError::Conflict(_)));
+
+    // Import-time ReplaceExisting must skip relocation and keep current library when sibling has active download.
+    let dl_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let src_file = dl_dir.join("Tenet.2020.2160p.WEB-DL.x265-GRP.mkv");
+    std::fs::write(&src_file, b"tenet-4k-bytes").unwrap();
+
+    rt.importer
+        .import_file(ImportFileRequest {
+            version_target_id: moving.summary.id,
+            source_path: src_file,
+            source_title: Some("Tenet.2020.2160p.WEB-DL.x265-GRP".to_string()),
+            episode_ids: vec![],
+            mode: ImportMode::Copy,
+            replace_existing: true,
+            tracked_download_id: None,
+            protocol: None,
+            indexer_name: None,
+            download_client_name: None,
+        })
+        .await
+        .unwrap();
+
+    let moving_after = rt.targets.get_target(moving.summary.id).await.unwrap();
+    assert_eq!(
+        moving_after.summary.library_id, std_lib.id,
+        "import-time replace_existing must keep current library while sibling has active download"
+    );
+    assert!(
+        rt.targets.get_target(sibling.summary.id).await.is_ok(),
+        "sibling target with active download must NOT be deleted"
+    );
+
+    // Clean up tracked download row and verify concurrent move + scan serializes cleanly.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::Entity::delete_by_id(sib_td_id)
+                    .exec(tx)
+                    .await?;
+                Ok::<_, CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let rt1 = Arc::clone(&rt);
+    let rt2 = Arc::clone(&rt);
+    let tid = moving.summary.id;
+    let uhd_lib_id = uhd_lib.id;
+    let uhd_rf_id = uhd_rf.id;
+    let sib_id = sibling.summary.id;
+
+    let (move_res, scan_res) = tokio::join!(
+        rt1.targets.move_target(
+            MoveTargetRequest {
+                version_target_id: tid,
+                dest_library_id: uhd_lib_id,
+                dest_root_folder_id: uhd_rf_id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: true,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: sib_id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        ),
+        rt2.scanner.scan_target(
+            tid,
+            marquee_core::ScanOptions::default(),
+            CancellationToken::new(),
+        ),
+    );
+    let moved = move_res.expect("move_target succeeds");
+    assert_eq!(moved.files_moved, 1);
+    let scanned = scan_res.expect("concurrent scan_target succeeds without racing");
+    assert_eq!(
+        scanned.files_pruned, 0,
+        "serialized concurrent scan must never prune moving target's file"
+    );
+    let final_view = rt.targets.get_target(tid).await.unwrap();
+    assert_eq!(final_view.files.len(), 1);
+}
+
 
 
 

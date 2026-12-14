@@ -176,11 +176,16 @@ pub(super) fn group_discovered_candidates(
 }
 
 
+pub(super) struct DiscoveryOutcome {
+    pub(super) files: Vec<DiscoveredVideoFile>,
+    pub(super) walk_errors: Vec<String>,
+}
+
 pub(super) async fn discover_video_files_in_dir(
     root_path: PathBuf,
     target_dir: PathBuf,
     recycle_bin: Option<PathBuf>,
-) -> Result<Vec<DiscoveredVideoFile>, CoreError> {
+) -> Result<DiscoveryOutcome, CoreError> {
     tokio::task::spawn_blocking(move || {
         let root_canon = std::fs::canonicalize(&root_path).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
@@ -210,21 +215,37 @@ pub(super) async fn discover_video_files_in_dir(
                 && let Some(file_name) = file_name
                 && !is_anime_extra_filename(&file_name)
             {
-                let size_bytes = std::fs::metadata(&target_canon)
-                    .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
-                    .unwrap_or(0);
-                return Ok(vec![DiscoveredVideoFile {
-                    abs_path: target_canon,
-                    relative_path: file_name.clone(),
-                    file_name,
-                    parent_dir_name: None,
-                    size_bytes,
-                }]);
+                let size_bytes = match std::fs::metadata(&target_canon) {
+                    Ok(m) => i64::try_from(m.len()).unwrap_or(i64::MAX),
+                    Err(err) => {
+                        return Ok(DiscoveryOutcome {
+                            files: Vec::new(),
+                            walk_errors: vec![format!(
+                                "Failed reading metadata for '{}': {err}",
+                                target_canon.display()
+                            )],
+                        });
+                    }
+                };
+                return Ok(DiscoveryOutcome {
+                    files: vec![DiscoveredVideoFile {
+                        abs_path: target_canon,
+                        relative_path: file_name.clone(),
+                        file_name,
+                        parent_dir_name: None,
+                        size_bytes,
+                    }],
+                    walk_errors: Vec::new(),
+                });
             }
-            return Ok(Vec::new());
+            return Ok(DiscoveryOutcome {
+                files: Vec::new(),
+                walk_errors: Vec::new(),
+            });
         }
 
         let mut files = Vec::new();
+        let mut walk_errors = Vec::new();
         let walker = WalkDir::new(&target_canon)
             .follow_links(false)
             .max_depth(MAX_SCAN_DEPTH)
@@ -248,7 +269,14 @@ pub(super) async fn discover_video_files_in_dir(
                 true
             });
 
-        for entry in walker.filter_map(Result::ok) {
+        for entry_res in walker {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    walk_errors.push(err.to_string());
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -271,10 +299,16 @@ pub(super) async fn discover_video_files_in_dir(
             let Ok(relative_path) = normalize_rel_path(rel) else {
                 continue;
             };
-            let size_bytes = entry
-                .metadata()
-                .map(|m| i64::try_from(m.len()).unwrap_or(i64::MAX))
-                .unwrap_or(0);
+            let size_bytes = match entry.metadata() {
+                Ok(m) => i64::try_from(m.len()).unwrap_or(i64::MAX),
+                Err(err) => {
+                    walk_errors.push(format!(
+                        "Failed reading metadata for '{}': {err}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
             let parent_dir_name = path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -292,7 +326,7 @@ pub(super) async fn discover_video_files_in_dir(
         }
 
         files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        Ok(files)
+        Ok(DiscoveryOutcome { files, walk_errors })
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Directory walk task panicked: {e}")))?

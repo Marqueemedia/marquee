@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     middleware,
 };
@@ -11,7 +11,7 @@ use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
@@ -374,8 +374,8 @@ impl From<OidcStartResponse> for OidcStartDto {
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct OidcCallbackQuery {
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct OidcCallbackBody {
     pub state: String,
     pub code: String,
 }
@@ -555,12 +555,13 @@ async fn oidc_start(
 }
 
 #[utoipa::path(
-    get,
+    post,
     path = "/auth/oidc/callback",
     tag = "Auth",
-    params(OidcCallbackQuery),
+    request_body = OidcCallbackBody,
     responses(
         (status = 200, description = "OIDC login completed", body = PrincipalResponse),
+        (status = 400, description = "Missing state or code", body = ErrorEnvelope),
         (status = 401, description = "Invalid or expired OIDC state", body = ErrorEnvelope),
         (status = 429, description = "Rate limited", body = ErrorEnvelope)
     )
@@ -569,9 +570,9 @@ async fn oidc_callback(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     jar: CookieJar,
-    Query(q): Query<OidcCallbackQuery>,
+    Json(body): Json<OidcCallbackBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
-    if q.state.trim().is_empty() || q.code.trim().is_empty() {
+    if body.state.trim().is_empty() || body.code.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "OIDC callback requires non-empty state and code".to_string(),
         ));
@@ -579,7 +580,7 @@ async fn oidc_callback(
     let cookie_state = jar
         .get(OIDC_STATE_COOKIE_NAME)
         .map(|c| c.value().to_string());
-    if cookie_state.as_deref() != Some(q.state.as_str()) {
+    if cookie_state.as_deref() != Some(body.state.as_str()) {
         return Err(ApiError::Unauthorized(
             "Missing or mismatched OIDC state cookie".to_string(),
         ));
@@ -587,7 +588,7 @@ async fn oidc_callback(
     let (principal, raw_token) = state
         .runtime
         .external_auth
-        .oidc_callback(&q.state, &q.code, ctx.audit_context())
+        .oidc_callback(&body.state, &body.code, ctx.audit_context())
         .await?;
     let lifetime_days = state
         .runtime

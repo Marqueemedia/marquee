@@ -7,12 +7,15 @@ use serde_json::json;
 use marquee_db::entities::{role_permissions, roles};
 use marquee_domain::{
     RoleId, UserId,
-    permissions::{ALL_PERMISSIONS, is_builtin_role_case_insensitive},
+    permissions::{
+        ALL_PERMISSIONS, RolePolicy, expand_role_permissions, is_builtin_role_case_insensitive,
+    },
 };
 
 use crate::auth::{AuditContext, record_audit_tx};
 use crate::error::{CoreError, is_unique_violation};
 
+use super::users::{ensure_perms_subset, resolve_actor_permissions_tx};
 use super::{IamService, RoleView, SaveRoleInput};
 
 const MAX_ROLE_NAME_LEN: usize = 64;
@@ -101,6 +104,17 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<RoleView, CoreError> {
+        self.create_role_with_actor_permissions(input, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn create_role_with_actor_permissions(
+        &self,
+        input: SaveRoleInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<RoleView, CoreError> {
         let name = validate_role_name(&input.name)?;
         if is_builtin_role_case_insensitive(&name) {
             return Err(CoreError::Conflict(format!(
@@ -111,6 +125,7 @@ impl IamService {
         let perms = validate_permissions(&input.permissions)?;
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
 
         let saved = self
             .db
@@ -119,8 +134,19 @@ impl IamService {
                 let description = description.clone();
                 let perms = perms.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let requested: BTreeSet<String> = perms.iter().cloned().collect();
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &requested,
+                            "Cannot create a role with permissions you do not hold",
+                        )?;
+                    }
                     let row = roles::ActiveModel {
                         name: Set(name.clone()),
                         description: Set(description),
@@ -183,11 +209,24 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<RoleView, CoreError> {
+        self.update_role_with_actor_permissions(id, input, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn update_role_with_actor_permissions(
+        &self,
+        id: RoleId,
+        input: SaveRoleInput,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<RoleView, CoreError> {
         let name = validate_role_name(&input.name)?;
         let description = normalize_role_description(input.description.as_deref())?;
         let perms = validate_permissions(&input.permissions)?;
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
 
         let saved = self
             .db
@@ -196,6 +235,7 @@ impl IamService {
                 let description = description.clone();
                 let perms = perms.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
@@ -206,6 +246,33 @@ impl IamService {
                         return Err(CoreError::Conflict(
                             "System roles cannot be modified".to_string(),
                         ));
+                    }
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
+                            .filter(role_permissions::Column::RoleId.eq(existing.id))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|rp| rp.permission)
+                            .collect();
+                        let existing_expanded = expand_role_permissions(&RolePolicy {
+                            name: existing.name.clone(),
+                            is_system: existing.is_system,
+                            permissions: existing_perm_rows,
+                        });
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &existing_expanded,
+                            "Cannot modify a role that grants permissions you do not hold",
+                        )?;
+                        let requested: BTreeSet<String> = perms.iter().cloned().collect();
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &requested,
+                            "Cannot assign permissions to a role that you do not hold",
+                        )?;
                     }
                     if marquee_domain::permissions::is_builtin_role(&existing.name) {
                         if existing.name != name {
@@ -280,10 +347,23 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<(), CoreError> {
+        self.delete_role_with_actor_permissions(id, actor_id, None, audit)
+            .await
+    }
+
+    pub async fn delete_role_with_actor_permissions(
+        &self,
+        id: RoleId,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<(), CoreError> {
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
         self.db
             .write_tx(|tx| {
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     let existing = roles::Entity::find_by_id(id.as_i64())
@@ -296,6 +376,27 @@ impl IamService {
                         return Err(CoreError::Conflict(
                             "Built-in and system roles cannot be deleted".to_string(),
                         ));
+                    }
+                    if let Some(actor_perms) =
+                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        let existing_perm_rows: Vec<String> = role_permissions::Entity::find()
+                            .filter(role_permissions::Column::RoleId.eq(existing.id))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|rp| rp.permission)
+                            .collect();
+                        let existing_expanded = expand_role_permissions(&RolePolicy {
+                            name: existing.name.clone(),
+                            is_system: existing.is_system,
+                            permissions: existing_perm_rows,
+                        });
+                        ensure_perms_subset(
+                            &actor_perms,
+                            &existing_expanded,
+                            "Cannot delete a role that grants permissions you do not hold",
+                        )?;
                     }
                     let role_name = existing.name.clone();
                     roles::Entity::delete_by_id(id.as_i64()).exec(tx).await?;

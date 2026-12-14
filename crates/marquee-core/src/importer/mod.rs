@@ -187,6 +187,7 @@ pub struct ImportService {
     pub(super) events: EventBus,
     pub(super) prober: MediaInfoProber,
     pub(super) routing: Option<RoutingService>,
+    pub(super) data_dir: Option<PathBuf>,
 }
 
 impl ImportService {
@@ -204,11 +205,17 @@ impl ImportService {
             events,
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
             routing: None,
+            data_dir: None,
         }
     }
 
     pub fn with_routing(mut self, routing: RoutingService) -> Self {
         self.routing = Some(routing);
+        self
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
         self
     }
 

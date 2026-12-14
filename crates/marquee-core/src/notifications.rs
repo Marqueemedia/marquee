@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::notification_channels};
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
-use marquee_integrations::http::{HttpClientFactory, redact_urls_in_text, same_url_origin};
+use marquee_integrations::http::{
+    HttpClientFactory, redact_url_secrets, redact_urls_in_text, same_url_origin,
+};
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
     NotificationEvent, NotificationPayload,
@@ -22,6 +24,27 @@ use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::OutboxHandler;
 
 const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
+const ENC_PREFIX: &str = "enc:";
+
+fn redact_display_url(raw: &str) -> String {
+    let redacted = redact_url_secrets(raw);
+    if !raw.trim().ends_with('/') && !redacted.contains('?') && !redacted.contains('#') {
+        redacted.trim_end_matches('/').to_string()
+    } else {
+        redacted
+    }
+}
+
+fn url_contains_secrets(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return true;
+    };
+    redact_url_secrets(trimmed) != parsed.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationChannelView {
@@ -113,6 +136,51 @@ impl NotificationService {
         format!("notification_channels:{id}:secret_config").into_bytes()
     }
 
+    fn config_url_aad(id: i64) -> Vec<u8> {
+        format!("notification_channels:{id}:config_url").into_bytes()
+    }
+
+    fn serialize_public_config_for_id(
+        &self,
+        id: i64,
+        cfg: &ChannelPublicConfig,
+    ) -> Result<String, CoreError> {
+        let mut stored = cfg.clone();
+        if let Some(ref raw_url) = cfg.url {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                stored.url = None;
+            } else if url_contains_secrets(trimmed) {
+                let enc = self
+                    .secret_key
+                    .encrypt_with_aad(trimmed, &Self::config_url_aad(id))?;
+                stored.url = Some(format!("{ENC_PREFIX}{enc}"));
+            } else {
+                stored.url = Some(trimmed.to_string());
+            }
+        }
+        serde_json::to_string(&stored).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("Failed serializing notification config: {e}"))
+        })
+    }
+
+    fn decrypt_public_config_for_id(
+        &self,
+        id: i64,
+        config_json: &str,
+    ) -> Result<ChannelPublicConfig, CoreError> {
+        let mut cfg: ChannelPublicConfig = serde_json::from_str(config_json).unwrap_or_default();
+        if let Some(ref stored_url) = cfg.url
+            && let Some(ct) = stored_url.strip_prefix(ENC_PREFIX)
+        {
+            let dec = self
+                .secret_key
+                .decrypt_with_aad(ct, &Self::config_url_aad(id))?;
+            cfg.url = Some(dec.expose_secret().to_string());
+        }
+        Ok(cfg)
+    }
+
     fn encrypt_secrets_for_id(
         &self,
         id: i64,
@@ -156,8 +224,21 @@ impl NotificationService {
     fn model_to_view(&self, row: notification_channels::Model) -> Result<NotificationChannelView, CoreError> {
         let channel_type = NotificationChannelType::from_str(&row.channel_type)
             .unwrap_or(NotificationChannelType::Webhook);
-        let config: ChannelPublicConfig =
-            serde_json::from_str(&row.config_json).unwrap_or_default();
+        let mut config = match self.decrypt_public_config_for_id(row.id, &row.config_json) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    notification_channel_id = row.id,
+                    error = %err,
+                    "Failed to decrypt notification channel config.url when building view"
+                );
+                let mut fallback: ChannelPublicConfig =
+                    serde_json::from_str(&row.config_json).unwrap_or_default();
+                fallback.url = None;
+                fallback
+            }
+        };
+        config.url = config.url.as_deref().map(redact_display_url);
         let secrets = match self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref()) {
             Ok(s) => s,
             Err(err) => {
@@ -249,8 +330,7 @@ impl NotificationService {
     ) -> Result<HttpNotificationChannel, CoreError> {
         let channel_type = NotificationChannelType::from_str(&row.channel_type)
             .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
-        let public_config: ChannelPublicConfig =
-            serde_json::from_str(&row.config_json).unwrap_or_default();
+        let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
         let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
         Ok(HttpNotificationChannel {
             http: self.http.clone(),
@@ -282,9 +362,22 @@ impl NotificationService {
         input: SaveNotificationChannelInput,
     ) -> Result<NotificationChannelView, CoreError> {
         let name = Self::validate_input(&input)?;
-        let config_json = serde_json::to_string(&input.config).map_err(|e| {
+        let url_needs_enc = input
+            .config
+            .url
+            .as_deref()
+            .is_some_and(url_contains_secrets);
+        let initial_config = if url_needs_enc {
+            let mut stripped = input.config.clone();
+            stripped.url = None;
+            stripped
+        } else {
+            input.config.clone()
+        };
+        let initial_config_json = serde_json::to_string(&initial_config).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!("Failed serializing notification config: {e}"))
         })?;
+        let full_config = input.config.clone();
         let incoming_secrets = input.secrets.clone();
         let now = Utc::now().fixed_offset();
         let svc = self.clone();
@@ -293,7 +386,8 @@ impl NotificationService {
             .db
             .write_tx(|tx| {
                 let name = name.clone();
-                let config_json = config_json.clone();
+                let initial_config_json = initial_config_json.clone();
+                let full_config = full_config.clone();
                 let incoming_secrets = incoming_secrets.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
@@ -309,7 +403,7 @@ impl NotificationService {
                         on_delete: Set(input.on_delete),
                         on_download_failed: Set(input.on_download_failed),
                         on_health_issue: Set(input.on_health_issue),
-                        config_json: Set(config_json),
+                        config_json: Set(initial_config_json),
                         secret_config_enc: Set(None),
                         created_at: Set(now),
                         updated_at: Set(now),
@@ -326,10 +420,18 @@ impl NotificationService {
                             CoreError::from(e)
                         }
                     })?;
-                    let row = if let Some(ref s) = incoming_secrets {
-                        let enc = svc.encrypt_secrets_for_id(row.id, s)?;
+                    let row = if incoming_secrets.is_some() || url_needs_enc {
+                        let row_id = row.id;
                         let mut am: notification_channels::ActiveModel = row.into();
-                        am.secret_config_enc = Set(enc);
+                        if let Some(ref s) = incoming_secrets {
+                            let enc = svc.encrypt_secrets_for_id(row_id, s)?;
+                            am.secret_config_enc = Set(enc);
+                        }
+                        if url_needs_enc {
+                            let enc_config_json =
+                                svc.serialize_public_config_for_id(row_id, &full_config)?;
+                            am.config_json = Set(enc_config_json);
+                        }
                         am.update(tx).await?
                     } else {
                         row
@@ -348,10 +450,8 @@ impl NotificationService {
         input: SaveNotificationChannelInput,
     ) -> Result<NotificationChannelView, CoreError> {
         let name = Self::validate_input(&input)?;
-        let config_json = serde_json::to_string(&input.config).map_err(|e| {
-            CoreError::Internal(anyhow::anyhow!("Failed serializing notification config: {e}"))
-        })?;
         let now = Utc::now().fixed_offset();
+        let incoming_config = input.config.clone();
         let incoming_secrets = input.secrets.clone();
         let svc = self.clone();
 
@@ -359,7 +459,7 @@ impl NotificationService {
             .db
             .write_tx(|tx| {
                 let name = name.clone();
-                let config_json = config_json.clone();
+                let incoming_config = incoming_config.clone();
                 let incoming_secrets = incoming_secrets.clone();
                 let svc = svc.clone();
                 Box::pin(async move {
@@ -370,15 +470,35 @@ impl NotificationService {
                             CoreError::NotFound(format!("Notification channel {id} not found"))
                         })?;
 
-                    let existing_public: ChannelPublicConfig =
-                        serde_json::from_str(&existing.config_json).unwrap_or_default();
+                    let existing_public =
+                        svc.decrypt_public_config_for_id(existing.id, &existing.config_json)?;
                     let current_secrets = svc.decrypt_secrets_for_id(
                         existing.id,
                         existing.secret_config_enc.as_deref(),
                     )?;
+                    let (effective_config, preserved_secret_url) =
+                        resolve_effective_public_config(&existing_public, &incoming_config);
+                    let reusing_any_secret = preserves_any_stored_channel_credentials(
+                        &current_secrets,
+                        incoming_secrets.as_ref(),
+                    ) || preserved_secret_url;
+
+                    if existing.channel_type != input.channel_type.as_str() && reusing_any_secret {
+                        return Err(CoreError::validation(
+                            "Changing notification channel type requires re-entering or clearing stored credentials",
+                            Some("secrets"),
+                        ));
+                    }
+                    if !existing.allow_insecure_tls && input.allow_insecure_tls && reusing_any_secret
+                    {
+                        return Err(CoreError::validation(
+                            "Enabling allow_insecure_tls requires re-entering or clearing stored credentials",
+                            Some("secrets"),
+                        ));
+                    }
                     if notification_url_origin_changed(
                         existing_public.url.as_deref(),
-                        input.config.url.as_deref(),
+                        effective_config.url.as_deref(),
                     ) && preserves_stored_channel_credentials(
                         &current_secrets,
                         incoming_secrets.as_ref(),
@@ -389,6 +509,8 @@ impl NotificationService {
                         ));
                     }
 
+                    let config_json =
+                        svc.serialize_public_config_for_id(existing.id, &effective_config)?;
                     let merged_secret_enc = if let Some(ref incoming) = incoming_secrets {
                         let mut current = current_secrets;
                         current.merge_from(incoming);
@@ -479,20 +601,39 @@ impl NotificationService {
         existing_id: Option<NotificationChannelId>,
     ) -> Result<(), CoreError> {
         let _name = Self::validate_input(&input)?;
-        let secret_config = if let Some(id) = existing_id {
+        let (effective_config, secret_config) = if let Some(id) = existing_id {
             let existing = notification_channels::Entity::find_by_id(id.as_i64())
                 .one(self.db.read().conn())
                 .await?
                 .ok_or_else(|| {
                     CoreError::NotFound(format!("Notification channel {id} not found"))
                 })?;
-            let existing_public: ChannelPublicConfig =
-                serde_json::from_str(&existing.config_json).unwrap_or_default();
+            let existing_public =
+                self.decrypt_public_config_for_id(existing.id, &existing.config_json)?;
             let mut current_secrets =
                 self.decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())?;
+            let (effective_config, preserved_secret_url) =
+                resolve_effective_public_config(&existing_public, &input.config);
+            let reusing_any_secret = preserves_any_stored_channel_credentials(
+                &current_secrets,
+                input.secrets.as_ref(),
+            ) || preserved_secret_url;
+
+            if existing.channel_type != input.channel_type.as_str() && reusing_any_secret {
+                return Err(CoreError::validation(
+                    "Changing notification channel type requires re-entering or clearing stored credentials",
+                    Some("secrets"),
+                ));
+            }
+            if !existing.allow_insecure_tls && input.allow_insecure_tls && reusing_any_secret {
+                return Err(CoreError::validation(
+                    "Enabling allow_insecure_tls requires re-entering or clearing stored credentials",
+                    Some("secrets"),
+                ));
+            }
             if notification_url_origin_changed(
                 existing_public.url.as_deref(),
-                input.config.url.as_deref(),
+                effective_config.url.as_deref(),
             ) && preserves_stored_channel_credentials(&current_secrets, input.secrets.as_ref())
             {
                 return Err(CoreError::validation(
@@ -503,15 +644,15 @@ impl NotificationService {
             if let Some(ref incoming) = input.secrets {
                 current_secrets.merge_from(incoming);
             }
-            current_secrets
+            (effective_config, current_secrets)
         } else {
-            input.secrets.unwrap_or_default()
+            (input.config, input.secrets.unwrap_or_default())
         };
 
         let channel = HttpNotificationChannel {
             http: self.http.clone(),
             channel_type: input.channel_type,
-            public_config: input.config,
+            public_config: effective_config,
             secret_config,
             allow_insecure_tls: input.allow_insecure_tls,
         };
@@ -802,6 +943,29 @@ fn notification_url_origin_changed(old_url: Option<&str>, new_url: Option<&str>)
     }
 }
 
+fn resolve_effective_public_config(
+    existing: &ChannelPublicConfig,
+    incoming: &ChannelPublicConfig,
+) -> (ChannelPublicConfig, bool) {
+    let mut effective = incoming.clone();
+    let preserved = match (
+        existing.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        incoming.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(existing_raw), Some(submitted))
+            if url_contains_secrets(existing_raw)
+                && same_url_origin(existing_raw, submitted)
+                && (submitted == redact_url_secrets(existing_raw)
+                    || submitted == redact_display_url(existing_raw)) =>
+        {
+            effective.url = Some(existing_raw.to_string());
+            true
+        }
+        _ => false,
+    };
+    (effective, preserved)
+}
+
 fn preserves_stored_channel_credentials(
     existing: &ChannelSecretConfig,
     incoming: Option<&ChannelSecretConfig>,
@@ -814,6 +978,19 @@ fn preserves_stored_channel_credentials(
     preserved(&existing.token, incoming.map(|i| &i.token))
         || preserved(&existing.user_key, incoming.map(|i| &i.user_key))
         || preserved(&existing.signing_secret, incoming.map(|i| &i.signing_secret))
+}
+
+fn preserves_any_stored_channel_credentials(
+    existing: &ChannelSecretConfig,
+    incoming: Option<&ChannelSecretConfig>,
+) -> bool {
+    let has_str = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let preserved = |existing_field: &Option<String>,
+                     incoming_field: Option<&Option<String>>| {
+        has_str(existing_field) && incoming_field.is_none_or(Option::is_none)
+    };
+    preserved(&existing.webhook_url, incoming.map(|i| &i.webhook_url))
+        || preserves_stored_channel_credentials(existing, incoming)
 }
 
 fn validate_webhook_url(raw: &str, field: &str, reject_embedded_creds: bool) -> Result<(), CoreError> {

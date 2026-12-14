@@ -51,6 +51,52 @@ pub(super) struct PrepareTransferInput {
     pub(super) compiled_hygiene: CompiledHygienePolicy,
 }
 
+fn is_same_file_identity(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> CoreError {
+    if rollback_failures.is_empty() {
+        return err;
+    }
+    let note = format!(
+        " (WARNING: partial disk rollback failed for {} item(s): {}; manual inspection required)",
+        rollback_failures.len(),
+        rollback_failures.join("; ")
+    );
+    match err {
+        CoreError::Conflict(msg) => CoreError::Conflict(format!("{msg}{note}")),
+        CoreError::Validation { message, field } => CoreError::Validation {
+            message: format!("{message}{note}"),
+            field,
+        },
+        CoreError::NotFound(msg) => CoreError::NotFound(format!("{msg}{note}")),
+        CoreError::Forbidden(msg) => CoreError::Forbidden(format!("{msg}{note}")),
+        CoreError::BadRequest(msg) => CoreError::BadRequest(format!("{msg}{note}")),
+        CoreError::Unauthorized(msg) => CoreError::Unauthorized(format!("{msg}{note}")),
+        CoreError::External(msg) => CoreError::External(format!("{msg}{note}")),
+        CoreError::Internal(inner) => CoreError::Internal(anyhow::anyhow!("{inner}{note}")),
+    }
+}
+
 pub(super) async fn prepare_and_transfer_import(
     input: PrepareTransferInput,
 ) -> Result<PreparedImportTransfer, CoreError> {
@@ -70,7 +116,6 @@ pub(super) async fn prepare_and_transfer_import(
             extra_space_bytes,
         )?;
 
-        let source_canon = std::fs::canonicalize(&input.source_path).ok();
         let mut superseded_paths_abs: HashSet<PathBuf> = HashSet::new();
         let mut replaced_abs_paths: Vec<PathBuf> = Vec::new();
         let mut other_superseded_ids: Vec<i64> = Vec::new();
@@ -80,7 +125,7 @@ pub(super) async fn prepare_and_transfer_import(
         for (fid, rel) in input.superseded_entries {
             superseded_ids.push(fid);
             if let Ok(abs) = ensure_within_root(&input.old_root_path, &old_target_dir.join(&rel)) {
-                let is_same_as_source = source_canon.as_ref().is_some_and(|sc| *sc == abs);
+                let is_same_as_source = is_same_file_identity(&input.source_path, &abs);
                 if !is_same_as_source {
                     other_superseded_ids.push(fid);
                     replaced_rel_paths.push(rel);
@@ -138,49 +183,141 @@ pub(super) async fn prepare_and_transfer_import(
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk transfer task panicked: {e}")))?
 }
 
+fn rollback_disk_transfer_sync(
+    source_path: &Path,
+    dest_abs: &Path,
+    disk_transfer: DiskTransferResult,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for extra in disk_transfer.extras.into_iter().rev() {
+        match extra.outcome {
+            TransferOutcome::Moved => {
+                if let Err(e) =
+                    atomic_transfer_file(&extra.dest_abs, &extra.src_abs, TransferMode::Move, None)
+                {
+                    tracing::error!(
+                        source_path = %extra.dest_abs.display(),
+                        dest_path = %extra.src_abs.display(),
+                        error = %e,
+                        "Failed rolling back moved extra sidecar file"
+                    );
+                    failures.push(format!(
+                        "restore sidecar '{}' -> '{}': {e}",
+                        extra.dest_abs.display(),
+                        extra.src_abs.display()
+                    ));
+                }
+            }
+            TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+                if let Err(e) = std::fs::remove_file(&extra.dest_abs)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::error!(
+                        source_path = %extra.src_abs.display(),
+                        dest_path = %extra.dest_abs.display(),
+                        error = %e,
+                        "Failed removing copied/hardlinked extra sidecar during rollback"
+                    );
+                    failures.push(format!(
+                        "remove sidecar '{}': {e}",
+                        extra.dest_abs.display()
+                    ));
+                }
+            }
+            TransferOutcome::AlreadyInPlace => {}
+        }
+        if let Some((bak, orig)) = extra.overwritten_backup
+            && bak.exists()
+            && let Err(e) = atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
+        {
+            tracing::error!(
+                source_path = %bak.display(),
+                dest_path = %orig.display(),
+                error = %e,
+                "Failed restoring overwritten sidecar backup during rollback"
+            );
+            failures.push(format!(
+                "restore sidecar backup '{}' -> '{}': {e}",
+                bak.display(),
+                orig.display()
+            ));
+        }
+    }
+    match disk_transfer.outcome {
+        TransferOutcome::Moved => {
+            if let Err(e) = atomic_transfer_file(dest_abs, source_path, TransferMode::Move, None) {
+                tracing::error!(
+                    source_path = %dest_abs.display(),
+                    dest_path = %source_path.display(),
+                    error = %e,
+                    "Failed rolling back moved primary media file"
+                );
+                failures.push(format!(
+                    "restore primary '{}' -> '{}': {e}",
+                    dest_abs.display(),
+                    source_path.display()
+                ));
+            }
+        }
+        TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+            if let Err(e) = std::fs::remove_file(dest_abs)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::error!(
+                    source_path = %source_path.display(),
+                    dest_path = %dest_abs.display(),
+                    error = %e,
+                    "Failed removing copied/hardlinked primary media file during rollback"
+                );
+                failures.push(format!("remove primary '{}': {e}", dest_abs.display()));
+            }
+        }
+        TransferOutcome::AlreadyInPlace => {}
+    }
+    if let Some((bak, orig)) = disk_transfer.same_path_backup
+        && bak.exists()
+        && let Err(e) = atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
+    {
+        tracing::error!(
+            source_path = %bak.display(),
+            dest_path = %orig.display(),
+            error = %e,
+            "Failed restoring overwritten primary backup during rollback"
+        );
+        failures.push(format!(
+            "restore primary backup '{}' -> '{}': {e}",
+            bak.display(),
+            orig.display()
+        ));
+    }
+    failures
+}
+
 pub(super) async fn rollback_disk_transfer(
     source_path: PathBuf,
     dest_abs: PathBuf,
     disk_transfer: DiskTransferResult,
 ) {
-    let _ = tokio::task::spawn_blocking(move || {
-        for extra in disk_transfer.extras.into_iter().rev() {
-            match extra.outcome {
-                TransferOutcome::Moved => {
-                    let _ = atomic_transfer_file(
-                        &extra.dest_abs,
-                        &extra.src_abs,
-                        TransferMode::Move,
-                        None,
-                    );
-                }
-                TransferOutcome::Copied | TransferOutcome::Hardlinked => {
-                    let _ = std::fs::remove_file(&extra.dest_abs);
-                }
-                TransferOutcome::AlreadyInPlace => {}
-            }
-            if let Some((bak, orig)) = extra.overwritten_backup
-                && bak.exists()
-            {
-                let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
-            }
-        }
-        match disk_transfer.outcome {
-            TransferOutcome::Moved => {
-                let _ = atomic_transfer_file(&dest_abs, &source_path, TransferMode::Move, None);
-            }
-            TransferOutcome::Copied | TransferOutcome::Hardlinked => {
-                let _ = std::fs::remove_file(&dest_abs);
-            }
-            TransferOutcome::AlreadyInPlace => {}
-        }
-        if let Some((bak, orig)) = disk_transfer.same_path_backup
-            && bak.exists()
-        {
-            let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
-        }
+    match tokio::task::spawn_blocking(move || {
+        rollback_disk_transfer_sync(&source_path, &dest_abs, disk_transfer)
     })
-    .await;
+    .await
+    {
+        Ok(failures) if !failures.is_empty() => {
+            tracing::error!(
+                failure_count = failures.len(),
+                details = %failures.join("; "),
+                "Import disk rollback completed with partial failures; manual inspection required"
+            );
+        }
+        Ok(_) => {}
+        Err(join_err) => {
+            tracing::error!(
+                error = %join_err,
+                "Import disk rollback task panicked"
+            );
+        }
+    }
 }
 
 pub(super) struct RetireFilesInput {
@@ -200,6 +337,10 @@ pub(super) async fn retire_import_files(input: RetireFilesInput) -> Vec<PathBuf>
     tokio::task::spawn_blocking(move || {
         let mut recycled = Vec::new();
         let recycle_bin = input.cfg.recycle_bin_path.as_deref().map(PathBuf::from);
+        let same_path_backup_orig = input
+            .same_path_backup
+            .as_ref()
+            .map(|(_, orig)| orig.clone());
 
         for (bak_path, orig_path) in input
             .same_path_backup
@@ -239,7 +380,13 @@ pub(super) async fn retire_import_files(input: RetireFilesInput) -> Vec<PathBuf>
             );
 
         for (old_path, old_root, label) in retire_targets {
-            if old_path == input.dest_abs {
+            if is_same_file_identity(&old_path, &input.dest_abs) {
+                continue;
+            }
+            if same_path_backup_orig
+                .as_ref()
+                .is_some_and(|orig| is_same_file_identity(&old_path, orig))
+            {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&old_path) else {
@@ -265,6 +412,9 @@ pub(super) async fn retire_import_files(input: RetireFilesInput) -> Vec<PathBuf>
                     continue;
                 }
             };
+            if is_same_file_identity(&safe_old, &input.dest_abs) {
+                continue;
+            }
             if let Some(ref bin) = recycle_bin {
                 match move_to_recycle_bin(&safe_old, &old_root, bin) {
                     Ok(rec_path) => recycled.push(rec_path),
@@ -311,19 +461,14 @@ fn transfer_primary_and_sidecars(
         .set_permissions
         .then_some((cfg.chmod_folder.as_str(), cfg.chmod_file.as_str()));
 
-    let is_same_file_in_place = match (
-        std::fs::canonicalize(source_path),
-        std::fs::canonicalize(dest_abs),
-    ) {
-        (Ok(sc), Ok(dc)) => sc == dc,
-        _ => false,
-    };
+    let is_same_file_in_place = is_same_file_identity(source_path, dest_abs);
 
     let mut same_path_backup: Option<(PathBuf, PathBuf)> = None;
     if !is_same_file_in_place
         && std::fs::symlink_metadata(dest_abs).is_ok()
-        && let Ok(dest_canon) = std::fs::canonicalize(dest_abs)
-        && superseded_paths.contains(&dest_canon)
+        && superseded_paths
+            .iter()
+            .any(|sp| is_same_file_identity(sp, dest_abs))
         && let Some(parent) = dest_abs.parent()
     {
         let bak = parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
@@ -339,12 +484,24 @@ fn transfer_primary_and_sidecars(
     let outcome = match atomic_transfer_file(source_path, dest_abs, mode, perms) {
         Ok(o) => o,
         Err(err) => {
+            let mut rollback_failures = Vec::new();
             if let Some((bak, orig)) = &same_path_backup
                 && bak.exists()
+                && let Err(rb_err) = atomic_transfer_file(bak, orig, TransferMode::Move, None)
             {
-                let _ = atomic_transfer_file(bak, orig, TransferMode::Move, None);
+                tracing::error!(
+                    source_path = %bak.display(),
+                    dest_path = %orig.display(),
+                    error = %rb_err,
+                    "Failed restoring primary backup after import transfer failure"
+                );
+                rollback_failures.push(format!(
+                    "restore backup '{}' -> '{}': {rb_err}",
+                    bak.display(),
+                    orig.display()
+                ));
             }
-            return Err(err);
+            return Err(append_rollback_warning(err, &rollback_failures));
         }
     };
 
@@ -418,13 +575,7 @@ fn transfer_primary_and_sidecars(
                     if existing_meta.file_type().is_symlink() {
                         continue;
                     }
-                    let same_sidecar = matches!(
-                        (
-                            std::fs::canonicalize(&extra_src),
-                            std::fs::canonicalize(&dest_extra),
-                        ),
-                        (Ok(sc), Ok(dc)) if sc == dc
-                    );
+                    let same_sidecar = is_same_file_identity(&extra_src, &dest_extra);
                     if !same_sidecar {
                         let bak = dest_dir_canon
                             .join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
@@ -452,8 +603,15 @@ fn transfer_primary_and_sidecars(
                     Err(_) => {
                         if let Some((bak, orig)) = overwritten_backup
                             && bak.exists()
+                            && let Err(rb_err) =
+                                atomic_transfer_file(&bak, &orig, TransferMode::Move, None)
                         {
-                            let _ = atomic_transfer_file(&bak, &orig, TransferMode::Move, None);
+                            tracing::error!(
+                                source_path = %bak.display(),
+                                dest_path = %orig.display(),
+                                error = %rb_err,
+                                "Failed restoring overwritten sidecar backup after sidecar transfer failure"
+                            );
                         }
                     }
                 }
@@ -535,10 +693,10 @@ fn resolve_non_colliding_destination(
         return Ok((initial_preserving_case, proposed_rel.to_string()));
     }
 
-    if let (Ok(sc), Ok(dc)) = (
-        std::fs::canonicalize(source_path),
-        std::fs::canonicalize(&initial_checked),
-    ) && (sc == dc || superseded_paths.contains(&dc))
+    if is_same_file_identity(source_path, &initial_checked)
+        || superseded_paths
+            .iter()
+            .any(|sp| is_same_file_identity(sp, &initial_checked))
     {
         return Ok((initial_preserving_case, proposed_rel.to_string()));
     }
@@ -630,5 +788,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::Validation { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retire_import_files_never_deletes_dest_on_same_inode_or_same_path_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("root");
+        let target_dir = root.join("Movie (2025)");
+        let recycle_dir = tmp.path().join("recycle");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&recycle_dir).unwrap();
+
+        let dest_abs = target_dir.join("Movie (2025).mkv");
+        std::fs::write(&dest_abs, b"newly-imported-4k-remux").unwrap();
+
+        // Hardlink with different case simulates a case-insensitive FS (SMB/APFS/NTFS)
+        // where `movie (2025).mkv` and `Movie (2025).mkv` resolve to the same (dev, ino).
+        let case_alias = target_dir.join("movie (2025).mkv");
+        std::fs::hard_link(&dest_abs, &case_alias).unwrap();
+        assert!(is_same_file_identity(&case_alias, &dest_abs));
+
+        // Distinct old superseded file SHOULD be retired to recycle bin.
+        let genuine_old = target_dir.join("Movie (2025) - 720p.mkv");
+        std::fs::write(&genuine_old, b"old-720p").unwrap();
+
+        // Staged backup of an overwritten path SHOULD be retired while its orig path is skipped.
+        let bak_file = target_dir.join(".marquee-bak-1234");
+        std::fs::write(&bak_file, b"backed-up-old").unwrap();
+        let protected_orig = target_dir.join("Movie (2025) - Protected.mkv");
+        std::fs::write(&protected_orig, b"protected-dest").unwrap();
+
+        let cfg = MediaManagementConfig {
+            recycle_bin_path: Some(recycle_dir.to_string_lossy().to_string()),
+            delete_empty_folders: false,
+            ..Default::default()
+        };
+
+        let recycled = retire_import_files(RetireFilesInput {
+            cfg,
+            root_path: root.clone(),
+            old_root_path: root.clone(),
+            dest_abs: dest_abs.clone(),
+            same_path_backup: Some((bak_file.clone(), protected_orig.clone())),
+            extra_backups: Vec::new(),
+            replaced_abs_paths: vec![
+                case_alias.clone(),
+                protected_orig.clone(),
+                genuine_old.clone(),
+            ],
+            reloc_replace_files: Vec::new(),
+        })
+        .await;
+
+        assert!(dest_abs.exists(), "newly imported dest_abs must never be deleted");
+        assert_eq!(std::fs::read(&dest_abs).unwrap(), b"newly-imported-4k-remux");
+        assert!(case_alias.exists(), "same-inode case alias must be skipped");
+        assert!(protected_orig.exists(), "same_path_backup orig path must be skipped");
+        assert!(!bak_file.exists(), "staged backup file should be retired");
+        assert!(!genuine_old.exists(), "distinct superseded file should be retired");
+        assert_eq!(recycled.len(), 2);
+    }
+
+    #[test]
+    fn rollback_disk_transfer_sync_reports_partial_failures_and_logs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_dest = tmp.path().join("nonexistent-dest.mkv");
+        let missing_src = tmp.path().join("no-such-dir").join("source.mkv");
+
+        // Moved rollback fails because missing_dest does not exist on disk.
+        let failures = rollback_disk_transfer_sync(
+            &missing_src,
+            &missing_dest,
+            DiskTransferResult {
+                outcome: TransferOutcome::Moved,
+                extra_rel_paths: Vec::new(),
+                extras: Vec::new(),
+                same_path_backup: None,
+            },
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("restore primary"));
+
+        let err = append_rollback_warning(CoreError::Conflict("DB commit failed".into()), &failures);
+        assert!(err.to_string().contains("partial disk rollback failed"));
     }
 }
