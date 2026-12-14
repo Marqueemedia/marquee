@@ -21,6 +21,7 @@ import {
 } from '@/api/acquisition';
 import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
+import { toFiniteInt } from '@/lib/formUtils';
 
 interface IndexerPreset {
   id: string;
@@ -142,7 +143,7 @@ function selectPreset(preset: IndexerPreset): void {
   form.base_url = preset.baseUrl;
   form.categoriesText = preset.categories;
   form.api_path = preset.apiPath ?? '/api';
-  if (preset.defaultApiKey) form.api_key = preset.defaultApiKey;
+  form.api_key = preset.defaultApiKey ?? '';
   discoveredCategories.value = [];
   testNotice.value = '';
   error.value = '';
@@ -275,9 +276,9 @@ async function submit(): Promise<void> {
     enable_rss: form.enable_rss,
     enable_automatic_search: isRssOnly.value ? false : form.enable_automatic_search,
     enable_interactive_search: isRssOnly.value ? false : form.enable_interactive_search,
-    priority: form.priority,
-    rate_limit_per_min: form.rate_limit_per_min,
-    minimum_seeders: form.minimum_seeders,
+    priority: toFiniteInt(form.priority, 25, { min: 1, max: 100 }),
+    rate_limit_per_min: toFiniteInt(form.rate_limit_per_min, 30, { min: 1, max: 1000 }),
+    minimum_seeders: toFiniteInt(form.minimum_seeders, 1, { min: 0, max: 10000 }),
     download_client_id: form.download_client_id || null,
     additional_params: form.additional_params.trim() || null,
     retention_days: !isTorrent.value ? parseOptInt(form.retention_days) : null,

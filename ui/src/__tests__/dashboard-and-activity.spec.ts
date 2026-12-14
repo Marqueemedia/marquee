@@ -175,6 +175,7 @@ function seedAdmin() {
     email: null,
     roles: ['Admin'],
     permissions: ['library.view', 'library.manage', 'queue.view', 'queue.manage', 'system.settings'],
+    read_only_mode: false,
   };
 }
 

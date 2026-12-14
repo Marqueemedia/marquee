@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2, FlaskConical, Loader2, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import MediaServerFormModal from '@/components/settings/MediaServerFormModal.vue';
@@ -13,6 +13,10 @@ import {
 } from '@/api/integrations';
 import { ApiClientError } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
+
+const auth = useAuthStore();
+const canManageLibraries = computed(() => auth.hasPermission('library.manage'));
 
 const loading = ref(true);
 const error = ref('');
@@ -65,6 +69,7 @@ async function handleTest(s: MediaServerResponse): Promise<void> {
 }
 
 async function handleRefresh(s: MediaServerResponse): Promise<void> {
+  if (!canManageLibraries.value) return;
   busyId.value = String(s.id);
   busyAction.value = 'refresh';
   error.value = '';
@@ -83,6 +88,7 @@ async function handleRefresh(s: MediaServerResponse): Promise<void> {
 }
 
 async function handleRefreshAll(): Promise<void> {
+  if (!canManageLibraries.value) return;
   refreshingAll.value = true;
   error.value = '';
   feedback.value = '';
@@ -100,10 +106,13 @@ async function handleRefreshAll(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  error.value = '';
   try {
     await deleteMediaServer(String(deleteTarget.value.id));
     deleteTarget.value = null;
     await load();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to delete media server.';
   } finally {
     deleting.value = false;
   }
@@ -120,7 +129,7 @@ onMounted(() => void load());
       </p>
       <div class="flex items-center gap-2 shrink-0">
         <button
-          v-if="servers.length > 0"
+          v-if="servers.length > 0 && canManageLibraries"
           type="button"
           class="btn btn-sm"
           :disabled="refreshingAll"
@@ -202,7 +211,13 @@ onMounted(() => void load());
               <FlaskConical v-else class="h-3.5 w-3.5" />
               <span>Test</span>
             </button>
-            <button type="button" class="btn btn-sm" :disabled="busyId === String(s.id)" @click="handleRefresh(s)">
+            <button
+              v-if="canManageLibraries"
+              type="button"
+              class="btn btn-sm"
+              :disabled="busyId === String(s.id)"
+              @click="handleRefresh(s)"
+            >
               <Loader2 v-if="busyId === String(s.id) && busyAction === 'refresh'" class="h-3.5 w-3.5 animate-spin" />
               <RefreshCw v-else class="h-3.5 w-3.5" />
               <span>Refresh</span>

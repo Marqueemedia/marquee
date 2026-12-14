@@ -56,7 +56,9 @@ function addDays(d: Date, delta: number): Date {
   return next;
 }
 
-const todayIso = toIsoDate(new Date());
+const todayIso = ref(toIsoDate(new Date()));
+let calendarSeq = 0;
+let searchSeq = 0;
 
 const range = computed(() => {
   const base = anchorDate.value;
@@ -130,14 +132,14 @@ const agendaDays = computed(() =>
 function eventTone(e: CalendarEntryResponse): LifecycleTone {
   if (!e.monitored) return 'muted';
   if (e.has_file) return 'ok';
-  if (e.date.slice(0, 10) < todayIso) return 'err';
+  if (e.date.slice(0, 10) < todayIso.value) return 'err';
   return 'warn';
 }
 
 function eventStatusLabel(e: CalendarEntryResponse): string {
   if (!e.monitored) return 'Unmonitored';
   if (e.has_file) return 'Downloaded';
-  if (e.date.slice(0, 10) < todayIso) return 'Missing';
+  if (e.date.slice(0, 10) < todayIso.value) return 'Missing';
   return 'Upcoming';
 }
 
@@ -153,18 +155,25 @@ function stepPeriod(dir: -1 | 1): void {
 }
 
 async function loadCalendar(): Promise<void> {
+  const seq = ++calendarSeq;
+  todayIso.value = toIsoDate(new Date());
   loading.value = true;
   error.value = '';
   try {
-    entries.value = await getCalendar({
+    const res = await getCalendar({
       start: range.value.start,
       end: range.value.end,
       include_unmonitored: includeUnmonitored.value,
     });
+    if (seq !== calendarSeq) return;
+    entries.value = res;
   } catch (err) {
+    if (seq !== calendarSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load calendar.';
   } finally {
-    loading.value = false;
+    if (seq === calendarSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -193,25 +202,32 @@ async function copyIcalUrl(): Promise<void> {
 
 async function handleSearchInspected(): Promise<void> {
   if (!inspected.value || !canManage.value || searchingEvent.value) return;
+  const seq = ++searchSeq;
+  const ev = inspected.value;
   searchingEvent.value = true;
   searchFeedback.value = '';
   try {
-    const ev = inspected.value;
     const res = await automaticSearch({
       version_target_id: String(ev.version_target_id),
       season: ev.season_number ?? undefined,
       episode: ev.episode_number ?? undefined,
     });
+    if (seq !== searchSeq || inspected.value !== ev) return;
     const accepted = res.releases.filter((r) => r.accepted).length;
     searchFeedback.value = `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable release(s).`;
   } catch (err) {
+    if (seq !== searchSeq || inspected.value !== ev) return;
     searchFeedback.value = err instanceof ApiClientError ? err.message : 'Search failed.';
   } finally {
-    searchingEvent.value = false;
+    if (seq === searchSeq) {
+      searchingEvent.value = false;
+    }
   }
 }
 
 watch(inspected, () => {
+  searchSeq += 1;
+  searchingEvent.value = false;
   searchFeedback.value = '';
 });
 
@@ -270,6 +286,7 @@ onMounted(() => void loadCalendar());
           <input
             v-model="searchQuery"
             type="search"
+            aria-label="Filter calendar events"
             class="field pl-8 text-base sm:text-sm"
             placeholder="Filter events…"
           />

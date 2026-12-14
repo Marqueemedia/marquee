@@ -3848,7 +3848,7 @@ export interface components {
             value: string;
         };
         FormatCondition: {
-            /** @description `release_title` | `release_group` | `resolution` | `source` | `hdr` | `audio_codec` | `video_codec` | `edition` */
+            /** @description `release_title` | `release_group` | `resolution` | `source` | `hdr` | `audio_codec` | `video_codec` | `edition` | `language` | `size` | `indexer_flag` */
             condition_type: string;
             name: string;
             negate?: boolean;
@@ -3982,7 +3982,18 @@ export interface components {
              *       ".cpl",
              *       ".inf",
              *       ".dmg",
-             *       ".pkg"
+             *       ".pkg",
+             *       ".chm",
+             *       ".msc",
+             *       ".sct",
+             *       ".sh",
+             *       ".command",
+             *       ".desktop",
+             *       ".vhd",
+             *       ".vhdx",
+             *       ".img",
+             *       ".msix",
+             *       ".appx"
              *     ]
              */
             blocked_extensions: string[];
@@ -5452,6 +5463,7 @@ export interface components {
             api_token?: string | null;
             base_url: string;
             enabled?: boolean;
+            id?: components["schemas"]["MediaServerId"] | null;
             name: string;
             notify_on_delete?: boolean;
             notify_on_import?: boolean;
@@ -5467,6 +5479,7 @@ export interface components {
             channel_type: components["schemas"]["NotificationChannelType"];
             config?: components["schemas"]["ChannelPublicConfig"];
             enabled?: boolean;
+            id?: components["schemas"]["NotificationChannelId"] | null;
             name: string;
             on_delete?: boolean;
             on_download_failed?: boolean;
@@ -5926,6 +5939,46 @@ export interface components {
             plex?: components["schemas"]["PlexAuthConfigDto"];
             /** Format: int64 */
             session_lifetime_days: number;
+        };
+        UpdateAutomationSettingsBody: {
+            auto_blocklist_on_failure: boolean;
+            auto_search_on_add: boolean;
+            bad_groups_enabled: boolean;
+            broadcast_pre_air_guard_enabled?: boolean;
+            /** Format: int32 */
+            cdh_interval_seconds: number;
+            /** @description Optional secret update on PUT (`None` preserves existing, `Some("")` clears). */
+            cross_seed_api_key?: string | null;
+            cross_seed_webhook_url?: string | null;
+            /** Format: double */
+            default_seed_ratio_limit?: number | null;
+            /** Format: int32 */
+            default_seed_time_limit_mins?: number | null;
+            has_cross_seed_api_key?: boolean;
+            /** Format: int32 */
+            max_auto_grabs_per_hour?: number;
+            /** Format: int32 */
+            max_concurrent_downloads: number;
+            /** Format: int32 */
+            max_metadata_mins?: number;
+            /** Format: int32 */
+            max_stalled_mins?: number;
+            /** Format: int32 */
+            missing_upgrade_sweep_interval_minutes: number;
+            protocol_preference?: string;
+            /** Format: int32 */
+            rss_sync_interval_minutes: number;
+            /** Format: int32 */
+            seadex_best_bonus: number;
+            seadex_enabled: boolean;
+            /** Format: int32 */
+            seadex_preferred_bonus: number;
+            stalled_cleanup_enabled?: boolean;
+            /** Format: int32 */
+            sweep_batch_size?: number;
+            /** Format: int32 */
+            sweep_cooldown_hours?: number;
+            warn_on_copy_fallback?: boolean;
         };
         UpdateBadGroupsFeedBody: {
             custom_url?: string | null;
@@ -7377,6 +7430,7 @@ export interface operations {
         parameters: {
             query?: {
                 state?: components["schemas"]["DelayedGrabState"] | null;
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
                 page?: number | null;
                 page_size?: number | null;
             };
@@ -12155,7 +12209,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AutomationSettingsDto"];
+                "application/json": components["schemas"]["UpdateAutomationSettingsBody"];
             };
         };
         responses: {

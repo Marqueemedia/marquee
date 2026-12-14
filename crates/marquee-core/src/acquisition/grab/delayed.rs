@@ -9,7 +9,7 @@ use marquee_db::{PageRequest, Paginated};
 use marquee_domain::parser::parse_release_name;
 use marquee_domain::quality::{effective_quality_rank, resolve_quality_name};
 use marquee_domain::{
-    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, PendingDelayedGrabId,
+    DelayedGrabState, DownloadProtocol, EpisodeId, IndexerId, MediaItemId, PendingDelayedGrabId,
     QualityProfileId, TagId, VersionTargetId,
 };
 use marquee_integrations::http::redact_urls_in_text;
@@ -291,6 +291,7 @@ impl AcquisitionService {
     pub async fn list_pending_delayed_grabs(
         &self,
         state: Option<DelayedGrabState>,
+        media_item_id: Option<MediaItemId>,
         page: PageRequest,
     ) -> Result<Paginated<PendingDelayedGrabView>, CoreError> {
         let conn = self.db.read().conn();
@@ -298,6 +299,9 @@ impl AcquisitionService {
         let mut cond = Condition::all();
         if let Some(st) = state {
             cond = cond.add(pending_delayed_grabs::Column::State.eq(st.as_str()));
+        }
+        if let Some(mid) = media_item_id {
+            cond = cond.add(pending_delayed_grabs::Column::MediaItemId.eq(mid.as_i64()));
         }
         let total = pending_delayed_grabs::Entity::find()
             .filter(cond.clone())

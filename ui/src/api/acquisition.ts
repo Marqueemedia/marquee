@@ -237,8 +237,11 @@ export function runCompletedDownloadHandling(): Promise<AsyncJobAcceptedResponse
 
 // ── Delayed grabs ────────────────────────────────────────────────────────
 
-export function listDelayedGrabs(query?: DelayedGrabQuery): Promise<PendingDelayedGrabPage> {
-  return api.get('/api/v1/downloads/delayed', { query });
+export function listDelayedGrabs(
+  query?: DelayedGrabQuery,
+  signal?: AbortSignal,
+): Promise<PendingDelayedGrabPage> {
+  return api.get('/api/v1/downloads/delayed', { query, signal });
 }
 
 /** Bypasses the delay profile and grabs the pending release immediately. */

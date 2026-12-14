@@ -57,6 +57,16 @@ const syncSources = ref<ProfileSyncSourceResponse[]>([]);
 const savedSearch = ref('');
 const savedModeFilter = ref<'all' | 'simple' | 'advanced'>('all');
 const togglingModeId = ref<string | null>(null);
+const pendingModeToggle = ref<QualityProfileResponse | null>(null);
+const cfModalError = ref('');
+const expandedWarningIds = ref<Record<string, boolean>>({});
+
+function toggleCfWarnings(id: string): void {
+  expandedWarningIds.value = {
+    ...expandedWarningIds.value,
+    [id]: !expandedWarningIds.value[id],
+  };
+}
 
 // Custom Formats tab filter
 const cfSearch = ref('');
@@ -175,6 +185,17 @@ async function loadAll(): Promise<void> {
   }
 }
 
+function requestToggleProfileMode(p: QualityProfileResponse): void {
+  pendingModeToggle.value = p;
+}
+
+async function confirmToggleProfileMode(): Promise<void> {
+  if (!pendingModeToggle.value) return;
+  const p = pendingModeToggle.value;
+  pendingModeToggle.value = null;
+  await toggleProfileMode(p);
+}
+
 async function toggleProfileMode(p: QualityProfileResponse): Promise<void> {
   togglingModeId.value = String(p.id);
   error.value = '';
@@ -231,6 +252,7 @@ function newBlankCondition(): FormatCondition {
 
 function openCreateCf(): void {
   cfEditId.value = null;
+  cfModalError.value = '';
   cfForm.name = '';
   cfForm.description = '';
   cfForm.include_when_renaming = false;
@@ -240,6 +262,7 @@ function openCreateCf(): void {
 
 function openEditCf(cf: CustomFormatResponse): void {
   cfEditId.value = String(cf.id);
+  cfModalError.value = '';
   cfForm.name = cf.name;
   cfForm.description = cf.description ?? '';
   cfForm.include_when_renaming = cf.include_when_renaming;
@@ -258,8 +281,12 @@ function removeConditionRow(idx: number): void {
 }
 
 async function saveCf(): Promise<void> {
-  if (!cfForm.name.trim()) return;
+  if (!cfForm.name.trim()) {
+    cfModalError.value = 'Custom format name is required.';
+    return;
+  }
   savingCf.value = true;
+  cfModalError.value = '';
   error.value = '';
   const cleanedConditions = cfForm.conditions
     .filter((c) => c.pattern.trim().length > 0)
@@ -284,7 +311,7 @@ async function saveCf(): Promise<void> {
     showNotice(`Saved custom format "${body.name}".`);
     await loadAll();
   } catch (err) {
-    showError(err instanceof ApiClientError ? err.message : 'Failed to save custom format.');
+    cfModalError.value = err instanceof ApiClientError ? err.message : 'Failed to save custom format.';
   } finally {
     savingCf.value = false;
   }
@@ -391,6 +418,7 @@ onMounted(() => void loadAll());
         <input
           v-model="savedSearch"
           type="text"
+          aria-label="Search saved profiles"
           placeholder="Search saved profiles…"
           class="field w-full sm:w-64 text-base sm:text-xs"
         />
@@ -428,7 +456,7 @@ onMounted(() => void loadAll());
               type="button"
               class="btn btn-sm"
               :disabled="togglingModeId === String(p.id)"
-              @click="toggleProfileMode(p)"
+              @click="requestToggleProfileMode(p)"
             >
               <ArrowRightLeft class="h-3.5 w-3.5" />
               <span>{{ p.mode === 'simple' ? 'To Advanced' : 'To Simple' }}</span>
@@ -436,6 +464,7 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="btn btn-sm btn-danger"
+              :aria-label="`Delete profile ${p.name}`"
               @click="deleteTarget = { kind: 'profile', id: String(p.id), label: p.name }"
             >
               <Trash2 class="h-3.5 w-3.5" />
@@ -454,11 +483,16 @@ onMounted(() => void loadAll());
             <input
               v-model="cfSearch"
               type="text"
+              aria-label="Search custom formats"
               placeholder="Search custom formats…"
               class="field pl-8 text-base sm:text-xs"
             />
           </div>
-          <select v-model="cfCategoryFilter" class="field w-auto text-base sm:text-xs">
+          <select
+            v-model="cfCategoryFilter"
+            aria-label="Filter custom formats by category"
+            class="field w-auto max-w-full text-base sm:text-xs"
+          >
             <option value="all">All Categories ({{ formats.length }})</option>
             <option v-for="cat in cfCategories" :key="cat" :value="cat">
               {{ CATEGORY_LABELS[cat] ?? cat }}
@@ -487,24 +521,40 @@ onMounted(() => void loadAll());
               <span class="chip uppercase">{{ cf.source }}</span>
               <span class="chip font-mono text-[10px]">{{ cf.conditions.length }} cond</span>
               <span v-if="cf.include_when_renaming" class="chip text-accent text-[10px]">RENAME TAG</span>
-              <span
+              <button
                 v-if="cf.compile_warnings?.length"
-                class="chip text-warn text-[10px]"
-                :title="cf.compile_warnings.map((w) => w.message).join(' · ')"
+                type="button"
+                class="chip text-warn text-[10px] cursor-pointer hover:border-warn"
+                :aria-expanded="Boolean(expandedWarningIds[String(cf.id)])"
+                @click="toggleCfWarnings(String(cf.id))"
               >
                 <AlertTriangle class="h-3 w-3" />
                 {{ cf.compile_warnings.length }} warning{{ cf.compile_warnings.length === 1 ? '' : 's' }}
-              </span>
+              </button>
             </div>
             <div v-if="cf.description" class="text-[11px] text-muted truncate">{{ cf.description }}</div>
+            <ul
+              v-if="cf.compile_warnings?.length && expandedWarningIds[String(cf.id)]"
+              class="mt-1.5 space-y-1 rounded-ui border border-warn/40 bg-warn-soft p-2 font-mono text-[11px] text-warn"
+            >
+              <li v-for="(w, wi) in cf.compile_warnings" :key="wi" class="break-words">
+                <strong>{{ w.source }}</strong> ({{ w.pattern }}): {{ w.error }}
+              </li>
+            </ul>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" class="btn btn-sm" @click="openEditCf(cf)">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :aria-label="`Edit custom format ${cf.name}`"
+              @click="openEditCf(cf)"
+            >
               <Pencil class="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               class="btn btn-sm btn-danger"
+              :aria-label="`Delete custom format ${cf.name}`"
               @click="deleteTarget = { kind: 'format', id: String(cf.id), label: cf.name }"
             >
               <Trash2 class="h-3.5 w-3.5" />
@@ -540,7 +590,8 @@ onMounted(() => void loadAll());
       :busy="savingCf"
       @close="cfModalOpen = false"
     >
-      <form class="space-y-3.5" @submit.prevent="saveCf">
+      <form id="custom-format-form" class="space-y-3.5" @submit.prevent="saveCf">
+        <p v-if="cfModalError" class="alert alert-err text-xs" role="alert">{{ cfModalError }}</p>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Name</span>
@@ -633,10 +684,25 @@ onMounted(() => void loadAll());
         </div>
       </form>
       <template #footer>
-        <button type="button" class="btn" @click="cfModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingCf" @click="saveCf">Save</button>
+        <button type="button" class="btn" :disabled="savingCf" @click="cfModalOpen = false">Cancel</button>
+        <button type="submit" form="custom-format-form" class="btn btn-primary" :disabled="savingCf">Save</button>
       </template>
     </ArchitecturalModal>
+
+    <ConfirmModal
+      :open="Boolean(pendingModeToggle)"
+      :title="pendingModeToggle?.mode === 'simple' ? 'Convert Profile to Advanced Mode?' : 'Convert Profile to Simple Mode?'"
+      :message="
+        pendingModeToggle?.mode === 'simple'
+          ? `Convert '${pendingModeToggle?.name ?? ''}' from Simple Lifecycle Mode to Advanced (TRaSH / Profilarr) Mode? Simple mode preferences will be cleared.`
+          : `Switch '${pendingModeToggle?.name ?? ''}' to Simple Lifecycle Mode?`
+      "
+      :confirm-label="pendingModeToggle?.mode === 'simple' ? 'Convert to Advanced' : 'Convert to Simple'"
+      :danger="pendingModeToggle?.mode === 'simple'"
+      :busy="togglingModeId !== null"
+      @close="pendingModeToggle = null"
+      @confirm="confirmToggleProfileMode"
+    />
 
     <ConfirmModal
       :open="Boolean(deleteTarget)"

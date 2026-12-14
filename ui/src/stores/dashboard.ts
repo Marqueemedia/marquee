@@ -254,6 +254,18 @@ export const useDashboardStore = defineStore('dashboard', () => {
     persist();
   }
 
+  function reset(): void {
+    preset.value = 'balanced';
+    widgets.value = makePreset('balanced');
+    checklistDismissed.value = false;
+    customizeMode.value = false;
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
   return {
     preset,
     widgets,
@@ -268,5 +280,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
     toggleWidth,
     moveWidget,
     dismissChecklist,
+    reset,
   };
 });

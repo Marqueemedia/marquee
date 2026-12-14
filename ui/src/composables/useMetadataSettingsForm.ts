@@ -24,6 +24,18 @@ export function useMetadataSettingsForm() {
   const hasTvdbKey = ref(false);
   const hasTvdbPin = ref(false);
 
+  const savedBaseline = ref({
+    language: 'en-US',
+    region: 'US',
+    prefer_english_titles: true,
+    include_adult: false,
+    default_episode_ordering: 'tmdb_aired',
+    anime_mapping_sync_enabled: true,
+    tvmaze_enabled: true,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
+  });
+
   const form = reactive({
     tmdb_api_key: '',
     tvdb_api_key: '',
@@ -56,6 +68,17 @@ export function useMetadataSettingsForm() {
       form.tvmaze_enabled = m.tvmaze_enabled;
       form.tmdb_base_url = m.tmdb_base_url;
       form.tvdb_base_url = m.tvdb_base_url;
+      savedBaseline.value = {
+        language: m.language,
+        region: m.region,
+        prefer_english_titles: m.prefer_english_titles,
+        include_adult: m.include_adult,
+        default_episode_ordering: m.default_episode_ordering,
+        anime_mapping_sync_enabled: m.anime_mapping_sync_enabled,
+        tvmaze_enabled: m.tvmaze_enabled,
+        tmdb_base_url: m.tmdb_base_url,
+        tvdb_base_url: m.tvdb_base_url,
+      };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
@@ -92,6 +115,17 @@ export function useMetadataSettingsForm() {
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
       hasTvdbPin.value = saved.has_tvdb_pin;
+      savedBaseline.value = {
+        language: saved.language,
+        region: saved.region,
+        prefer_english_titles: saved.prefer_english_titles,
+        include_adult: saved.include_adult,
+        default_episode_ordering: saved.default_episode_ordering,
+        anime_mapping_sync_enabled: saved.anime_mapping_sync_enabled,
+        tvmaze_enabled: saved.tvmaze_enabled,
+        tmdb_base_url: saved.tmdb_base_url,
+        tvdb_base_url: saved.tvdb_base_url,
+      };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
@@ -106,11 +140,31 @@ export function useMetadataSettingsForm() {
   }
 
   async function clearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): Promise<boolean> {
-    return save({
-      clear_tmdb_key: kind === 'tmdb',
-      clear_tvdb_key: kind === 'tvdb',
-      clear_tvdb_pin: kind === 'tvdb_pin',
-    });
+    saving.value = true;
+    error.value = '';
+    feedback.value = '';
+    try {
+      const base = savedBaseline.value;
+      const saved = await putMetadataSettings({
+        ...base,
+        tmdb_api_key: kind === 'tmdb' ? '' : undefined,
+        tvdb_api_key: kind === 'tvdb' ? '' : undefined,
+        tvdb_pin: kind === 'tvdb_pin' ? '' : undefined,
+      });
+      hasTmdbKey.value = saved.has_tmdb_api_key;
+      hasTvdbKey.value = saved.has_tvdb_api_key;
+      hasTvdbPin.value = saved.has_tvdb_pin;
+      if (kind === 'tmdb') form.tmdb_api_key = '';
+      if (kind === 'tvdb') form.tvdb_api_key = '';
+      if (kind === 'tvdb_pin') form.tvdb_pin = '';
+      feedback.value = 'Stored credential cleared.';
+      return true;
+    } catch (err) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to clear credential.';
+      return false;
+    } finally {
+      saving.value = false;
+    }
   }
 
   async function runTest(provider: 'tmdb' | 'tvdb' | 'tvmaze'): Promise<boolean> {

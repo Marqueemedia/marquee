@@ -61,6 +61,7 @@ const roles = ref<RoleResponse[]>([]);
 const userModalOpen = ref(false);
 const userEditId = ref<string | null>(null);
 const savingUser = ref(false);
+const userModalError = ref('');
 const showUserPassword = ref(false);
 const userForm = reactive({
   username: '',
@@ -75,6 +76,7 @@ const userForm = reactive({
 const roleModalOpen = ref(false);
 const roleEditId = ref<string | null>(null);
 const savingRole = ref(false);
+const roleModalError = ref('');
 const roleForm = reactive({
   name: '',
   description: '',
@@ -122,6 +124,7 @@ function resetOverridesMap(u?: UserResponse): void {
 
 function openCreateUser(): void {
   userEditId.value = null;
+  userModalError.value = '';
   showUserPassword.value = false;
   userForm.username = '';
   userForm.email = '';
@@ -134,6 +137,7 @@ function openCreateUser(): void {
 
 function openEditUser(u: UserResponse): void {
   userEditId.value = String(u.id);
+  userModalError.value = '';
   showUserPassword.value = false;
   userForm.username = u.username;
   userForm.email = u.email ?? '';
@@ -153,8 +157,12 @@ function toggleRoleId(id: string): void {
 }
 
 async function saveUser(): Promise<void> {
-  if (!userForm.username.trim()) return;
+  if (!userForm.username.trim()) {
+    userModalError.value = 'Username is required.';
+    return;
+  }
   savingUser.value = true;
+  userModalError.value = '';
   error.value = '';
   feedback.value = '';
   try {
@@ -176,10 +184,11 @@ async function saveUser(): Promise<void> {
         role_ids: userForm.role_ids,
       });
       targetUserId = String(created.id);
+      userEditId.value = targetUserId;
     }
 
     const overrideList = Object.entries(userForm.overrides)
-      .filter(([, eff]) => eff === 'allow' || eff === 'deny')
+      .filter(([, eff]) => eff === 'grant' || eff === 'deny')
       .map(([permission, effect]) => ({ permission, effect: effect as PermissionEffect }));
 
     await setUserOverrides(targetUserId, { overrides: overrideList });
@@ -188,7 +197,7 @@ async function saveUser(): Promise<void> {
     feedback.value = `Saved user "${userForm.username.trim()}".`;
     await loadAll();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save user.';
+    userModalError.value = err instanceof ApiClientError ? err.message : 'Failed to save user.';
   } finally {
     savingUser.value = false;
   }
@@ -196,6 +205,7 @@ async function saveUser(): Promise<void> {
 
 function openCreateRole(): void {
   roleEditId.value = null;
+  roleModalError.value = '';
   roleForm.name = '';
   roleForm.description = '';
   roleForm.permissions = ['library.view'];
@@ -204,6 +214,7 @@ function openCreateRole(): void {
 
 function openCloneRole(r: RoleResponse): void {
   roleEditId.value = null;
+  roleModalError.value = '';
   roleForm.name = `${r.name} (Copy)`;
   roleForm.description = r.description ?? '';
   roleForm.permissions = [...r.permissions];
@@ -212,6 +223,7 @@ function openCloneRole(r: RoleResponse): void {
 
 function openEditRole(r: RoleResponse): void {
   roleEditId.value = String(r.id);
+  roleModalError.value = '';
   roleForm.name = r.name;
   roleForm.description = r.description ?? '';
   roleForm.permissions = [...r.permissions];
@@ -225,8 +237,12 @@ function togglePerm(p: string): void {
 }
 
 async function saveRole(): Promise<void> {
-  if (!roleForm.name.trim()) return;
+  if (!roleForm.name.trim()) {
+    roleModalError.value = 'Role name is required.';
+    return;
+  }
   savingRole.value = true;
+  roleModalError.value = '';
   error.value = '';
   feedback.value = '';
   const body = {
@@ -241,7 +257,7 @@ async function saveRole(): Promise<void> {
     feedback.value = `Saved role "${body.name}".`;
     await loadAll();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save role.';
+    roleModalError.value = err instanceof ApiClientError ? err.message : 'Failed to save role.';
   } finally {
     savingRole.value = false;
   }
@@ -336,6 +352,7 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="btn btn-sm text-err"
+              :aria-label="`Delete user ${u.username}`"
               @click="deleteTarget = { kind: 'user', id: u.id, label: u.username }"
             >
               <Trash2 class="h-3.5 w-3.5" />
@@ -385,12 +402,18 @@ onMounted(() => void loadAll());
               <span>Clone</span>
             </button>
             <template v-if="!r.is_system">
-              <button type="button" class="btn btn-sm" @click="openEditRole(r)">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :aria-label="`Edit role ${r.name}`"
+                @click="openEditRole(r)"
+              >
                 <Pencil class="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 class="btn btn-sm text-err"
+                :aria-label="`Delete role ${r.name}`"
                 @click="deleteTarget = { kind: 'role', id: String(r.id), label: r.name }"
               >
                 <Trash2 class="h-3.5 w-3.5" />
@@ -409,7 +432,8 @@ onMounted(() => void loadAll());
       :busy="savingUser"
       @close="userModalOpen = false"
     >
-      <form class="space-y-4" @submit.prevent="saveUser">
+      <form id="iam-user-form" class="space-y-4" @submit.prevent="saveUser">
+        <p v-if="userModalError" class="alert alert-err text-xs" role="alert">{{ userModalError }}</p>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Username</span>
@@ -433,6 +457,8 @@ onMounted(() => void loadAll());
             <button
               type="button"
               class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              :aria-label="showUserPassword ? 'Hide password' : 'Show password'"
+              :aria-pressed="showUserPassword"
               @click="showUserPassword = !showUserPassword"
             >
               <EyeOff v-if="showUserPassword" class="h-4 w-4" />
@@ -474,11 +500,11 @@ onMounted(() => void loadAll());
               </div>
               <select
                 v-model="userForm.overrides[p.key]"
-                class="field w-auto text-xs py-1"
+                class="field w-auto max-w-full text-base sm:text-xs py-1"
                 :aria-label="`Override for ${p.label}`"
               >
                 <option value="default">Inherit Role</option>
-                <option value="allow">Allow</option>
+                <option value="grant">Allow</option>
                 <option value="deny">Deny</option>
               </select>
             </div>
@@ -491,8 +517,8 @@ onMounted(() => void loadAll());
         </label>
       </form>
       <template #footer>
-        <button type="button" class="btn" @click="userModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingUser" @click="saveUser">Save</button>
+        <button type="button" class="btn" :disabled="savingUser" @click="userModalOpen = false">Cancel</button>
+        <button type="submit" form="iam-user-form" class="btn btn-primary" :disabled="savingUser">Save</button>
       </template>
     </ArchitecturalModal>
 
@@ -504,7 +530,8 @@ onMounted(() => void loadAll());
       :busy="savingRole"
       @close="roleModalOpen = false"
     >
-      <form class="space-y-4" @submit.prevent="saveRole">
+      <form id="iam-role-form" class="space-y-4" @submit.prevent="saveRole">
+        <p v-if="roleModalError" class="alert alert-err text-xs" role="alert">{{ roleModalError }}</p>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label class="block space-y-1">
             <span class="micro-label">Role Name</span>
@@ -541,8 +568,8 @@ onMounted(() => void loadAll());
         </div>
       </form>
       <template #footer>
-        <button type="button" class="btn" @click="roleModalOpen = false">Cancel</button>
-        <button type="button" class="btn btn-primary" :disabled="savingRole" @click="saveRole">Save</button>
+        <button type="button" class="btn" :disabled="savingRole" @click="roleModalOpen = false">Cancel</button>
+        <button type="submit" form="iam-role-form" class="btn btn-primary" :disabled="savingRole">Save</button>
       </template>
     </ArchitecturalModal>
 

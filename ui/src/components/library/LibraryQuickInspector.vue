@@ -162,8 +162,11 @@ const cardReleaseGroup = computed(() =>
 const cardCfScore = computed<number | null>(() => {
   if (!matchedTargetSummary.value || !target.value) return null;
   if (isMovie.value) return primaryFile.value?.custom_format_score ?? null;
-  if (target.value.files.length === 0) return null;
-  return Math.max(...target.value.files.map((f) => f.custom_format_score));
+  const scores = target.value.files
+    .map((f) => f.custom_format_score)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (scores.length === 0) return null;
+  return Math.max(...scores);
 });
 
 async function loadDetails(): Promise<void> {
@@ -205,15 +208,19 @@ async function loadDetails(): Promise<void> {
 
 async function toggleMonitor(): Promise<void> {
   if (!props.card || !canManage.value || busy.value) return;
+  const targetId = String(props.card.version_target_id);
   busyAction.value = 'monitor';
   actionError.value = '';
   actionFeedback.value = '';
   try {
     const next = !(liveStats.value?.monitored ?? props.card.monitored);
-    target.value = await updateTarget(String(props.card.version_target_id), { monitored: next });
+    const updated = await updateTarget(targetId, { monitored: next });
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
+    target.value = updated;
     actionFeedback.value = next ? 'Monitoring enabled.' : 'Monitoring disabled.';
     emit('updated');
   } catch (err) {
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
     actionError.value = err instanceof ApiClientError ? err.message : 'Failed to update monitoring.';
   } finally {
     busyAction.value = null;
@@ -222,14 +229,19 @@ async function toggleMonitor(): Promise<void> {
 
 async function triggerRescan(): Promise<void> {
   if (!props.card || !canManage.value || busy.value) return;
+  const targetId = String(props.card.version_target_id);
+  const mediaItemId = String(props.card.media_item_id);
+  const libraryId = String(props.card.library_id);
   busyAction.value = 'rescan';
   actionError.value = '';
   actionFeedback.value = '';
   try {
-    const res = await rescanMedia(String(props.card.media_item_id));
-    jobsStore.track(res.job_id, 'media.rescan', String(props.card.library_id));
+    const res = await rescanMedia(mediaItemId);
+    jobsStore.track(res.job_id, 'media.rescan', libraryId);
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
     actionFeedback.value = 'Disk rescan job queued.';
   } catch (err) {
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
     actionError.value = err instanceof ApiClientError ? err.message : 'Failed to queue rescan.';
   } finally {
     busyAction.value = null;
@@ -238,13 +250,15 @@ async function triggerRescan(): Promise<void> {
 
 async function triggerSearch(): Promise<void> {
   if (!props.card || !canManage.value || searchDisabledReason.value || busy.value) return;
+  const targetId = String(props.card.version_target_id);
   busyAction.value = 'search';
   actionError.value = '';
   actionFeedback.value = '';
   try {
     const res = await automaticSearch({
-      version_target_id: String(props.card.version_target_id),
+      version_target_id: targetId,
     });
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
     const accepted = res.releases.filter((r) => r.accepted).length;
     const grabbed = res.grabbed ?? 0;
     const delayed = res.delayed ?? 0;
@@ -269,6 +283,7 @@ async function triggerSearch(): Promise<void> {
       actionFeedback.value = parts.join(' ');
     }
   } catch (err) {
+    if (String(props.card?.version_target_id ?? '') !== targetId) return;
     actionError.value = err instanceof ApiClientError ? err.message : 'Automatic search failed.';
   } finally {
     busyAction.value = null;
@@ -303,6 +318,8 @@ onUnmounted(() => {
     :title="card?.title ?? 'Inspector'"
     :subtitle="card ? `${card.media_type.toUpperCase()}${card.year ? ` · ${card.year}` : ''}` : null"
     :mode="mode"
+    :busy="busy"
+    dock-min-width="(min-width: 1024px)"
     @close="emit('close')"
   >
     <div v-if="card && liveStats" class="space-y-4">
@@ -391,7 +408,7 @@ onUnmounted(() => {
                 {{ formatBytes(f.size_bytes) }}
               </span>
               <span v-if="f.quality_tier">{{ f.quality_tier }}</span>
-              <span v-if="f.custom_format_score !== 0">
+              <span v-if="typeof f.custom_format_score === 'number' && f.custom_format_score !== 0">
                 CF {{ f.custom_format_score > 0 ? `+${f.custom_format_score}` : f.custom_format_score }}
               </span>
             </div>

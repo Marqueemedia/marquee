@@ -5,6 +5,7 @@ import type { SimulationResponse } from '@/api/quality';
 defineProps<{
   simulation: SimulationResponse | null;
   simulating: boolean;
+  simulationError?: string;
   showRawScores: boolean;
   customReleaseTitle: string;
   customSizeGb: string;
@@ -58,6 +59,10 @@ const emit = defineEmits<{
             </button>
           </div>
         </div>
+
+        <p v-if="simulationError" class="alert alert-err text-xs" role="alert">
+          {{ simulationError }}
+        </p>
 
         <!-- Best Pick Callout -->
         <div

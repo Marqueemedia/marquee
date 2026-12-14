@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -558,21 +558,55 @@ impl MediaServerService {
     pub async fn test_unsaved(
         &self,
         input: SaveMediaServerInput,
+        existing_id: Option<MediaServerId>,
         actor_user_id: Option<&str>,
     ) -> Result<MediaServerTestResult, CoreError> {
         let (_name, base_url) = Self::validate_input(&input)?;
-        let token = self
+        let resolved_incoming = self
             .resolve_incoming_token(actor_user_id, &input)
             .await?
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CoreError::validation("API token is required to test connection", Some("api_token"))
-            })?;
+            .filter(|s| !s.is_empty());
+
+        let token = match (resolved_incoming, existing_id) {
+            (Some(tok), _) => SecretString::from(tok),
+            (None, Some(id)) => {
+                let existing = media_servers::Entity::find_by_id(id.as_i64())
+                    .one(self.db.read().conn())
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+                if existing
+                    .api_token_enc
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+                    && !same_url_origin(&existing.base_url, &base_url)
+                {
+                    return Err(CoreError::validation(
+                        "Changing media server base_url origin requires providing a new api_token",
+                        Some("api_token"),
+                    ));
+                }
+                let stored = self.decrypt_token_for_id(existing.id, existing.api_token_enc.as_deref())?;
+                if stored.expose_secret().is_empty() {
+                    return Err(CoreError::validation(
+                        "API token is required to test connection",
+                        Some("api_token"),
+                    ));
+                }
+                stored
+            }
+            (None, None) => {
+                return Err(CoreError::validation(
+                    "API token is required to test connection",
+                    Some("api_token"),
+                ));
+            }
+        };
+
         let client = HttpMediaServerClient {
             http: self.http.clone(),
             server_type: input.server_type,
             base_url,
-            api_token: SecretString::from(token),
+            api_token: token,
             allow_insecure_tls: input.allow_insecure_tls,
             path_mappings: input.path_mappings,
         };

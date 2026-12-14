@@ -15,6 +15,7 @@ import {
   type PrincipalResponse,
 } from '@/api/auth';
 import { ApiClientError, apiUrl } from '@/lib/api';
+import { isSafeHttpUrl, sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -75,11 +76,11 @@ onBeforeUnmount(stopPlexPolling);
 async function finishLogin(principal: PrincipalResponse): Promise<void> {
   auth.adoptPrincipal(principal);
   await shell.initShellTelemetry();
-  const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
-  await router.replace(redirect);
+  await router.replace(sanitizeRedirectPath(route.query.redirect));
 }
 
 async function submit(): Promise<void> {
+  stopPlexPolling();
   errorMsg.value = '';
   submitting.value = true;
   try {
@@ -95,8 +96,7 @@ async function submit(): Promise<void> {
         password: password.value,
       });
       await shell.initShellTelemetry();
-      const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/';
-      await router.replace(redirect);
+      await router.replace(sanitizeRedirectPath(route.query.redirect));
     }
   } catch (err) {
     errorMsg.value = err instanceof ApiClientError ? err.message : t('auth.login.failed');
@@ -111,6 +111,9 @@ async function beginPlexLogin(): Promise<void> {
   plexPolling.value = true;
   try {
     const pin = await startPlexLogin();
+    if (!isSafeHttpUrl(pin.auth_url)) {
+      throw new Error('Server returned an invalid Plex sign-in URL.');
+    }
     plexAuthUrl.value = pin.auth_url;
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
@@ -148,6 +151,9 @@ async function beginOidcLogin(): Promise<void> {
   try {
     const callbackUrl = new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
     const res = await startOidcLogin(callbackUrl);
+    if (!isSafeHttpUrl(res.authorize_url)) {
+      throw new Error('Server returned an invalid SSO authorization URL.');
+    }
     window.location.href = res.authorize_url;
   } catch (err) {
     errorMsg.value = err instanceof ApiClientError ? err.message : 'Unable to start SSO login.';
@@ -305,7 +311,7 @@ onMounted(async () => {
           </button>
 
           <div
-            v-if="plexPolling && plexAuthUrl"
+            v-if="plexPolling && plexAuthUrl && isSafeHttpUrl(plexAuthUrl)"
             class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs"
           >
             <span class="text-muted">Popup blocked?</span>

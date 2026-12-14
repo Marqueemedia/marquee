@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import type { ComponentPublicInstance } from 'vue';
 import { type PageTabItem, toneColorVar, toneSoftVar } from './types';
 
 const props = withDefaults(
@@ -17,7 +17,15 @@ const emit = defineEmits<{
   'update:modelValue': [value: string];
 }>();
 
-const tabRefs = ref<HTMLButtonElement[]>([]);
+const tabButtons = new Map<string, HTMLButtonElement>();
+
+function setTabButtonRef(id: string, el: Element | ComponentPublicInstance | null): void {
+  if (el instanceof HTMLButtonElement) {
+    tabButtons.set(id, el);
+  } else {
+    tabButtons.delete(id);
+  }
+}
 
 function selectTab(id: string, disabled?: boolean): void {
   if (disabled) return;
@@ -48,7 +56,7 @@ function handleKeydown(event: KeyboardEvent, index: number): void {
     event.preventDefault();
     const targetTab = props.tabs[nextIdx];
     emit('update:modelValue', targetTab.id);
-    tabRefs.value[nextIdx]?.focus();
+    tabButtons.get(targetTab.id)?.focus();
   }
 }
 </script>
@@ -62,7 +70,7 @@ function handleKeydown(event: KeyboardEvent, index: number): void {
     <button
       v-for="(tab, idx) in tabs"
       :key="tab.id"
-      ref="tabRefs"
+      :ref="(el) => setTabButtonRef(tab.id, el)"
       type="button"
       role="tab"
       :aria-selected="modelValue === tab.id"

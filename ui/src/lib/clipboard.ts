@@ -16,8 +16,8 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 
   if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
   try {
-    const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
@@ -28,10 +28,11 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     textarea.focus();
     textarea.select();
     textarea.setSelectionRange(0, text.length);
-    const ok = document.execCommand('copy');
-    document.body.removeChild(textarea);
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    textarea.value = '';
+    textarea.remove();
   }
 }

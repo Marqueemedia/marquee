@@ -219,6 +219,7 @@ pub struct ManualImportBody {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct DelayedQueryParams {
     pub state: Option<DelayedGrabState>,
+    pub media_item_id: Option<MediaItemId>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
 }
@@ -443,7 +444,7 @@ async fn list_delayed_grabs(
     let res = state
         .runtime
         .acquisition
-        .list_pending_delayed_grabs(q.state, page)
+        .list_pending_delayed_grabs(q.state, q.media_item_id, page)
         .await?;
     Ok(Json(Paginated {
         items: res.items.into_iter().map(Into::into).collect(),

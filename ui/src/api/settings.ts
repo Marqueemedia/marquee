@@ -17,6 +17,7 @@ export type TestOidcDiscoveryResponse = Schema<'TestOidcDiscoveryResponse'>;
 export type TestJellyfinAuthBody = Schema<'TestJellyfinAuthBody'>;
 export type TestJellyfinAuthResponse = Schema<'TestJellyfinAuthResponse'>;
 export type AutomationSettingsDto = Schema<'AutomationSettingsDto'>;
+export type UpdateAutomationSettingsBody = Schema<'UpdateAutomationSettingsBody'>;
 export type MetadataSettingsResponse = Schema<'MetadataSettingsResponse'>;
 export type UpdateMetadataSettingsBody = Schema<'UpdateMetadataSettingsBody'>;
 export type TestTmdbBody = Schema<'TestTmdbBody'>;
@@ -97,7 +98,7 @@ export function getAutomationSettings(): Promise<AutomationSettingsDto> {
   return api.get('/api/v1/settings/automation');
 }
 
-export function putAutomationSettings(body: AutomationSettingsDto): Promise<AutomationSettingsDto> {
+export function putAutomationSettings(body: UpdateAutomationSettingsBody): Promise<AutomationSettingsDto> {
   return api.put('/api/v1/settings/automation', { body });
 }
 

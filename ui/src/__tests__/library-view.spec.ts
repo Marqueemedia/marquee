@@ -163,6 +163,7 @@ describe('LibraryView', () => {
       email: 'admin@test.local',
       roles: ['Admin'],
       permissions: ['library.view', 'library.manage'],
+      read_only_mode: false,
     });
 
     const router = createRouter({
@@ -240,8 +241,7 @@ describe('LibraryView', () => {
         name: '4K Movies',
         media_type: 'movie',
         enabled: true,
-        item_count: 1,
-        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/4k', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/4k', is_default: true, created_at: '2026-01-01T00:00:00Z' }],
         default_tags: [],
         default_monitor_preset: 'all',
         default_minimum_availability: 'released',
@@ -404,6 +404,7 @@ describe('LibraryView', () => {
       email: 'mgr@test.local',
       roles: ['Manager'],
       permissions: ['library.view', 'library.manage', 'library.delete'],
+      read_only_mode: true,
     });
     auth.readOnlyMode = true;
 
@@ -598,6 +599,7 @@ describe('LibraryView', () => {
       email: null,
       roles: ['Manager'],
       permissions: ['library.view', 'library.manage'], // intentionally no queue.manage
+      read_only_mode: false,
     });
 
     const wrapper = mount(AddMediaModal, {
@@ -815,6 +817,7 @@ describe('LibraryView', () => {
     class MockIntersectionObserver implements IntersectionObserver {
       readonly root = null;
       readonly rootMargin: string;
+      readonly scrollMargin = '';
       readonly thresholds = [0];
       observe = vi.fn();
       unobserve = vi.fn();
@@ -945,6 +948,7 @@ describe('LibraryView', () => {
     class MockIntersectionObserver implements IntersectionObserver {
       readonly root = null;
       readonly rootMargin = '0px';
+      readonly scrollMargin = '';
       readonly thresholds = [0];
       observe = vi.fn();
       unobserve = vi.fn();

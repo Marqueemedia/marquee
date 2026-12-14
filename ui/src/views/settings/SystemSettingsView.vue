@@ -44,6 +44,7 @@ import {
   type SystemDiagnosticsResponse,
   type SystemStatusResponse,
 } from '@/api/system';
+import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
 
@@ -114,7 +115,10 @@ async function loadTab(): Promise<void> {
         getGeneralSettings().catch(() => null),
       ]);
       logFiles.value = files;
-      if (gen) liveLogLevel.value = gen.log_level;
+      if (gen) {
+        liveLogLevel.value = gen.log_level;
+        savedLogLevel.value = gen.log_level;
+      }
       if (!selectedLogFile.value && logFiles.value[0]) {
         selectedLogFile.value = logFiles.value[0].filename;
       }
@@ -129,10 +133,13 @@ async function loadTab(): Promise<void> {
 
 async function handleRunTask(taskKey: string): Promise<void> {
   busyKey.value = taskKey;
+  error.value = '';
   feedback.value = '';
   try {
     const res = await runSchedule(taskKey);
     feedback.value = `Task "${taskKey}" queued (job #${res.job_id}).`;
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : `Failed to trigger "${taskKey}".`;
   } finally {
     busyKey.value = null;
   }
@@ -219,20 +226,31 @@ function syncLogAutoRefresh(): void {
   }
 }
 
+const savedLogLevel = ref('info');
+
 async function updateLiveLogLevel(): Promise<void> {
   savingLogLevel.value = true;
   error.value = '';
   feedback.value = '';
+  const previousLevel = savedLogLevel.value;
   try {
     const current = await getGeneralSettings();
     await putGeneralSettings({ ...current, log_level: liveLogLevel.value });
+    savedLogLevel.value = liveLogLevel.value;
     feedback.value = `Live log level updated to "${liveLogLevel.value}".`;
   } catch (err) {
+    liveLogLevel.value = previousLevel;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to update log level.';
   } finally {
     savingLogLevel.value = false;
   }
 }
+
+useSseEvent('job.completed', (ev) => {
+  if (activeTab.value === 'backups' && ev.kind.toLowerCase().includes('backup')) {
+    void loadTab();
+  }
+});
 
 watch(activeTab, () => {
   syncLogAutoRefresh();

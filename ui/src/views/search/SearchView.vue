@@ -4,9 +4,11 @@ import { useRoute, useRouter } from 'vue-router';
 import { Film, Loader2, Plus, Search, Tv } from 'lucide-vue-next';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
-import type { LifecycleTone } from '@/components/primitives/types';
+import type { ObiVersionChip } from '@/components/primitives/types';
 import { browseLibrary, type BrowseTargetCardResponse } from '@/api/libraries';
 import { lookupMedia, type MediaLookupResult } from '@/api/media';
+import { browseCardTone } from '@/api/search';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
 const route = useRoute();
@@ -15,41 +17,45 @@ const auth = useAuthStore();
 
 const queryInput = ref(typeof route.query.q === 'string' ? route.query.q : '');
 const loading = ref(false);
+const libraryError = ref<string | null>(null);
+const discoverError = ref<string | null>(null);
 const libraryHits = ref<BrowseTargetCardResponse[]>([]);
 const discoverHits = ref<MediaLookupResult[]>([]);
 const searchedTerm = ref('');
+let searchSeq = 0;
 
 const addOpen = ref(false);
 const addTarget = ref<{ mediaType: 'movie' | 'series' | 'anime'; tmdbId: number | null; title: string } | null>(null);
 
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 
-function cardTone(card: BrowseTargetCardResponse): LifecycleTone {
-  if (!card.monitored) return 'muted';
-  if (card.cutoff_met) return 'ok';
-  if (card.file_count > 0) return 'warn';
-  return 'err';
+function cardTone(card: BrowseTargetCardResponse) {
+  return browseCardTone(card);
 }
 
-function cardChips(card: BrowseTargetCardResponse): Array<{ label: string; tone?: LifecycleTone }> {
-  const chips: Array<{ label: string; tone?: LifecycleTone }> = [];
+function cardChips(card: BrowseTargetCardResponse): ObiVersionChip[] {
+  const chips: ObiVersionChip[] = [];
   if (card.best_resolution) {
     chips.push({
       label: card.best_hdr ? `${card.best_resolution} ${card.best_hdr}` : card.best_resolution,
-      tone: card.cutoff_met ? 'ok' : 'warn',
+      status: card.cutoff_met ? 'ok' : 'warn',
     });
   } else if (card.monitored) {
-    chips.push({ label: 'Wanted', tone: 'err' });
+    chips.push({ label: 'Wanted', status: 'err' });
   }
   return chips;
 }
 
 async function executeSearch(term: string): Promise<void> {
+  const seq = ++searchSeq;
   const clean = term.trim();
   searchedTerm.value = clean;
+  libraryError.value = null;
+  discoverError.value = null;
   if (!clean) {
     libraryHits.value = [];
     discoverHits.value = [];
+    loading.value = false;
     return;
   }
   loading.value = true;
@@ -59,8 +65,14 @@ async function executeSearch(term: string): Promise<void> {
       lookupMedia({ term: clean, media_type: 'movie' }),
       lookupMedia({ term: clean, media_type: 'series' }),
     ]);
+    if (seq !== searchSeq) return;
 
-    libraryHits.value = browseRes.status === 'fulfilled' ? browseRes.value.items : [];
+    if (browseRes.status === 'fulfilled') {
+      libraryHits.value = browseRes.value.items;
+    } else {
+      libraryHits.value = [];
+      libraryError.value = errorMessage(browseRes.reason, 'Failed to search your libraries.');
+    }
 
     const combined: MediaLookupResult[] = [];
     const seen = new Set<string>();
@@ -68,6 +80,9 @@ async function executeSearch(term: string): Promise<void> {
       ...(movieRes.status === 'fulfilled' ? movieRes.value : []),
       ...(seriesRes.status === 'fulfilled' ? seriesRes.value : []),
     ];
+    if (movieRes.status === 'rejected' && seriesRes.status === 'rejected') {
+      discoverError.value = errorMessage(movieRes.reason, 'Failed to query TMDB discovery.');
+    }
     for (const item of rawDiscover) {
       if (item.local_media_item_id) continue;
       const key = `${item.media_type}:${item.tmdb_id ?? item.title}`;
@@ -77,12 +92,18 @@ async function executeSearch(term: string): Promise<void> {
     }
     discoverHits.value = combined;
   } finally {
-    loading.value = false;
+    if (seq === searchSeq) {
+      loading.value = false;
+    }
   }
 }
 
 function submitSearch(): void {
   const clean = queryInput.value.trim();
+  if (clean === searchedTerm.value) {
+    void executeSearch(clean);
+    return;
+  }
   void router.replace({ path: '/search', query: clean ? { q: clean } : {} });
 }
 
@@ -111,7 +132,7 @@ watch(
 </script>
 
 <template>
-  <div class="mx-auto max-w-7xl space-y-6 px-4 py-5 sm:px-6">
+  <div class="mx-auto max-w-7xl space-y-6">
     <!-- Command Search Bar -->
     <form class="flex flex-col gap-2 sm:flex-row" @submit.prevent="submitSearch">
       <div class="relative flex-1">
@@ -119,6 +140,7 @@ watch(
         <input
           v-model="queryInput"
           type="search"
+          aria-label="Search your libraries and TMDB"
           placeholder="Search your libraries and TMDB..."
           class="h-10 sm:h-9 w-full border border-border bg-card pl-9 pr-3 text-base sm:text-sm text-fg rounded-ui focus:border-border-strong focus:outline-none"
         />
@@ -146,7 +168,10 @@ watch(
           </h2>
         </div>
 
-        <div v-if="loading && libraryHits.length === 0" class="text-xs text-muted">
+        <div v-if="libraryError" role="alert" class="border border-err/40 bg-err-soft p-3 text-xs text-err rounded-ui">
+          {{ libraryError }}
+        </div>
+        <div v-else-if="loading && libraryHits.length === 0" class="text-xs text-muted">
           Searching libraries...
         </div>
         <div v-else-if="libraryHits.length === 0" class="border border-border bg-card p-4 text-xs text-muted rounded-ui">
@@ -179,7 +204,10 @@ watch(
           </h2>
         </div>
 
-        <div v-if="loading && discoverHits.length === 0" class="text-xs text-muted">
+        <div v-if="discoverError" role="alert" class="border border-err/40 bg-err-soft p-3 text-xs text-err rounded-ui">
+          {{ discoverError }}
+        </div>
+        <div v-else-if="loading && discoverHits.length === 0" class="text-xs text-muted">
           Searching TMDB...
         </div>
         <div v-else-if="discoverHits.length === 0" class="border border-border bg-card p-4 text-xs text-muted rounded-ui">
@@ -214,7 +242,7 @@ watch(
                 <button
                   v-if="canManage"
                   type="button"
-                  class="inline-flex h-8 shrink-0 items-center gap-1 bg-accent px-2.5 text-[11px] font-semibold text-accent-fg rounded-ui cursor-pointer"
+                  class="inline-flex h-10 sm:h-8 shrink-0 items-center gap-1 bg-accent px-3 sm:px-2.5 text-xs sm:text-[11px] font-semibold text-accent-fg rounded-ui cursor-pointer"
                   @click="openAdd(hit)"
                 >
                   <Plus class="h-3 w-3" />

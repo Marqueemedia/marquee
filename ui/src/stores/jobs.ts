@@ -18,6 +18,10 @@ export interface TrackedJob {
   updatedAt: number;
 }
 
+const MAX_TRACKED_JOBS = 100;
+const FINISHED_RETENTION_MS = 5 * 60_000;
+const STALE_RUNNING_MS = 60 * 60_000;
+
 /** Job kinds that represent library scans (see marquee-core JOB_LIBRARY_* constants). */
 export function isScanJobKind(kind: string): boolean {
   return kind.includes('scan') || kind.includes('rescan');
@@ -31,6 +35,32 @@ export function isScanJobKind(kind: string): boolean {
 export const useJobsStore = defineStore('jobs', () => {
   const jobs = ref<Record<string, TrackedJob>>({});
   let wired = false;
+
+  function prune(): void {
+    const now = Date.now();
+    const finishedCutoff = now - FINISHED_RETENTION_MS;
+    const runningCutoff = now - STALE_RUNNING_MS;
+    const kept = Object.values(jobs.value).filter((job) => {
+      if (job.state === 'running') return job.updatedAt >= runningCutoff;
+      return job.updatedAt >= finishedCutoff;
+    });
+
+    if (kept.length > MAX_TRACKED_JOBS) {
+      // Preserve running jobs first, then newest finished jobs.
+      kept.sort((a, b) => {
+        if (a.state === 'running' && b.state !== 'running') return -1;
+        if (a.state !== 'running' && b.state === 'running') return 1;
+        return b.updatedAt - a.updatedAt;
+      });
+      kept.length = MAX_TRACKED_JOBS;
+    }
+
+    const next: Record<string, TrackedJob> = {};
+    for (const job of kept) {
+      next[job.jobId] = job;
+    }
+    jobs.value = next;
+  }
 
   function upsert(jobId: string, patch: Partial<TrackedJob> & { kind: string }): void {
     const prev = jobs.value[jobId];
@@ -48,15 +78,9 @@ export const useJobsStore = defineStore('jobs', () => {
         updatedAt: Date.now(),
       },
     };
-  }
-
-  function prune(): void {
-    const cutoff = Date.now() - 5 * 60_000;
-    const next: Record<string, TrackedJob> = {};
-    for (const [id, job] of Object.entries(jobs.value)) {
-      if (job.state === 'running' || job.updatedAt >= cutoff) next[id] = job;
+    if (Object.keys(jobs.value).length > MAX_TRACKED_JOBS) {
+      prune();
     }
-    jobs.value = next;
   }
 
   /** Registers SSE listeners once (idempotent). */
@@ -84,16 +108,22 @@ export const useJobsStore = defineStore('jobs', () => {
       upsert(e.job_id, { kind: e.kind, state: 'failed', error: e.error });
       prune();
     });
+    shell.onEvent('system.resync', () => {
+      void hydrateRunning();
+    });
   }
 
-  /** Hydrate currently running jobs from the server (e.g. after a page reload mid-scan). */
+  /** Hydrate currently running jobs from the server (e.g. after page reload or SSE reconnect). */
   async function hydrateRunning(): Promise<void> {
     try {
       const page = await listJobs({ state: 'running', page_size: 50 });
+      const serverRunningIds = new Set<string>();
       for (const j of page.items) {
+        const id = String(j.id);
+        serverRunningIds.add(id);
         const payload = (j.payload ?? {}) as Record<string, unknown>;
         const libId = payload.library_id != null ? String(payload.library_id) : null;
-        upsert(String(j.id), {
+        upsert(id, {
           kind: j.kind,
           libraryId: libId,
           current: j.progress_current ?? 0,
@@ -101,6 +131,19 @@ export const useJobsStore = defineStore('jobs', () => {
           message: j.progress_message ?? null,
           state: 'running',
         });
+      }
+      // Reconcile any locally-tracked 'running' jobs that already finished while offline.
+      let reconciled = false;
+      const next = { ...jobs.value };
+      for (const [id, job] of Object.entries(next)) {
+        if (job.state === 'running' && !serverRunningIds.has(id)) {
+          next[id] = { ...job, state: 'completed', updatedAt: Date.now() };
+          reconciled = true;
+        }
+      }
+      if (reconciled) {
+        jobs.value = next;
+        prune();
       }
     } catch {
       // Best-effort hydration; SSE will still stream live updates.

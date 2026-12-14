@@ -1,0 +1,211 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { effectScope, ref } from 'vue';
+import { createPinia, setActivePinia } from 'pinia';
+import { ApiClientError, apiFetch, errorMessage } from '@/lib/api';
+import {
+  firstAccessibleSettingsPath,
+  isSafeHttpUrl,
+  sanitizeRedirectPath,
+} from '@/lib/navigation';
+import {
+  parseLookupInput,
+  resolvePublicOrigin,
+  toFiniteInt,
+  toFiniteNumber,
+  toNullableFiniteInt,
+} from '@/lib/formUtils';
+import { useOverlayStack } from '@/composables/useOverlayStack';
+import { useDashboardStore } from '@/stores/dashboard';
+import { usePreferencesStore } from '@/stores/preferences';
+
+describe('navigation security & RBAC helpers', () => {
+  it('sanitizes post-login redirect paths strictly to in-app relative routes', () => {
+    expect(sanitizeRedirectPath('/library/1?q=dune')).toBe('/library/1?q=dune');
+    expect(sanitizeRedirectPath('/media/42#files')).toBe('/media/42#files');
+    expect(sanitizeRedirectPath('//evil.com/phish')).toBe('/');
+    expect(sanitizeRedirectPath('https://evil.com')).toBe('/');
+    expect(sanitizeRedirectPath('/\\evil.com')).toBe('/');
+    expect(sanitizeRedirectPath('/login?redirect=/')).toBe('/');
+    expect(sanitizeRedirectPath('/setup?wizard=1')).toBe('/');
+    expect(sanitizeRedirectPath('/auth/oidc/callback?code=1')).toBe('/');
+    expect(sanitizeRedirectPath('/library/1\nSet-Cookie: a=b')).toBe('/');
+    expect(sanitizeRedirectPath(null)).toBe('/');
+  });
+
+  it('validates external auth URLs to http/https schemes only', () => {
+    expect(isSafeHttpUrl('https://app.plex.tv/auth#?clientID=1')).toBe(true);
+    expect(isSafeHttpUrl('http://192.168.1.5:8096/auth')).toBe(true);
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(isSafeHttpUrl('/relative/path')).toBe(false);
+    expect(isSafeHttpUrl('')).toBe(false);
+  });
+
+  it('selects the first accessible settings path for non-admin RBAC roles', () => {
+    const permSet = (perms: string[]) => (required: string[]) =>
+      required.some((r) => perms.includes(r));
+
+    expect(firstAccessibleSettingsPath(permSet(['system.settings']))).toBe('/settings/general');
+    expect(firstAccessibleSettingsPath(permSet(['library.manage']))).toBe('/settings/libraries');
+    expect(firstAccessibleSettingsPath(permSet(['system.users']))).toBe('/settings/iam');
+    expect(firstAccessibleSettingsPath(permSet(['system.audit']))).toBe('/settings/security');
+    expect(firstAccessibleSettingsPath(permSet(['library.view']))).toBeNull();
+  });
+});
+
+describe('apiFetch non-JSON guard and abort errors', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('rejects 200 text/html proxy pages when JSON is expected', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response('<html><body>SSO Login</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+    );
+
+    await expect(apiFetch('/api/v1/auth/status')).rejects.toMatchObject({
+      status: 200,
+      code: 'invalid_response',
+    });
+  });
+
+  it('distinguishes TimeoutError from caller AbortError in errorMessage', () => {
+    expect(errorMessage(new DOMException('Request timed out', 'TimeoutError'))).toBe(
+      'Request timed out',
+    );
+    expect(errorMessage(new DOMException('Aborted', 'AbortError'))).toBe('Request cancelled');
+    expect(errorMessage(new ApiClientError(422, 'Invalid input'))).toBe('Invalid input');
+  });
+});
+
+describe('useOverlayStack coordination', () => {
+  it('dispatches Escape only to the top-most overlay and ref-counts scroll lock', () => {
+    const scope = effectScope();
+    const parentOpen = ref(true);
+    const childOpen = ref(false);
+    const parentEsc = vi.fn();
+    const childEsc = vi.fn();
+
+    scope.run(() => {
+      useOverlayStack(parentOpen, { lockScroll: true, onEscape: parentEsc });
+      useOverlayStack(childOpen, { lockScroll: true, onEscape: childEsc });
+    });
+
+    expect(document.body.style.overflow).toBe('hidden');
+
+    childOpen.value = true;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(childEsc).toHaveBeenCalledTimes(1);
+    expect(parentEsc).toHaveBeenCalledTimes(0);
+
+    // Closing child keeps scroll locked while parent remains open
+    childOpen.value = false;
+    expect(document.body.style.overflow).toBe('hidden');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(parentEsc).toHaveBeenCalledTimes(1);
+
+    scope.stop();
+    expect(document.body.style.overflow).toBe('');
+  });
+});
+
+describe('preferences & dashboard store isolation', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('dashboard.reset clears persisted layout and restores defaults', () => {
+    const dashboard = useDashboardStore();
+    dashboard.applyPreset('focused');
+    dashboard.dismissChecklist();
+    expect(dashboard.preset).toBe('focused');
+    expect(dashboard.checklistDismissed).toBe(true);
+    expect(localStorage.getItem('marquee.dashboard.v1')).not.toBeNull();
+
+    dashboard.reset();
+    expect(dashboard.preset).toBe('balanced');
+    expect(dashboard.checklistDismissed).toBe(false);
+    expect(localStorage.getItem('marquee.dashboard.v1')).toBeNull();
+  });
+
+  it('preferences.setSection serializes overlapping immediate PUTs', async () => {
+    const bodies: unknown[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      bodies.push(parsed);
+      if (bodies.length === 1) {
+        await firstGate;
+      }
+      return new Response(JSON.stringify(parsed), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const prefs = usePreferencesStore();
+    prefs.loaded = true;
+    const p1 = prefs.setSection('a', 1, true);
+    const p2 = prefs.setSection('b', 2, true);
+    expect(bodies).toHaveLength(1);
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBe(true);
+    expect(r2).toBe(true);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toEqual({ a: 1, b: 2 });
+  });
+});
+
+describe('formUtils helpers', () => {
+  it('normalizes finite ints, nullable ints, and numbers with clamping', () => {
+    expect(toFiniteInt('42', 0, { min: 1, max: 100 })).toBe(42);
+    expect(toFiniteInt('', 7, { min: 1, max: 100 })).toBe(7);
+    expect(toFiniteInt(NaN, 10, { min: 0 })).toBe(10);
+    expect(toFiniteInt(-5, 10, { min: 0, max: 50 })).toBe(0);
+    expect(toFiniteInt(999, 10, { min: 0, max: 50 })).toBe(50);
+
+    expect(toNullableFiniteInt('', { min: 0 })).toBeNull();
+    expect(toNullableFiniteInt(null, { min: 0 })).toBeNull();
+    expect(toNullableFiniteInt('12.8', { min: 0, max: 10 })).toBe(10);
+    expect(toNullableFiniteInt('8', { min: 0, max: 10 })).toBe(8);
+
+    expect(toFiniteNumber('1.5', 0, { min: 0, max: 5 })).toBe(1.5);
+    expect(toFiniteNumber('invalid', 2.5, { min: 0 })).toBe(2.5);
+  });
+
+  it('parses tmdb:, imdb:, tt-IDs, and plain search terms', () => {
+    expect(parseLookupInput('tmdb:438631')).toEqual({ tmdb_id: 438631 });
+    expect(parseLookupInput('TMDB: 530915 ')).toEqual({ tmdb_id: 530915 });
+    expect(parseLookupInput('imdb:tt1160419')).toEqual({ imdb_id: 'tt1160419' });
+    expect(parseLookupInput('tt1160419')).toEqual({ imdb_id: 'tt1160419' });
+    expect(parseLookupInput('1917')).toEqual({ term: '1917' });
+    expect(parseLookupInput('Dune: Part Two')).toEqual({ term: 'Dune: Part Two' });
+    expect(parseLookupInput('   ')).toEqual({});
+  });
+
+  it('resolves public origin with trailing-slash trimming and safe fallback', () => {
+    expect(resolvePublicOrigin('https://marquee.example.com/app///')).toBe(
+      'https://marquee.example.com/app',
+    );
+    expect(resolvePublicOrigin('  ')).toBe(window.location.origin);
+    expect(resolvePublicOrigin(null)).toBe(window.location.origin);
+  });
+});

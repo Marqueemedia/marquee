@@ -1695,6 +1695,21 @@
             }
           },
           {
+            "name": "media_item_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/MediaItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -10152,7 +10167,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AutomationSettingsDto"
+                "$ref": "#/components/schemas/UpdateAutomationSettingsBody"
               }
             }
           },
@@ -15424,7 +15439,7 @@
         "properties": {
           "condition_type": {
             "type": "string",
-            "description": "`release_title` | `release_group` | `resolution` | `source` | `hdr` | `audio_codec` | `video_codec` | `edition`"
+            "description": "`release_title` | `release_group` | `resolution` | `source` | `hdr` | `audio_codec` | `video_codec` | `edition` | `language` | `size` | `indexer_flag`"
           },
           "name": {
             "type": "string"
@@ -15875,7 +15890,18 @@
               ".cpl",
               ".inf",
               ".dmg",
-              ".pkg"
+              ".pkg",
+              ".chm",
+              ".msc",
+              ".sct",
+              ".sh",
+              ".command",
+              ".desktop",
+              ".vhd",
+              ".vhdx",
+              ".img",
+              ".msix",
+              ".appx"
             ]
           }
         }
@@ -21544,6 +21570,17 @@
           "enabled": {
             "type": "boolean"
           },
+          "id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaServerId",
+                "description": "Optional existing media server ID (used by `POST /media-servers/test` to reuse stored credentials when origin is unchanged)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -21600,6 +21637,17 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NotificationChannelId",
+                "description": "Optional existing notification channel ID (used by `POST /notifications/test` to reuse stored credentials when origin is unchanged)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": "string"
@@ -23345,6 +23393,121 @@
           "session_lifetime_days": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "UpdateAutomationSettingsBody": {
+        "type": "object",
+        "required": [
+          "rss_sync_interval_minutes",
+          "missing_upgrade_sweep_interval_minutes",
+          "cdh_interval_seconds",
+          "max_concurrent_downloads",
+          "auto_search_on_add",
+          "auto_blocklist_on_failure",
+          "seadex_enabled",
+          "seadex_preferred_bonus",
+          "seadex_best_bonus",
+          "bad_groups_enabled"
+        ],
+        "properties": {
+          "auto_blocklist_on_failure": {
+            "type": "boolean"
+          },
+          "auto_search_on_add": {
+            "type": "boolean"
+          },
+          "bad_groups_enabled": {
+            "type": "boolean"
+          },
+          "broadcast_pre_air_guard_enabled": {
+            "type": "boolean"
+          },
+          "cdh_interval_seconds": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "cross_seed_api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional secret update on PUT (`None` preserves existing, `Some(\"\")` clears)."
+          },
+          "cross_seed_webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_seed_ratio_limit": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "default_seed_time_limit_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "has_cross_seed_api_key": {
+            "type": "boolean"
+          },
+          "max_auto_grabs_per_hour": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_concurrent_downloads": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_metadata_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "max_stalled_mins": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "missing_upgrade_sweep_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "protocol_preference": {
+            "type": "string"
+          },
+          "rss_sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "seadex_best_bonus": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "seadex_enabled": {
+            "type": "boolean"
+          },
+          "seadex_preferred_bonus": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "stalled_cleanup_enabled": {
+            "type": "boolean"
+          },
+          "sweep_batch_size": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "sweep_cooldown_hours": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "warn_on_copy_fallback": {
+            "type": "boolean"
           }
         }
       },

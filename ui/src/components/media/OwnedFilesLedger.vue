@@ -17,7 +17,7 @@ const props = withDefaults(
     heading?: string;
   }>(),
   {
-    canDelete: undefined,
+    canDelete: false,
     canAssign: false,
     readOnlyMode: false,
     recycleBinPath: null,
@@ -25,7 +25,7 @@ const props = withDefaults(
   },
 );
 
-const effectiveCanDelete = computed(() => props.canDelete ?? props.canManage);
+const effectiveCanDelete = computed(() => props.canDelete);
 
 const emit = defineEmits<{
   deleted: [];
@@ -82,7 +82,7 @@ function requestDelete(file: MediaFileResponse): void {
 }
 
 async function confirmDelete(): Promise<void> {
-  if (!fileToDelete.value) return;
+  if (!fileToDelete.value || !effectiveCanDelete.value || props.readOnlyMode) return;
   deleting.value = true;
   deleteError.value = null;
   try {
@@ -159,6 +159,7 @@ async function confirmDelete(): Promise<void> {
               "
               title="Inspect full MediaInfo tracks"
               aria-label="Inspect full MediaInfo tracks"
+              :aria-expanded="Boolean(expandedInfoIds[String(file.id)])"
               @click="toggleMediaInfo(String(file.id))"
             >
               <Info class="h-3.5 w-3.5" />

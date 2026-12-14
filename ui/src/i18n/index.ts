@@ -39,7 +39,7 @@ export const i18n = createI18n({
   locale: DEFAULT_LOCALE,
   fallbackLocale: DEFAULT_LOCALE,
   messages: {
-    en: enMessages,
+    en: enMessages as Record<string, string>,
   },
 });
 

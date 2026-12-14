@@ -99,7 +99,15 @@ const flatResults = computed<FlatResult[]>(() => [
   ...discover.value.map((item) => ({ kind: 'discover' as const, item })),
 ]);
 
-const canManageLibrary = computed(() => auth.hasPermission('library.manage'));
+const canManageLibrary = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const listboxId = `global-search-listbox-${Math.random().toString(36).slice(2, 8)}`;
+
+const activeOptionId = computed(() => {
+  if (!open.value || activeIndex.value < 0 || activeIndex.value >= flatResults.value.length) {
+    return undefined;
+  }
+  return `${listboxId}-opt-${activeIndex.value}`;
+});
 
 function dotColor(status: SearchLifecycleTone): string {
   switch (status) {
@@ -123,9 +131,25 @@ function formatMediaTag(type: 'movie' | 'series' | 'anime'): string {
   return 'MOVIE';
 }
 
+function clearQuery(): void {
+  if (abortController) {
+    abortController.abort();
+    abortController = null;
+  }
+  query.value = '';
+  inLibrary.value = [];
+  discover.value = [];
+  loading.value = false;
+  activeIndex.value = -1;
+}
+
 async function runSearch(raw: string): Promise<void> {
   const trimmed = raw.trim();
   if (trimmed.length < 2) {
+    if (abortController) {
+      abortController.abort();
+      abortController = null;
+    }
     inLibrary.value = [];
     discover.value = [];
     loading.value = false;
@@ -136,7 +160,8 @@ async function runSearch(raw: string): Promise<void> {
   if (abortController) {
     abortController.abort();
   }
-  abortController = new AbortController();
+  const controller = new AbortController();
+  abortController = controller;
   loading.value = true;
 
   try {
@@ -152,7 +177,8 @@ async function runSearch(raw: string): Promise<void> {
       return;
     }
 
-    const res = await globalSearch(trimmed, abortController.signal);
+    const res = await globalSearch(trimmed, controller.signal);
+    if (abortController !== controller) return;
     if (res.endpointAvailable) {
       inLibrary.value = res.in_library;
       discover.value = res.discover;
@@ -162,11 +188,14 @@ async function runSearch(raw: string): Promise<void> {
     }
     activeIndex.value = flatResults.value.length > 0 ? 0 : -1;
   } catch (err) {
+    if (abortController !== controller) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
     inLibrary.value = [];
     discover.value = [];
   } finally {
-    loading.value = false;
+    if (abortController === controller) {
+      loading.value = false;
+    }
   }
 }
 
@@ -319,13 +348,15 @@ watch(
         type="search"
         role="combobox"
         :aria-expanded="open"
+        :aria-controls="listboxId"
+        :aria-activedescendant="activeOptionId"
         aria-autocomplete="list"
         :aria-label="t('search.placeholder')"
         :placeholder="variant === 'mobile' ? t('search.mobilePlaceholder') : t('search.placeholder')"
         class="w-full border border-border bg-obi text-fg placeholder:text-subtle rounded-ui transition-colors focus:border-border-strong focus:outline-none"
         :class="
           variant === 'mobile'
-            ? 'h-10 pl-9 pr-9 text-base'
+            ? 'h-10 pl-9 pr-10 text-base'
             : 'h-8 pl-8 pr-14 text-base sm:text-xs'
         "
         @focus="open = true"
@@ -334,9 +365,9 @@ watch(
       <button
         v-if="query.length > 0"
         type="button"
-        class="absolute right-2 flex h-6 w-6 items-center justify-center text-muted hover:text-fg cursor-pointer"
+        class="absolute right-1.5 flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center text-muted hover:text-fg cursor-pointer"
         :aria-label="t('common.close')"
-        @click="query = ''; inLibrary = []; discover = []"
+        @click="clearQuery"
       >
         <X class="h-3.5 w-3.5" />
       </button>
@@ -351,6 +382,7 @@ watch(
     <!-- Flat Architectural Search Popover -->
     <div
       v-if="open"
+      :id="listboxId"
       role="listbox"
       class="absolute left-0 right-0 z-40 mt-1 border border-border-strong bg-card rounded-ui max-h-[75dvh] overflow-y-auto"
     >
@@ -381,6 +413,7 @@ watch(
           <div class="divide-y divide-border">
             <button
               v-for="(item, idx) in inLibrary"
+              :id="`${listboxId}-opt-${idx}`"
               :key="`lib-${item.id}`"
               type="button"
               role="option"
@@ -418,6 +451,7 @@ watch(
           <div class="divide-y divide-border">
             <button
               v-for="(item, dIdx) in discover"
+              :id="`${listboxId}-opt-${inLibrary.length + dIdx}`"
               :key="`tmdb-${item.tmdb_id}`"
               type="button"
               role="option"

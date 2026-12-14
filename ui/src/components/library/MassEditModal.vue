@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { FolderSync, Loader2, Trash2, Zap } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import { automaticSearch } from '@/api/acquisition';
@@ -30,8 +30,8 @@ const props = withDefaults(
     profiles: undefined,
     tags: undefined,
     rootFolders: () => [],
-    canDelete: true,
-    canGrab: true,
+    canDelete: false,
+    canGrab: false,
     readOnlyMode: false,
     recycleBinPath: null,
   },
@@ -66,8 +66,14 @@ const organizingBulk = ref(false);
 const deletingBulk = ref(false);
 const searchProgress = ref({ current: 0, total: 0 });
 const deleteProgress = ref({ current: 0, total: 0 });
+const confirmBulkSearch = ref(false);
 const confirmBulkOrganize = ref(false);
 const confirmBulkDelete = ref(false);
+let searchCancelled = false;
+
+onUnmounted(() => {
+  searchCancelled = true;
+});
 const deleteFilesOnRemove = ref(false);
 const addExclusionsOnDelete = ref(false);
 const errorMsg = ref('');
@@ -138,9 +144,15 @@ async function applyBulk(): Promise<void> {
   }
 }
 
+function cancelBulkSearch(): void {
+  searchCancelled = true;
+}
+
 async function runBulkSearch(): Promise<void> {
   if (props.targetIds.length === 0 || !props.canGrab || isBusy.value) return;
+  confirmBulkSearch.value = false;
   searchingBulk.value = true;
+  searchCancelled = false;
   errorMsg.value = '';
   statusMsg.value = '';
   const ids = [...props.targetIds];
@@ -151,6 +163,7 @@ async function runBulkSearch(): Promise<void> {
   const failures: string[] = [];
   try {
     for (let i = 0; i < ids.length; i += 1) {
+      if (searchCancelled) break;
       const tid = ids[i];
       searchProgress.value = { current: i + 1, total: ids.length };
       try {
@@ -168,8 +181,12 @@ async function runBulkSearch(): Promise<void> {
         failures.push(err instanceof ApiClientError ? err.message : 'Search failed');
       }
     }
-    if (searched > 0) {
-      const parts = [`Searched ${searched} of ${ids.length} target(s).`];
+    if (searched > 0 || searchCancelled) {
+      const parts = [
+        searchCancelled
+          ? `Cancelled after searching ${searched} of ${ids.length} target(s).`
+          : `Searched ${searched} of ${ids.length} target(s).`,
+      ];
       if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
       if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
       statusMsg.value = parts.join(' ');
@@ -180,6 +197,7 @@ async function runBulkSearch(): Promise<void> {
     }
   } finally {
     searchingBulk.value = false;
+    searchCancelled = false;
     searchProgress.value = { current: 0, total: 0 };
   }
 }
@@ -248,6 +266,7 @@ watch(
     if (!isOpen) return;
     errorMsg.value = '';
     statusMsg.value = '';
+    confirmBulkSearch.value = false;
     confirmBulkOrganize.value = false;
     confirmBulkDelete.value = false;
     deleteFilesOnRemove.value = false;
@@ -302,8 +321,9 @@ watch(
 
       <div class="grid gap-3 sm:grid-cols-2">
         <div class="space-y-1">
-          <label class="block micro-label">Monitoring</label>
+          <label for="mass-edit-monitoring" class="block micro-label">Monitoring</label>
           <select
+            id="mass-edit-monitoring"
             v-model="monitoredChoice"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -315,8 +335,9 @@ watch(
         </div>
 
         <div class="space-y-1">
-          <label class="block micro-label">Quality Profile</label>
+          <label for="mass-edit-profile" class="block micro-label">Quality Profile</label>
           <select
+            id="mass-edit-profile"
             v-model="profileId"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -330,8 +351,9 @@ watch(
         </div>
 
         <div class="space-y-1">
-          <label class="block micro-label">Minimum Availability</label>
+          <label for="mass-edit-min-avail" class="block micro-label">Minimum Availability</label>
           <select
+            id="mass-edit-min-avail"
             v-model="minAvailability"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -344,8 +366,9 @@ watch(
         </div>
 
         <div v-if="rootFolders.length > 1" class="space-y-1">
-          <label class="block micro-label">Root Folder</label>
+          <label for="mass-edit-root-folder" class="block micro-label">Root Folder</label>
           <select
+            id="mass-edit-root-folder"
             v-model="rootFolderId"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -358,8 +381,9 @@ watch(
         </div>
 
         <div class="space-y-1">
-          <label class="block micro-label">Add Tag</label>
+          <label for="mass-edit-add-tag" class="block micro-label">Add Tag</label>
           <select
+            id="mass-edit-add-tag"
             v-model="addTagId"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -372,8 +396,9 @@ watch(
         </div>
 
         <div class="space-y-1" :class="rootFolders.length > 1 ? '' : 'sm:col-span-2'">
-          <label class="block micro-label">Remove Tag</label>
+          <label for="mass-edit-remove-tag" class="block micro-label">Remove Tag</label>
           <select
+            id="mass-edit-remove-tag"
             v-model="removeTagId"
             :disabled="isBusy"
             class="h-10 sm:h-9 w-full border border-border bg-bg px-2.5 text-base sm:text-sm text-fg rounded-ui disabled:opacity-50"
@@ -391,18 +416,32 @@ watch(
         <span class="micro-label">BULK ACTIONS</span>
         <div class="flex flex-wrap items-center gap-2">
           <button
+            v-if="searchingBulk"
+            type="button"
+            class="btn btn-sm text-warn"
+            @click="cancelBulkSearch"
+          >
+            <Loader2 class="h-3.5 w-3.5 animate-spin" />
+            <span>
+              Stop Search ({{ searchProgress.current }} / {{ searchProgress.total }})
+            </span>
+          </button>
+          <button
+            v-else
             type="button"
             class="btn btn-sm"
             :disabled="!canGrab || isBusy || targetIds.length === 0"
             :title="!canGrab ? 'Requires queue.manage permission' : undefined"
-            @click="runBulkSearch"
+            @click="
+              confirmBulkSearch = !confirmBulkSearch;
+              if (confirmBulkSearch) {
+                confirmBulkOrganize = false;
+                confirmBulkDelete = false;
+              }
+            "
           >
-            <Loader2 v-if="searchingBulk" class="h-3.5 w-3.5 animate-spin" />
-            <Zap v-else class="h-3.5 w-3.5" />
-            <span v-if="searchingBulk && searchProgress.total > 0">
-              Searching {{ searchProgress.current }} / {{ searchProgress.total }}…
-            </span>
-            <span v-else>Auto-Search Selected ({{ targetIds.length }})</span>
+            <Zap class="h-3.5 w-3.5" />
+            <span>Auto-Search Selected ({{ targetIds.length }})…</span>
           </button>
           <button
             type="button"
@@ -411,7 +450,10 @@ watch(
             :title="readOnlyMode ? 'Disabled in Read-Only Safe Mode' : undefined"
             @click="
               confirmBulkOrganize = !confirmBulkOrganize;
-              if (confirmBulkOrganize) confirmBulkDelete = false;
+              if (confirmBulkOrganize) {
+                confirmBulkSearch = false;
+                confirmBulkDelete = false;
+              }
             "
           >
             <Loader2 v-if="organizingBulk" class="h-3.5 w-3.5 animate-spin" />
@@ -425,12 +467,45 @@ watch(
             :disabled="isBusy || targetIds.length === 0"
             @click="
               confirmBulkDelete = !confirmBulkDelete;
-              if (confirmBulkDelete) confirmBulkOrganize = false;
+              if (confirmBulkDelete) {
+                confirmBulkSearch = false;
+                confirmBulkOrganize = false;
+              }
             "
           >
             <Trash2 class="h-3.5 w-3.5" />
             <span>Remove Selected…</span>
           </button>
+        </div>
+
+        <div
+          v-if="confirmBulkSearch && canGrab"
+          class="border border-accent/40 bg-accent-soft rounded-ui p-3 space-y-2.5 text-xs"
+        >
+          <p class="text-fg font-medium">
+            Query indexers and automatically grab releases for {{ targetIds.length }} selected target(s)?
+          </p>
+          <p class="text-[11px] text-muted">
+            Each target will query enabled indexers sequentially; you can stop the batch at any time.
+          </p>
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="searchingBulk"
+              @click="confirmBulkSearch = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="searchingBulk || targetIds.length === 0"
+              @click="runBulkSearch"
+            >
+              Start Auto-Search ({{ targetIds.length }})
+            </button>
+          </div>
         </div>
 
         <div

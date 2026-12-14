@@ -38,4 +38,17 @@
   root.setAttribute('data-mode', resolved);
   root.setAttribute('data-radius', radius);
   root.style.colorScheme = resolved;
+
+  var THEME_COLORS = {
+    ink: { dark: '#111720', light: '#F6F7F9' },
+    indigo: { dark: '#121316', light: '#F4F2EC' },
+    cobalt: { dark: '#0E1117', light: '#F6F7FA' },
+    gallery: { dark: '#131312', light: '#F4F2EC' },
+    brass: { dark: '#111315', light: '#F6F5F1' },
+    teal: { dark: '#121416', light: '#F1F2F0' },
+  };
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta && THEME_COLORS[preset] && THEME_COLORS[preset][resolved]) {
+    meta.setAttribute('content', THEME_COLORS[preset][resolved]);
+  }
 })();

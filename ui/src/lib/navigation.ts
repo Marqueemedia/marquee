@@ -319,3 +319,56 @@ export function resolveTopbarContext(
 
   return { section: t('nav.sections.overview'), title: t('app.name') };
 }
+
+/**
+ * Returns the first `/settings/*` path accessible to a principal, preferring `/settings/general`
+ * when `system.settings` is granted and otherwise selecting the first permitted settings route.
+ */
+export function firstAccessibleSettingsPath(
+  hasAnyPermission: (perms: string[]) => boolean,
+): string | null {
+  if (hasAnyPermission(['system.settings'])) {
+    return '/settings/general';
+  }
+  for (const group of SETTINGS_NAV_GROUPS) {
+    for (const item of group.items) {
+      if (hasAnyPermission(item.permissions)) {
+        return item.to;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates a post-login redirect target so only safe in-app relative paths are allowed.
+ * Rejects protocol-relative URLs (`//evil.com`), backslashes, control characters, and auth routes.
+ */
+export function sanitizeRedirectPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/')) return '/';
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return '/';
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return '/';
+  const pathOnly = trimmed.split(/[?#]/, 1)[0] || '/';
+  if (
+    pathOnly === '/login' ||
+    pathOnly === '/setup' ||
+    pathOnly === '/auth/oidc/callback' ||
+    pathOnly.startsWith('/auth/')
+  ) {
+    return '/';
+  }
+  return trimmed;
+}
+
+/** Validates that an external URL uses an explicit `https:` or `http:` scheme. */
+export function isSafeHttpUrl(raw: string | null | undefined): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}

@@ -255,7 +255,7 @@ describe('MediaDetailView', () => {
     ]);
   });
 
-  async function mountDetail(permissions?: string[]) {
+  async function mountDetail(permissions?: string[], mediaId = '42') {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -265,7 +265,7 @@ describe('MediaDetailView', () => {
         { path: '/', component: { template: '<div />' } },
       ],
     });
-    await router.push('/media/42');
+    await router.push(`/media/${mediaId}`);
     await router.isReady();
 
     const auth = useAuthStore();
@@ -282,6 +282,7 @@ describe('MediaDetailView', () => {
         'queue.manage',
         'system.settings',
       ],
+      read_only_mode: false,
     };
 
     const shell = useShellStore();
@@ -291,8 +292,7 @@ describe('MediaDetailView', () => {
         name: 'Movies',
         media_type: 'movie',
         enabled: true,
-        item_count: 1,
-        root_folders: [{ id: '1', library_id: '1', path: '/movies', free_space_bytes: null, total_space_bytes: null }],
+        root_folders: [{ id: '1', library_id: '1', path: '/movies', is_default: true, created_at: '2026-01-01T00:00:00Z' }],
         default_tags: [],
         default_monitor_preset: 'all',
         default_minimum_availability: 'released',
@@ -305,7 +305,7 @@ describe('MediaDetailView', () => {
     ];
 
     const wrapper = mount(MediaDetailView, {
-      props: { id: '42' },
+      props: { id: mediaId },
       global: { plugins: [i18n, router] },
     });
     await flushPromises();
@@ -638,6 +638,7 @@ describe('MediaDetailView', () => {
       email: null,
       roles: ['Admin'],
       permissions: ['library.view', 'library.manage', 'library.delete', 'queue.manage', 'system.settings'],
+      read_only_mode: false,
     };
 
     const shell = useShellStore();
@@ -647,8 +648,7 @@ describe('MediaDetailView', () => {
         name: 'Movies',
         media_type: 'movie',
         enabled: true,
-        item_count: 1,
-        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/movies', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/movies', is_default: true, created_at: '2026-01-01T00:00:00Z' }],
         default_tags: [],
         default_monitor_preset: 'all',
         default_minimum_availability: 'released',
@@ -663,8 +663,7 @@ describe('MediaDetailView', () => {
         name: '4K Movies',
         media_type: 'movie',
         enabled: true,
-        item_count: 1,
-        root_folders: [{ id: '2', library_id: '2', path: '/mnt/media/4k', is_default: true, free_space_bytes: null, total_space_bytes: null }],
+        root_folders: [{ id: '2', library_id: '2', path: '/mnt/media/4k', is_default: true, created_at: '2026-01-01T00:00:00Z' }],
         default_tags: [],
         default_monitor_preset: 'all',
         default_minimum_availability: 'released',
@@ -1178,8 +1177,8 @@ describe('MediaDetailView', () => {
       {
         ...shell.libraries[0]!,
         root_folders: [
-          { id: '1', library_id: '1', path: '/media/movies', free_space_bytes: null, total_space_bytes: null },
-          { id: '2', library_id: '1', path: '/media/movies-4k', free_space_bytes: null, total_space_bytes: null },
+          { id: '1', library_id: '1', path: '/media/movies', is_default: true, created_at: '2026-01-01T00:00:00Z' },
+          { id: '2', library_id: '1', path: '/media/movies-4k', is_default: false, created_at: '2026-01-01T00:00:00Z' },
         ],
       },
     ];
@@ -1460,9 +1459,11 @@ describe('MediaDetailView', () => {
         {
           id: 'dg-1',
           media_item_id: '77',
+          version_target_id: '300',
           episode_ids: ['502'],
           release_title: 'Andor.S01E02.1080p.WEB-DL-NTb',
           protocol: 'torrent',
+          state: 'pending',
           grab_after_at: '2026-01-01T12:00:00Z',
           created_at: '2026-01-01T11:00:00Z',
           published_at: '2026-01-01T10:00:00Z',
@@ -1475,7 +1476,7 @@ describe('MediaDetailView', () => {
       has_more: false,
     });
 
-    const { wrapper } = await mountDetail();
+    const { wrapper } = await mountDetail(undefined, '77');
 
     // MDR-011: Missing (1) takes precedence over Upgrade Wanted
     expect(wrapper.text()).toContain('Missing (1)');
@@ -1526,6 +1527,15 @@ describe('MediaDetailView', () => {
     ) as HTMLButtonElement | undefined;
     expect(overrideBtn).toBeDefined();
     overrideBtn!.click();
+    await flushPromises();
+
+    // Rejected release override requires explicit confirmation before grabbing
+    expect(grabReleaseMock).not.toHaveBeenCalled();
+    const confirmOverrideBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Confirm Override'),
+    ) as HTMLButtonElement | undefined;
+    expect(confirmOverrideBtn).toBeDefined();
+    confirmOverrideBtn!.click();
     await flushPromises();
 
     expect(grabReleaseMock).toHaveBeenCalledWith(

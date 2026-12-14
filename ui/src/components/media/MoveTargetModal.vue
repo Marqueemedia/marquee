@@ -146,12 +146,19 @@ async function submit(): Promise<void> {
 
   let collision_action: MoveCollisionActionBody = { action: 'fail' };
   if (hasSiblingCollision.value) {
-    if (
-      form.collision_mode === 'replace_existing' &&
-      props.canDelete &&
-      !replaceBlockedByReadOnly.value &&
-      form.replace_target_id
-    ) {
+    if (form.collision_mode === 'replace_existing') {
+      if (!props.canDelete) {
+        errorMsg.value = 'Replacing an existing version requires library.delete permission.';
+        return;
+      }
+      if (replaceBlockedByReadOnly.value) {
+        errorMsg.value = 'Replacing an existing version with files on disk is disabled in Read-Only Safe Mode.';
+        return;
+      }
+      if (!form.replace_target_id) {
+        errorMsg.value = 'Select the existing version target to replace.';
+        return;
+      }
       collision_action = {
         action: 'replace_existing',
         replace_target_id: form.replace_target_id,
@@ -160,6 +167,12 @@ async function submit(): Promise<void> {
       collision_action = { action: 'keep_both' };
     }
   }
+
+  const matchesInitialSuggestion =
+    props.initialSuggestion !== null &&
+    form.routing_mode === 'auto' &&
+    String(props.initialSuggestion.dest_library_id) === form.dest_library_id &&
+    String(props.initialSuggestion.dest_root_folder_id) === form.dest_root_folder_id;
 
   submitting.value = true;
   errorMsg.value = '';
@@ -173,7 +186,9 @@ async function submit(): Promise<void> {
       move_files: props.readOnlyMode ? false : form.move_files,
       collision_action,
       routing_mode: form.routing_mode,
-      routed_by_rule_id: props.initialSuggestion ? String(props.initialSuggestion.matched_rule_id) : null,
+      routed_by_rule_id: matchesInitialSuggestion
+        ? String(props.initialSuggestion!.matched_rule_id)
+        : null,
     });
     jobsStore.track(String(accepted.job_id), accepted.kind);
     emit('queued', String(accepted.job_id));
@@ -334,10 +349,25 @@ async function submit(): Promise<void> {
         <button type="button" class="btn" :disabled="submitting" @click="emit('close')">
           Cancel
         </button>
-        <button type="submit" class="btn btn-primary" :disabled="submitting">
+        <button
+          type="submit"
+          class="btn"
+          :class="
+            hasSiblingCollision && form.collision_mode === 'replace_existing'
+              ? 'border-err/50 bg-err text-white hover:opacity-90'
+              : 'btn-primary'
+          "
+          :disabled="submitting"
+        >
           <Loader2 v-if="submitting" class="h-3.5 w-3.5 animate-spin" />
           <ArrowRightLeft v-else class="h-3.5 w-3.5" />
-          <span>Queue Move</span>
+          <span>
+            {{
+              hasSiblingCollision && form.collision_mode === 'replace_existing'
+                ? 'Replace & Queue Move'
+                : 'Queue Move'
+            }}
+          </span>
         </button>
       </div>
     </form>

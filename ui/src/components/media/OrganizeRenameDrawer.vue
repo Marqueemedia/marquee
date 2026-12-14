@@ -46,9 +46,11 @@ const loading = ref(false);
 const applying = ref(false);
 const queued = ref(false);
 const pendingJobIds = ref<string[]>([]);
+const queuedTargetIds = ref<Set<string>>(new Set());
 const error = ref('');
 const feedback = ref('');
 const items = ref<ScopedPreviewItem[]>([]);
+let previewSeq = 0;
 
 const multiTarget = computed(() => props.targets.length > 1);
 const changedItems = computed(() => items.value.filter((i) => i.changed));
@@ -63,9 +65,11 @@ const resolvedSubtitle = computed(() => {
 
 async function loadPreview(postCompleteMessage?: string): Promise<void> {
   if (!props.open || props.targets.length === 0) return;
+  const seq = ++previewSeq;
   loading.value = true;
   error.value = '';
   queued.value = false;
+  queuedTargetIds.value = new Set();
   feedback.value = postCompleteMessage ?? '';
   try {
     const groups = await Promise.all(
@@ -78,11 +82,15 @@ async function loadPreview(postCompleteMessage?: string): Promise<void> {
         }));
       }),
     );
+    if (seq !== previewSeq || !props.open) return;
     items.value = groups.flat();
   } catch (err) {
+    if (seq !== previewSeq || !props.open) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to preview rename plan.';
   } finally {
-    loading.value = false;
+    if (seq === previewSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -129,27 +137,49 @@ useSseEvent('job.failed', (ev) => {
 });
 
 async function handleApply(): Promise<void> {
-  if (props.readOnlyMode || queued.value || changedTargetIds.value.length === 0) return;
+  if (props.readOnlyMode || queued.value || applying.value || changedTargetIds.value.length === 0) return;
+  const remainingTargetIds = changedTargetIds.value.filter((id) => !queuedTargetIds.value.has(id));
+  if (remainingTargetIds.length === 0) {
+    queued.value = true;
+    return;
+  }
   applying.value = true;
   error.value = '';
   feedback.value = '';
+  const newlyQueuedJobIds: string[] = [];
+  let failedErr: unknown = null;
   try {
-    const results = await Promise.all(changedTargetIds.value.map((id) => applyOrganize(id)));
-    const jobIds = results.map((r) => String(r.job_id));
-    for (const jid of jobIds) {
-      jobsStore.track(jid, 'media.organize');
+    for (const id of remainingTargetIds) {
+      try {
+        const res = await applyOrganize(id);
+        const jid = String(res.job_id);
+        jobsStore.track(jid, 'media.organize');
+        newlyQueuedJobIds.push(jid);
+        queuedTargetIds.value.add(id);
+      } catch (err) {
+        failedErr = err;
+        break;
+      }
     }
-    pendingJobIds.value = jobIds;
-    queued.value = true;
-    if (results.length === 1) {
-      feedback.value = `Rename job queued (#${results[0].job_id}). Files will update automatically on completion.`;
+    if (newlyQueuedJobIds.length > 0) {
+      pendingJobIds.value = [...pendingJobIds.value, ...newlyQueuedJobIds];
+      emit('applied', newlyQueuedJobIds);
+    }
+    if (failedErr) {
+      const msg = failedErr instanceof ApiClientError ? failedErr.message : 'Failed to queue organize job.';
+      error.value =
+        newlyQueuedJobIds.length > 0
+          ? `Queued ${newlyQueuedJobIds.length} rename job(s), then failed: ${msg}`
+          : msg;
     } else {
-      const ids = results.map((r) => `#${r.job_id}`).join(', ');
-      feedback.value = `${results.length} rename jobs queued (${ids}). Files will update automatically on completion.`;
+      queued.value = true;
+      if (pendingJobIds.value.length === 1) {
+        feedback.value = `Rename job queued (#${pendingJobIds.value[0]}). Files will update automatically on completion.`;
+      } else {
+        const ids = pendingJobIds.value.map((jid) => `#${jid}`).join(', ');
+        feedback.value = `${pendingJobIds.value.length} rename jobs queued (${ids}). Files will update automatically on completion.`;
+      }
     }
-    emit('applied', jobIds);
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to queue organize job.';
   } finally {
     applying.value = false;
   }
@@ -162,6 +192,7 @@ async function handleApply(): Promise<void> {
     title="Organize & Rename Preview"
     :subtitle="resolvedSubtitle"
     mode="overlay"
+    :busy="applying"
     width-class="sm:w-[540px]"
     @close="emit('close')"
   >

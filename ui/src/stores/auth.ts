@@ -1,23 +1,28 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import {
+  getAuthProviders,
   getAuthStatus,
   getCurrentUser,
   loginLocal,
   logoutSession,
   setupInitialAdmin,
+  type AuthProvidersResponse,
   type LoginBody,
   type PrincipalResponse,
   type SetupBody,
 } from '@/api/auth';
-import { ApiClientError, apiFetch } from '@/lib/api';
-import type { components } from '@/api/schema';
+import {
+  getMediaManagementConfig,
+  getMediaManagementRuntime,
+  getNamingReference,
+} from '@/api/mediaManagement';
+import { ApiClientError } from '@/lib/api';
 import { useAppearanceStore } from './appearance';
+import { useDashboardStore } from './dashboard';
 import { useJobsStore } from './jobs';
 import { usePreferencesStore } from './preferences';
 import { useShellStore } from './shell';
-
-type AuthProvidersResponse = components['schemas']['AuthProvidersResponse'];
 
 const DEMO_PRINCIPAL: PrincipalResponse = {
   user_id: '00000000-0000-0000-0000-000000000001',
@@ -51,9 +56,13 @@ export const useAuthStore = defineStore('auth', () => {
   const recycleBinPath = ref<string | null>(null);
   const providers = ref<AuthProvidersResponse | null>(null);
 
+  let sessionEpoch = 0;
+  let bootstrapPromise: Promise<void> | null = null;
+
   function applyPrincipalRuntimeFlags(user: PrincipalResponse | null): void {
     if (!user) {
       readOnlyMode.value = false;
+      readOnlyEnvLocked.value = false;
       recycleBinEnabled.value = false;
       recycleBinPath.value = null;
       return;
@@ -89,7 +98,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function loadProviders(): Promise<AuthProvidersResponse | null> {
     try {
-      providers.value = await apiFetch<AuthProvidersResponse>('/api/v1/auth/providers');
+      providers.value = await getAuthProviders();
     } catch {
       providers.value = null;
     }
@@ -97,27 +106,25 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /** Reads app-level Read-Only Safe Mode & recycle-bin flags for any authenticated user. */
-  async function refreshReadOnlyMode(): Promise<void> {
+  async function refreshReadOnlyMode(expectedEpoch = sessionEpoch): Promise<void> {
     if (!hasPermission('library.view')) return;
     try {
-      const rt = await apiFetch<{
-        read_only_mode?: boolean;
-        read_only_env_locked?: boolean;
-        recycle_bin_enabled?: boolean;
-        recycle_bin_path?: string | null;
-      }>('/api/v1/media-management/runtime');
+      const rt = await getMediaManagementRuntime();
+      if (expectedEpoch !== sessionEpoch || !principal.value) return;
       readOnlyEnvLocked.value = Boolean(rt.read_only_env_locked);
       readOnlyMode.value = Boolean(rt.read_only_env_locked || rt.read_only_mode);
       recycleBinEnabled.value = Boolean(rt.recycle_bin_enabled);
       recycleBinPath.value = rt.recycle_bin_path ?? null;
     } catch {
+      if (expectedEpoch !== sessionEpoch || !principal.value) return;
       // Fallback for older servers where only system.settings endpoints exist
       if (!hasPermission('system.settings')) return;
       try {
         const [cfg, refInfo] = await Promise.all([
-          apiFetch<{ read_only_mode?: boolean; recycle_bin_path?: string | null }>('/api/v1/media-management/config'),
-          apiFetch<{ read_only_env_locked?: boolean }>('/api/v1/media-management/naming/reference').catch(() => null),
+          getMediaManagementConfig(),
+          getNamingReference().catch(() => null),
         ]);
+        if (expectedEpoch !== sessionEpoch || !principal.value) return;
         readOnlyEnvLocked.value = Boolean(refInfo?.read_only_env_locked);
         readOnlyMode.value = Boolean(refInfo?.read_only_env_locked || cfg.read_only_mode);
         recycleBinPath.value = cfg.recycle_bin_path?.trim() || null;
@@ -129,88 +136,19 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /** Post-login hydration: per-user preferences (appearance etc.) + read-only state. */
-  async function hydrateSession(): Promise<void> {
-    if (!principal.value || demoPreview.value) return;
+  async function hydrateSession(expectedEpoch = sessionEpoch): Promise<void> {
+    if (!principal.value || demoPreview.value || expectedEpoch !== sessionEpoch) return;
     const prefs = usePreferencesStore();
-    const [doc] = await Promise.all([prefs.load(), refreshReadOnlyMode()]);
+    const [doc] = await Promise.all([prefs.load(), refreshReadOnlyMode(expectedEpoch)]);
+    if (expectedEpoch !== sessionEpoch || !principal.value) return;
     if (doc && typeof doc === 'object' && 'appearance' in doc) {
       useAppearanceStore().hydrateFromServer(doc);
     }
   }
 
-  async function bootstrap(): Promise<void> {
-    loading.value = true;
-    demoPreview.value = false;
-    try {
-      const status = await getAuthStatus();
-      initialized.value = status.initialized;
-      if (!status.initialized) {
-        principal.value = null;
-        return;
-      }
-      try {
-        principal.value = await getCurrentUser();
-        applyPrincipalRuntimeFlags(principal.value);
-        void hydrateSession();
-      } catch (err) {
-        if (err instanceof ApiClientError && err.status === 401) {
-          principal.value = null;
-        } else {
-          principal.value = null;
-        }
-      }
-    } catch (err) {
-      // Only enable standalone preview when Vite dev server runs without marquee-server
-      const isNetworkOrProxyUnavailable =
-        !(err instanceof ApiClientError) || err.status === 502 || err.status === 503 || err.status === 504;
-      if (import.meta.env.DEV && isNetworkOrProxyUnavailable) {
-        initialized.value = true;
-        principal.value = DEMO_PRINCIPAL;
-        demoPreview.value = true;
-      } else {
-        initialized.value = true;
-        principal.value = null;
-      }
-    } finally {
-      ready.value = true;
-      loading.value = false;
-    }
-  }
-
-  async function login(body: LoginBody): Promise<PrincipalResponse> {
-    const user = await loginLocal(body);
-    initialized.value = true;
-    principal.value = user;
-    applyPrincipalRuntimeFlags(user);
-    demoPreview.value = false;
-    void hydrateSession();
-    return user;
-  }
-
-  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth). */
-  function adoptPrincipal(user: PrincipalResponse): void {
-    initialized.value = true;
-    principal.value = user;
-    applyPrincipalRuntimeFlags(user);
-    demoPreview.value = false;
-    void hydrateSession();
-  }
-
-  async function setup(body: SetupBody): Promise<PrincipalResponse> {
-    const user = await setupInitialAdmin(body);
-    initialized.value = true;
-    principal.value = user;
-    applyPrincipalRuntimeFlags(user);
-    demoPreview.value = false;
-    void hydrateSession();
-    return user;
-  }
-
-  async function logout(): Promise<void> {
+  function clearSessionState(): void {
+    sessionEpoch += 1;
     useShellStore().teardownShellTelemetry();
-    if (!demoPreview.value) {
-      await logoutSession().catch(() => undefined);
-    }
     principal.value = null;
     demoPreview.value = false;
     readOnlyMode.value = false;
@@ -219,14 +157,92 @@ export const useAuthStore = defineStore('auth', () => {
     recycleBinPath.value = null;
     usePreferencesStore().reset();
     useJobsStore().reset();
+    useDashboardStore().reset();
+  }
+
+  async function bootstrap(): Promise<void> {
+    if (bootstrapPromise) return bootstrapPromise;
+    const run = (async () => {
+      loading.value = true;
+      demoPreview.value = false;
+      const epoch = ++sessionEpoch;
+      try {
+        const status = await getAuthStatus();
+        if (epoch !== sessionEpoch) return;
+        initialized.value = status.initialized;
+        if (!status.initialized) {
+          principal.value = null;
+          return;
+        }
+        try {
+          const user = await getCurrentUser();
+          if (epoch !== sessionEpoch) return;
+          principal.value = user;
+          applyPrincipalRuntimeFlags(user);
+          void hydrateSession(epoch);
+        } catch {
+          if (epoch === sessionEpoch) {
+            principal.value = null;
+          }
+        }
+      } catch (err) {
+        if (epoch !== sessionEpoch) return;
+        // Only enable standalone preview when Vite dev server runs without marquee-server
+        const isNetworkOrProxyUnavailable =
+          !(err instanceof ApiClientError) || err.status === 502 || err.status === 503 || err.status === 504;
+        if (import.meta.env.DEV && isNetworkOrProxyUnavailable) {
+          initialized.value = true;
+          principal.value = DEMO_PRINCIPAL;
+          demoPreview.value = true;
+        } else {
+          initialized.value = true;
+          principal.value = null;
+        }
+      } finally {
+        ready.value = true;
+        loading.value = false;
+      }
+    })();
+    bootstrapPromise = run.finally(() => {
+      if (bootstrapPromise === run) bootstrapPromise = null;
+    });
+    return bootstrapPromise;
+  }
+
+  async function login(body: LoginBody): Promise<PrincipalResponse> {
+    const user = await loginLocal(body);
+    adoptPrincipal(user);
+    return user;
+  }
+
+  /** Adopt a principal established by an external flow (OIDC callback, Plex, Jellyfin, Forward-Auth). */
+  function adoptPrincipal(user: PrincipalResponse): void {
+    const epoch = ++sessionEpoch;
+    initialized.value = true;
+    principal.value = user;
+    applyPrincipalRuntimeFlags(user);
+    demoPreview.value = false;
+    void hydrateSession(epoch);
+  }
+
+  async function setup(body: SetupBody): Promise<PrincipalResponse> {
+    const user = await setupInitialAdmin(body);
+    adoptPrincipal(user);
+    return user;
+  }
+
+  async function logout(): Promise<void> {
+    const wasDemo = demoPreview.value;
+    clearSessionState();
+    if (!wasDemo) {
+      await logoutSession().catch(() => undefined);
+    }
   }
 
   /** Called when any API call returns 401 (expired/revoked session). */
   function handleSessionExpired(): void {
     if (!principal.value || demoPreview.value) return;
-    principal.value = null;
-    usePreferencesStore().reset();
-    useJobsStore().reset();
+    clearSessionState();
   }
 
   function toggleDemoReadOnly(): void {

@@ -476,13 +476,43 @@ impl NotificationService {
     pub async fn test_unsaved(
         &self,
         input: SaveNotificationChannelInput,
+        existing_id: Option<NotificationChannelId>,
     ) -> Result<(), CoreError> {
         let _name = Self::validate_input(&input)?;
+        let secret_config = if let Some(id) = existing_id {
+            let existing = notification_channels::Entity::find_by_id(id.as_i64())
+                .one(self.db.read().conn())
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Notification channel {id} not found"))
+                })?;
+            let existing_public: ChannelPublicConfig =
+                serde_json::from_str(&existing.config_json).unwrap_or_default();
+            let mut current_secrets =
+                self.decrypt_secrets_for_id(existing.id, existing.secret_config_enc.as_deref())?;
+            if notification_url_origin_changed(
+                existing_public.url.as_deref(),
+                input.config.url.as_deref(),
+            ) && preserves_stored_channel_credentials(&current_secrets, input.secrets.as_ref())
+            {
+                return Err(CoreError::validation(
+                    "Changing notification channel URL origin requires re-entering or clearing stored credentials",
+                    Some("secrets"),
+                ));
+            }
+            if let Some(ref incoming) = input.secrets {
+                current_secrets.merge_from(incoming);
+            }
+            current_secrets
+        } else {
+            input.secrets.unwrap_or_default()
+        };
+
         let channel = HttpNotificationChannel {
             http: self.http.clone(),
             channel_type: input.channel_type,
             public_config: input.config,
-            secret_config: input.secrets.unwrap_or_default(),
+            secret_config,
             allow_insecure_tls: input.allow_insecure_tls,
         };
         let payload = NotificationPayload::new(

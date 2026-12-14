@@ -2,7 +2,7 @@ import { computed, ref, watch } from 'vue';
 import { usePreferredDark } from '@vueuse/core';
 import { defineStore } from 'pinia';
 import { usePreferencesStore } from './preferences';
-import { applyLocale } from '@/i18n';
+import { applyLocale, resolveEffectiveLocale } from '@/i18n';
 import {
   type AppearancePreferences,
   type ColorMode,
@@ -32,7 +32,7 @@ export const useAppearanceStore = defineStore('appearance', () => {
     resolveColorMode(colorMode.value, prefersDark.value),
   );
 
-  const activeLocale = computed(() => applyLocale(locale.value));
+  const activeLocale = computed(() => resolveEffectiveLocale(locale.value));
 
   function snapshot(): AppearancePreferences {
     return {
@@ -55,7 +55,7 @@ export const useAppearanceStore = defineStore('appearance', () => {
     () => {
       applyNow();
     },
-    { immediate: true },
+    { immediate: true, flush: 'sync' },
   );
 
   async function persistToServer(canPersist: boolean): Promise<void> {
@@ -74,13 +74,11 @@ export const useAppearanceStore = defineStore('appearance', () => {
 
   async function setPreset(next: ThemePresetId, persist = true): Promise<void> {
     preset.value = next;
-    applyNow();
     await persistToServer(persist);
   }
 
   async function setColorMode(next: ColorMode, persist = true): Promise<void> {
     colorMode.value = next;
-    applyNow();
     await persistToServer(persist);
   }
 
@@ -91,13 +89,11 @@ export const useAppearanceStore = defineStore('appearance', () => {
 
   async function setRadius(next: CornerRadius, persist = true): Promise<void> {
     radius.value = next;
-    applyNow();
     await persistToServer(persist);
   }
 
   async function setLocale(next: string, persist = true): Promise<void> {
     locale.value = next;
-    applyNow();
     await persistToServer(persist);
   }
 
@@ -106,7 +102,6 @@ export const useAppearanceStore = defineStore('appearance', () => {
     colorMode.value = DEFAULT_APPEARANCE.colorMode;
     radius.value = DEFAULT_APPEARANCE.radius;
     locale.value = DEFAULT_APPEARANCE.locale;
-    applyNow();
     await persistToServer(persist);
   }
 
@@ -119,7 +114,6 @@ export const useAppearanceStore = defineStore('appearance', () => {
     radius.value = normalized.radius;
     locale.value = normalized.locale;
     lastSyncState.value = 'synced';
-    applyNow();
   }
 
   return {

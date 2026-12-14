@@ -12,6 +12,7 @@ defineProps<{
 
 const emit = defineEmits<{
   dirty: [];
+  mediaTypeChange: [];
   discard: [];
   save: [];
   requestDelete: [];
@@ -32,8 +33,8 @@ const emit = defineEmits<{
         <select
           v-model="draft.media_type"
           aria-label="Media type"
-          class="field w-auto text-base sm:text-xs"
-          @change="emit('dirty')"
+          class="field w-auto max-w-full text-base sm:text-xs"
+          @change="emit('mediaTypeChange')"
         >
           <option value="any">Movies &amp; TV</option>
           <option value="movie">Movies</option>

@@ -86,6 +86,9 @@ impl From<MediaServerView> for MediaServerResponse {
 
 #[derive(Deserialize, ToSchema)]
 pub struct SaveMediaServerBody {
+    /// Optional existing media server ID (used by `POST /media-servers/test` to reuse stored credentials when origin is unchanged).
+    #[serde(default)]
+    pub id: Option<MediaServerId>,
     pub name: String,
     pub server_type: MediaServerType,
     pub base_url: String,
@@ -270,6 +273,9 @@ impl From<ChannelSecretBody> for ChannelSecretConfig {
 
 #[derive(Deserialize, ToSchema)]
 pub struct SaveNotificationChannelBody {
+    /// Optional existing notification channel ID (used by `POST /notifications/test` to reuse stored credentials when origin is unchanged).
+    #[serde(default)]
+    pub id: Option<NotificationChannelId>,
     pub name: String,
     pub channel_type: NotificationChannelType,
     #[serde(default = "default_true")]
@@ -508,10 +514,11 @@ async fn test_unsaved_media_server(
 ) -> Result<Json<MediaServerTestResult>, ApiError> {
     principal.require_permission("system.settings")?;
     let uid = principal.user_id.to_string();
+    let existing_id = body.id;
     let res = state
         .runtime
         .media_servers
-        .test_unsaved(body.into(), Some(&uid))
+        .test_unsaved(body.into(), existing_id, Some(&uid))
         .await?;
     Ok(Json(res))
 }
@@ -770,10 +777,11 @@ async fn test_unsaved_notification(
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
+    let existing_id = body.id;
     state
         .runtime
         .notifications
-        .test_unsaved(body.into())
+        .test_unsaved(body.into(), existing_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

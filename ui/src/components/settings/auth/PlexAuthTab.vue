@@ -1,0 +1,270 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { ExternalLink, KeyRound, Loader2, RefreshCw, Server } from 'lucide-vue-next';
+import { pollPlexPin, startPlexPin, type DiscoveredPlexServer } from '@/api/integrations';
+import {
+  grantExternalAuthUser,
+  listPlexAuthUsers,
+  type ExternalLinkedUserResponse,
+  type ExternalServerUserResponse,
+  type MarqueeUserOptionResponse,
+} from '@/api/settings';
+import { ApiClientError } from '@/lib/api';
+import ExternalAccessGrantsPanel from './ExternalAccessGrantsPanel.vue';
+import type { AuthFormState } from './types';
+
+const props = defineProps<{
+  form: AuthFormState;
+  roleOptions: string[];
+  canManageUsers: boolean;
+  initialMachineId: string;
+  busyRevokeId: string | null;
+}>();
+
+const emit = defineEmits<{
+  feedback: [message: string];
+  error: [message: string];
+  revoke: [externalId: string, label: string];
+}>();
+
+const plexPolling = ref(false);
+const plexAuthUrl = ref<string | null>(null);
+const plexDiscoveryToken = ref<string | null>(null);
+const plexServers = ref<DiscoveredPlexServer[]>([]);
+const selectedPlexMachineId = ref(props.initialMachineId);
+const serverUsers = ref<ExternalServerUserResponse[]>([]);
+const linkedUsers = ref<ExternalLinkedUserResponse[]>([]);
+const marqueeUsers = ref<MarqueeUserOptionResponse[]>([]);
+const grantSelection = reactive<Record<string, string>>({});
+const loadingUsers = ref(false);
+const busyGrantId = ref<string | null>(null);
+
+let plexTimer: ReturnType<typeof setInterval> | null = null;
+let isDisposed = false;
+let plexSessionSeq = 0;
+
+function stopPlexPolling(): void {
+  plexSessionSeq += 1;
+  if (plexTimer) {
+    clearInterval(plexTimer);
+    plexTimer = null;
+  }
+  plexPolling.value = false;
+}
+
+onBeforeUnmount(() => {
+  isDisposed = true;
+  stopPlexPolling();
+});
+
+async function loadUsers(): Promise<void> {
+  if (!props.canManageUsers) return;
+  loadingUsers.value = true;
+  emit('error', '');
+  try {
+    const res = await listPlexAuthUsers({
+      discovery_token: plexDiscoveryToken.value,
+      machine_id: selectedPlexMachineId.value || null,
+    });
+    serverUsers.value = res.server_users;
+    linkedUsers.value = res.linked_users;
+    marqueeUsers.value = res.marquee_users;
+    for (const u of res.server_users) {
+      if (!grantSelection[u.external_id]) {
+        grantSelection[u.external_id] = `create:${props.form.plex.default_role || 'Viewer'}`;
+      }
+    }
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to load Plex server users.');
+  } finally {
+    loadingUsers.value = false;
+  }
+}
+
+defineExpose({ reloadUsers: loadUsers });
+
+onMounted(() => {
+  void loadUsers();
+});
+
+function pickServer(srv: DiscoveredPlexServer): void {
+  selectedPlexMachineId.value = srv.machine_id;
+  const existing = props.form.plex.allowed_machine_ids_text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!existing.includes(srv.machine_id)) {
+    existing.push(srv.machine_id);
+    props.form.plex.allowed_machine_ids_text = existing.join(', ');
+  }
+  void loadUsers();
+}
+
+async function beginDiscovery(): Promise<void> {
+  stopPlexPolling();
+  const seq = plexSessionSeq;
+  emit('error', '');
+  emit('feedback', '');
+  plexPolling.value = true;
+  try {
+    const pin = await startPlexPin();
+    if (isDisposed || seq !== plexSessionSeq) return;
+    plexAuthUrl.value = pin.auth_url;
+    window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
+
+    const startedAt = Date.now();
+    plexTimer = setInterval(async () => {
+      if (isDisposed || seq !== plexSessionSeq) {
+        stopPlexPolling();
+        return;
+      }
+      if (Date.now() - startedAt > 180_000) {
+        stopPlexPolling();
+        emit('error', 'Plex sign-in timed out.');
+        return;
+      }
+      try {
+        const res = await pollPlexPin(pin.pin_id);
+        if (res.status === 'authenticated') {
+          stopPlexPolling();
+          plexDiscoveryToken.value = res.discovery_token;
+          plexServers.value = res.servers ?? [];
+          if (plexServers.value.length > 0) {
+            pickServer(plexServers.value[0]!);
+          }
+          emit('feedback', `Signed in to Plex — discovered ${plexServers.value.length} server(s).`);
+        }
+      } catch (err) {
+        stopPlexPolling();
+        emit('error', err instanceof ApiClientError ? err.message : 'Plex discovery failed.');
+      }
+    }, 2000);
+  } catch (err) {
+    stopPlexPolling();
+    emit('error', err instanceof ApiClientError ? err.message : 'Failed to start Plex sign-in.');
+  }
+}
+
+async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
+  const choice = grantSelection[u.external_id] || `create:${props.form.plex.default_role}`;
+  const isLink = choice.startsWith('link:');
+  const target = choice.slice(choice.indexOf(':') + 1);
+  busyGrantId.value = u.external_id;
+  emit('error', '');
+  emit('feedback', '');
+  try {
+    await grantExternalAuthUser('plex', {
+      external_id: u.external_id,
+      external_username: u.username,
+      external_email: u.email ?? null,
+      mode: isLink ? 'link' : 'create',
+      marquee_user_id: isLink ? target : null,
+      role: isLink ? null : target,
+    });
+    emit('feedback', `Granted Marquee access to ${u.username}.`);
+    await loadUsers();
+  } catch (err) {
+    emit('error', err instanceof ApiClientError ? err.message : `Failed to grant access to ${u.username}.`);
+  } finally {
+    busyGrantId.value = null;
+  }
+}
+</script>
+
+<template>
+  <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+    <input v-model="form.plex.enabled" type="checkbox" class="accent-[var(--accent)]" />
+    <span>Enable Sign in with Plex</span>
+  </label>
+
+  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    <label class="block space-y-1">
+      <span class="micro-label">Default Role (when granting new users)</span>
+      <select v-model="form.plex.default_role" class="field text-base sm:text-sm">
+        <option v-for="r in roleOptions" :key="r" :value="r">{{ r }}</option>
+      </select>
+    </label>
+    <label class="block space-y-1">
+      <span class="micro-label">Allowed Server Machine IDs</span>
+      <input
+        v-model="form.plex.allowed_machine_ids_text"
+        type="text"
+        class="field font-mono text-base sm:text-sm"
+        placeholder="Auto-filled when you pick a Plex server"
+      />
+    </label>
+  </div>
+
+  <div class="flex flex-wrap gap-4">
+    <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+      <input v-model="form.plex.require_server_access" type="checkbox" class="accent-[var(--accent)]" />
+      <span>Require access to an allowed Plex server</span>
+    </label>
+    <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+      <input v-model="form.plex.auto_provision" type="checkbox" class="accent-[var(--accent)]" />
+      <span>Auto-provision all server users (unchecked = explicit grant required)</span>
+    </label>
+  </div>
+
+  <div v-if="canManageUsers" class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <div class="micro-label">PLEX SERVER USERS &amp; EXPLICIT ACCESS GRANTS</div>
+        <p class="text-xs text-muted mt-0.5">
+          Sign in with your Plex admin account to pull users who have access to your server, then explicitly grant Marquee access per user.
+        </p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-sm btn-primary shrink-0"
+        :disabled="plexPolling"
+        @click="beginDiscovery"
+      >
+        <Loader2 v-if="plexPolling" class="h-3.5 w-3.5 animate-spin" />
+        <KeyRound v-else class="h-3.5 w-3.5" />
+        <span>{{ plexPolling ? 'Waiting for Plex…' : plexDiscoveryToken ? 'Re-authenticate Plex' : 'Sign in with Plex' }}</span>
+      </button>
+    </div>
+
+    <div v-if="plexPolling && plexAuthUrl" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
+      <span class="text-muted">Complete sign-in in Plex:</span>
+      <a :href="plexAuthUrl" target="_blank" rel="noopener noreferrer" class="btn btn-sm">
+        <ExternalLink class="h-3.5 w-3.5" />
+        <span>Open Plex</span>
+      </a>
+    </div>
+
+    <div v-if="plexServers.length" class="flex flex-wrap items-center gap-1.5">
+      <button
+        v-for="srv in plexServers"
+        :key="srv.machine_id"
+        type="button"
+        class="px-2.5 py-1 rounded-ui border text-xs flex items-center gap-1.5 cursor-pointer"
+        :class="selectedPlexMachineId === srv.machine_id ? 'border-accent bg-accent text-accent-fg font-semibold' : 'border-border bg-bg text-fg'"
+        @click="pickServer(srv)"
+      >
+        <Server class="h-3.5 w-3.5" />
+        <span>{{ srv.name }}</span>
+      </button>
+      <button type="button" class="btn btn-sm" :disabled="loadingUsers" @click="loadUsers">
+        <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingUsers }" />
+        <span>Refresh Users</span>
+      </button>
+    </div>
+
+    <ExternalAccessGrantsPanel
+      provider="plex"
+      :server-users="serverUsers"
+      :linked-users="linkedUsers"
+      :marquee-users="marqueeUsers"
+      :grant-selection="grantSelection"
+      :role-options="roleOptions"
+      :busy-id="busyGrantId || busyRevokeId"
+      granted-heading="Currently Granted Plex Accounts"
+      empty-granted-text="No Plex accounts have been explicitly granted access yet."
+      linked-prefix="Plex"
+      @grant="handleGrant"
+      @revoke="(extId, label) => emit('revoke', extId, label)"
+    />
+  </div>
+</template>

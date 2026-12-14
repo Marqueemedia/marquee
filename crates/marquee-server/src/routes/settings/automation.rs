@@ -39,7 +39,7 @@ fn default_protocol_preference_dto() -> String {
     "none".to_string()
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AutomationSettingsDto {
     pub rss_sync_interval_minutes: i32,
     pub missing_upgrade_sweep_interval_minutes: i32,
@@ -77,15 +77,55 @@ pub struct AutomationSettingsDto {
     pub cross_seed_webhook_url: Option<String>,
     #[serde(default)]
     pub has_cross_seed_api_key: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateAutomationSettingsBody {
+    pub rss_sync_interval_minutes: i32,
+    pub missing_upgrade_sweep_interval_minutes: i32,
+    pub cdh_interval_seconds: i32,
+    pub max_concurrent_downloads: i32,
+    pub auto_search_on_add: bool,
+    pub auto_blocklist_on_failure: bool,
+    pub seadex_enabled: bool,
+    pub seadex_preferred_bonus: i32,
+    pub seadex_best_bonus: i32,
+    pub bad_groups_enabled: bool,
+    #[serde(default)]
+    pub stalled_cleanup_enabled: bool,
+    #[serde(default = "default_max_stalled_mins_dto")]
+    pub max_stalled_mins: i32,
+    #[serde(default = "default_max_metadata_mins_dto")]
+    pub max_metadata_mins: i32,
+    #[serde(default = "default_sweep_batch_size_dto")]
+    pub sweep_batch_size: i32,
+    #[serde(default = "default_sweep_cooldown_hours_dto")]
+    pub sweep_cooldown_hours: i32,
+    #[serde(default = "default_max_auto_grabs_per_hour_dto")]
+    pub max_auto_grabs_per_hour: i32,
+    #[serde(default)]
+    pub default_seed_ratio_limit: Option<f64>,
+    #[serde(default)]
+    pub default_seed_time_limit_mins: Option<i32>,
+    #[serde(default = "default_protocol_preference_dto")]
+    pub protocol_preference: String,
+    #[serde(default = "default_true_dto")]
+    pub broadcast_pre_air_guard_enabled: bool,
+    #[serde(default = "default_true_dto")]
+    pub warn_on_copy_fallback: bool,
+    #[serde(default)]
+    pub cross_seed_webhook_url: Option<String>,
+    #[serde(default)]
+    pub has_cross_seed_api_key: bool,
     /// Optional secret update on PUT (`None` preserves existing, `Some("")` clears).
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub cross_seed_api_key: Option<SecretString>,
 }
 
-impl fmt::Debug for AutomationSettingsDto {
+impl fmt::Debug for UpdateAutomationSettingsBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AutomationSettingsDto")
+        f.debug_struct("UpdateAutomationSettingsBody")
             .field("rss_sync_interval_minutes", &self.rss_sync_interval_minutes)
             .field("max_concurrent_downloads", &self.max_concurrent_downloads)
             .field("cross_seed_webhook_url", &self.cross_seed_webhook_url)
@@ -125,13 +165,12 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             warn_on_copy_fallback: s.warn_on_copy_fallback,
             cross_seed_webhook_url: s.cross_seed_webhook_url,
             has_cross_seed_api_key: v.has_cross_seed_api_key,
-            cross_seed_api_key: None,
         }
     }
 }
 
-impl From<AutomationSettingsDto> for UpdateAutomationSettingsInput {
-    fn from(s: AutomationSettingsDto) -> Self {
+impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
+    fn from(s: UpdateAutomationSettingsBody) -> Self {
         Self {
             settings: AutomationSettings {
                 rss_sync_interval_minutes: s.rss_sync_interval_minutes,
@@ -184,7 +223,7 @@ async fn get_automation(
     put,
     path = "/settings/automation",
     tag = "Settings",
-    request_body = AutomationSettingsDto,
+    request_body = UpdateAutomationSettingsBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses((status = 200, description = "Automation settings updated", body = AutomationSettingsDto))
 )]
@@ -192,7 +231,7 @@ async fn update_automation(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
-    Json(body): Json<AutomationSettingsDto>,
+    Json(body): Json<UpdateAutomationSettingsBody>,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;
     let cross_seed_key_updated = body.cross_seed_api_key.is_some();

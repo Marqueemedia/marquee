@@ -27,22 +27,50 @@ const emit = defineEmits<{
 }>();
 
 const creating = ref(false);
+const modalError = ref('');
 const form = reactive({
   name: '',
   media_type: 'movie' as VirtualMediaType,
   preset: 'movie_1080p',
 });
+let applyingTemplate = false;
+
+function applyQuickFill(tpl: (typeof QUICK_FILL_TEMPLATES)[number]): void {
+  applyingTemplate = true;
+  form.name = tpl.name;
+  form.media_type = tpl.media;
+  form.preset = tpl.preset;
+  applyingTemplate = false;
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return;
+    modalError.value = '';
+    applyingTemplate = true;
+    form.name = '';
+    form.media_type = 'movie';
+    form.preset = 'movie_1080p';
+    applyingTemplate = false;
+  },
+);
 
 watch(
   () => form.media_type,
   (mt) => {
+    if (applyingTemplate) return;
     form.preset = mt === 'series' || mt === 'anime' ? 'tv_airnight' : 'movie_1080p';
   },
 );
 
 async function submit(): Promise<void> {
-  if (!form.name.trim()) return;
+  if (!form.name.trim()) {
+    modalError.value = 'Profile name is required.';
+    return;
+  }
   creating.value = true;
+  modalError.value = '';
   try {
     const isSimple = props.mode === 'simple';
     const isTv = form.media_type === 'series' || form.media_type === 'anime';
@@ -77,7 +105,7 @@ async function submit(): Promise<void> {
     form.name = '';
     emit('created', String(created.id), created.name);
   } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to create profile.');
+    modalError.value = err instanceof ApiClientError ? err.message : 'Failed to create profile.';
   } finally {
     creating.value = false;
   }
@@ -92,7 +120,8 @@ async function submit(): Promise<void> {
     :busy="creating"
     @close="emit('close')"
   >
-    <form class="space-y-3" @submit.prevent="submit">
+    <form id="create-profile-form" class="space-y-3" @submit.prevent="submit">
+      <p v-if="modalError" class="alert alert-err text-xs" role="alert">{{ modalError }}</p>
       <div v-if="mode === 'simple'" class="space-y-1.5">
         <span class="micro-label block">Quick-Fill Starter Templates</span>
         <div class="flex flex-wrap gap-1.5">
@@ -101,11 +130,7 @@ async function submit(): Promise<void> {
             :key="tpl.name"
             type="button"
             class="px-2.5 py-1 rounded-ui border border-border bg-bg hover:border-accent text-xs text-fg cursor-pointer"
-            @click="
-              form.name = tpl.name;
-              form.media_type = tpl.media;
-              form.preset = tpl.preset;
-            "
+            @click="applyQuickFill(tpl)"
           >
             {{ tpl.name }}
           </button>
@@ -144,8 +169,8 @@ async function submit(): Promise<void> {
       </label>
     </form>
     <template #footer>
-      <button type="button" class="btn" @click="emit('close')">Cancel</button>
-      <button type="button" class="btn btn-primary" :disabled="creating" @click="submit">
+      <button type="button" class="btn" :disabled="creating" @click="emit('close')">Cancel</button>
+      <button type="submit" form="create-profile-form" class="btn btn-primary" :disabled="creating">
         <Loader2 v-if="creating" class="h-3.5 w-3.5 animate-spin" />
         <span>Create</span>
       </button>

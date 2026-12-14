@@ -114,12 +114,19 @@ const copiedKey = ref(false);
 
 const auditCategory = ref<AuditCategory>('');
 const auditSearch = ref('');
+const auditPage = ref(1);
+const auditTotal = ref(0);
+const auditHasMore = ref(false);
+const AUDIT_PAGE_SIZE = 100;
+let loadSeq = 0;
 
 const deleteTarget = ref<{ kind: 'key' | 'session' | 'other_sessions'; id: string; label: string } | null>(null);
 const deleting = ref(false);
 
+const canViewAudit = computed(() => auth.hasPermission('system.audit'));
+
 const availableScopes = computed(() => {
-  const userPerms = auth.user?.permissions ?? [];
+  const userPerms = auth.principal?.permissions ?? [];
   if (userPerms.length > 0) return [...userPerms].sort();
   return ALL_SCOPES;
 });
@@ -146,7 +153,9 @@ const filteredAuditLogs = computed(() => {
 const tabs = computed(() => [
   { id: 'keys', label: 'API Keys', count: apiKeys.value.length },
   { id: 'sessions', label: 'Active Sessions', count: sessions.value.length },
-  { id: 'audit', label: 'Audit Log', count: auditLogs.value.length },
+  ...(canViewAudit.value
+    ? [{ id: 'audit', label: 'Audit Log', count: auditTotal.value || auditLogs.value.length }]
+    : []),
 ]);
 
 function toggleScope(scope: string): void {
@@ -183,25 +192,41 @@ function auditBadgeClass(eventType: string): string {
 }
 
 async function loadTab(): Promise<void> {
+  if (activeTab.value === 'audit' && !canViewAudit.value) {
+    activeTab.value = 'keys';
+    return;
+  }
+  const seq = ++loadSeq;
+  const tab = activeTab.value;
   loading.value = true;
   error.value = '';
   try {
-    if (activeTab.value === 'keys') {
-      apiKeys.value = await listApiKeys();
-    } else if (activeTab.value === 'sessions') {
-      sessions.value = await listSessions();
+    if (tab === 'keys') {
+      const list = await listApiKeys();
+      if (seq !== loadSeq) return;
+      apiKeys.value = list;
+    } else if (tab === 'sessions') {
+      const list = await listSessions();
+      if (seq !== loadSeq) return;
+      sessions.value = list;
     } else {
       const page = await listAuditLogs({
-        page: 1,
-        page_size: 100,
+        page: auditPage.value,
+        page_size: AUDIT_PAGE_SIZE,
         event_type: auditCategory.value || undefined,
       });
+      if (seq !== loadSeq) return;
       auditLogs.value = page.items;
+      auditTotal.value = page.total;
+      auditHasMore.value = page.has_more;
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load security data.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -269,6 +294,7 @@ async function confirmDelete(): Promise<void> {
 
 watch(activeTab, () => void loadTab());
 watch(auditCategory, () => {
+  auditPage.value = 1;
   if (activeTab.value === 'audit') void loadTab();
 });
 onMounted(() => void loadTab());
@@ -483,12 +509,13 @@ onMounted(() => void loadTab());
             <input
               v-model="auditSearch"
               type="search"
+              aria-label="Filter audit events"
               class="field pl-8 text-base sm:text-sm w-48 sm:w-56"
               placeholder="Filter events…"
             />
           </div>
-          <button type="button" class="btn btn-sm" @click="loadTab">
-            <RefreshCw class="h-3.5 w-3.5" />
+          <button type="button" class="btn btn-sm" aria-label="Refresh audit log" @click="loadTab">
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
           </button>
         </div>
       </div>
@@ -520,6 +547,39 @@ onMounted(() => void loadTab());
           <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
             {{ formatDateTime(ev.created_at) }}
           </span>
+        </div>
+      </div>
+
+      <div
+        v-if="auditPage > 1 || auditHasMore"
+        class="flex items-center justify-between gap-2 pt-1 font-mono text-xs text-muted"
+      >
+        <span>
+          Page {{ auditPage }} · {{ auditTotal }} total event{{ auditTotal === 1 ? '' : 's' }}
+        </span>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="loading || auditPage <= 1"
+            @click="
+              auditPage -= 1;
+              void loadTab();
+            "
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="loading || !auditHasMore"
+            @click="
+              auditPage += 1;
+              void loadTab();
+            "
+          >
+            Next
+          </button>
         </div>
       </div>
     </section>

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, toRef, watch } from 'vue';
-import { onKeyStroke, useMediaQuery, useScrollLock } from '@vueuse/core';
+import { computed, ref } from 'vue';
+import { useMediaQuery } from '@vueuse/core';
 import { X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import { useFocusTrap } from '@/composables/useFocusTrap';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 
 const props = withDefaults(
   defineProps<{
@@ -12,11 +13,15 @@ const props = withDefaults(
     subtitle?: string | null;
     mode?: 'docked' | 'overlay';
     widthClass?: string;
+    busy?: boolean;
+    dockMinWidth?: string;
   }>(),
   {
     subtitle: null,
     mode: 'overlay',
     widthClass: 'sm:w-[440px]',
+    busy: false,
+    dockMinWidth: '(min-width: 1280px)',
   },
 );
 
@@ -25,30 +30,31 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
-const isXlViewport = useMediaQuery('(min-width: 1280px)');
+const isDockViewport = useMediaQuery(computed(() => props.dockMinWidth));
 
-const renderInlineDocked = computed(() => props.mode === 'docked' && isXlViewport.value);
+const renderInlineDocked = computed(() => props.mode === 'docked' && isDockViewport.value);
 const isTeleportedOverlay = computed(() => props.open && !renderInlineDocked.value);
+const isOpenRef = computed(() => props.open);
 
-const bodyEl = typeof document !== 'undefined' ? toRef(document, 'body') : undefined;
-const locked = useScrollLock(bodyEl);
 const overlayPanelRef = ref<HTMLElement | null>(null);
 
-useFocusTrap(overlayPanelRef, isTeleportedOverlay);
-
-watch(
-  isTeleportedOverlay,
-  (active) => {
-    locked.value = active;
-  },
-  { immediate: true },
-);
-
-onKeyStroke('Escape', (event) => {
-  if (!props.open) return;
-  event.preventDefault();
+function requestClose(): void {
+  if (props.busy) return;
   emit('close');
+}
+
+useFocusTrap(overlayPanelRef, isTeleportedOverlay);
+useOverlayStack(isTeleportedOverlay, {
+  lockScroll: true,
+  onEscape: requestClose,
 });
+useOverlayStack(
+  computed(() => isOpenRef.value && renderInlineDocked.value),
+  {
+    lockScroll: false,
+    onEscape: requestClose,
+  },
+);
 </script>
 
 <template>
@@ -70,9 +76,10 @@ onKeyStroke('Escape', (event) => {
       </div>
       <button
         type="button"
-        class="flex h-8 w-8 shrink-0 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer"
+        class="flex h-8 w-8 shrink-0 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+        :disabled="busy"
         :aria-label="t('common.close')"
-        @click="emit('close')"
+        @click="requestClose"
       >
         <X class="h-4 w-4" />
       </button>
@@ -98,11 +105,11 @@ onKeyStroke('Escape', (event) => {
       aria-modal="true"
       :aria-label="title"
     >
-      <!-- Backdrop (click closes inspector sheet) -->
+      <!-- Backdrop (click closes inspector sheet when not busy) -->
       <div
         class="fixed inset-0 bg-black/55"
         aria-hidden="true"
-        @click="emit('close')"
+        @click="requestClose"
       />
 
       <!-- Panel: 90dvh bottom sheet on phones, full-dvh right drawer on sm+ -->

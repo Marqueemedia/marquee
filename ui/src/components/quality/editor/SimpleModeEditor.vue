@@ -1,18 +1,14 @@
 <script setup lang="ts">
-import { Check, HardDrive, Loader2, RefreshCw, ShieldAlert, X } from 'lucide-vue-next';
+import { Check, HardDrive, Loader2, X } from 'lucide-vue-next';
 import { computed, onMounted, ref } from 'vue';
+import BadGroupsFeedCard from '@/components/quality/BadGroupsFeedCard.vue';
 import {
   applyQualitySizePreset,
-  getBadGroupsFeed,
   listAnimePresets,
-  refreshBadGroupsFeed,
-  updateBadGroupsFeed,
   type AnimeSimplePreset,
-  type BadGroupsFeed,
   type QualityDefinitionResponse,
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
-import { formatRelative } from '@/lib/format';
 import { formatSizeFromMbMin } from '@/lib/quality';
 import {
   MOVIE_STAGES,
@@ -41,16 +37,6 @@ const emit = defineEmits<{
 }>();
 
 const applyingSizePreset = ref<string | null>(null);
-const badGroupsFeed = ref<BadGroupsFeed>({
-  source: 'trash',
-  custom_url: null,
-  groups: [],
-  last_synced_at: null,
-  last_error: null,
-});
-const badGroupsSource = ref('trash');
-const badGroupsCustomUrl = ref('');
-const refreshingBadGroups = ref(false);
 const animePresets = ref<AnimeSimplePreset[]>([]);
 const avoidGroupInput = ref('');
 const preferGroupInput = ref('');
@@ -205,7 +191,8 @@ function addGroupChip(listKey: 'avoid_groups' | 'prefer_groups'): void {
     .map((s) => s.trim())
     .filter(Boolean);
   if (!entries.length) return;
-  const list = props.draft.simple_config[listKey];
+  const list = props.draft.simple_config[listKey] ?? [];
+  props.draft.simple_config[listKey] = list;
   for (const name of entries) {
     if (!list.some((g) => g.toLowerCase() === name.toLowerCase())) {
       list.push(name);
@@ -217,62 +204,13 @@ function addGroupChip(listKey: 'avoid_groups' | 'prefer_groups'): void {
 }
 
 function removeGroupChip(listKey: 'avoid_groups' | 'prefer_groups', name: string): void {
-  props.draft.simple_config[listKey] = props.draft.simple_config[listKey].filter((g) => g !== name);
+  props.draft.simple_config[listKey] = (props.draft.simple_config[listKey] ?? []).filter(
+    (g) => g !== name,
+  );
   emit('dirty');
 }
 
-async function loadBadGroups(): Promise<void> {
-  try {
-    const feed = await getBadGroupsFeed();
-    badGroupsFeed.value = feed;
-    badGroupsSource.value = feed.source || 'trash';
-    badGroupsCustomUrl.value = feed.custom_url ?? '';
-  } catch {
-    // Non-fatal
-  }
-}
-
-async function saveAndRefreshBadGroups(): Promise<void> {
-  refreshingBadGroups.value = true;
-  try {
-    const feed = await updateBadGroupsFeed({
-      source: badGroupsSource.value,
-      custom_url: badGroupsSource.value === 'custom' ? badGroupsCustomUrl.value.trim() || null : null,
-      refresh: true,
-    });
-    badGroupsFeed.value = feed;
-    if (feed.last_error) emit('error', `Blocklist sync warning: ${feed.last_error}`);
-    else emit('notify', `Synced ${feed.groups.length} community bad release groups.`);
-    emit('resimulate');
-  } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to update bad-groups feed.');
-  } finally {
-    refreshingBadGroups.value = false;
-  }
-}
-
-async function onBadGroupsSourceChange(): Promise<void> {
-  if (badGroupsSource.value === 'custom' && !badGroupsCustomUrl.value.trim()) return;
-  await saveAndRefreshBadGroups();
-}
-
-async function refreshBadGroupsNow(): Promise<void> {
-  refreshingBadGroups.value = true;
-  try {
-    const feed = await refreshBadGroupsFeed();
-    badGroupsFeed.value = feed;
-    if (feed.last_error) emit('error', `Blocklist sync warning: ${feed.last_error}`);
-    else emit('notify', `Refreshed ${feed.groups.length} community bad release groups.`);
-    emit('resimulate');
-  } catch (err) {
-    emit('error', err instanceof ApiClientError ? err.message : 'Failed to refresh bad-groups feed.');
-  } finally {
-    refreshingBadGroups.value = false;
-  }
-}
-
 onMounted(() => {
-  void loadBadGroups();
   void listAnimePresets()
     .then((list) => {
       animePresets.value = list;
@@ -549,81 +487,14 @@ onMounted(() => {
       </div>
     </div>
     <div class="plate-body space-y-3.5">
-      <div class="rounded-ui border border-border bg-obi/40 p-3 space-y-2.5">
-        <label class="flex items-start gap-2.5 cursor-pointer">
-          <input
-            v-model="draft.simple_config.block_known_bad_groups"
-            type="checkbox"
-            class="mt-0.5 accent-[var(--accent)]"
-            @change="emit('dirty')"
-          />
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="text-xs font-semibold text-fg">Auto-block known low-quality groups</span>
-              <span class="chip text-[10px]">
-                <ShieldAlert class="h-3 w-3" />
-                {{ badGroupsFeed.groups.length }} active
-              </span>
-            </div>
-            <p class="text-[11px] text-muted mt-0.5">
-              Automatically blocks re-encoders &amp; known bad groups (YTS, MeGusta, EVO…) using a synced community list.
-            </p>
-          </div>
-        </label>
-
-        <div class="flex flex-col sm:flex-row gap-2">
-          <select
-            v-model="badGroupsSource"
-            class="field flex-1 text-base sm:text-xs"
-            :disabled="refreshingBadGroups"
-            @change="onBadGroupsSourceChange"
-          >
-            <option value="trash">TRaSH Guides (LQ + Bad Dual Groups)</option>
-            <option value="dictionarry">Dictionarry / Profilarr Banned Groups</option>
-            <option value="both">Both (TRaSH + Dictionarry Combined)</option>
-            <option value="custom">Custom Raw URL</option>
-          </select>
-          <button
-            type="button"
-            class="btn btn-sm shrink-0"
-            :disabled="refreshingBadGroups"
-            @click="refreshBadGroupsNow"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshingBadGroups }" />
-            <span>Refresh Now</span>
-          </button>
-        </div>
-
-        <div v-if="badGroupsSource === 'custom'" class="flex flex-col sm:flex-row gap-2">
-          <input
-            v-model="badGroupsCustomUrl"
-            type="url"
-            placeholder="https://raw.githubusercontent.com/.../groups.txt"
-            class="field flex-1 font-mono text-base sm:text-xs"
-          />
-          <button
-            type="button"
-            class="btn btn-sm btn-primary shrink-0"
-            :disabled="refreshingBadGroups || !badGroupsCustomUrl.trim()"
-            @click="saveAndRefreshBadGroups"
-          >
-            Save &amp; Sync
-          </button>
-        </div>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
-          <span>
-            {{
-              badGroupsFeed.last_synced_at
-                ? `Last synced ${formatRelative(badGroupsFeed.last_synced_at)}`
-                : 'Using built-in seed until first sync'
-            }}
-          </span>
-          <span v-if="badGroupsFeed.last_error" class="text-err">
-            {{ badGroupsFeed.last_error }}
-          </span>
-        </div>
-      </div>
+      <BadGroupsFeedCard
+        v-model:enabled="draft.simple_config.block_known_bad_groups"
+        variant="inline"
+        @dirty="emit('dirty')"
+        @synced="emit('resimulate')"
+        @notify="(msg) => emit('notify', msg)"
+        @error="(msg) => emit('error', msg)"
+      />
 
       <!-- Avoid & Prefer Release Group Chips -->
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -633,16 +504,22 @@ onMounted(() => {
             <input
               v-model="avoidGroupInput"
               type="text"
+              aria-label="Extra avoid release groups"
               placeholder="e.g. YTS, MeGusta"
               class="field flex-1 font-mono text-base sm:text-xs"
               @keyup.enter.prevent="addGroupChip('avoid_groups')"
             />
             <button type="button" class="btn btn-sm" @click="addGroupChip('avoid_groups')">Add</button>
           </div>
-          <div v-if="draft.simple_config.avoid_groups.length" class="flex flex-wrap gap-1.5">
-            <span v-for="g in draft.simple_config.avoid_groups" :key="g" class="chip text-err">
+          <div v-if="(draft.simple_config.avoid_groups ?? []).length" class="flex flex-wrap gap-1.5">
+            <span v-for="g in draft.simple_config.avoid_groups ?? []" :key="g" class="chip text-err">
               {{ g }}
-              <button type="button" class="ml-1 cursor-pointer" @click="removeGroupChip('avoid_groups', g)">
+              <button
+                type="button"
+                class="ml-1 cursor-pointer"
+                :aria-label="`Remove avoid group ${g}`"
+                @click="removeGroupChip('avoid_groups', g)"
+              >
                 <X class="h-3 w-3" />
               </button>
             </span>
@@ -655,16 +532,22 @@ onMounted(() => {
             <input
               v-model="preferGroupInput"
               type="text"
+              aria-label="Favorite or preferred release groups"
               placeholder="e.g. FLUX, NTb, FraMeSToR"
               class="field flex-1 font-mono text-base sm:text-xs"
               @keyup.enter.prevent="addGroupChip('prefer_groups')"
             />
             <button type="button" class="btn btn-sm" @click="addGroupChip('prefer_groups')">Add</button>
           </div>
-          <div v-if="draft.simple_config.prefer_groups.length" class="flex flex-wrap gap-1.5">
-            <span v-for="g in draft.simple_config.prefer_groups" :key="g" class="chip text-ok">
+          <div v-if="(draft.simple_config.prefer_groups ?? []).length" class="flex flex-wrap gap-1.5">
+            <span v-for="g in draft.simple_config.prefer_groups ?? []" :key="g" class="chip text-ok">
               {{ g }}
-              <button type="button" class="ml-1 cursor-pointer" @click="removeGroupChip('prefer_groups', g)">
+              <button
+                type="button"
+                class="ml-1 cursor-pointer"
+                :aria-label="`Remove preferred group ${g}`"
+                @click="removeGroupChip('prefer_groups', g)"
+              >
                 <X class="h-3 w-3" />
               </button>
             </span>

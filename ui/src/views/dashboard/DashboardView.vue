@@ -1,23 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
-import {
-  ArrowRight,
-  CheckCircle2,
-  Circle,
-  Loader2,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  SlidersHorizontal,
-  X,
-} from 'lucide-vue-next';
+import { ArrowRight, Loader2, Plus, RefreshCw, SlidersHorizontal, X } from 'lucide-vue-next';
 import DashboardActivityWidgets from '@/components/dashboard/DashboardActivityWidgets.vue';
+import DashboardCustomizeBar, {
+  type ChecklistItem,
+} from '@/components/dashboard/DashboardCustomizeBar.vue';
 import DashboardKpiStrip from '@/components/dashboard/DashboardKpiStrip.vue';
+import DashboardMediaShelves from '@/components/dashboard/DashboardMediaShelves.vue';
 import DashboardWidgetFrame from '@/components/dashboard/DashboardWidgetFrame.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
-import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getQueue, listDownloadClients, listIndexers, type QueueEntryResponse } from '@/api/acquisition';
 import {
   getDashboard,
@@ -39,8 +32,9 @@ import {
   type JobScheduleResponse,
 } from '@/api/system';
 import { useSseEvent } from '@/composables/useSseEvent';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
-import { useDashboardStore, type DashboardPresetId } from '@/stores/dashboard';
+import { useDashboardStore } from '@/stores/dashboard';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
 
@@ -52,6 +46,7 @@ const dashStore = useDashboardStore();
 
 const loading = ref(true);
 const scanningAll = ref(false);
+const actionError = ref<string | null>(null);
 const addModalOpen = ref(false);
 const addModalSeed = ref<{
   mediaType?: 'movie' | 'series' | 'anime';
@@ -71,12 +66,12 @@ const schedules = ref<JobScheduleResponse[]>([]);
 
 const recentFilter = ref<'all' | 'movie' | 'tv'>('all');
 const discoverShelf = ref<'trending' | 'tv'>('trending');
-
-// Setup checklist state (system.settings gated)
-const checklist = ref<Array<{ key: string; label: string; to: string; done: boolean }>>([]);
+const checklist = ref<ChecklistItem[]>([]);
 
 const canManageLibrary = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 const canManageSystem = computed(() => auth.hasPermission('system.settings'));
+const canViewQueue = computed(() => auth.hasPermission('queue.view'));
+const canViewCalendar = computed(() => auth.hasPermission('calendar.view'));
 
 const queueSpeedBps = computed(() =>
   queue.value.reduce((acc, e) => acc + (e.item.download_speed_bps || 0), 0),
@@ -96,13 +91,6 @@ const showChecklist = computed(
     checklist.value.some((item) => !item.done),
 );
 
-const presets: Array<{ id: DashboardPresetId; label: string }> = [
-  { id: 'balanced', label: 'Balanced' },
-  { id: 'focused', label: 'Focused' },
-  { id: 'discover', label: 'Discover' },
-  { id: 'complete', label: 'Complete' },
-];
-
 async function loadDashboardData(): Promise<void> {
   loading.value = !dashboard.value;
   const tasks = [
@@ -110,7 +98,7 @@ async function loadDashboardData(): Promise<void> {
     auth.hasPermission('queue.view') ? getQueue() : Promise.resolve([] as QueueEntryResponse[]),
     getWantedMissing({ page: 1, page_size: 10 }),
     getWantedCutoff({ page: 1, page_size: 10 }),
-    browseLibrary({ page: 1, page_size: 18, sort: 'added_desc' }),
+    browseLibrary({ page: 1, page_size: 18, sort_by: 'added', sort_dir: 'desc' }),
     getDiscoverShelves({ shelf: discoverShelf.value }),
     canManageSystem.value ? getDiskSpace() : Promise.resolve([] as DiskSpaceResponse[]),
     canManageSystem.value ? listSchedules() : Promise.resolve([] as JobScheduleResponse[]),
@@ -141,42 +129,12 @@ async function loadChecklist(): Promise<void> {
     listNotificationChannels(),
   ]);
   checklist.value = [
-    {
-      key: 'tmdb',
-      label: 'TMDB Metadata',
-      to: '/settings/metadata',
-      done: metaRes.status === 'fulfilled' && metaRes.value.has_tmdb_api_key,
-    },
-    {
-      key: 'libraries',
-      label: 'Libraries',
-      to: '/settings/libraries',
-      done: shell.libraries.length > 0,
-    },
-    {
-      key: 'clients',
-      label: 'Download Clients',
-      to: '/settings/downloads',
-      done: clientRes.status === 'fulfilled' && clientRes.value.length > 0,
-    },
-    {
-      key: 'indexers',
-      label: 'Indexers',
-      to: '/settings/indexers',
-      done: idxRes.status === 'fulfilled' && idxRes.value.length > 0,
-    },
-    {
-      key: 'servers',
-      label: 'Media Servers',
-      to: '/settings/media-servers',
-      done: srvRes.status === 'fulfilled' && srvRes.value.length > 0,
-    },
-    {
-      key: 'notifications',
-      label: 'Notifications',
-      to: '/settings/notifications',
-      done: notifRes.status === 'fulfilled' && notifRes.value.length > 0,
-    },
+    { key: 'tmdb', label: 'TMDB Metadata', to: '/settings/metadata', done: metaRes.status === 'fulfilled' && metaRes.value.has_tmdb_api_key },
+    { key: 'libraries', label: 'Libraries', to: '/settings/libraries', done: shell.libraries.length > 0 },
+    { key: 'clients', label: 'Download Clients', to: '/settings/downloads', done: clientRes.status === 'fulfilled' && clientRes.value.length > 0 },
+    { key: 'indexers', label: 'Indexers', to: '/settings/indexers', done: idxRes.status === 'fulfilled' && idxRes.value.length > 0 },
+    { key: 'servers', label: 'Media Servers', to: '/settings/media-servers', done: srvRes.status === 'fulfilled' && srvRes.value.length > 0 },
+    { key: 'notifications', label: 'Notifications', to: '/settings/notifications', done: notifRes.status === 'fulfilled' && notifRes.value.length > 0 },
   ];
 }
 
@@ -192,9 +150,12 @@ async function switchDiscoverKind(shelf: 'trending' | 'tv'): Promise<void> {
 async function handleScanAll(): Promise<void> {
   if (!canManageLibrary.value || scanningAll.value) return;
   scanningAll.value = true;
+  actionError.value = null;
   try {
     const res = await scanAllLibraries();
     jobs.track(String(res.job_id), 'library_scan_all');
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to start library scan.');
   } finally {
     scanningAll.value = false;
   }
@@ -236,13 +197,6 @@ function handleDiscoverSelect(entry: DiscoverEntryResponse): void {
   });
 }
 
-function cardTone(card: BrowseTargetCardResponse): 'ok' | 'warn' | 'err' | 'muted' {
-  if (!card.monitored) return 'muted';
-  if (card.cutoff_met) return 'ok';
-  if (card.file_count > 0) return 'warn';
-  return 'err';
-}
-
 onMounted(() => {
   dashStore.hydrateFromPreferences();
   void loadDashboardData();
@@ -258,7 +212,6 @@ useSseEvent('queue.updated', () => {
 
 <template>
   <div class="space-y-5 min-w-0">
-    <!-- Topbar Command Controls (no duplicate H1; Topbar owns OVERVIEW / Dashboard) -->
     <CommandBar
       :metrics="
         dashboard
@@ -303,7 +256,6 @@ useSseEvent('queue.updated', () => {
         </button>
       </template>
 
-      <!-- Live SSE Scan Progress Strip -->
       <template v-if="jobs.activeScans.length > 0" #banner>
         <div
           v-for="scan in jobs.activeScans"
@@ -326,93 +278,27 @@ useSseEvent('queue.updated', () => {
       </template>
     </CommandBar>
 
-    <!-- Customize Toolbar: Presets + Hidden Widgets Tray -->
-    <section
-      v-if="dashStore.customizeMode"
-      class="border border-dashed border-accent bg-card rounded-ui p-3.5 space-y-3"
+    <div
+      v-if="actionError"
+      role="alert"
+      class="flex items-center justify-between gap-2 border border-err/40 bg-err-soft px-3.5 py-2 text-xs text-err rounded-ui"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="micro-label mr-1">PRESETS</span>
-          <button
-            v-for="p in presets"
-            :key="p.id"
-            type="button"
-            class="px-2.5 py-1 text-xs font-mono border rounded-ui cursor-pointer"
-            :class="
-              dashStore.preset === p.id
-                ? 'border-accent bg-accent text-accent-fg'
-                : 'border-border bg-bg text-muted hover:text-fg'
-            "
-            @click="dashStore.applyPreset(p.id)"
-          >
-            {{ p.label }}
-          </button>
-        </div>
+      <span>{{ actionError }}</span>
+      <button
+        type="button"
+        class="p-1 text-err/80 hover:text-err cursor-pointer"
+        aria-label="Dismiss error"
+        @click="actionError = null"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
 
-        <button type="button" class="btn btn-sm" @click="dashStore.resetDefaults()">
-          <RotateCcw class="h-3.5 w-3.5" />
-          <span>Reset Defaults</span>
-        </button>
-      </div>
+    <DashboardCustomizeBar
+      :show-checklist="showChecklist"
+      :checklist="checklist"
+    />
 
-      <div v-if="dashStore.hiddenWidgets.length > 0" class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-border">
-        <span class="micro-label mr-1">HIDDEN WIDGETS</span>
-        <button
-          v-for="w in dashStore.hiddenWidgets"
-          :key="w.id"
-          type="button"
-          class="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono border border-border bg-bg text-fg hover:border-accent rounded-chip cursor-pointer"
-          @click="dashStore.setEnabled(w.id, true)"
-        >
-          <Plus class="h-3 w-3 text-accent" />
-          <span>{{ w.title }}</span>
-        </button>
-      </div>
-    </section>
-
-    <!-- Dismissible Setup Checklist (system.settings gated) -->
-    <section
-      v-if="showChecklist"
-      class="border border-border bg-card rounded-ui overflow-hidden"
-    >
-      <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2">
-        <span class="micro-label">SETUP CHECKLIST</span>
-        <div class="flex items-center gap-3">
-          <RouterLink
-            to="/setup?wizard=1"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
-          >
-            <span>Launch Setup Wizard</span>
-            <ArrowRight class="h-3 w-3" />
-          </RouterLink>
-          <button
-            type="button"
-            class="text-muted hover:text-fg cursor-pointer"
-            aria-label="Dismiss setup checklist"
-            @click="dashStore.dismissChecklist()"
-          >
-            <X class="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </header>
-      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-border">
-        <RouterLink
-          v-for="step in checklist"
-          :key="step.key"
-          :to="step.to"
-          class="px-3 py-2.5 flex items-center gap-2 text-xs hover:bg-obi/50 transition-colors min-w-0"
-        >
-          <CheckCircle2 v-if="step.done" class="h-3.5 w-3.5 shrink-0 text-ok" />
-          <Circle v-else class="h-3.5 w-3.5 shrink-0 text-subtle" />
-          <span class="truncate" :class="step.done ? 'text-muted line-through' : 'text-fg font-medium'">
-            {{ step.label }}
-          </span>
-        </RouterLink>
-      </div>
-    </section>
-
-    <!-- 2-Column Architectural Widget Grid -->
     <div v-if="loading && !dashboard" class="py-16 flex flex-col items-center justify-center gap-2 text-muted">
       <Loader2 class="h-6 w-6 animate-spin text-accent" />
       <span class="font-mono text-xs">Loading dashboard…</span>
@@ -435,7 +321,7 @@ useSseEvent('queue.updated', () => {
       >
         <template #header-actions>
           <RouterLink
-            v-if="widget.id === 'upcoming'"
+            v-if="widget.id === 'upcoming' && canViewCalendar"
             to="/calendar"
             class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
           >
@@ -443,7 +329,7 @@ useSseEvent('queue.updated', () => {
             <ArrowRight class="h-3 w-3" />
           </RouterLink>
           <RouterLink
-            v-else-if="widget.id === 'queue'"
+            v-else-if="widget.id === 'queue' && canViewQueue"
             to="/queue"
             class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
           >
@@ -490,57 +376,25 @@ useSseEvent('queue.updated', () => {
           </div>
         </template>
 
-        <!-- Widget 1: KPI Strip -->
         <DashboardKpiStrip
           v-if="widget.id === 'kpi'"
           :dashboard="dashboard"
           :queue-speed-bps="queueSpeedBps"
           :disk-spaces="diskSpaces"
           :health-issues="shell.healthIssues"
+          :can-view-queue="canViewQueue"
+          :can-manage-system="canManageSystem"
         />
 
-        <!-- Widget 2: Recently Added -->
-        <div v-else-if="widget.id === 'recent'">
-          <div v-if="filteredRecent.length === 0" class="py-6 text-center text-xs text-muted font-mono">
-            No media items in your libraries yet.
-          </div>
-          <div v-else class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
-            <ObiPosterPlate
-              v-for="item in filteredRecent"
-              :key="String(item.version_target_id)"
-              :title="item.title"
-              :year="item.year"
-              :poster-url="item.poster_url"
-              :media-type="item.media_type"
-              :status="cardTone(item)"
-              :monitored="item.monitored"
-              :versions="[{ label: item.best_resolution || item.label, tone: cardTone(item) }]"
-              @select="router.push(`/media/${item.media_item_id}?target=${item.version_target_id}`)"
-            />
-          </div>
-        </div>
+        <DashboardMediaShelves
+          v-else-if="widget.id === 'recent' || widget.id === 'discover'"
+          :kind="widget.id"
+          :recent-items="filteredRecent"
+          :discover-items="discoverItems"
+          :can-manage-library="canManageLibrary"
+          @select-discover="handleDiscoverSelect"
+        />
 
-        <!-- Widget 3: Discover -->
-        <div v-else-if="widget.id === 'discover'">
-          <div v-if="discoverItems.length === 0" class="py-6 text-center text-xs text-muted font-mono">
-            Configure TMDB in Settings → Metadata to browse trending titles.
-          </div>
-          <div v-else class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
-            <ObiPosterPlate
-              v-for="entry in discoverItems.slice(0, 12)"
-              :key="`${entry.media_type}-${entry.tmdb_id}`"
-              :title="entry.title"
-              :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
-              :poster-url="entry.poster_url"
-              :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-              :status="entry.in_library ? 'ok' : 'accent'"
-              :versions="[{ label: entry.in_library ? 'In Library' : canManageLibrary ? '+ Add' : 'TMDB', tone: entry.in_library ? 'ok' : 'accent' }]"
-              @select="handleDiscoverSelect(entry)"
-            />
-          </div>
-        </div>
-
-        <!-- Operational Half-Width Widgets (7 widgets) -->
         <DashboardActivityWidgets
           v-else
           :widget-id="widget.id"
@@ -558,7 +412,6 @@ useSseEvent('queue.updated', () => {
       </DashboardWidgetFrame>
     </div>
 
-    <!-- Add Media Modal -->
     <AddMediaModal
       :open="addModalOpen"
       :media-type="addModalSeed.mediaType ?? null"

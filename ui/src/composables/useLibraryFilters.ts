@@ -1,0 +1,287 @@
+import { computed, ref, watch, type Ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useDebounceFn, useStorage } from '@vueuse/core';
+import type { MediaType } from '@/api/media';
+import type {
+  LibraryQuickStatus,
+  LibrarySortBy,
+  LibraryViewMode,
+} from '@/lib/libraryCard';
+
+const VALID_QUICK_STATUS: readonly LibraryQuickStatus[] = [
+  'all',
+  'available',
+  'upgrades',
+  'missing',
+  'unmonitored',
+];
+const VALID_SORT_BY: readonly LibrarySortBy[] = ['sort_title', 'year', 'added', 'size'];
+const VALID_MEDIA_TYPES: readonly MediaType[] = ['movie', 'series', 'anime'];
+
+export const LIBRARY_PAGE_SIZE = 60;
+
+export function useLibraryFilters(opts: {
+  libraryId: Ref<string | null>;
+  virtualLibraryId: Ref<string | null>;
+}) {
+  const route = useRoute();
+  const router = useRouter();
+
+  const viewMode = useStorage<LibraryViewMode>('marquee.v2.library.viewMode', 'shelf');
+  const density = useStorage<1 | 2 | 3>('marquee.v2.library.density', 2);
+  const showScrubber = useStorage<boolean>('marquee.v2.library.scrubber', true);
+
+  function queryStr(key: string): string {
+    const v = route.query[key];
+    return typeof v === 'string' ? v : Array.isArray(v) && typeof v[0] === 'string' ? v[0] : '';
+  }
+
+  function initialQuickStatus(): LibraryQuickStatus {
+    const raw = queryStr('qs') as LibraryQuickStatus;
+    return VALID_QUICK_STATUS.includes(raw) ? raw : 'all';
+  }
+
+  function initialSortBy(): LibrarySortBy {
+    const raw = queryStr('sort') as LibrarySortBy;
+    return VALID_SORT_BY.includes(raw) ? raw : 'sort_title';
+  }
+
+  function initialMediaType(): '' | MediaType {
+    const raw = queryStr('type') as MediaType;
+    return VALID_MEDIA_TYPES.includes(raw) ? raw : '';
+  }
+
+  const searchText = ref(queryStr('q'));
+  const debouncedSearch = ref(searchText.value);
+  const quickStatus = ref<LibraryQuickStatus>(initialQuickStatus());
+  const filterProfileId = ref(queryStr('profile'));
+  const filterResolution = ref(queryStr('res'));
+  const filterHdr = ref(queryStr('hdr'));
+  const filterGenreId = ref(queryStr('genre'));
+  const filterTagId = ref(queryStr('tag'));
+  const filterStatus = ref(queryStr('status'));
+  const filterMediaType = ref<'' | MediaType>(initialMediaType());
+  const filterYearMin = ref(queryStr('ymin'));
+  const filterYearMax = ref(queryStr('ymax'));
+  const debouncedYearMin = ref(filterYearMin.value);
+  const debouncedYearMax = ref(filterYearMax.value);
+  const startsWith = ref<string | null>(queryStr('letter') || null);
+  const sortBy = ref<LibrarySortBy>(initialSortBy());
+  const sortDir = ref<'asc' | 'desc'>(queryStr('dir') === 'desc' ? 'desc' : 'asc');
+
+  let hydratingFromRoute = false;
+
+  const yearRangeInvalid = computed(() => {
+    const yMin = filterYearMin.value.trim() ? Number(filterYearMin.value) : null;
+    const yMax = filterYearMax.value.trim() ? Number(filterYearMax.value) : null;
+    return (
+      yMin !== null &&
+      yMax !== null &&
+      Number.isFinite(yMin) &&
+      Number.isFinite(yMax) &&
+      yMin > yMax
+    );
+  });
+
+  const secondaryFilterCount = computed(() => {
+    let n = 0;
+    if (filterProfileId.value) n++;
+    if (filterResolution.value) n++;
+    if (filterHdr.value) n++;
+    if (filterGenreId.value) n++;
+    if (filterTagId.value) n++;
+    if (filterStatus.value) n++;
+    if (filterMediaType.value) n++;
+    if (filterYearMin.value.trim()) n++;
+    if (filterYearMax.value.trim()) n++;
+    if (startsWith.value) n++;
+    return n;
+  });
+
+  const hasAnyFilter = computed(
+    () =>
+      Boolean(debouncedSearch.value.trim()) ||
+      quickStatus.value !== 'all' ||
+      secondaryFilterCount.value > 0,
+  );
+
+  function buildBrowseQuery(targetPage: number) {
+    let monitored: boolean | undefined;
+    let has_file: boolean | undefined;
+    let wanted_missing: boolean | undefined;
+    let wanted_cutoff: boolean | undefined;
+    if (quickStatus.value === 'available') has_file = true;
+    else if (quickStatus.value === 'upgrades') wanted_cutoff = true;
+    else if (quickStatus.value === 'missing') wanted_missing = true;
+    else if (quickStatus.value === 'unmonitored') monitored = false;
+
+    const yMin = debouncedYearMin.value.trim() ? Number(debouncedYearMin.value) : undefined;
+    const yMax = debouncedYearMax.value.trim() ? Number(debouncedYearMax.value) : undefined;
+    const validRange = !(
+      yMin !== undefined &&
+      yMax !== undefined &&
+      Number.isFinite(yMin) &&
+      Number.isFinite(yMax) &&
+      yMin > yMax
+    );
+
+    return {
+      library_id: opts.libraryId.value ? Number(opts.libraryId.value) : undefined,
+      virtual_library_id: opts.virtualLibraryId.value ? Number(opts.virtualLibraryId.value) : undefined,
+      media_type: filterMediaType.value || undefined,
+      search: debouncedSearch.value.trim() || undefined,
+      monitored,
+      has_file,
+      wanted_missing,
+      wanted_cutoff,
+      status: filterStatus.value || undefined,
+      quality_profile_id: filterProfileId.value ? Number(filterProfileId.value) : undefined,
+      resolution: filterResolution.value || undefined,
+      hdr: filterHdr.value || undefined,
+      genre_id: filterGenreId.value ? Number(filterGenreId.value) : undefined,
+      tag_id: filterTagId.value ? Number(filterTagId.value) : undefined,
+      year_min: validRange && Number.isFinite(yMin) ? yMin : undefined,
+      year_max: validRange && Number.isFinite(yMax) ? yMax : undefined,
+      starts_with: startsWith.value ?? undefined,
+      sort_by: sortBy.value,
+      sort_dir: sortDir.value,
+      page: targetPage,
+      page_size: LIBRARY_PAGE_SIZE,
+      include_facets: targetPage === 1,
+      include_scrubber: targetPage === 1 && sortBy.value === 'sort_title',
+    };
+  }
+
+  function syncQueryParams(): void {
+    const nextQuery: Record<string, string> = {};
+    if (debouncedSearch.value.trim()) nextQuery.q = debouncedSearch.value.trim();
+    if (quickStatus.value !== 'all') nextQuery.qs = quickStatus.value;
+    if (filterProfileId.value) nextQuery.profile = filterProfileId.value;
+    if (filterResolution.value) nextQuery.res = filterResolution.value;
+    if (filterHdr.value) nextQuery.hdr = filterHdr.value;
+    if (filterGenreId.value) nextQuery.genre = filterGenreId.value;
+    if (filterTagId.value) nextQuery.tag = filterTagId.value;
+    if (filterStatus.value) nextQuery.status = filterStatus.value;
+    if (filterMediaType.value) nextQuery.type = filterMediaType.value;
+    if (debouncedYearMin.value.trim()) nextQuery.ymin = debouncedYearMin.value.trim();
+    if (debouncedYearMax.value.trim()) nextQuery.ymax = debouncedYearMax.value.trim();
+    if (startsWith.value) nextQuery.letter = startsWith.value;
+    if (sortBy.value !== 'sort_title') nextQuery.sort = sortBy.value;
+    if (sortDir.value !== 'asc') nextQuery.dir = sortDir.value;
+
+    const currentKeys = Object.keys(route.query).filter((k) => route.query[k] !== undefined);
+    const nextKeys = Object.keys(nextQuery);
+    const same =
+      currentKeys.length === nextKeys.length &&
+      nextKeys.every((k) => String(route.query[k] ?? '') === nextQuery[k]);
+    if (!same) {
+      void router.replace({ query: nextQuery });
+    }
+  }
+
+  function hydrateFiltersFromRoute(): void {
+    hydratingFromRoute = true;
+    try {
+      const q = queryStr('q');
+      searchText.value = q;
+      debouncedSearch.value = q;
+      quickStatus.value = initialQuickStatus();
+      filterProfileId.value = queryStr('profile');
+      filterResolution.value = queryStr('res');
+      filterHdr.value = queryStr('hdr');
+      filterGenreId.value = queryStr('genre');
+      filterTagId.value = queryStr('tag');
+      filterStatus.value = queryStr('status');
+      filterMediaType.value = initialMediaType();
+      const yMin = queryStr('ymin');
+      const yMax = queryStr('ymax');
+      filterYearMin.value = yMin;
+      filterYearMax.value = yMax;
+      debouncedYearMin.value = yMin;
+      debouncedYearMax.value = yMax;
+      startsWith.value = queryStr('letter') || null;
+      sortBy.value = initialSortBy();
+      sortDir.value = queryStr('dir') === 'desc' ? 'desc' : 'asc';
+    } finally {
+      hydratingFromRoute = false;
+    }
+  }
+
+  function resetFilters(): void {
+    searchText.value = '';
+    debouncedSearch.value = '';
+    quickStatus.value = 'all';
+    filterProfileId.value = '';
+    filterResolution.value = '';
+    filterHdr.value = '';
+    filterGenreId.value = '';
+    filterTagId.value = '';
+    filterStatus.value = '';
+    filterMediaType.value = '';
+    filterYearMin.value = '';
+    filterYearMax.value = '';
+    debouncedYearMin.value = '';
+    debouncedYearMax.value = '';
+    startsWith.value = null;
+  }
+
+  const scheduleSearch = useDebounceFn((val: string) => {
+    debouncedSearch.value = val;
+  }, 140);
+
+  const scheduleYearMin = useDebounceFn((val: string) => {
+    debouncedYearMin.value = val;
+  }, 250);
+
+  const scheduleYearMax = useDebounceFn((val: string) => {
+    debouncedYearMax.value = val;
+  }, 250);
+
+  watch(searchText, (val) => scheduleSearch(val));
+  watch(filterYearMin, (val) => scheduleYearMin(val));
+  watch(filterYearMax, (val) => scheduleYearMax(val));
+
+  watch(sortBy, (next) => {
+    if (next !== 'sort_title' && startsWith.value) {
+      startsWith.value = null;
+    }
+  });
+
+  watch(
+    () => route.fullPath,
+    () => {
+      hydrateFiltersFromRoute();
+    },
+  );
+
+  return {
+    viewMode,
+    density,
+    showScrubber,
+    searchText,
+    debouncedSearch,
+    quickStatus,
+    filterProfileId,
+    filterResolution,
+    filterHdr,
+    filterGenreId,
+    filterTagId,
+    filterStatus,
+    filterMediaType,
+    filterYearMin,
+    filterYearMax,
+    debouncedYearMin,
+    debouncedYearMax,
+    startsWith,
+    sortBy,
+    sortDir,
+    yearRangeInvalid,
+    secondaryFilterCount,
+    hasAnyFilter,
+    isHydratingFromRoute: () => hydratingFromRoute,
+    buildBrowseQuery,
+    syncQueryParams,
+    hydrateFiltersFromRoute,
+    resetFilters,
+  };
+}

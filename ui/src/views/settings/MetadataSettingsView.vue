@@ -12,6 +12,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
 
@@ -47,6 +48,20 @@ const REGION_OPTIONS = [
 
 const showSecrets = ref(false);
 const showAdvanced = ref(false);
+const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | null>(null);
+
+const SECRET_LABELS: Record<'tmdb' | 'tvdb' | 'tvdb_pin', string> = {
+  tmdb: 'TMDB API Key / Read Token',
+  tvdb: 'TVDB API Key',
+  tvdb_pin: 'TVDB Subscriber PIN',
+};
+
+async function confirmClearSecret(): Promise<void> {
+  if (!pendingClearSecret.value) return;
+  const kind = pendingClearSecret.value;
+  const ok = await clearSecret(kind);
+  if (ok) pendingClearSecret.value = null;
+}
 
 const {
   loading,
@@ -113,7 +128,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline inline-flex items-center gap-1"
                 :disabled="saving"
-                @click="clearSecret('tmdb')"
+                @click="pendingClearSecret = 'tmdb'"
               >
                 <Trash2 class="h-3 w-3" />
                 <span>Clear</span>
@@ -139,7 +154,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline inline-flex items-center gap-1"
                 :disabled="saving"
-                @click="clearSecret('tvdb')"
+                @click="pendingClearSecret = 'tvdb'"
               >
                 <Trash2 class="h-3 w-3" />
                 <span>Clear</span>
@@ -167,7 +182,7 @@ onMounted(() => void load());
                 type="button"
                 class="text-[11px] font-mono text-err hover:underline"
                 :disabled="saving"
-                @click="clearSecret('tvdb_pin')"
+                @click="pendingClearSecret = 'tvdb_pin'"
               >
                 Clear
               </button>
@@ -293,5 +308,20 @@ onMounted(() => void load());
     </form>
 
     <DataAttributionsCard />
+
+    <ConfirmModal
+      :open="pendingClearSecret !== null"
+      title="Clear Stored Credential?"
+      :message="
+        pendingClearSecret
+          ? `Remove the stored ${SECRET_LABELS[pendingClearSecret]}? Unsaved edits in other fields will not be affected.`
+          : null
+      "
+      confirm-label="Clear Credential"
+      danger
+      :busy="saving"
+      @close="pendingClearSecret = null"
+      @confirm="confirmClearSecret"
+    />
   </div>
 </template>

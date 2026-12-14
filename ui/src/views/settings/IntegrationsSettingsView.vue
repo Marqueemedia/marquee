@@ -21,9 +21,11 @@ import {
   getGeneralSettings,
   putAutomationSettings,
   type AutomationSettingsDto,
+  type UpdateAutomationSettingsBody,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
+import { resolvePublicOrigin } from '@/lib/formUtils';
 
 type TabId = 'arr' | 'cross_seed' | 'native_api';
 
@@ -45,11 +47,7 @@ const crossSeedForm = reactive({
   show_api_key: false,
 });
 
-const origin = computed(() => {
-  const configured = publicUrl.value.trim().replace(/\/+$/, '');
-  if (configured) return configured;
-  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:9898';
-});
+const origin = computed(() => resolvePublicOrigin(publicUrl.value) || 'http://localhost:9898');
 
 const tabs = computed(() => [
   { id: 'arr', label: '*arr v3 Shims', count: libraries.value.length + 3 },
@@ -130,7 +128,7 @@ async function saveCrossSeed(): Promise<void> {
   error.value = '';
   feedback.value = '';
   try {
-    const payload: AutomationSettingsDto = {
+    const payload: UpdateAutomationSettingsBody = {
       ...automation.value,
       cross_seed_webhook_url: crossSeedForm.webhook_url.trim() || null,
       cross_seed_api_key: crossSeedForm.clear_api_key

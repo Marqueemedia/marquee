@@ -1,5 +1,6 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
+import { createRouter, createWebHistory, type RouteComponent, type RouteRecordRaw } from 'vue-router';
 import { resolveBasePath, setUnauthorizedHandler } from '@/lib/api';
+import { firstAccessibleSettingsPath, sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
@@ -18,12 +19,12 @@ declare module 'vue-router' {
 const settings = (
   path: string,
   name: string,
-  component: () => Promise<unknown>,
+  component: () => Promise<RouteComponent>,
   permissions: string[] = ['system.settings'],
 ): RouteRecordRaw => ({
   path: `/settings/${path}`,
   name: `settings-${name}`,
-  component: component as RouteRecordRaw['component'],
+  component,
   meta: { permissions },
 });
 
@@ -124,7 +125,13 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('@/views/account/ProfileView.vue'),
   },
 
-  { path: '/settings', redirect: '/settings/general' },
+  {
+    path: '/settings',
+    redirect: () => {
+      const auth = useAuthStore();
+      return firstAccessibleSettingsPath((perms) => auth.hasAnyPermission(perms)) ?? '/';
+    },
+  },
   settings('libraries', 'libraries', () => import('@/views/settings/LibrariesSettingsView.vue'), [
     'system.settings',
     'library.manage',
@@ -169,12 +176,15 @@ export function createAppRouter() {
 
   setUnauthorizedHandler(() => {
     const auth = useAuthStore();
-    if (!auth.isAuthenticated) return;
+    if (!auth.isAuthenticated || auth.demoPreview) return;
     auth.handleSessionExpired();
-    useShellStore().teardownShellTelemetry();
     const current = router.currentRoute.value;
     if (!current.meta.public) {
-      void router.replace({ path: '/login', query: { redirect: current.fullPath } });
+      const redirect = sanitizeRedirectPath(current.fullPath);
+      void router.replace({
+        path: '/login',
+        query: redirect !== '/' ? { redirect } : undefined,
+      });
     }
   });
 
@@ -206,7 +216,8 @@ export function createAppRouter() {
     }
 
     if (!auth.isAuthenticated) {
-      return { path: '/login', query: { redirect: to.fullPath } };
+      const redirect = sanitizeRedirectPath(to.fullPath);
+      return { path: '/login', query: redirect !== '/' ? { redirect } : undefined };
     }
 
     const required = to.meta.permissions;

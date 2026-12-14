@@ -185,8 +185,11 @@ export async function getSystemHealthIssues(): Promise<{
       });
     });
     return { issues, supported: true };
-  } catch {
-    return { issues: [], supported: false };
+  } catch (err) {
+    if (isApiClientError(err, 403) || isApiClientError(err, 404) || isApiClientError(err, 405)) {
+      return { issues: [], supported: false };
+    }
+    return { issues: [], supported: true };
   }
 }
 

@@ -62,9 +62,11 @@ const anilistIdForSeadex = computed(() => {
   return fromMap ? String(fromMap) : null;
 });
 
+let mappingSeq = 0;
 watch(
   () => [props.media.id, showAnimeBlock.value, props.media.external_ids] as const,
   async ([, isAnime, extIds]) => {
+    const seq = ++mappingSeq;
     showAllAliases.value = false;
     animeMappings.value = [];
     if (!isAnime) return;
@@ -81,32 +83,35 @@ watch(
     else if (anidb && Number.isFinite(Number(anidb))) query.anidb_id = Number(anidb);
     else return;
     try {
-      animeMappings.value = await getAnimeMappings(query);
+      const res = await getAnimeMappings(query);
+      if (seq !== mappingSeq) return;
+      animeMappings.value = res;
     } catch {
-      animeMappings.value = [];
+      if (seq === mappingSeq) animeMappings.value = [];
     }
   },
   { immediate: true },
 );
 
 function externalLink(ext: ExternalIdDto): { label: string; url: string | null } {
+  const encodedId = encodeURIComponent(ext.external_id);
   switch (ext.provider) {
     case 'tmdb_movie':
-      return { label: `TMDB #${ext.external_id}`, url: `https://www.themoviedb.org/movie/${ext.external_id}` };
+      return { label: `TMDB #${ext.external_id}`, url: `https://www.themoviedb.org/movie/${encodedId}` };
     case 'tmdb_tv':
-      return { label: `TMDB #${ext.external_id}`, url: `https://www.themoviedb.org/tv/${ext.external_id}` };
+      return { label: `TMDB #${ext.external_id}`, url: `https://www.themoviedb.org/tv/${encodedId}` };
     case 'imdb':
-      return { label: `IMDb ${ext.external_id}`, url: `https://www.imdb.com/title/${ext.external_id}` };
+      return { label: `IMDb ${ext.external_id}`, url: `https://www.imdb.com/title/${encodedId}` };
     case 'tvdb':
-      return { label: `TVDB #${ext.external_id}`, url: `https://thetvdb.com/dereferrer/series/${ext.external_id}` };
+      return { label: `TVDB #${ext.external_id}`, url: `https://thetvdb.com/dereferrer/series/${encodedId}` };
     case 'anilist':
-      return { label: `AniList #${ext.external_id}`, url: `https://anilist.co/anime/${ext.external_id}` };
+      return { label: `AniList #${ext.external_id}`, url: `https://anilist.co/anime/${encodedId}` };
     case 'mal':
-      return { label: `MAL #${ext.external_id}`, url: `https://myanimelist.net/anime/${ext.external_id}` };
+      return { label: `MAL #${ext.external_id}`, url: `https://myanimelist.net/anime/${encodedId}` };
     case 'anidb':
-      return { label: `AniDB #${ext.external_id}`, url: `https://anidb.net/anime/${ext.external_id}` };
+      return { label: `AniDB #${ext.external_id}`, url: `https://anidb.net/anime/${encodedId}` };
     case 'tvmaze':
-      return { label: `TVMaze #${ext.external_id}`, url: `https://www.tvmaze.com/shows/${ext.external_id}` };
+      return { label: `TVMaze #${ext.external_id}`, url: `https://www.tvmaze.com/shows/${encodedId}` };
     default:
       return { label: `${ext.provider}: ${ext.external_id}`, url: null };
   }
@@ -248,7 +253,7 @@ function formatMinAvailability(val: string | null | undefined): string {
           </a>
           <a
             v-if="anilistIdForSeadex"
-            :href="`https://releases.moe/${anilistIdForSeadex}`"
+            :href="`https://releases.moe/${encodeURIComponent(anilistIdForSeadex)}`"
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1 px-2 py-1 font-mono text-[11px] border border-accent/40 bg-accent-soft text-accent hover:border-accent rounded-chip"

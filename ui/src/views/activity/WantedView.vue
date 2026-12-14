@@ -59,39 +59,51 @@ const allOnPageSelected = computed(
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
 
 const tabs = computed(() => [
-  { id: 'missing', label: 'Missing', count: missingTotal.value, tone: 'err' as const },
-  { id: 'cutoff', label: 'Cutoff Unmet', count: cutoffTotal.value, tone: 'warn' as const },
+  { id: 'missing', label: 'Missing', count: missingTotal.value ?? undefined, tone: 'err' as const },
+  { id: 'cutoff', label: 'Cutoff Unmet', count: cutoffTotal.value ?? undefined, tone: 'warn' as const },
 ]);
 
+let loadSeq = 0;
+
 async function loadPage(): Promise<void> {
+  const seq = ++loadSeq;
+  const tab = activeTab.value;
   loading.value = true;
   error.value = '';
   try {
+    const parsedLibId = libraryFilter.value !== 'all' ? Number(libraryFilter.value) : NaN;
     const query = {
       page: page.value,
       page_size: pageSize,
-      library_id: libraryFilter.value !== 'all' ? libraryFilter.value : undefined,
+      library_id: Number.isFinite(parsedLibId) ? parsedLibId : undefined,
       media_type: mediaTypeFilter.value !== 'all' ? mediaTypeFilter.value : undefined,
       include_unreleased: includeUnreleased.value || undefined,
     };
     const res =
-      activeTab.value === 'missing'
+      tab === 'missing'
         ? await getWantedMissing(query)
         : await getWantedCutoff(query);
+    if (seq !== loadSeq) return;
     items.value = res.items;
     total.value = res.total;
-    if (activeTab.value === 'missing') missingTotal.value = res.total;
+    if (tab === 'missing') missingTotal.value = res.total;
     else cutoffTotal.value = res.total;
     selectedKeys.value = new Set();
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load wanted list.';
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
 watch([activeTab, libraryFilter, mediaTypeFilter, includeUnreleased], () => {
-  page.value = 1;
+  if (page.value !== 1) {
+    page.value = 1;
+    return;
+  }
   void loadPage();
 });
 
@@ -150,6 +162,7 @@ async function searchSelected(): Promise<void> {
   feedback.value = '';
   error.value = '';
   let ok = 0;
+  let failed = 0;
   for (const item of chosen) {
     batchProgress.value = { current: batchProgress.value.current + 1, total: chosen.length };
     try {
@@ -160,11 +173,16 @@ async function searchSelected(): Promise<void> {
       });
       ok += 1;
     } catch {
-      // Continue remaining items
+      failed += 1;
     }
   }
   batchProgress.value = null;
-  feedback.value = `Batch search completed for ${ok} of ${chosen.length} item(s).`;
+  if (failed > 0) {
+    error.value = `${failed} of ${chosen.length} search request(s) failed.`;
+  }
+  if (ok > 0) {
+    feedback.value = `Batch search completed for ${ok} of ${chosen.length} item(s).`;
+  }
 }
 </script>
 
@@ -248,7 +266,7 @@ async function searchSelected(): Promise<void> {
 
     <div v-else class="border border-border rounded-ui bg-card overflow-hidden">
       <div class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 py-2 text-xs">
-        <label class="inline-flex items-center gap-2 cursor-pointer font-mono text-muted">
+        <label v-if="canManage" class="inline-flex items-center gap-2 cursor-pointer font-mono text-muted">
           <input
             type="checkbox"
             class="accent-[var(--accent)]"
@@ -257,6 +275,7 @@ async function searchSelected(): Promise<void> {
           />
           <span>Select All on Page</span>
         </label>
+        <span v-else class="font-mono text-muted">{{ filteredItems.length }} on page</span>
         <span class="font-mono text-[11px] tabular-nums text-muted">
           Page {{ page }} / {{ totalPages }}
         </span>
@@ -273,6 +292,7 @@ async function searchSelected(): Promise<void> {
               v-if="canManage"
               type="checkbox"
               class="mt-1 accent-[var(--accent)] shrink-0"
+              :aria-label="`Select ${item.title}`"
               :checked="selectedKeys.has(itemKey(item))"
               @change="toggleOne(item)"
             />

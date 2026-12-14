@@ -82,7 +82,7 @@ export function buildQuery(query: Record<string, QueryValue> | undefined): strin
 export function fillPath(template: string, pathParams: Record<string, unknown> | undefined): string {
   return template.replace(/\{([^}]+)\}/g, (_, name: string) => {
     const value = pathParams?.[name];
-    if (value === undefined || value === null) {
+    if (value === undefined || value === null || String(value).trim() === '') {
       throw new Error(`Missing path parameter "${name}" for ${template}`);
     }
     return encodeURIComponent(String(value));

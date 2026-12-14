@@ -55,13 +55,12 @@ const sampleSimulation: SimulationResponse = {
     will_block: ['CAM / Workprint'],
     upgrade_story: 'Upgrades up to 1080p Blu-ray.',
   },
-  best_pick_title: 'Dune.Part.Two.2024.1080p.BluRay.x264-FLUX',
   releases: [
     {
       label: '1080p Blu-ray (FLUX)',
       raw_title: 'Dune.Part.Two.2024.1080p.BluRay.x264-FLUX',
       size_gb: 11.2,
-      quality_name: 'Bluray-1080p',
+      quality: 'Bluray-1080p',
       quality_label: '1080p Blu-ray',
       accepted: true,
       rejection_reasons: [],

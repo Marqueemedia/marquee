@@ -213,11 +213,10 @@ async function handleModalTest(): Promise<void> {
   modalFeedback.value = '';
   try {
     const body = buildPayload();
-    if (editId.value && !body.secrets) {
-      await testNotificationChannel(editId.value);
-    } else {
-      await testUnsavedNotificationChannel(body);
-    }
+    await testUnsavedNotificationChannel({
+      ...body,
+      id: editId.value ?? null,
+    });
     modalFeedback.value = 'Test notification delivered successfully.';
   } catch (err) {
     modalError.value = err instanceof ApiClientError ? err.message : 'Test notification failed.';
@@ -494,6 +493,8 @@ onMounted(() => void load());
             <button
               type="button"
               class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
+              :aria-pressed="showSecrets"
               @click="showSecrets = !showSecrets"
             >
               <EyeOff v-if="showSecrets" class="h-4 w-4" />
@@ -507,12 +508,25 @@ onMounted(() => void load());
             User Key
             <span v-if="editId && editFlags.has_user_key" class="text-ok ml-1">(Configured)</span>
           </span>
-          <input
-            v-model="form.user_key"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm"
-            autocomplete="off"
-          />
+          <div class="relative">
+            <input
+              v-model="form.user_key"
+              :type="showSecrets ? 'text' : 'password'"
+              class="field font-mono text-base sm:text-sm pr-10"
+              :placeholder="editFlags.has_user_key ? '•••••••• (leave blank to keep)' : ''"
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
+              :aria-pressed="showSecrets"
+              @click="showSecrets = !showSecrets"
+            >
+              <EyeOff v-if="showSecrets" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
         </label>
 
         <label v-if="form.channel_type === 'telegram'" class="block space-y-1">
@@ -525,12 +539,25 @@ onMounted(() => void load());
             HMAC Signing Secret (optional)
             <span v-if="editId && editFlags.has_signing_secret" class="text-ok ml-1">(Configured)</span>
           </span>
-          <input
-            v-model="form.signing_secret"
-            :type="showSecrets ? 'text' : 'password'"
-            class="field font-mono text-base sm:text-sm"
-            autocomplete="off"
-          />
+          <div class="relative">
+            <input
+              v-model="form.signing_secret"
+              :type="showSecrets ? 'text' : 'password'"
+              class="field font-mono text-base sm:text-sm pr-10"
+              :placeholder="editFlags.has_signing_secret ? '•••••••• (leave blank to keep)' : ''"
+              autocomplete="off"
+            />
+            <button
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-fg"
+              :aria-label="showSecrets ? 'Hide secrets' : 'Show secrets'"
+              :aria-pressed="showSecrets"
+              @click="showSecrets = !showSecrets"
+            >
+              <EyeOff v-if="showSecrets" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
         </label>
 
         <div class="pt-1 border-t border-border space-y-2">

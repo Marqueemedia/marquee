@@ -22,6 +22,7 @@ import {
 } from '@/api/settings';
 import { listTags, type TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
+import { toFiniteInt } from '@/lib/formUtils';
 
 const activeTab = ref<'clients' | 'mappings' | 'handling'>('clients');
 const loading = ref(true);
@@ -88,9 +89,9 @@ async function loadAll(): Promise<void> {
       handling.default_seed_ratio_limit = auto.default_seed_ratio_limit ?? null;
       handling.default_seed_time_limit_mins = auto.default_seed_time_limit_mins ?? null;
       handling.auto_blocklist_on_failure = auto.auto_blocklist_on_failure;
-      handling.stalled_cleanup_enabled = auto.stalled_cleanup_enabled;
-      handling.max_stalled_mins = auto.max_stalled_mins;
-      handling.max_metadata_mins = auto.max_metadata_mins;
+      handling.stalled_cleanup_enabled = auto.stalled_cleanup_enabled ?? false;
+      handling.max_stalled_mins = auto.max_stalled_mins ?? 120;
+      handling.max_metadata_mins = auto.max_metadata_mins ?? 15;
     }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load download clients.';
@@ -168,8 +169,8 @@ async function saveHandling(): Promise<void> {
     const current = automationBase.value ?? (await getAutomationSettings());
     const saved = await putAutomationSettings({
       ...current,
-      cdh_interval_seconds: handling.cdh_interval_seconds,
-      max_concurrent_downloads: handling.max_concurrent_downloads,
+      cdh_interval_seconds: toFiniteInt(handling.cdh_interval_seconds, 60, { min: 15, max: 3600 }),
+      max_concurrent_downloads: toFiniteInt(handling.max_concurrent_downloads, 5, { min: 0, max: 500 }),
       default_seed_ratio_limit:
         handling.default_seed_ratio_limit != null &&
         String(handling.default_seed_ratio_limit) !== '' &&
@@ -184,8 +185,8 @@ async function saveHandling(): Promise<void> {
           : null,
       auto_blocklist_on_failure: handling.auto_blocklist_on_failure,
       stalled_cleanup_enabled: handling.stalled_cleanup_enabled,
-      max_stalled_mins: handling.max_stalled_mins,
-      max_metadata_mins: handling.max_metadata_mins,
+      max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 120, { min: 5, max: 10080 }),
+      max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 15, { min: 1, max: 1440 }),
       cross_seed_api_key: null,
     });
     automationBase.value = saved;
@@ -200,11 +201,14 @@ async function saveHandling(): Promise<void> {
 async function confirmDelete(): Promise<void> {
   if (!deleteTarget.value) return;
   deleting.value = true;
+  error.value = '';
   try {
     if (deleteTarget.value.kind === 'client') await deleteDownloadClient(deleteTarget.value.id);
     else await deleteRemotePathMapping(deleteTarget.value.id);
     deleteTarget.value = null;
     await loadAll();
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Delete failed.';
   } finally {
     deleting.value = false;
   }

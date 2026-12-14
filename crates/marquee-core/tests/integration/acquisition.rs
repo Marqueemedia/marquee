@@ -655,7 +655,11 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
     };
     let superseded_list = rt
         .acquisition
-        .list_pending_delayed_grabs(Some(DelayedGrabState::Superseded), PageRequest::default())
+        .list_pending_delayed_grabs(
+            Some(DelayedGrabState::Superseded),
+            None,
+            PageRequest::default(),
+        )
         .await
         .unwrap();
     assert!(superseded_list.items.iter().any(|h| h.id == hold1.id));
@@ -3939,7 +3943,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
 
     let pending = rt
         .acquisition
-        .list_pending_delayed_grabs(Some(DelayedGrabState::Pending), PageRequest::default())
+        .list_pending_delayed_grabs(Some(DelayedGrabState::Pending), None, PageRequest::default())
         .await
         .unwrap();
     let pending_ids: Vec<_> = pending.items.iter().map(|p| p.id).collect();

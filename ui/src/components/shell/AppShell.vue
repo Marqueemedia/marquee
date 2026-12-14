@@ -13,6 +13,7 @@ import {
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import { useFocusTrap } from '@/composables/useFocusTrap';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 import { resolveTopbarContext } from '@/lib/navigation';
 import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
@@ -33,6 +34,10 @@ const mobileDrawerPanelRef = ref<HTMLElement | null>(null);
 const mobileDrawerActive = computed(() => shell.mobileDrawerOpen);
 
 useFocusTrap(mobileDrawerPanelRef, mobileDrawerActive);
+useOverlayStack(mobileDrawerActive, {
+  lockScroll: true,
+  onEscape: () => shell.setMobileDrawer(false),
+});
 
 const isSettingsRoute = computed(() => route.path.startsWith('/settings'));
 
@@ -69,7 +74,6 @@ onClickOutside(userMenuRef, () => {
 
 onKeyStroke('Escape', () => {
   userMenuOpen.value = false;
-  shell.setMobileDrawer(false);
 });
 
 function navigateAccount(path: string): void {
@@ -79,9 +83,8 @@ function navigateAccount(path: string): void {
 
 async function handleSignOut(): Promise<void> {
   userMenuOpen.value = false;
-  shell.teardownShellTelemetry();
   await auth.logout();
-  void router.push('/login');
+  void router.push({ path: '/login', query: { logged_out: '1' } });
 }
 </script>
 
@@ -155,6 +158,7 @@ async function handleSignOut(): Promise<void> {
             <button
               type="button"
               class="flex h-10 sm:h-8 items-center gap-2 border border-border bg-bg px-1.5 sm:pr-2.5 hover:bg-obi rounded-ui cursor-pointer"
+              aria-haspopup="menu"
               :aria-expanded="userMenuOpen"
               :aria-label="auth.username || 'Account'"
               @click="userMenuOpen = !userMenuOpen"
@@ -255,7 +259,7 @@ async function handleSignOut(): Promise<void> {
           <span class="bg-warn/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-warn rounded-chip shrink-0">
             {{ t('readOnly.badge') }}
           </span>
-          <span class="text-fg truncate">{{ t('readOnly.message') }}</span>
+          <span class="text-fg break-words">{{ t('readOnly.message') }}</span>
         </div>
 
         <span
@@ -265,7 +269,7 @@ async function handleSignOut(): Promise<void> {
           {{ t('readOnly.envLocked') }}
         </span>
         <router-link
-          v-else
+          v-else-if="auth.hasPermission('system.settings')"
           to="/settings/media-management"
           class="font-mono text-[11px] font-medium text-warn underline shrink-0"
         >

@@ -11,11 +11,11 @@
     "isolatedModules": true,
     "skipLibCheck": true,
     "jsx": "preserve",
-    "types": ["vite/client", "vitest/globals"],
-    "baseUrl": ".",
+    "types": ["vite/client"],
     "paths": {
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"],
+  "exclude": ["src/__tests__/**/*"]
 }

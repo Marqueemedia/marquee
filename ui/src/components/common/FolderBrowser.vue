@@ -21,20 +21,26 @@ const manualPath = ref(props.initialPath || '/');
 const data = ref<FsBrowseResponse | null>(null);
 const error = ref('');
 const loading = ref(false);
+let loadSeq = 0;
 
 async function load(path: string): Promise<void> {
+  const seq = ++loadSeq;
   const target = path.trim() || '/';
   loading.value = true;
   error.value = '';
   try {
     const res = await browseFilesystem({ path: target, include_files: false });
+    if (seq !== loadSeq) return;
     data.value = res;
     currentPath.value = res.path;
     manualPath.value = res.path;
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = err instanceof ApiClientError ? err.message : `Unable to browse "${target}".`;
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 

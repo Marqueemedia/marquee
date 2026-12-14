@@ -93,21 +93,24 @@ export function isApiClientError(err: unknown, status?: number): err is ApiClien
 /** Human-readable message for any thrown value (prefers the server `ErrorEnvelope.error`). */
 export function errorMessage(err: unknown, fallback = 'Request failed'): string {
   if (err instanceof ApiClientError) return err.message || fallback;
-  if (err instanceof DOMException && err.name === 'AbortError') return 'Request timed out';
+  if (err instanceof DOMException && err.name === 'TimeoutError') return 'Request timed out';
+  if (err instanceof DOMException && err.name === 'AbortError') return 'Request cancelled';
   if (err instanceof Error) return err.message || fallback;
   return fallback;
 }
 
 export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
   const method = (options.method ?? 'GET').toUpperCase();
   const headers = new Headers(options.headers);
 
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
   }
+  const expectsJson = (headers.get('Accept') || '').includes('application/json');
 
   // CSRF guard contract: every /api/v1/* request carries X-Requested-With: Marquee.
-  if (MUTATING_METHODS.has(method) || path.startsWith('/api/v1')) {
+  if (MUTATING_METHODS.has(method) || cleanPath.startsWith('/api/v1')) {
     headers.set('X-Requested-With', 'Marquee');
   }
 
@@ -130,7 +133,10 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
 
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 15_000;
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(
+    () => controller.abort(new DOMException('Request timed out', 'TimeoutError')),
+    timeoutMs,
+  );
 
   const signal =
     options.signal && typeof AbortSignal.any === 'function'
@@ -138,7 +144,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
       : (options.signal ?? controller.signal);
 
   try {
-    const response = await fetch(apiUrl(path), {
+    const response = await fetch(apiUrl(cleanPath), {
       ...options,
       method,
       headers,
@@ -158,9 +164,9 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
       if (
         response.status === 401 &&
         unauthorizedHandler &&
-        !path.startsWith('/api/v1/auth/')
+        !cleanPath.startsWith('/api/v1/auth/')
       ) {
-        unauthorizedHandler(response.status, path);
+        unauthorizedHandler(response.status, cleanPath);
       }
       if (isJson) {
         const errBody = (await response.json().catch(() => null)) as ApiErrorEnvelope | null;
@@ -182,7 +188,18 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     }
 
     if (!isJson) {
-      return (await response.text()) as T;
+      const text = await response.text();
+      if (expectsJson) {
+        if (!text.trim()) {
+          return undefined as T;
+        }
+        throw new ApiClientError(
+          response.status,
+          'Unexpected non-JSON response from server',
+          'invalid_response',
+        );
+      }
+      return text as T;
     }
     return (await response.json()) as T;
   } finally {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { computed, onMounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useLocalStorage } from '@vueuse/core';
 import {
   AlertTriangle,
@@ -16,6 +16,7 @@ import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
 type ShelfId = 'trending' | 'digital' | 'theaters' | 'physical' | 'upcoming' | 'tv';
@@ -34,6 +35,7 @@ const ALL_SHELVES: ShelfDef[] = [
   { id: 'tv', label: 'New TV' },
 ];
 
+const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
@@ -43,11 +45,13 @@ const enabledShelves = useLocalStorage<ShelfId[]>(
   ALL_SHELVES.map((s) => s.id),
 );
 const hideOwned = ref(false);
-const filterQuery = ref('');
+const filterQuery = ref(typeof route.query.q === 'string' ? route.query.q : '');
 const customizeOpen = ref(false);
 
 const loading = ref(true);
 const tmdbConfigured = ref<boolean | null>(null);
+const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
+let loadSeq = 0;
 const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
   trending: [],
   digital: [],
@@ -90,30 +94,66 @@ function toggleShelf(id: ShelfId): void {
   }
 }
 
-async function loadShelf(id: ShelfId): Promise<void> {
+async function loadShelf(id: ShelfId, seq = loadSeq): Promise<void> {
+  const nextErrors = { ...shelfErrors.value };
+  delete nextErrors[id];
+  shelfErrors.value = nextErrors;
   try {
     const items = await getDiscoverShelves({ shelf: id, page: 1 });
+    if (seq !== loadSeq) return;
     shelfData.value = {
       ...shelfData.value,
       [id]: items,
     };
-  } catch {
+  } catch (err) {
+    if (seq !== loadSeq) return;
     shelfData.value = { ...shelfData.value, [id]: [] };
+    shelfErrors.value = {
+      ...shelfErrors.value,
+      [id]: errorMessage(err, 'Failed to load shelf.'),
+    };
   }
 }
 
 async function loadAll(): Promise<void> {
+  const seq = ++loadSeq;
   loading.value = true;
   if (auth.hasPermission('system.settings')) {
     try {
       const meta = await getMetadataSettings();
+      if (seq !== loadSeq) return;
       tmdbConfigured.value = meta.has_tmdb_api_key;
     } catch {
+      if (seq !== loadSeq) return;
       tmdbConfigured.value = null;
     }
   }
-  await Promise.all(visibleShelves.value.map((s) => loadShelf(s.id)));
-  loading.value = false;
+  await Promise.all(visibleShelves.value.map((s) => loadShelf(s.id, seq)));
+  if (seq === loadSeq) {
+    loading.value = false;
+  }
+}
+
+function applyDeepLink(): void {
+  const q = typeof route.query.q === 'string' ? route.query.q.trim() : '';
+  if (q) {
+    filterQuery.value = q;
+  }
+  const rawTmdb = typeof route.query.tmdb === 'string' ? Number(route.query.tmdb) : NaN;
+  if (Number.isFinite(rawTmdb) && rawTmdb > 0 && canManage.value) {
+    const existing = Object.values(shelfData.value)
+      .flat()
+      .find((entry) => entry.tmdb_id === rawTmdb);
+    if (existing) {
+      handleCardSelect(existing);
+    } else {
+      addSeed.value = {
+        query: q || `tmdb:${rawTmdb}`,
+        tmdbId: rawTmdb,
+      };
+      addModalOpen.value = true;
+    }
+  }
 }
 
 function handleCardSelect(entry: DiscoverEntryResponse): void {
@@ -143,7 +183,19 @@ function handleCardSelect(entry: DiscoverEntryResponse): void {
   addModalOpen.value = true;
 }
 
-onMounted(() => void loadAll());
+onMounted(async () => {
+  await loadAll();
+  applyDeepLink();
+});
+
+watch(
+  () => [route.query.q, route.query.tmdb],
+  () => {
+    if (!loading.value) {
+      applyDeepLink();
+    }
+  },
+);
 </script>
 
 <template>
@@ -155,6 +207,7 @@ onMounted(() => void loadAll());
           <input
             v-model="filterQuery"
             type="search"
+            aria-label="Filter discover titles"
             class="field pl-8 text-base sm:text-sm"
             placeholder="Filter titles…"
           />
@@ -246,7 +299,14 @@ onMounted(() => void loadAll());
 
         <div class="p-4">
           <div
-            v-if="filteredEntries(shelf.id).length === 0"
+            v-if="shelfErrors[shelf.id]"
+            role="alert"
+            class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
+          >
+            {{ shelfErrors[shelf.id] }}
+          </div>
+          <div
+            v-else-if="filteredEntries(shelf.id).length === 0"
             class="py-6 text-center text-xs text-muted font-mono"
           >
             No matching titles in this shelf.
@@ -263,7 +323,7 @@ onMounted(() => void loadAll());
               :versions="[
                 {
                   label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
-                  tone: entry.in_library ? 'ok' : 'accent',
+                  status: entry.in_library ? 'ok' : 'accent',
                 },
               ]"
               @select="handleCardSelect(entry)"

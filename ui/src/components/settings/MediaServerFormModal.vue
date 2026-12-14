@@ -244,7 +244,11 @@ function addPathMapping(remotePrefix = ''): void {
 
 function removePathMapping(idx: number): void {
   form.path_mappings.splice(idx, 1);
-  if (browsingMappingIdx.value === idx) browsingMappingIdx.value = null;
+  if (browsingMappingIdx.value === idx) {
+    browsingMappingIdx.value = null;
+  } else if (browsingMappingIdx.value !== null && browsingMappingIdx.value > idx) {
+    browsingMappingIdx.value -= 1;
+  }
 }
 
 function buildPayload() {
@@ -280,7 +284,10 @@ async function runTest(): Promise<void> {
   testNotice.value = '';
   testResult.value = null;
   try {
-    const res = await testUnsavedMediaServer(buildPayload());
+    const res = await testUnsavedMediaServer({
+      ...buildPayload(),
+      id: props.editing ? String(props.editing.id) : null,
+    });
     testResult.value = res;
     if (
       res.server_name &&

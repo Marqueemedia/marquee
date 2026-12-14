@@ -39,8 +39,8 @@ const props = withDefaults(
   {
     libraryId: null,
     libraryName: null,
-    canDelete: undefined,
-    canGrab: undefined,
+    canDelete: false,
+    canGrab: false,
     readOnlyMode: false,
     busyAction: null,
     hasActiveTarget: false,
@@ -48,8 +48,8 @@ const props = withDefaults(
   },
 );
 
-const effectiveCanDelete = computed(() => props.canDelete ?? props.canManage);
-const effectiveCanGrab = computed(() => props.canGrab ?? props.canManage);
+const effectiveCanDelete = computed(() => props.canDelete);
+const effectiveCanGrab = computed(() => props.canGrab);
 const autoSearchDisabledReason = computed(() => {
   if (!props.hasActiveTarget) return 'Select a version target to search';
   if (!effectiveCanGrab.value) return 'Requires queue.manage permission';

@@ -11,7 +11,14 @@ import {
   type SimulationResponse,
 } from '@/api/quality';
 import { ApiClientError } from '@/lib/api';
-import { toDraft, type DraftState } from './editor/presets';
+import { toFiniteInt, toFiniteNumber } from '@/lib/formUtils';
+import {
+  MOVIE_STAGES,
+  TV_STAGES,
+  defaultTiers,
+  toDraft,
+  type DraftState,
+} from './editor/presets';
 import ProfileSelectorBar from './editor/ProfileSelectorBar.vue';
 import ProfileOutcomeBanner from './editor/ProfileOutcomeBanner.vue';
 import SimpleModeEditor from './editor/SimpleModeEditor.vue';
@@ -45,9 +52,11 @@ const showRawScores = ref(false);
 const showAllProfiles = ref(false);
 const showCreateModal = ref(false);
 const pendingDelete = ref<DraftState | null>(null);
+const pendingSwitchProfile = ref<QualityProfileResponse | null>(null);
 
 const simulation = ref<SimulationResponse | null>(null);
 const simulating = ref(false);
+const simulationError = ref('');
 const customReleaseTitle = ref('');
 const customSizeGb = ref('8.5');
 let simTimer: ReturnType<typeof setTimeout> | null = null;
@@ -57,14 +66,30 @@ const modeProfiles = computed(() =>
   props.profiles.filter((p) => (props.mode === 'simple' ? p.mode === 'simple' : p.mode !== 'simple')),
 );
 
-function selectProfile(profile: QualityProfileResponse): void {
+function applyProfileSelection(profile: QualityProfileResponse): void {
   selectedId.value = String(profile.id);
   draft.value = toDraft(profile);
   dirty.value = false;
+  simulationError.value = '';
   if (modeProfiles.value.length > 4) {
     showAllProfiles.value = false;
   }
   void runSimulation();
+}
+
+function selectProfile(profile: QualityProfileResponse): void {
+  if (dirty.value && String(profile.id) !== selectedId.value) {
+    pendingSwitchProfile.value = profile;
+    return;
+  }
+  applyProfileSelection(profile);
+}
+
+function confirmDiscardAndSwitch(): void {
+  if (!pendingSwitchProfile.value) return;
+  const target = pendingSwitchProfile.value;
+  pendingSwitchProfile.value = null;
+  applyProfileSelection(target);
 }
 
 function selectProfileById(id: string): void {
@@ -91,7 +116,7 @@ watch(
       list.find((p) => String(p.id) === selectedId.value) ||
       list[0];
     if (!draft.value || String(preferred.id) !== selectedId.value || !dirty.value) {
-      selectProfile(preferred);
+      applyProfileSelection(preferred);
     }
   },
   { immediate: true },
@@ -102,9 +127,32 @@ function markDirty(): void {
   scheduleSimulation();
 }
 
+function handleMediaTypeChange(): void {
+  if (draft.value && draft.value.mode === 'simple') {
+    const isTv = draft.value.media_type === 'series' || draft.value.media_type === 'anime';
+    const stages = isTv ? TV_STAGES : MOVIE_STAGES;
+    const allowedNames = draft.value.qualities.filter((q) => q.allowed).map((q) => q.name);
+    draft.value.qualities = defaultTiers(allowedNames, stages);
+    const matchingStage =
+      stages.find((s) =>
+        s.tiers.some((t) => t.toLowerCase() === draft.value!.cutoff_quality.toLowerCase()),
+      ) ??
+      stages.find((s) =>
+        s.tiers.some((t) =>
+          allowedNames.some((a) => a.toLowerCase() === t.toLowerCase()),
+        ),
+      ) ??
+      stages[0];
+    if (matchingStage) {
+      draft.value.cutoff_quality = matchingStage.canonical;
+    }
+  }
+  markDirty();
+}
+
 function discardDraft(): void {
   const original = modeProfiles.value.find((p) => String(p.id) === selectedId.value);
-  if (original) selectProfile(original);
+  if (original) applyProfileSelection(original);
 }
 
 function scheduleSimulation(): void {
@@ -118,33 +166,36 @@ async function runSimulation(): Promise<void> {
   if (!draft.value) return;
   const seq = ++simRequestSeq;
   simulating.value = true;
+  simulationError.value = '';
   try {
-    const customReleases = customReleaseTitle.value.trim()
-      ? [
-          {
-            title: customReleaseTitle.value.trim(),
-            size_bytes: Math.round((Number(customSizeGb.value) || 8.5) * 1024 * 1024 * 1024),
-          },
-        ]
-      : undefined;
+    const d = draft.value;
+    const customTitle = customReleaseTitle.value.trim();
     const result = await simulateQualityProfile({
-      mode: draft.value.mode,
-      media_type: draft.value.media_type,
-      upgrade_allowed: draft.value.upgrade_allowed,
-      cutoff_quality: draft.value.cutoff_quality,
-      min_format_score: draft.value.min_format_score,
-      cutoff_format_score: draft.value.mode === 'simple' ? 0 : draft.value.cutoff_format_score,
-      min_upgrade_increment: draft.value.min_upgrade_increment,
-      qualities: draft.value.qualities,
-      format_scores: draft.value.format_scores,
-      simple_config: draft.value.mode === 'simple' ? draft.value.simple_config : null,
-      custom_releases: customReleases,
+      draft_profile: {
+        name: d.name.trim() || 'Quality Profile',
+        media_type: d.media_type,
+        mode: d.mode,
+        upgrade_allowed: d.upgrade_allowed,
+        cutoff_quality: d.cutoff_quality,
+        min_format_score: toFiniteInt(d.min_format_score, 0),
+        cutoff_format_score: d.mode === 'simple' ? 0 : toFiniteInt(d.cutoff_format_score, 0),
+        min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 0 }),
+        qualities: d.qualities,
+        format_scores: d.format_scores,
+        simple_config: d.mode === 'simple' ? d.simple_config : null,
+      },
+      custom_release_title: customTitle || null,
+      custom_size_gb: customTitle ? toFiniteNumber(customSizeGb.value, 8.5, { min: 0.1 }) : null,
+      runtime_mins: d.media_type === 'series' || d.media_type === 'anime' ? 45 : 120,
     });
     if (seq === simRequestSeq) {
       simulation.value = result;
     }
-  } catch {
-    // Non-fatal preview error
+  } catch (err) {
+    if (seq === simRequestSeq) {
+      simulationError.value =
+        err instanceof ApiClientError ? err.message : 'Unable to evaluate profile simulation.';
+    }
   } finally {
     if (seq === simRequestSeq) {
       simulating.value = false;
@@ -163,9 +214,9 @@ async function saveProfile(): Promise<void> {
       mode: d.mode,
       upgrade_allowed: d.upgrade_allowed,
       cutoff_quality: d.cutoff_quality,
-      min_format_score: d.min_format_score,
-      cutoff_format_score: d.mode === 'simple' ? 0 : d.cutoff_format_score,
-      min_upgrade_increment: d.min_upgrade_increment,
+      min_format_score: toFiniteInt(d.min_format_score, 0),
+      cutoff_format_score: d.mode === 'simple' ? 0 : toFiniteInt(d.cutoff_format_score, 0),
+      min_upgrade_increment: toFiniteInt(d.min_upgrade_increment, 1, { min: 0 }),
       qualities: d.qualities,
       format_scores: d.format_scores,
       simple_config: d.mode === 'simple' ? d.simple_config : null,
@@ -233,6 +284,7 @@ onBeforeUnmount(() => {
           :saving="saving"
           :simulation="simulation"
           @dirty="markDirty"
+          @media-type-change="handleMediaTypeChange"
           @discard="discardDraft"
           @save="saveProfile"
           @request-delete="pendingDelete = draft"
@@ -266,6 +318,7 @@ onBeforeUnmount(() => {
       <LiveReleaseSimulator
         :simulation="simulation"
         :simulating="simulating"
+        :simulation-error="simulationError"
         :show-raw-scores="showRawScores"
         :custom-release-title="customReleaseTitle"
         :custom-size-gb="customSizeGb"
@@ -292,6 +345,15 @@ onBeforeUnmount(() => {
       :busy="deleting"
       @confirm="confirmDelete"
       @close="pendingDelete = null"
+    />
+    <ConfirmModal
+      :open="pendingSwitchProfile !== null"
+      title="Discard Unsaved Changes?"
+      :message="`You have unsaved edits on &quot;${draft?.name ?? ''}&quot;. Switch to &quot;${pendingSwitchProfile?.name ?? ''}&quot; and discard them?`"
+      confirm-label="Discard & Switch"
+      danger
+      @confirm="confirmDiscardAndSwitch"
+      @close="pendingSwitchProfile = null"
     />
   </div>
 </template>

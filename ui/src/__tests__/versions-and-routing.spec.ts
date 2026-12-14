@@ -59,6 +59,7 @@ const sampleLibraries: LibraryResponse[] = [
     default_minimum_availability: 'released',
     default_use_season_folders: true,
     monitor_on_scan: true,
+    scan_quality_profile_mode: 'none',
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   },
@@ -73,6 +74,7 @@ const sampleLibraries: LibraryResponse[] = [
     default_minimum_availability: 'released',
     default_use_season_folders: true,
     monitor_on_scan: true,
+    scan_quality_profile_mode: 'none',
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   },
@@ -102,6 +104,7 @@ function setUserPermissions(perms: string[]): void {
     email: null,
     roles: ['Admin'],
     permissions: perms,
+    read_only_mode: false,
   };
 }
 
@@ -313,6 +316,9 @@ describe('Versions & Multi-Library Settings and MoveTargetModal', () => {
         tag_ids: [],
         file_count: 1,
         total_size_bytes: 5000,
+        available_episode_count: 0,
+        missing_monitored_count: 0,
+        monitored_episode_count: 0,
         cutoff_met: false,
         best_resolution: '1080p',
         best_hdr: null,
@@ -320,6 +326,7 @@ describe('Versions & Multi-Library Settings and MoveTargetModal', () => {
         updated_at: '2026-01-01T00:00:00Z',
       },
       files: [],
+      episodes: [],
       routing_suggestion: null,
     };
     const siblingIn4k: VersionTargetDetailResponse = {
@@ -331,6 +338,7 @@ describe('Versions & Multi-Library Settings and MoveTargetModal', () => {
         label: 'Existing 4K',
       },
       files: [],
+      episodes: [],
       routing_suggestion: null,
     };
 

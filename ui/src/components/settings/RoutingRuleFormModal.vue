@@ -96,20 +96,22 @@ function hydrateForm(): void {
     form.target_library_id = String(r.target_library_id);
     form.target_root_folder_id = String(r.target_root_folder_id);
     form.default_label = r.default_label ?? '';
-    form.tag_ids = r.conditions.tag_ids.map(String);
-    form.genre_ids = r.conditions.genre_ids.map(String);
-    form.quality_profile_ids = r.conditions.quality_profile_ids.map(String);
-    form.resolutions = [...r.conditions.resolutions];
-    form.hdr_mode = r.conditions.hdr_mode;
-    form.hdr_formats = [...r.conditions.hdr_formats];
+    form.tag_ids = (r.conditions.tag_ids ?? []).map(String);
+    form.genre_ids = (r.conditions.genre_ids ?? []).map(String);
+    form.quality_profile_ids = (r.conditions.quality_profile_ids ?? []).map(String);
+    form.resolutions = [...(r.conditions.resolutions ?? [])];
+    form.hdr_mode = r.conditions.hdr_mode ?? 'any';
+    form.hdr_formats = form.hdr_mode === 'sdr_only' ? [] : [...(r.conditions.hdr_formats ?? [])];
 
     const knownRatings = new Set<string>(RATING_OPTIONS);
-    form.content_ratings = r.conditions.content_ratings.filter((x) => knownRatings.has(x));
-    form.custom_ratings = r.conditions.content_ratings.filter((x) => !knownRatings.has(x)).join(', ');
+    const rawRatings = r.conditions.content_ratings ?? [];
+    form.content_ratings = rawRatings.filter((x) => knownRatings.has(x));
+    form.custom_ratings = rawRatings.filter((x) => !knownRatings.has(x)).join(', ');
 
     const knownLangs = new Set<string>(LANG_OPTIONS);
-    form.original_languages = r.conditions.original_languages.filter((x) => knownLangs.has(x));
-    form.custom_languages = r.conditions.original_languages.filter((x) => !knownLangs.has(x)).join(', ');
+    const rawLangs = r.conditions.original_languages ?? [];
+    form.original_languages = rawLangs.filter((x) => knownLangs.has(x));
+    form.custom_languages = rawLangs.filter((x) => !knownLangs.has(x)).join(', ');
 
     form.edition_regex = r.conditions.edition_regex ?? '';
     form.relocate_on_import = r.relocate_on_import;
@@ -174,6 +176,15 @@ watch(
 );
 
 watch(
+  () => form.hdr_mode,
+  (mode) => {
+    if (mode === 'sdr_only' && form.hdr_formats.length > 0) {
+      form.hdr_formats = [];
+    }
+  },
+);
+
+watch(
   () => form.target_library_id,
   () => {
     const lib = selectedLibrary.value;
@@ -231,7 +242,7 @@ async function submit(): Promise<void> {
     quality_profile_ids: [...form.quality_profile_ids],
     resolutions: [...form.resolutions],
     hdr_mode: form.hdr_mode,
-    hdr_formats: [...form.hdr_formats],
+    hdr_formats: form.hdr_mode === 'sdr_only' ? [] : [...form.hdr_formats],
     content_ratings: Array.from(new Set([...form.content_ratings, ...splitCsv(form.custom_ratings)])),
     original_languages: Array.from(
       new Set([...form.original_languages, ...splitCsv(form.custom_languages).map((s) => s.toLowerCase())]),
@@ -288,7 +299,7 @@ async function submit(): Promise<void> {
     :busy="saving"
     @close="emit('close')"
   >
-    <form class="space-y-5" @submit.prevent="submit">
+    <form id="routing-rule-form" class="space-y-5" @submit.prevent="submit">
       <div
         v-if="errorMsg"
         role="alert"
@@ -380,7 +391,11 @@ async function submit(): Promise<void> {
           <div class="space-y-1.5">
             <span class="text-xs font-medium text-muted">HDR Mode &amp; Formats</span>
             <div class="flex flex-wrap items-center gap-1.5">
-              <select v-model="form.hdr_mode" class="field !w-auto text-base sm:text-xs py-1">
+              <select
+                v-model="form.hdr_mode"
+                aria-label="HDR match mode"
+                class="field !w-auto max-w-full text-base sm:text-xs py-1"
+              >
                 <option value="any">Any HDR/SDR</option>
                 <option value="hdr_only">HDR Only</option>
                 <option value="sdr_only">SDR Only</option>
@@ -389,13 +404,14 @@ async function submit(): Promise<void> {
                 v-for="fmt in HDR_FORMAT_OPTIONS"
                 :key="fmt"
                 type="button"
-                class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors"
+                :disabled="form.hdr_mode === 'sdr_only'"
+                class="px-2 py-1 text-xs font-mono border rounded-chip transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                 :class="
                   form.hdr_formats.includes(fmt)
                     ? 'border-accent bg-accent-soft text-accent font-semibold'
                     : 'border-border bg-card text-muted hover:text-fg'
                 "
-                @click="toggleListItem(form.hdr_formats, fmt)"
+                @click="form.hdr_mode !== 'sdr_only' && toggleListItem(form.hdr_formats, fmt)"
               >
                 {{ fmt }}
               </button>
@@ -592,15 +608,16 @@ async function submit(): Promise<void> {
         </label>
       </div>
 
-      <div class="flex items-center justify-end gap-2 pt-2 border-t border-border">
-        <button type="button" class="btn" :disabled="saving" @click="emit('close')">
-          Cancel
-        </button>
-        <button type="submit" class="btn btn-primary" :disabled="saving">
-          <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
-          <span>{{ editing ? 'Save Rule' : 'Create Rule' }}</span>
-        </button>
-      </div>
     </form>
+
+    <template #footer>
+      <button type="button" class="btn" :disabled="saving" @click="emit('close')">
+        Cancel
+      </button>
+      <button type="submit" form="routing-rule-form" class="btn btn-primary" :disabled="saving">
+        <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
+        <span>{{ editing ? 'Save Rule' : 'Create Rule' }}</span>
+      </button>
+    </template>
   </ArchitecturalModal>
 </template>

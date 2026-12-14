@@ -131,6 +131,7 @@ describe('SetupView guided wizard', () => {
       email: null,
       roles: ['Admin'],
       permissions: ['system.settings', 'library.manage'],
+      read_only_mode: false,
     };
 
     const wrapper = mount(SetupView, { global: { plugins: [i18n, router] } });

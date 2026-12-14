@@ -8,6 +8,7 @@ import { browseFilesystem, type FsEntryResponse } from '@/api/system';
 import { listTargets, type VersionTargetSummaryResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatBytes } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 
 const props = defineProps<{
   open: boolean;
@@ -29,10 +30,14 @@ const loadingFs = ref(false);
 const saving = ref(false);
 const error = ref('');
 
+const auth = useAuthStore();
 const tracked = computed(() => props.entry?.tracked_download ?? null);
+let loadSeq = 0;
+let fsSeq = 0;
 
 async function loadInitial(): Promise<void> {
   if (!props.open || !props.entry) return;
+  const seq = ++loadSeq;
   error.value = '';
   const initialPath = props.entry.item.mapped_output_path ?? props.entry.item.remote_output_path ?? '';
   filePath.value = initialPath;
@@ -41,17 +46,21 @@ async function loadInitial(): Promise<void> {
   fsEntries.value = [];
 
   try {
+    const mediaItemIdNum = tracked.value?.media_item_id ? Number(tracked.value.media_item_id) : NaN;
     const tPage = await listTargets({
-      media_item_id: tracked.value?.media_item_id ?? undefined,
+      media_item_id: Number.isFinite(mediaItemIdNum) ? mediaItemIdNum : undefined,
       page: 1,
       page_size: 50,
     });
+    if (seq !== loadSeq) return;
     targets.value = tPage.items;
     if (!targetId.value && tPage.items[0]) {
       targetId.value = String(tPage.items[0].id);
     }
     if (tracked.value?.media_item_id) {
-      mediaDetail.value = await getMedia(String(tracked.value.media_item_id));
+      const detail = await getMedia(String(tracked.value.media_item_id));
+      if (seq !== loadSeq) return;
+      mediaDetail.value = detail;
     } else {
       mediaDetail.value = null;
     }
@@ -59,23 +68,32 @@ async function loadInitial(): Promise<void> {
     // Non-fatal; user can still type path/target
   }
 
-  if (initialPath) {
-    void inspectDirectory(initialPath);
+  if (seq === loadSeq && initialPath) {
+    void inspectDirectory(initialPath, false);
   }
 }
 
-async function inspectDirectory(path: string): Promise<void> {
+async function inspectDirectory(path: string, surfaceError = true): Promise<void> {
+  const seq = ++fsSeq;
   loadingFs.value = true;
+  if (surfaceError) error.value = '';
   try {
     const res = await browseFilesystem({ path, include_files: true });
+    if (seq !== fsSeq) return;
     fsEntries.value = res.entries.filter((e) => !e.is_dir);
     if (fsEntries.value.length === 1) {
       filePath.value = fsEntries.value[0].path;
     }
-  } catch {
+  } catch (err) {
+    if (seq !== fsSeq) return;
     fsEntries.value = [];
+    if (surfaceError) {
+      error.value = err instanceof ApiClientError ? err.message : 'Unable to list directory contents.';
+    }
   } finally {
-    loadingFs.value = false;
+    if (seq === fsSeq) {
+      loadingFs.value = false;
+    }
   }
 }
 
@@ -99,6 +117,10 @@ function toggleEpisode(id: string): void {
 }
 
 async function submitImport(): Promise<void> {
+  if (auth.readOnlyMode || !auth.hasPermission('library.manage')) {
+    error.value = 'Manual import is disabled in Read-Only Safe Mode or without library permissions.';
+    return;
+  }
   if (!tracked.value) {
     error.value = 'No tracked download record available for manual import.';
     return;
@@ -159,6 +181,7 @@ async function submitImport(): Promise<void> {
         <input
           v-model="filePath"
           type="text"
+          aria-label="Source file path"
           class="field font-mono text-base sm:text-sm"
           placeholder="/downloads/complete/..."
         />

@@ -85,10 +85,21 @@ watch(
   },
 );
 
+const hydratedKey = ref<string | null>(null);
+
 watch(
-  () => [props.open, props.editing, props.preset] as const,
-  ([isOpen, lib, preset]) => {
-    if (!isOpen) return;
+  () => [props.open, props.editing?.id ? String(props.editing.id) : '__new__', props.preset] as const,
+  ([isOpen, editKey, preset], prev) => {
+    const wasOpen = prev?.[0] ?? false;
+    if (!isOpen) {
+      hydratedKey.value = null;
+      return;
+    }
+    if (wasOpen && hydratedKey.value === editKey) {
+      return;
+    }
+    hydratedKey.value = editKey;
+    const lib = props.editing;
     error.value = '';
     folderInput.value = '';
     showBrowser.value = false;
@@ -477,7 +488,7 @@ async function submit(): Promise<void> {
             type="text"
             placeholder="/media/movies"
             class="field flex-1 min-w-0 font-mono text-base sm:text-xs"
-            @keyup.enter.prevent="handleAddFolder()"
+            @keydown.enter.prevent="handleAddFolder()"
           />
           <button
             type="button"

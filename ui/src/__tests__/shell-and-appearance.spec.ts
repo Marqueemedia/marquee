@@ -36,6 +36,7 @@ function seedAdminAuth() {
       'system.settings',
       'system.users',
     ],
+    read_only_mode: false,
   };
 
   const shell = useShellStore();
@@ -52,7 +53,6 @@ function seedAdminAuth() {
       default_use_season_folders: true,
       monitor_on_scan: false,
       enabled: true,
-      item_count: 418,
       root_folders: [],
       default_tags: [],
       created_at: '2026-01-01T00:00:00Z',
@@ -174,5 +174,11 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     expect(lightBtn).toBeDefined();
     await lightBtn!.trigger('click');
     expect(document.documentElement.getAttribute('data-mode')).toBe('light');
+    expect(lightBtn!.attributes('tabindex')).toBe('0');
+
+    // Keyboard arrow navigation across the radiogroup moves selection & roving tabindex
+    await lightBtn!.trigger('keydown', { key: 'ArrowLeft' });
+    expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
+    expect(lightBtn!.attributes('tabindex')).toBe('-1');
   });
 });

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, toRef, watch } from 'vue';
-import { onKeyStroke, useScrollLock } from '@vueuse/core';
+import { computed, ref } from 'vue';
 import { X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import { useFocusTrap } from '@/composables/useFocusTrap';
+import { useOverlayStack } from '@/composables/useOverlayStack';
 
 const props = withDefaults(
   defineProps<{
@@ -44,31 +44,23 @@ const widthClass = computed(() => {
   }
 });
 
-const bodyEl = typeof document !== 'undefined' ? toRef(document, 'body') : undefined;
-const locked = useScrollLock(bodyEl);
 const dialogPanelRef = ref<HTMLElement | null>(null);
 const isOpenRef = computed(() => props.open);
 
 useFocusTrap(dialogPanelRef, isOpenRef);
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    locked.value = isOpen;
+useOverlayStack(isOpenRef, {
+  lockScroll: true,
+  onEscape: () => {
+    if (props.closeOnEscape && !props.busy) {
+      emit('close');
+    }
   },
-  { immediate: true },
-);
+});
 
 function requestClose(): void {
   if (props.busy) return;
   emit('close');
 }
-
-onKeyStroke('Escape', (event) => {
-  if (!props.open || !props.closeOnEscape || props.busy) return;
-  event.preventDefault();
-  emit('close');
-});
 </script>
 
 <template>

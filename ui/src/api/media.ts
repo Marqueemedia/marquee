@@ -114,8 +114,10 @@ export function deleteMediaFile(fileId: string): Promise<MediaFileResponse> {
 
 /** Lists unmatched scanned titles (no TMDB ID) and unlinked episode files. */
 export function listUnmatched(query?: { library_id?: number | string }): Promise<UnmatchedSummaryResponse> {
+  const parsedLibraryId =
+    query?.library_id != null && query.library_id !== '' ? Number(query.library_id) : NaN;
   return api.get('/api/v1/library/unmatched', {
-    query: query?.library_id != null && query.library_id !== '' ? { library_id: Number(query.library_id) } : undefined,
+    query: Number.isFinite(parsedLibraryId) ? { library_id: parsedLibraryId } : undefined,
   });
 }
 

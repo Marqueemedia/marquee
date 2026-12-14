@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue';
 import { useDebounceFn, useDocumentVisibility, useIntervalFn, useLocalStorage } from '@vueuse/core';
 import { defineStore } from 'pinia';
+import { getCurrentUser } from '@/api/auth';
 import {
   SSE_EVENT_NAMES,
   SseEmitter,
@@ -21,8 +22,9 @@ import {
   type QueueTelemetrySummary,
   type SystemHealthIssue,
 } from '@/api/system';
-import { apiUrl } from '@/lib/api';
+import { ApiClientError, apiUrl } from '@/lib/api';
 import { useAuthStore } from './auth';
+import { useJobsStore } from './jobs';
 
 const DEMO_LIBRARIES: LibraryResponse[] = [
   {
@@ -37,7 +39,6 @@ const DEMO_LIBRARIES: LibraryResponse[] = [
     default_use_season_folders: true,
     monitor_on_scan: true,
     enabled: true,
-    item_count: 418,
     root_folders: [],
     default_tags: [],
     created_at: '2026-01-01T00:00:00Z',
@@ -55,7 +56,6 @@ const DEMO_LIBRARIES: LibraryResponse[] = [
     default_use_season_folders: true,
     monitor_on_scan: true,
     enabled: true,
-    item_count: 94,
     root_folders: [],
     default_tags: [],
     created_at: '2026-01-01T00:00:00Z',
@@ -73,7 +73,6 @@ const DEMO_LIBRARIES: LibraryResponse[] = [
     default_use_season_folders: true,
     monitor_on_scan: true,
     enabled: true,
-    item_count: 62,
     root_folders: [],
     default_tags: [],
     created_at: '2026-01-01T00:00:00Z',
@@ -82,8 +81,19 @@ const DEMO_LIBRARIES: LibraryResponse[] = [
 ];
 
 const DEMO_VIRTUAL_LIBRARIES: VirtualLibrarySummary[] = [
-  { id: '1', name: '4K Dolby Vision', media_type: 'any', enabled: true, item_count: 78 },
+  {
+    id: '1',
+    name: '4K Dolby Vision',
+    media_type: 'any',
+    enabled: true,
+    rules: {},
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  },
 ];
+
+const SSE_BASE_BACKOFF_MS = 1_000;
+const SSE_MAX_BACKOFF_MS = 30_000;
 
 export const useShellStore = defineStore('shell', () => {
   const collapsed = useLocalStorage<boolean>('marquee.sidebar.collapsed.v2', false);
@@ -111,7 +121,12 @@ export const useShellStore = defineStore('shell', () => {
   const healthEndpointSupported = ref(true);
   const telemetryInitialized = ref(false);
 
+  let telemetryGeneration = 0;
   let eventSource: EventSource | null = null;
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseRetryAttempt = 0;
+  let hasConnectedOnce = false;
+  let verifyingAuthOnError = false;
   const emitter = new SseEmitter();
   let internalUnsubs: Array<() => void> = [];
 
@@ -166,10 +181,12 @@ export const useShellStore = defineStore('shell', () => {
       virtualLibraries.value = DEMO_VIRTUAL_LIBRARIES;
       return;
     }
+    const gen = telemetryGeneration;
     const [libsResult, vLibsResult] = await Promise.allSettled([
       listLibraries(),
       listVirtualLibraries(),
     ]);
+    if (gen !== telemetryGeneration) return;
     if (libsResult.status === 'fulfilled') {
       libraries.value = libsResult.value;
     }
@@ -186,13 +203,16 @@ export const useShellStore = defineStore('shell', () => {
       unmatchedCount.value = 4;
       return;
     }
+    const gen = telemetryGeneration;
     if (queueEndpointSupported.value && auth.hasPermission('queue.view')) {
       const res = await getQueueSummary();
+      if (gen !== telemetryGeneration) return;
       queueEndpointSupported.value = res.supported;
       queueSummary.value = res.summary;
     }
     if (unmatchedEndpointSupported.value && auth.hasPermission('library.manage')) {
       const res = await getUnmatchedCount();
+      if (gen !== telemetryGeneration) return;
       unmatchedEndpointSupported.value = res.supported;
       unmatchedCount.value = res.count;
     }
@@ -212,33 +232,106 @@ export const useShellStore = defineStore('shell', () => {
       ];
       return;
     }
+    const gen = telemetryGeneration;
     if (healthEndpointSupported.value) {
       const res = await getSystemHealthIssues();
+      if (gen !== telemetryGeneration) return;
       healthEndpointSupported.value = res.supported;
       healthIssues.value = res.issues;
     }
   }
 
+  function clearSseReconnectTimer(): void {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+  }
+
+  function scheduleSseReconnect(gen: number): void {
+    if (gen !== telemetryGeneration) return;
+    clearSseReconnectTimer();
+    const expDelay = Math.min(SSE_MAX_BACKOFF_MS, SSE_BASE_BACKOFF_MS * Math.pow(2, sseRetryAttempt));
+    const jitter = Math.floor(Math.random() * Math.min(1_000, expDelay * 0.25));
+    sseRetryAttempt = Math.min(sseRetryAttempt + 1, 8);
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      if (gen !== telemetryGeneration) return;
+      connectSse();
+    }, expDelay + jitter);
+  }
+
+  async function verifySessionAfterSseErrors(gen: number): Promise<void> {
+    if (verifyingAuthOnError || gen !== telemetryGeneration) return;
+    verifyingAuthOnError = true;
+    try {
+      await getCurrentUser();
+    } catch (err) {
+      if (gen === telemetryGeneration && err instanceof ApiClientError && err.status === 401) {
+        useAuthStore().handleSessionExpired();
+      }
+    } finally {
+      verifyingAuthOnError = false;
+    }
+  }
+
   function connectSse(): void {
     const auth = useAuthStore();
-    if (typeof EventSource === 'undefined' || !auth.isAuthenticated || auth.demoPreview) {
+    if (
+      typeof EventSource === 'undefined' ||
+      !auth.isAuthenticated ||
+      auth.demoPreview ||
+      !auth.hasPermission('library.view')
+    ) {
       sseConnected.value = auth.demoPreview;
+      sseConnecting.value = false;
       return;
     }
     if (eventSource) return;
 
+    clearSseReconnectTimer();
+    const gen = telemetryGeneration;
     sseConnecting.value = true;
     const es = new EventSource(apiUrl('/api/v1/events'), { withCredentials: true });
     eventSource = es;
 
     es.onopen = () => {
+      if (gen !== telemetryGeneration || eventSource !== es) {
+        es.close();
+        return;
+      }
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
+      sseRetryAttempt = 0;
       sseConnected.value = true;
       sseConnecting.value = false;
+      if (isReconnect) {
+        void Promise.all([
+          refreshLibraries(),
+          refreshQueueAndUnmatched(),
+          refreshHealth(),
+          useJobsStore().hydrateRunning(),
+        ]);
+      }
     };
 
     es.onerror = () => {
+      if (gen !== telemetryGeneration || eventSource !== es) return;
       sseConnected.value = false;
-      sseConnecting.value = false;
+      // Explicitly manage reconnection whenever EventSource closes (e.g. 502/503/401/restart)
+      // or errors repeatedly so the stream never gets stuck permanently closed.
+      if (es.readyState === EventSource.CLOSED || sseRetryAttempt >= 1) {
+        es.close();
+        if (eventSource === es) eventSource = null;
+        sseConnecting.value = false;
+        if (sseRetryAttempt >= 2) {
+          void verifySessionAfterSseErrors(gen);
+        }
+        scheduleSseReconnect(gen);
+      } else {
+        sseConnecting.value = true;
+        sseRetryAttempt += 1;
+      }
     };
 
     const handleQueueRefresh = () => {
@@ -255,6 +348,7 @@ export const useShellStore = defineStore('shell', () => {
     // Fan every typed domain event out to view subscribers (useSseEvent).
     for (const name of SSE_EVENT_NAMES) {
       es.addEventListener(name, (ev) => {
+        if (gen !== telemetryGeneration) return;
         const payload = parseSsePayload(String((ev as MessageEvent).data ?? '{}'));
         if (payload) emitter.emit(name, payload as never);
       });
@@ -281,6 +375,9 @@ export const useShellStore = defineStore('shell', () => {
   }
 
   function disconnectSse(): void {
+    clearSseReconnectTimer();
+    sseRetryAttempt = 0;
+    hasConnectedOnce = false;
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -316,13 +413,17 @@ export const useShellStore = defineStore('shell', () => {
   async function initShellTelemetry(): Promise<void> {
     if (telemetryInitialized.value) return;
     telemetryInitialized.value = true;
+    const gen = ++telemetryGeneration;
     await Promise.all([refreshLibraries(), refreshQueueAndUnmatched(), refreshHealth()]);
+    // Abort startup if teardownShellTelemetry() ran while initial requests were in flight.
+    if (gen !== telemetryGeneration || !telemetryInitialized.value) return;
     connectSse();
     queuePoll.resume();
     healthPoll.resume();
   }
 
   function teardownShellTelemetry(): void {
+    telemetryGeneration += 1;
     telemetryInitialized.value = false;
     disconnectSse();
     queuePoll.pause();
@@ -335,6 +436,12 @@ export const useShellStore = defineStore('shell', () => {
     healthIssues.value = [];
     queueSummary.value = { active_count: 0, downloading_count: 0, failed_count: 0 };
     unmatchedCount.value = 0;
+    lastMainRoute.value = '/';
+    settingsFilterQuery.value = '';
+    pageContext.value = null;
+    pageContextPath = null;
+    mobileDrawerOpen.value = false;
+    mobileSearchOpen.value = false;
   }
 
   return {

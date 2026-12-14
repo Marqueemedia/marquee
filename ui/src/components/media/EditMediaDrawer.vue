@@ -8,6 +8,7 @@ import {
   type MediaItemDetailResponse,
 } from '@/api/media';
 import { ApiClientError } from '@/lib/api';
+import { isSafeHttpUrl } from '@/lib/navigation';
 
 const props = defineProps<{
   open: boolean;
@@ -47,33 +48,47 @@ const form = reactive({
   genres: [] as string[],
 });
 
+const hydratedMediaId = ref<string | null>(null);
+
+function hydrateForm(m: MediaItemDetailResponse): void {
+  error.value = '';
+  newAlias.value = '';
+  newGenre.value = '';
+  form.media_type = m.media_type;
+  form.title = m.title;
+  form.year = m.year ?? '';
+  form.status = m.status ?? '';
+  form.overview = m.overview ?? '';
+  form.runtime_mins = m.runtime_mins ?? '';
+  form.content_rating = m.content_rating ?? '';
+  form.original_language = m.original_language ?? '';
+  form.poster_url = m.poster_url ?? '';
+  form.backdrop_url = m.backdrop_url ?? '';
+  form.series_type = m.series_details?.series_type ?? 'standard';
+  form.episode_ordering = m.series_details?.episode_ordering ?? 'tmdb_aired';
+  form.tmdb_episode_group_id = m.series_details?.tmdb_episode_group_id ?? '';
+  form.network_name = m.series_details?.network_name ?? '';
+  form.broadcast_type = m.series_details?.broadcast_type ?? '';
+  form.in_cinemas_date = m.movie_details?.in_cinemas_date ?? '';
+  form.digital_release_date = m.movie_details?.digital_release_date ?? '';
+  form.physical_release_date = m.movie_details?.physical_release_date ?? '';
+  form.aliases = m.aliases.map((a) => ({ alias: a.alias, language: a.language ?? null, source: a.source }));
+  form.genres = m.genres.map((g) => g.name);
+  hydratedMediaId.value = String(m.id);
+}
+
 watch(
-  () => [props.open, props.media] as const,
-  ([isOpen, m]) => {
-    if (!isOpen || !m) return;
-    error.value = '';
-    newAlias.value = '';
-    newGenre.value = '';
-    form.media_type = m.media_type;
-    form.title = m.title;
-    form.year = m.year ?? '';
-    form.status = m.status ?? '';
-    form.overview = m.overview ?? '';
-    form.runtime_mins = m.runtime_mins ?? '';
-    form.content_rating = m.content_rating ?? '';
-    form.original_language = m.original_language ?? '';
-    form.poster_url = m.poster_url ?? '';
-    form.backdrop_url = m.backdrop_url ?? '';
-    form.series_type = m.series_details?.series_type ?? 'standard';
-    form.episode_ordering = m.series_details?.episode_ordering ?? 'tmdb_aired';
-    form.tmdb_episode_group_id = m.series_details?.tmdb_episode_group_id ?? '';
-    form.network_name = m.series_details?.network_name ?? '';
-    form.broadcast_type = m.series_details?.broadcast_type ?? '';
-    form.in_cinemas_date = m.movie_details?.in_cinemas_date ?? '';
-    form.digital_release_date = m.movie_details?.digital_release_date ?? '';
-    form.physical_release_date = m.movie_details?.physical_release_date ?? '';
-    form.aliases = m.aliases.map((a) => ({ alias: a.alias, language: a.language ?? null, source: a.source }));
-    form.genres = m.genres.map((g) => g.name);
+  () => [props.open, props.media?.id ? String(props.media.id) : null] as const,
+  ([isOpen, mediaId], prev) => {
+    const wasOpen = prev?.[0] ?? false;
+    if (!isOpen) {
+      hydratedMediaId.value = null;
+      return;
+    }
+    if (!props.media || !mediaId) return;
+    if (!wasOpen || hydratedMediaId.value !== mediaId) {
+      hydrateForm(props.media);
+    }
   },
   { immediate: true },
 );
@@ -108,6 +123,16 @@ async function handleSave(): Promise<void> {
   if (!props.media) return;
   if (!form.title.trim()) {
     error.value = 'Title is required.';
+    return;
+  }
+  const posterUrl = form.poster_url.trim();
+  const backdropUrl = form.backdrop_url.trim();
+  if (posterUrl && !isSafeHttpUrl(posterUrl)) {
+    error.value = 'Poster URL must use http:// or https://.';
+    return;
+  }
+  if (backdropUrl && !isSafeHttpUrl(backdropUrl)) {
+    error.value = 'Backdrop URL must use http:// or https://.';
     return;
   }
   saving.value = true;
@@ -167,10 +192,11 @@ async function handleSave(): Promise<void> {
     title="Edit Media Metadata"
     :subtitle="media?.title"
     mode="overlay"
+    :busy="saving"
     width-class="sm:w-[460px]"
     @close="emit('close')"
   >
-    <form v-if="media" class="space-y-4" @submit.prevent="handleSave">
+    <form v-if="media" id="edit-media-form" class="space-y-4" @submit.prevent="handleSave">
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <label class="block space-y-1 sm:col-span-2">
           <span class="micro-label">Title</span>
@@ -290,11 +316,12 @@ async function handleSave(): Promise<void> {
           <input
             v-model="newGenre"
             type="text"
+            aria-label="New genre"
             class="field text-base sm:text-sm flex-1"
             placeholder="Add genre…"
             @keydown.enter.prevent="addGenre"
           />
-          <button type="button" class="btn" @click="addGenre">
+          <button type="button" class="btn" aria-label="Add genre" @click="addGenre">
             <Plus class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -324,11 +351,12 @@ async function handleSave(): Promise<void> {
           <input
             v-model="newAlias"
             type="text"
+            aria-label="New search alias"
             class="field text-base sm:text-sm flex-1"
             placeholder="Add alternate release title…"
             @keydown.enter.prevent="addAlias"
           />
-          <button type="button" class="btn" @click="addAlias">
+          <button type="button" class="btn" aria-label="Add search alias" @click="addAlias">
             <Plus class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -359,7 +387,7 @@ async function handleSave(): Promise<void> {
         <button type="button" class="btn" :disabled="saving" @click="emit('close')">
           Cancel
         </button>
-        <button type="button" class="btn btn-primary" :disabled="saving" @click="handleSave">
+        <button type="submit" form="edit-media-form" class="btn btn-primary" :disabled="saving">
           <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
           <span>Save Changes</span>
         </button>

@@ -212,6 +212,7 @@ function seedAdmin() {
     email: null,
     roles: ['Admin'],
     permissions: ['library.view', 'library.manage', 'queue.manage', 'calendar.view', 'system.settings'],
+    read_only_mode: false,
   };
 }
 
