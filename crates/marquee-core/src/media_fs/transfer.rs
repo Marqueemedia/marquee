@@ -393,6 +393,9 @@ fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<u64, 
                 tmp.display()
             ))
         })?;
+    // On Linux, `std::io::copy` between two `std::fs::File` handles specializes to
+    // `copy_file_range(2)`, preserving instant zero-space CoW reflinks on Btrfs, XFS,
+    // OpenZFS 2.2+, and NFSv4.2 while keeping `create_new(true)` symlink safety.
     let copied = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed copying '{}' to temp '{}': {e}",

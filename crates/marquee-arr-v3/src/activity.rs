@@ -1085,12 +1085,8 @@ pub async fn list_queue(
                 return false;
             }
         }
-        if !protocol_filter.is_empty()
-            && !protocol_filter.contains(&entry.item.protocol.as_str().to_ascii_lowercase())
-        {
-            return false;
-        }
-        true
+        protocol_filter.is_empty()
+            || protocol_filter.contains(&entry.item.protocol.as_str().to_ascii_lowercase())
     });
 
     let total = scoped.len() as u64;

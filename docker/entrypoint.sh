@@ -3,7 +3,7 @@ set -eu
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
-UMASK="${UMASK:-022}"
+UMASK="${UMASK:-002}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 
 case "$PUID" in
@@ -14,7 +14,7 @@ case "$PGID" in
 esac
 case "$UMASK" in
     0[0-7][0-7][0-7]|[0-7][0-7][0-7]) ;;
-    *) echo "Invalid UMASK: '$UMASK' (expected 3- or 4-digit octal mask such as 022 or 0022)" >&2; exit 1 ;;
+    *) echo "Invalid UMASK: '$UMASK' (expected 3- or 4-digit octal mask such as 002 or 0002)" >&2; exit 1 ;;
 esac
 
 umask "$UMASK"
