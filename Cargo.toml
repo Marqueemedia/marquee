@@ -1,0 +1,112 @@
+[workspace]
+members = [
+    "crates/marquee-domain",
+    "crates/marquee-db",
+    "crates/marquee-integrations",
+    "crates/marquee-core",
+    "crates/marquee-arr-v3",
+    "crates/marquee-server",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0-beta.1"
+edition = "2024"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Marqueemedia/marquee"
+
+[workspace.dependencies]
+# Workspace crates
+marquee-domain = { path = "crates/marquee-domain" }
+marquee-db = { path = "crates/marquee-db" }
+marquee-integrations = { path = "crates/marquee-integrations" }
+marquee-core = { path = "crates/marquee-core" }
+marquee-arr-v3 = { path = "crates/marquee-arr-v3" }
+
+# Web, Async & OpenAPI
+axum = "0.8"
+axum-extra = { version = "0.12", features = ["cookie"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+time = "0.3"
+futures = "0.3"
+async-trait = "0.1"
+tower = { version = "0.5", features = ["util", "limit"] }
+tower-http = { version = "0.7", features = ["trace", "timeout", "compression-gzip"] }
+utoipa = { version = "6.0", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-axum = "0.3"
+rust-embed = { version = "8", features = ["compression"] }
+mime_guess = "2"
+
+# Database (100% rustls, dual SQLite + Postgres)
+sea-orm = { version = "2.0", features = [
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-chrono",
+    "with-json",
+] }
+sea-orm-migration = { version = "2.0", features = [
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "runtime-tokio-rustls",
+] }
+
+# Outbound HTTP & Resilience (100% rustls)
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "json",
+    "form",
+    "query",
+    "multipart",
+    "socks",
+] }
+backon = "1.7"
+moka = { version = "0.12", features = ["future"] }
+governor = "0.10"
+ipnet = "2.10"
+url = "2.5"
+
+# Security & Auth
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+rand = "0.10"
+base64 = "0.23"
+hex = "0.4"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+secrecy = { version = "0.10", features = ["serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Domain, Serialization & Utilities
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = "3.0"
+quick-xml = "0.42"
+regex = "1"
+fancy-regex = "0.17"
+walkdir = "2.5"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+libc = "0.2"
+
+# Dev / Test Dependencies
+tempfile = "3"
+http-body-util = "0.1"
+wiremock = "0.6"
+insta = { version = "1", features = ["json"] }
+
+[profile.release]
+lto = "thin"
+strip = true

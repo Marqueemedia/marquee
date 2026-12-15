@@ -1,0 +1,43 @@
+/**
+ * Security: API keys, active sessions, audit log.
+ */
+import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
+
+export type ApiKeyResponse = Schema<'ApiKeyResponse'>;
+export type CreateApiKeyBody = Schema<'CreateApiKeyBody'>;
+export type CreatedApiKeyResponse = Schema<'CreatedApiKeyResponse'>;
+export type SessionResponse = Schema<'SessionResponse'>;
+export type RevokeSessionsResponse = Schema<'RevokeSessionsResponse'>;
+export type AuditLogResponse = Schema<'AuditLogResponse'>;
+export type AuditLogPageDto = Schema<'AuditLogPageDto'>;
+
+export type AuditLogQuery = NonNullable<QueryParams<Operation<'/api/v1/security/audit-logs', 'get'>>>;
+
+export function listApiKeys(): Promise<ApiKeyResponse[]> {
+  return api.get('/api/v1/security/api-keys');
+}
+
+/** Creates an API key. The plaintext key is only returned once, in this response. */
+export function createApiKey(body: CreateApiKeyBody): Promise<CreatedApiKeyResponse> {
+  return api.post('/api/v1/security/api-keys', { body });
+}
+
+export async function deleteApiKey(id: string): Promise<void> {
+  await api.delete('/api/v1/security/api-keys/{id}', { path: { id } });
+}
+
+export function listSessions(): Promise<SessionResponse[]> {
+  return api.get('/api/v1/security/sessions');
+}
+
+export async function revokeSession(id: string): Promise<void> {
+  await api.delete('/api/v1/security/sessions/{id}', { path: { id } });
+}
+
+export function revokeOtherSessions(): Promise<RevokeSessionsResponse> {
+  return api.post('/api/v1/security/sessions/revoke-others');
+}
+
+export function listAuditLogs(query?: AuditLogQuery, signal?: AbortSignal): Promise<AuditLogPageDto> {
+  return api.get('/api/v1/security/audit-logs', { query, signal });
+}

@@ -1,0 +1,421 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
+    sea_query::{Expr, Func},
+};
+use serde::Serialize;
+
+use marquee_db::{
+    DbPools,
+    entities::{
+        delay_profile_tags, download_client_tags, indexer_tags, library_default_tags,
+        library_routing_rule_tags, release_profile_tags, release_profiles, tags,
+        version_target_tags,
+    },
+};
+use marquee_domain::TagId;
+
+use crate::error::{CoreError, is_unique_violation};
+use crate::quality::QualityService;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagSummary {
+    pub id: TagId,
+    pub name: String,
+    pub libraries: u64,
+    pub version_targets: u64,
+    pub indexers: u64,
+    pub download_clients: u64,
+    pub delay_profiles: u64,
+    pub release_profiles: u64,
+    pub routing_rules: u64,
+    pub total_usages: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+pub fn normalize_tag_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CoreError::validation(
+            "Tag name must be 1..64 characters using only a-z, 0-9, spaces, '-', '_', or '.'",
+            Some("name"),
+        ));
+    }
+    let clean: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '_' | '.')
+        })
+    {
+        return Err(CoreError::validation(
+            "Tag name must be 1..64 characters using only a-z, 0-9, spaces, '-', '_', or '.'",
+            Some("name"),
+        ));
+    }
+    Ok(clean)
+}
+
+#[derive(Clone)]
+pub struct TagService {
+    db: DbPools,
+    quality: Option<QualityService>,
+}
+
+impl TagService {
+    pub fn new(db: DbPools) -> Self {
+        Self { db, quality: None }
+    }
+
+    pub fn with_quality(mut self, quality: QualityService) -> Self {
+        self.quality = Some(quality);
+        self
+    }
+
+    pub async fn list(&self) -> Result<Vec<TagSummary>, CoreError> {
+        let conn = self.db.read().conn();
+        let rows = tags::Entity::find()
+            .order_by_asc(tags::Column::Name)
+            .all(conn)
+            .await?;
+
+        let lib_counts = group_counts(
+            library_default_tags::Entity::find()
+                .select_only()
+                .column(library_default_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(library_default_tags::Column::LibraryId)), "cnt")
+                .group_by(library_default_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let vt_counts = group_counts(
+            version_target_tags::Entity::find()
+                .select_only()
+                .column(version_target_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(version_target_tags::Column::VersionTargetId)), "cnt")
+                .group_by(version_target_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let idx_counts = group_counts(
+            indexer_tags::Entity::find()
+                .select_only()
+                .column(indexer_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(indexer_tags::Column::IndexerId)), "cnt")
+                .group_by(indexer_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let dc_counts = group_counts(
+            download_client_tags::Entity::find()
+                .select_only()
+                .column(download_client_tags::Column::TagId)
+                .expr_as(
+                    Func::count(Expr::col(download_client_tags::Column::DownloadClientId)),
+                    "cnt",
+                )
+                .group_by(download_client_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let dp_counts = group_counts(
+            delay_profile_tags::Entity::find()
+                .select_only()
+                .column(delay_profile_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(delay_profile_tags::Column::DelayProfileId)), "cnt")
+                .group_by(delay_profile_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let rp_counts = group_counts(
+            release_profile_tags::Entity::find()
+                .select_only()
+                .column(release_profile_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(release_profile_tags::Column::ReleaseProfileId)), "cnt")
+                .group_by(release_profile_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+        let rr_counts = group_counts(
+            library_routing_rule_tags::Entity::find()
+                .select_only()
+                .column(library_routing_rule_tags::Column::TagId)
+                .expr_as(Func::count(Expr::col(library_routing_rule_tags::Column::RuleId)), "cnt")
+                .group_by(library_routing_rule_tags::Column::TagId)
+                .into_tuple()
+                .all(conn)
+                .await?,
+        );
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let libraries = lib_counts.get(&r.id).copied().unwrap_or(0);
+                let version_targets = vt_counts.get(&r.id).copied().unwrap_or(0);
+                let indexers = idx_counts.get(&r.id).copied().unwrap_or(0);
+                let download_clients = dc_counts.get(&r.id).copied().unwrap_or(0);
+                let delay_profiles = dp_counts.get(&r.id).copied().unwrap_or(0);
+                let release_profiles = rp_counts.get(&r.id).copied().unwrap_or(0);
+                let routing_rules = rr_counts.get(&r.id).copied().unwrap_or(0);
+                let total_usages = libraries
+                    + version_targets
+                    + indexers
+                    + download_clients
+                    + delay_profiles
+                    + release_profiles
+                    + routing_rules;
+                TagSummary {
+                    id: TagId::new(r.id),
+                    name: r.name,
+                    libraries,
+                    version_targets,
+                    indexers,
+                    download_clients,
+                    delay_profiles,
+                    release_profiles,
+                    routing_rules,
+                    total_usages,
+                    created_at: r.created_at.with_timezone(&Utc),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn create(&self, raw_name: &str) -> Result<TagSummary, CoreError> {
+        let clean = normalize_tag_name(raw_name)?;
+        let now = Utc::now().fixed_offset();
+
+        let inserted = self
+            .db
+            .write_tx(|tx| {
+                let name = clean.clone();
+                Box::pin(async move {
+                    tags::ActiveModel {
+                        name: Set(name),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await
+                    .map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!("Tag '{clean}' already exists"))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })
+                })
+            })
+            .await?;
+
+        Ok(TagSummary {
+            id: TagId::new(inserted.id),
+            name: inserted.name,
+            libraries: 0,
+            version_targets: 0,
+            indexers: 0,
+            download_clients: 0,
+            delay_profiles: 0,
+            release_profiles: 0,
+            routing_rules: 0,
+            total_usages: 0,
+            created_at: inserted.created_at.with_timezone(&Utc),
+        })
+    }
+
+    /// Renames a tag in a single UPDATE statement; all join tables reference `tags.id`.
+    pub async fn rename(&self, id: TagId, raw_name: &str) -> Result<TagSummary, CoreError> {
+        let clean = normalize_tag_name(raw_name)?;
+
+        let updated = self
+            .db
+            .write_tx(|tx| {
+                let name = clean.clone();
+                Box::pin(async move {
+                    let Some(existing) = tags::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    else {
+                        return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
+                    };
+                    if existing.name == name {
+                        return Ok(existing);
+                    }
+                    let mut active: tags::ActiveModel = existing.into();
+                    active.name = Set(name.clone());
+                    active.update(tx).await.map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(format!("Tag '{name}' already exists"))
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })
+                })
+            })
+            .await?;
+
+        let summary = single_tag_usage(self.db.read().conn(), id, updated).await?;
+        Ok(summary)
+    }
+
+    pub async fn delete(&self, id: TagId) -> Result<(), CoreError> {
+        self.db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    let rp_links = release_profile_tags::Entity::find()
+                        .filter(release_profile_tags::Column::TagId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    if !rp_links.is_empty() {
+                        let rp_ids: Vec<i64> =
+                            rp_links.into_iter().map(|r| r.release_profile_id).collect();
+                        let enabled_rps = release_profiles::Entity::find()
+                            .filter(release_profiles::Column::Id.is_in(rp_ids))
+                            .filter(release_profiles::Column::Enabled.eq(true))
+                            .all(tx)
+                            .await?;
+                        for rp in enabled_rps {
+                            let tag_count = release_profile_tags::Entity::find()
+                                .filter(release_profile_tags::Column::ReleaseProfileId.eq(rp.id))
+                                .count(tx)
+                                .await?;
+                            if tag_count <= 1 {
+                                return Err(CoreError::Conflict(format!(
+                                    "Cannot delete tag {}: it is the sole tag on enabled release profile '{}'",
+                                    id.as_i64(),
+                                    rp.name
+                                )));
+                            }
+                        }
+                    }
+
+                    let affected_rule_ids: Vec<i64> = library_routing_rule_tags::Entity::find()
+                        .filter(library_routing_rule_tags::Column::TagId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|r| r.rule_id)
+                        .collect();
+
+                    let res = tags::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
+                    if res.rows_affected == 0 {
+                        return Err(CoreError::NotFound(format!("Tag {} not found", id.as_i64())));
+                    }
+                    crate::routing::disable_emptied_routing_rules_tx(tx, &affected_rule_ids)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await?;
+
+        if let Some(ref quality) = self.quality {
+            quality.invalidate_ruleset();
+        }
+        Ok(())
+    }
+}
+
+fn group_counts(rows: Vec<(i64, i64)>) -> HashMap<i64, u64> {
+    rows.into_iter()
+        .map(|(tid, cnt)| (tid, cnt.max(0) as u64))
+        .collect()
+}
+
+async fn single_tag_usage(
+    conn: &DatabaseConnection,
+    id: TagId,
+    tag_row: tags::Model,
+) -> Result<TagSummary, CoreError> {
+    use sea_orm::PaginatorTrait;
+    let raw_id = id.as_i64();
+    let libraries = library_default_tags::Entity::find()
+        .filter(library_default_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let version_targets = version_target_tags::Entity::find()
+        .filter(version_target_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let indexers = indexer_tags::Entity::find()
+        .filter(indexer_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let download_clients = download_client_tags::Entity::find()
+        .filter(download_client_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let delay_profiles = delay_profile_tags::Entity::find()
+        .filter(delay_profile_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let release_profiles = release_profile_tags::Entity::find()
+        .filter(release_profile_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let routing_rules = library_routing_rule_tags::Entity::find()
+        .filter(library_routing_rule_tags::Column::TagId.eq(raw_id))
+        .count(conn)
+        .await?;
+    let total_usages = libraries
+        + version_targets
+        + indexers
+        + download_clients
+        + delay_profiles
+        + release_profiles
+        + routing_rules;
+    Ok(TagSummary {
+        id,
+        name: tag_row.name,
+        libraries,
+        version_targets,
+        indexers,
+        download_clients,
+        delay_profiles,
+        release_profiles,
+        routing_rules,
+        total_usages,
+        created_at: tag_row.created_at.with_timezone(&Utc),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_tag_name;
+
+    #[test]
+    fn normalize_tag_name_allows_spaces_and_normalizes() {
+        assert_eq!(normalize_tag_name("Kid TV Shows").unwrap(), "kid tv shows");
+        assert_eq!(
+            normalize_tag_name("  Kid   TV   Shows  ").unwrap(),
+            "kid tv shows"
+        );
+        assert_eq!(normalize_tag_name("Anime-4K").unwrap(), "anime-4k");
+        assert_eq!(normalize_tag_name("v2.0_hd").unwrap(), "v2.0_hd");
+        assert_eq!(
+            normalize_tag_name(&"a".repeat(64)).unwrap(),
+            "a".repeat(64)
+        );
+    }
+
+    #[test]
+    fn normalize_tag_name_rejects_invalid_inputs() {
+        assert!(normalize_tag_name("").is_err());
+        assert!(normalize_tag_name("   ").is_err());
+        assert!(normalize_tag_name(&"a".repeat(65)).is_err());
+        assert!(normalize_tag_name("kid,tv").is_err());
+        assert!(normalize_tag_name("kid/tv").is_err());
+        assert!(normalize_tag_name("kid\ntv").is_err());
+        assert!(normalize_tag_name("kid\ttv").is_err());
+    }
+}

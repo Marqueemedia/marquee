@@ -1,0 +1,316 @@
+mod forward_auth;
+mod grants;
+mod identity;
+mod jellyfin;
+mod oidc;
+mod plex;
+
+use std::time::Duration;
+
+use chrono::Utc;
+use jsonwebtoken::jwk::JwkSet;
+use moka::future::Cache;
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use marquee_db::{DbPools, entities::settings as settings_entity};
+use marquee_integrations::http::HttpClientFactory;
+
+use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
+use crate::error::{CoreError, is_unique_violation};
+use crate::settings::SettingsService;
+
+use self::oidc::PendingOidcState;
+use self::plex::PendingPlexLoginPin;
+
+const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
+const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
+
+pub(super) const MAX_SUBJECT_LEN: usize = 255;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProvidersSummary {
+    pub local_enabled: bool,
+    pub oidc_enabled: bool,
+    pub oidc_display_name: Option<String>,
+    pub plex_enabled: bool,
+    pub jellyfin_enabled: bool,
+    pub forward_auth_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalServerUserView {
+    pub external_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub thumb: Option<String>,
+    pub is_owner: bool,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub linked_user_id: Option<String>,
+    pub linked_username: Option<String>,
+    pub linked_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalLinkedUserView {
+    pub provider: String,
+    pub external_id: String,
+    pub external_username: Option<String>,
+    pub external_email: Option<String>,
+    pub user_id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarqueeUserOptionView {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalAuthUsersView {
+    pub server_users: Vec<ExternalServerUserView>,
+    pub linked_users: Vec<ExternalLinkedUserView>,
+    pub marquee_users: Vec<MarqueeUserOptionView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrantExternalUserInput {
+    pub external_id: String,
+    pub external_username: String,
+    pub external_email: Option<String>,
+    /// `"link"` or `"create"`
+    pub mode: String,
+    pub marquee_user_id: Option<String>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcStartResponse {
+    pub authorize_url: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OidcDiscoveryTestResult {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JellyfinConnectionTestResult {
+    pub server_name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexLoginPinResponse {
+    pub pin_id: i64,
+    pub code: String,
+    pub auth_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexLoginPollResponse {
+    pub authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<AuthPrincipal>,
+}
+
+pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[derive(Clone)]
+pub struct ExternalAuthService {
+    db: DbPools,
+    auth: AuthService,
+    settings: SettingsService,
+    http: HttpClientFactory,
+    oidc_states: Cache<String, PendingOidcState>,
+    jwks_cache: Cache<String, JwkSet>,
+    plex_pins: Cache<i64, PendingPlexLoginPin>,
+    instance_client_id_cache: Cache<(), String>,
+    plex_api_base: String,
+}
+
+impl ExternalAuthService {
+    pub fn new(
+        db: DbPools,
+        auth: AuthService,
+        settings: SettingsService,
+        http: HttpClientFactory,
+    ) -> Self {
+        Self {
+            db,
+            auth,
+            settings,
+            http,
+            oidc_states: Cache::builder()
+                .max_capacity(1000)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            jwks_cache: Cache::builder()
+                .max_capacity(32)
+                .time_to_live(Duration::from_secs(900))
+                .build(),
+            plex_pins: Cache::builder()
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            instance_client_id_cache: Cache::builder()
+                .max_capacity(1)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
+        }
+    }
+
+    /// Override the Plex API base URL (intended for integration tests using wiremock).
+    pub fn with_plex_api_base(mut self, base_url: impl Into<String>) -> Self {
+        self.plex_api_base = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Returns a stable, DB-persisted client/device identifier for this Marquee instance
+    /// (used for Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId`).
+    pub(super) async fn instance_client_id(&self) -> Result<String, CoreError> {
+        if let Some(cached) = self.instance_client_id_cache.get(&()).await {
+            return Ok(cached);
+        }
+        if let Some(row) = settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+            .one(self.db.read().conn())
+            .await?
+        {
+            let trimmed = row.value_text.trim();
+            if !trimmed.is_empty() {
+                let id = trimmed.to_string();
+                self.instance_client_id_cache.insert((), id.clone()).await;
+                return Ok(id);
+            }
+        }
+
+        let generated = format!("marquee-auth-{}", Uuid::new_v4());
+        let now = Utc::now().fixed_offset();
+        let stored = self
+            .db
+            .write_tx(|tx| {
+                let generated = generated.clone();
+                Box::pin(async move {
+                    if let Some(row) =
+                        settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+                            .one(tx)
+                            .await?
+                    {
+                        let trimmed = row.value_text.trim();
+                        if !trimmed.is_empty() {
+                            return Ok::<String, CoreError>(trimmed.to_string());
+                        }
+                        let mut active: settings_entity::ActiveModel = row.into();
+                        active.value_text = Set(generated.clone());
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                        return Ok(generated);
+                    }
+
+                    let insert_res = settings_entity::ActiveModel {
+                        key: Set(INSTANCE_CLIENT_ID_SETTING_KEY.to_string()),
+                        schema_version: Set(1),
+                        value_text: Set(generated.clone()),
+                        encrypted: Set(false),
+                        updated_at: Set(now),
+                    }
+                    .insert(tx)
+                    .await;
+
+                    match insert_res {
+                        Ok(_) => Ok(generated),
+                        Err(err) if is_unique_violation(&err) => {
+                            if let Some(row) = settings_entity::Entity::find_by_id(
+                                INSTANCE_CLIENT_ID_SETTING_KEY,
+                            )
+                            .one(tx)
+                            .await?
+                            {
+                                let trimmed = row.value_text.trim();
+                                if !trimmed.is_empty() {
+                                    return Ok(trimmed.to_string());
+                                }
+                            }
+                            Err(CoreError::from(err))
+                        }
+                        Err(err) => Err(CoreError::from(err)),
+                    }
+                })
+            })
+            .await?;
+
+        self.instance_client_id_cache
+            .insert((), stored.clone())
+            .await;
+        Ok(stored)
+    }
+
+    pub(super) async fn record_login_failure(
+        &self,
+        provider: &str,
+        user_id: Option<&str>,
+        audit: &AuditContext,
+        reason: &str,
+    ) {
+        let provider = provider.to_string();
+        let user_id = user_id.map(str::to_string);
+        let audit = audit.clone();
+        let reason = reason.to_string();
+        let _ = self
+            .db
+            .write_tx(|tx| {
+                let provider = provider.clone();
+                let user_id = user_id.clone();
+                let audit = audit.clone();
+                let reason = reason.clone();
+                Box::pin(async move {
+                    record_audit_tx(
+                        tx,
+                        user_id.as_deref(),
+                        "auth.login_failed",
+                        Some(&provider),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({ "reason": reason })),
+                    )
+                    .await
+                })
+            })
+            .await;
+    }
+
+    pub async fn list_providers(&self) -> Result<AuthProvidersSummary, CoreError> {
+        let cfg = self.settings.get_auth().await?.settings;
+        let oidc_enabled = cfg.oidc.enabled
+            && !cfg.oidc.issuer_url.trim().is_empty()
+            && !cfg.oidc.client_id.trim().is_empty();
+        let jellyfin_enabled =
+            cfg.jellyfin.enabled && !cfg.jellyfin.server_url.trim().is_empty();
+        Ok(AuthProvidersSummary {
+            local_enabled: cfg.local_auth_enabled,
+            oidc_enabled,
+            oidc_display_name: oidc_enabled.then(|| {
+                non_empty_trimmed(Some(&cfg.oidc.display_name))
+                    .unwrap_or("SSO")
+                    .to_string()
+            }),
+            plex_enabled: cfg.plex.enabled,
+            jellyfin_enabled,
+            forward_auth_enabled: cfg.forward_auth.enabled,
+        })
+    }
+}

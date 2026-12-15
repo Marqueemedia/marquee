@@ -1,0 +1,254 @@
+import { createRouter, createWebHistory, type RouteComponent, type RouteRecordRaw } from 'vue-router';
+import { resolveBasePath, setUnauthorizedHandler } from '@/lib/api';
+import { firstAccessibleSettingsPath, sanitizeRedirectPath } from '@/lib/navigation';
+import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
+import { useShellStore } from '@/stores/shell';
+
+declare module 'vue-router' {
+  interface RouteMeta {
+    /** Route is reachable without a session. */
+    public?: boolean;
+    /** Render without the AppShell chrome (login/setup). */
+    noShell?: boolean;
+    /** Any-of RBAC permissions required to open the route. */
+    permissions?: string[];
+  }
+}
+
+const settings = (
+  path: string,
+  name: string,
+  component: () => Promise<RouteComponent>,
+  permissions: string[] = ['system.settings'],
+): RouteRecordRaw => ({
+  path: `/settings/${path}`,
+  name: `settings-${name}`,
+  component,
+  meta: { permissions },
+});
+
+export const routes: RouteRecordRaw[] = [
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/auth/LoginView.vue'),
+    meta: { public: true, noShell: true },
+  },
+  {
+    path: '/setup',
+    name: 'setup',
+    component: () => import('@/views/auth/SetupView.vue'),
+    meta: { public: true, noShell: true },
+  },
+  {
+    path: '/auth/oidc/callback',
+    name: 'oidc-callback',
+    component: () => import('@/views/auth/OidcCallbackView.vue'),
+    meta: { public: true, noShell: true },
+  },
+
+  { path: '/', name: 'dashboard', component: () => import('@/views/dashboard/DashboardView.vue') },
+  {
+    path: '/library/:libraryId',
+    name: 'library',
+    component: () => import('@/views/library/LibraryView.vue'),
+    props: (route) => ({ libraryId: String(route.params.libraryId), virtualLibraryId: null }),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/virtual-library/:virtualLibraryId',
+    name: 'virtual-library',
+    component: () => import('@/views/library/LibraryView.vue'),
+    props: (route) => ({ libraryId: null, virtualLibraryId: String(route.params.virtualLibraryId) }),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/media/:id',
+    name: 'media-detail',
+    component: () => import('@/views/media/MediaDetailView.vue'),
+    props: (route) => ({ id: String(route.params.id) }),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/person/:tmdbId',
+    name: 'person-detail',
+    component: () => import('@/views/people/PersonView.vue'),
+    props: (route) => ({ tmdbId: String(route.params.tmdbId) }),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/search',
+    name: 'search',
+    component: () => import('@/views/search/SearchView.vue'),
+    meta: { permissions: ['library.view'] },
+  },
+
+  {
+    path: '/queue',
+    name: 'queue',
+    component: () => import('@/views/activity/QueueView.vue'),
+    meta: { permissions: ['queue.view'] },
+  },
+  {
+    path: '/wanted',
+    name: 'wanted',
+    component: () => import('@/views/activity/WantedView.vue'),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/unmatched',
+    name: 'unmatched',
+    component: () => import('@/views/activity/UnmatchedView.vue'),
+    meta: { permissions: ['library.manage'] },
+  },
+  {
+    path: '/calendar',
+    name: 'calendar',
+    component: () => import('@/views/calendar/CalendarView.vue'),
+    meta: { permissions: ['calendar.view'] },
+  },
+  {
+    path: '/collections',
+    name: 'collections',
+    component: () => import('@/views/collections/CollectionsView.vue'),
+    meta: { permissions: ['library.view'] },
+  },
+  {
+    path: '/discover',
+    name: 'discover',
+    component: () => import('@/views/discover/DiscoverView.vue'),
+    meta: { permissions: ['library.view'] },
+  },
+
+  {
+    path: '/account/appearance',
+    name: 'account-appearance',
+    component: () => import('@/views/account/AppearanceSettings.vue'),
+  },
+  {
+    path: '/account/profile',
+    name: 'account-profile',
+    component: () => import('@/views/account/ProfileView.vue'),
+  },
+
+  {
+    path: '/settings',
+    redirect: () => {
+      const auth = useAuthStore();
+      const shell = useShellStore();
+      return (
+        firstAccessibleSettingsPath(
+          (perms) => auth.hasAnyPermission(perms),
+          shell.lastSettingsRoute,
+        ) ?? '/'
+      );
+    },
+  },
+  settings('libraries', 'libraries', () => import('@/views/settings/LibrariesSettingsView.vue'), [
+    'system.settings',
+    'library.manage',
+  ]),
+  settings('versions', 'versions', () => import('@/views/settings/VersionsSettingsView.vue'), [
+    'system.settings',
+    'library.manage',
+  ]),
+  settings('media-management', 'media-management', () =>
+    import('@/views/settings/MediaManagementSettingsView.vue'),
+  ),
+  settings('quality', 'quality', () => import('@/views/settings/QualitySettingsView.vue')),
+  settings('indexers', 'indexers', () => import('@/views/settings/IndexersSettingsView.vue')),
+  settings('downloads', 'downloads', () => import('@/views/settings/DownloadsSettingsView.vue')),
+  settings('media-servers', 'media-servers', () => import('@/views/settings/MediaServersSettingsView.vue')),
+  settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
+  settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
+  settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
+  settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),
+  settings('iam', 'iam', () => import('@/views/settings/IamSettingsView.vue'), ['system.users']),
+  settings('security', 'security', () => import('@/views/settings/SecuritySettingsView.vue'), [
+    'system.settings',
+    'system.audit',
+    'system.users',
+  ]),
+  settings('general', 'general', () => import('@/views/settings/GeneralSettingsView.vue')),
+  settings('system', 'system', () => import('@/views/settings/SystemSettingsView.vue')),
+
+  { path: '/:pathMatch(.*)*', redirect: '/' },
+];
+
+export function createAppRouter() {
+  const router = createRouter({
+    history: createWebHistory(resolveBasePath() || '/'),
+    routes,
+    scrollBehavior(to, from, saved) {
+      if (saved) return saved;
+      if (to.path === from.path) return false;
+      return { top: 0 };
+    },
+  });
+
+  setUnauthorizedHandler(() => {
+    const auth = useAuthStore();
+    if (!auth.isAuthenticated || auth.demoPreview) return;
+    auth.handleSessionExpired();
+    const current = router.currentRoute.value;
+    if (!current.meta.public) {
+      const redirect = sanitizeRedirectPath(current.fullPath);
+      void router.replace({
+        path: '/login',
+        query: redirect !== '/' ? { redirect } : undefined,
+      });
+    }
+  });
+
+  router.beforeEach(async (to) => {
+    const auth = useAuthStore();
+    if (!auth.ready) {
+      await auth.bootstrap();
+    }
+
+    if (!auth.initialized) {
+      if (to.path !== '/setup') {
+        return '/setup';
+      }
+      return true;
+    }
+
+    if (to.path === '/setup') {
+      if (auth.isAuthenticated && auth.hasPermission('system.settings') && to.query.wizard === '1') {
+        return true;
+      }
+      return auth.isAuthenticated ? '/' : '/login';
+    }
+
+    if (to.meta.public) {
+      if (to.path === '/login' && auth.isAuthenticated) {
+        return '/';
+      }
+      return true;
+    }
+
+    if (!auth.isAuthenticated) {
+      const redirect = sanitizeRedirectPath(to.fullPath);
+      return { path: '/login', query: redirect !== '/' ? { redirect } : undefined };
+    }
+
+    const required = to.meta.permissions;
+    if (required && required.length > 0 && !auth.hasAnyPermission(required)) {
+      return to.path === '/' ? true : '/';
+    }
+
+    const shell = useShellStore();
+    if (!shell.telemetryInitialized) {
+      void shell.initShellTelemetry();
+    }
+    useJobsStore().wire();
+
+    return true;
+  });
+
+  return router;
+}
+
+const router = createAppRouter();
+export default router;

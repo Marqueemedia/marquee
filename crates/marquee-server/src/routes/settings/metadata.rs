@@ -1,0 +1,375 @@
+use std::fmt;
+use std::sync::Arc;
+
+use axum::{Extension, Json, extract::State, http::StatusCode};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::jobs::{DEDUP_ANIME_MAPPING_SYNC, DEDUP_IMDB_RATINGS_SYNC};
+use marquee_core::{
+    EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, MetadataSettings,
+    MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
+};
+use marquee_domain::QueueClass;
+use marquee_integrations::{TmdbTestOutcome, TvdbTestOutcome};
+
+use super::default_true_dto;
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
+use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MetadataSettingsResponse {
+    pub language: String,
+    pub region: String,
+    pub include_adult: bool,
+    pub prefer_english_titles: bool,
+    pub default_episode_ordering: String,
+    pub anime_mapping_sync_enabled: bool,
+    pub imdb_ratings_sync_enabled: bool,
+    pub tvmaze_enabled: bool,
+    pub tmdb_base_url: String,
+    pub tvdb_base_url: String,
+    pub has_tmdb_api_key: bool,
+    pub has_tvdb_api_key: bool,
+    pub has_tvdb_pin: bool,
+}
+
+impl From<MetadataSettingsView> for MetadataSettingsResponse {
+    fn from(v: MetadataSettingsView) -> Self {
+        Self {
+            language: v.settings.language,
+            region: v.settings.region,
+            include_adult: v.settings.include_adult,
+            prefer_english_titles: v.settings.prefer_english_titles,
+            default_episode_ordering: v.settings.default_episode_ordering,
+            anime_mapping_sync_enabled: v.settings.anime_mapping_sync_enabled,
+            imdb_ratings_sync_enabled: v.settings.imdb_ratings_sync_enabled,
+            tvmaze_enabled: v.settings.tvmaze_enabled,
+            tmdb_base_url: v.settings.tmdb_base_url,
+            tvdb_base_url: v.settings.tvdb_base_url,
+            has_tmdb_api_key: v.has_tmdb_api_key,
+            has_tvdb_api_key: v.has_tvdb_api_key,
+            has_tvdb_pin: v.has_tvdb_pin,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateMetadataSettingsBody {
+    pub language: String,
+    pub region: String,
+    pub include_adult: bool,
+    pub prefer_english_titles: bool,
+    pub default_episode_ordering: String,
+    pub anime_mapping_sync_enabled: bool,
+    #[serde(default)]
+    pub imdb_ratings_sync_enabled: bool,
+    #[serde(default = "default_true_dto")]
+    pub tvmaze_enabled: bool,
+    #[serde(default)]
+    pub tmdb_base_url: String,
+    #[serde(default)]
+    pub tvdb_base_url: String,
+    #[schema(value_type = Option<String>)]
+    pub tmdb_api_key: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub tvdb_api_key: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub tvdb_pin: Option<SecretString>,
+}
+
+impl fmt::Debug for UpdateMetadataSettingsBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateMetadataSettingsBody")
+            .field("language", &self.language)
+            .field("region", &self.region)
+            .field("tmdb_base_url", &self.tmdb_base_url)
+            .field("tvdb_base_url", &self.tvdb_base_url)
+            .field(
+                "tmdb_api_key",
+                &self.tmdb_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "tvdb_api_key",
+                &self.tvdb_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tvdb_pin", &self.tvdb_pin.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default, Deserialize, ToSchema)]
+pub struct TestTmdbBody {
+    #[schema(value_type = Option<String>)]
+    pub api_key: Option<SecretString>,
+    pub base_url: Option<String>,
+}
+
+impl fmt::Debug for TestTmdbBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestTmdbBody")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+#[derive(Default, Deserialize, ToSchema)]
+pub struct TestTvdbBody {
+    #[schema(value_type = Option<String>)]
+    pub api_key: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub pin: Option<SecretString>,
+    pub base_url: Option<String>,
+}
+
+impl fmt::Debug for TestTvdbBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestTvdbBody")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("pin", &self.pin.as_ref().map(|_| "[REDACTED]"))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TvMazeTestResponse {
+    pub ok: bool,
+    pub latency_ms: u64,
+}
+
+impl From<TvMazeTestOutcome> for TvMazeTestResponse {
+    fn from(v: TvMazeTestOutcome) -> Self {
+        Self {
+            ok: v.ok,
+            latency_ms: v.latency_ms,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/settings/metadata",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Metadata provider settings (keys redacted)", body = MetadataSettingsResponse))
+)]
+async fn get_metadata(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<MetadataSettingsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let cfg = state.runtime.settings.get_metadata().await?;
+    Ok(Json(cfg.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/settings/metadata",
+    tag = "Settings",
+    request_body = UpdateMetadataSettingsBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Metadata provider settings updated", body = MetadataSettingsResponse))
+)]
+async fn update_metadata(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpdateMetadataSettingsBody>,
+) -> Result<Json<MetadataSettingsResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let tmdb_key_updated = body.tmdb_api_key.is_some();
+    let tvdb_key_updated = body.tvdb_api_key.is_some();
+    let tvdb_pin_updated = body.tvdb_pin.is_some();
+    let updated = state
+        .runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: MetadataSettings {
+                language: body.language,
+                region: body.region,
+                include_adult: body.include_adult,
+                prefer_english_titles: body.prefer_english_titles,
+                default_episode_ordering: body.default_episode_ordering,
+                anime_mapping_sync_enabled: body.anime_mapping_sync_enabled,
+                imdb_ratings_sync_enabled: body.imdb_ratings_sync_enabled,
+                tvmaze_enabled: body.tvmaze_enabled,
+                tmdb_base_url: body.tmdb_base_url,
+                tvdb_base_url: body.tvdb_base_url,
+            },
+            tmdb_api_key: body.tmdb_api_key.map(|s| s.expose_secret().to_string()),
+            tvdb_api_key: body.tvdb_api_key.map(|s| s.expose_secret().to_string()),
+            tvdb_pin: body.tvdb_pin.map(|s| s.expose_secret().to_string()),
+        })
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "settings.metadata_updated",
+            None,
+            &ctx,
+            json!({
+                "tmdb_base_url": updated.settings.tmdb_base_url,
+                "tvdb_base_url": updated.settings.tvdb_base_url,
+                "tmdb_key_updated": tmdb_key_updated,
+                "tvdb_key_updated": tvdb_key_updated,
+                "tvdb_pin_updated": tvdb_pin_updated,
+                "tvmaze_enabled": updated.settings.tvmaze_enabled,
+            }),
+        )
+        .await;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/tmdb/test",
+    tag = "Settings",
+    request_body = Option<TestTmdbBody>,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "TMDB connection test succeeded", body = TmdbTestOutcome),
+        (status = 503, description = "TMDB unreachable or invalid key", body = ErrorEnvelope)
+    )
+)]
+async fn test_tmdb(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    body: Option<Json<Option<TestTmdbBody>>>,
+) -> Result<Json<TmdbTestOutcome>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let (override_key, override_url) = match body {
+        Some(Json(Some(b))) => (
+            b.api_key.map(|s| s.expose_secret().to_string()),
+            b.base_url,
+        ),
+        _ => (None, None),
+    };
+    let res = state
+        .runtime
+        .settings
+        .test_tmdb_with_url(override_key.as_deref(), override_url.as_deref())
+        .await?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/tvdb/test",
+    tag = "Settings",
+    request_body = Option<TestTvdbBody>,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "TVDB connection test succeeded", body = TvdbTestOutcome),
+        (status = 503, description = "TVDB unreachable or invalid key", body = ErrorEnvelope)
+    )
+)]
+async fn test_tvdb(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    body: Option<Json<Option<TestTvdbBody>>>,
+) -> Result<Json<TvdbTestOutcome>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let (key, pin, base_url) = match body {
+        Some(Json(Some(b))) => (
+            b.api_key.map(|s| s.expose_secret().to_string()),
+            b.pin.map(|s| s.expose_secret().to_string()),
+            b.base_url,
+        ),
+        _ => (None, None, None),
+    };
+    let res = state
+        .runtime
+        .settings
+        .test_tvdb_with_url(key.as_deref(), pin.as_deref(), base_url.as_deref())
+        .await?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/tvmaze/test",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "TVMaze connection test succeeded", body = TvMazeTestResponse))
+)]
+async fn test_tvmaze(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<TvMazeTestResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let res = state.runtime.settings.test_tvmaze().await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/anime/sync-mappings",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Anime Fribb mapping sync job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_anime_mapping_sync(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_ANIME_MAPPING_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(DEDUP_ANIME_MAPPING_SYNC.to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/imdb-ratings/sync",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "IMDb public ratings dataset sync job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_imdb_ratings_sync(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_IMDB_RATINGS_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(DEDUP_IMDB_RATINGS_SYNC.to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(get_metadata, update_metadata))
+        .routes(routes!(test_tmdb))
+        .routes(routes!(test_tvdb))
+        .routes(routes!(test_tvmaze))
+        .routes(routes!(trigger_anime_mapping_sync))
+        .routes(routes!(trigger_imdb_ratings_sync))
+}

@@ -1,0 +1,406 @@
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use marquee_core::{
+    ApiKeySummary, AuditLogFilter, AuditLogPageResponse, AuditLogView, AuthMethod,
+};
+use marquee_domain::{ApiKeyId, AuditLogId, SessionId, UserId};
+
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState};
+use crate::proxy::RequestContext;
+
+const MAX_API_KEY_SCOPES: usize = 64;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiKeyResponse {
+    pub id: ApiKeyId,
+    pub name: String,
+    pub key_prefix: String,
+    pub scopes: Option<Vec<String>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<ApiKeySummary> for ApiKeyResponse {
+    fn from(s: ApiKeySummary) -> Self {
+        Self {
+            id: s.id,
+            name: s.name,
+            key_prefix: s.key_prefix,
+            scopes: s.scopes,
+            last_used_at: s.last_used_at,
+            created_at: s.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateApiKeyBody {
+    pub name: String,
+    pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CreatedApiKeyResponse {
+    pub key: ApiKeyResponse,
+    pub raw_key: String,
+}
+
+impl std::fmt::Debug for CreatedApiKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedApiKeyResponse")
+            .field("key", &self.key)
+            .field("raw_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn require_session_auth(method: AuthMethod) -> Result<(), ApiError> {
+    if method == AuthMethod::Session {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "API key management requires an interactive session login".to_string(),
+        ))
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/security/api-keys",
+    tag = "Security",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "List current user's API keys", body = [ApiKeyResponse]),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn list_api_keys(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<ApiKeyResponse>>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let keys = state
+        .runtime
+        .auth
+        .list_api_keys(principal.user_id)
+        .await?;
+    Ok(Json(keys.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/security/api-keys",
+    tag = "Security",
+    request_body = CreateApiKeyBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 201, description = "API key created", body = CreatedApiKeyResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn create_api_key(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<CreateApiKeyBody>,
+) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), ApiError> {
+    require_session_auth(principal.auth_method)?;
+    if body
+        .scopes
+        .as_ref()
+        .is_some_and(|scopes| scopes.len() > MAX_API_KEY_SCOPES)
+    {
+        return Err(ApiError::validation(
+            "scopes",
+            format!("scopes must contain at most {MAX_API_KEY_SCOPES} entries"),
+        ));
+    }
+    let (summary, raw_key) = state
+        .runtime
+        .auth
+        .create_api_key_with_audit(
+            principal.user_id,
+            &body.name,
+            body.scopes,
+            ctx.audit_context(),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedApiKeyResponse {
+            key: summary.into(),
+            raw_key,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/security/api-keys/{id}",
+    tag = "Security",
+    params(("id" = ApiKeyId, Path, description = "API key ID")),
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "API key deleted"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn delete_api_key(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    state
+        .runtime
+        .auth
+        .delete_api_key_with_audit(principal.user_id, ApiKeyId::new(id), ctx.audit_context())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionResponse {
+    pub id: SessionId,
+    pub user_id: UserId,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RevokeSessionsResponse {
+    pub revoked: u64,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct AuditLogsQuery {
+    pub user_id: Option<Uuid>,
+    pub event_type: Option<String>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditLogResponse {
+    pub id: AuditLogId,
+    pub user_id: Option<String>,
+    pub event_type: String,
+    pub provider: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub details: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<AuditLogView> for AuditLogResponse {
+    fn from(v: AuditLogView) -> Self {
+        Self {
+            id: v.id,
+            user_id: v.user_id,
+            event_type: v.event_type,
+            provider: v.provider,
+            ip_address: v.ip_address,
+            user_agent: v.user_agent,
+            details: v.details,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditLogPageDto {
+    pub items: Vec<AuditLogResponse>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub has_more: bool,
+}
+
+impl From<AuditLogPageResponse> for AuditLogPageDto {
+    fn from(p: AuditLogPageResponse) -> Self {
+        Self {
+            items: p.items.into_iter().map(Into::into).collect(),
+            total: p.total,
+            page: p.page,
+            page_size: p.page_size,
+            has_more: p.has_more,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/security/sessions",
+    tag = "Security",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "List current user's active sessions", body = [SessionResponse]),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn list_sessions(
+    State(state): State<Arc<ServerState>>,
+    jar: CookieJar,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<SessionResponse>>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let rows = state
+        .runtime
+        .iam
+        .list_user_sessions(principal.user_id)
+        .await?;
+    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
+        Some(cookie) => state
+            .runtime
+            .iam
+            .session_id_for_token(cookie.value())
+            .await?,
+        None => None,
+    };
+    Ok(Json(
+        rows.into_iter()
+            .map(|s| SessionResponse {
+                is_current: current_sid == Some(s.id),
+                id: s.id,
+                user_id: s.user_id,
+                ip_address: s.ip_address,
+                user_agent: s.user_agent,
+                expires_at: s.expires_at,
+                created_at: s.created_at,
+            })
+            .collect(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/security/sessions/revoke-others",
+    tag = "Security",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Other sessions revoked", body = RevokeSessionsResponse),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope)
+    )
+)]
+async fn revoke_other_sessions(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    jar: CookieJar,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<RevokeSessionsResponse>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let current_sid = match jar.get(SESSION_COOKIE_NAME) {
+        Some(cookie) => state
+            .runtime
+            .iam
+            .session_id_for_token(cookie.value())
+            .await?,
+        None => None,
+    };
+    let revoked = state
+        .runtime
+        .iam
+        .revoke_other_sessions(principal.user_id, current_sid, ctx.audit_context())
+        .await?;
+    Ok(Json(RevokeSessionsResponse { revoked }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/security/sessions/{id}",
+    tag = "Security",
+    params(("id" = SessionId, Path, description = "Session UUID")),
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Session revoked"),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn revoke_session(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    let owner_scope = if principal.has_permission("system.users") {
+        None
+    } else {
+        Some(principal.user_id)
+    };
+    state
+        .runtime
+        .iam
+        .revoke_session(
+            SessionId::new(id),
+            owner_scope,
+            Some(principal.user_id),
+            ctx.audit_context(),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/security/audit-logs",
+    tag = "Security",
+    params(AuditLogsQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated security audit logs", body = AuditLogPageDto),
+        (status = 403, description = "Missing system.audit permission", body = ErrorEnvelope)
+    )
+)]
+async fn list_audit_logs(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<AuditLogsQuery>,
+) -> Result<Json<AuditLogPageDto>, ApiError> {
+    principal.require_permission("system.audit")?;
+    let page = state
+        .runtime
+        .iam
+        .list_audit_logs(AuditLogFilter {
+            user_id: q.user_id.map(UserId::new),
+            event_type: q.event_type,
+            page: q.page,
+            page_size: q.page_size,
+        })
+        .await?;
+    Ok(Json(page.into()))
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_api_keys, create_api_key))
+        .routes(routes!(delete_api_key))
+        .routes(routes!(list_sessions))
+        .routes(routes!(revoke_other_sessions))
+        .routes(routes!(revoke_session))
+        .routes(routes!(list_audit_logs))
+}

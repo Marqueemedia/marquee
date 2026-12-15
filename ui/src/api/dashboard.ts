@@ -1,0 +1,55 @@
+/**
+ * Dashboard, wanted lists, calendar and discover shelves.
+ */
+import { apiUrl } from '@/lib/api';
+import { api, buildQuery, type Operation, type QueryParams, type Schema } from '@/lib/http';
+
+export type DashboardResponse = Schema<'DashboardResponse'>;
+export type DashboardRecentActivityResponse = Schema<'DashboardRecentActivityResponse'>;
+export type WantedListResponse = Schema<'WantedListResponse'>;
+export type WantedItemResponse = Schema<'WantedItemResponse'>;
+export type CalendarEntryResponse = Schema<'CalendarEntryResponse'>;
+export type CalendarFeedTokenResponse = Schema<'CalendarFeedTokenResponse'>;
+export type DiscoverEntryResponse = Schema<'DiscoverEntryResponse'>;
+export type TmdbDiscoverEntry = Schema<'TmdbDiscoverEntry'>;
+
+export type WantedQuery = NonNullable<QueryParams<Operation<'/api/v1/wanted/missing', 'get'>>>;
+export type CalendarQuery = NonNullable<QueryParams<Operation<'/api/v1/calendar', 'get'>>>;
+export type CalendarIcsQuery = NonNullable<QueryParams<Operation<'/api/v1/calendar/feed.ics', 'get'>>>;
+export type DiscoverShelvesQuery = NonNullable<QueryParams<Operation<'/api/v1/discover/shelves', 'get'>>>;
+
+export function getDashboard(signal?: AbortSignal): Promise<DashboardResponse> {
+  return api.get('/api/v1/dashboard', { signal });
+}
+
+export function getWantedMissing(query?: WantedQuery, signal?: AbortSignal): Promise<WantedListResponse> {
+  return api.get('/api/v1/wanted/missing', { query, signal });
+}
+
+export function getWantedCutoff(query?: WantedQuery, signal?: AbortSignal): Promise<WantedListResponse> {
+  return api.get('/api/v1/wanted/cutoff', { query, signal });
+}
+
+export function getCalendar(query?: CalendarQuery, signal?: AbortSignal): Promise<CalendarEntryResponse[]> {
+  return api.get('/api/v1/calendar', { query, signal });
+}
+
+export function getCalendarFeedToken(signal?: AbortSignal): Promise<CalendarFeedTokenResponse> {
+  return api.get('/api/v1/calendar/feed-token', { signal });
+}
+
+export function rotateCalendarFeedToken(): Promise<CalendarFeedTokenResponse> {
+  return api.post('/api/v1/calendar/feed-token/rotate');
+}
+
+/** Absolute-path iCal feed URL (PUBLIC_URL-aware) for subscribing in calendar apps. */
+export function calendarFeedUrl(query?: CalendarIcsQuery): string {
+  return apiUrl(`/api/v1/calendar/feed.ics${buildQuery(query)}`);
+}
+
+export function getDiscoverShelves(
+  query?: DiscoverShelvesQuery,
+  signal?: AbortSignal,
+): Promise<DiscoverEntryResponse[]> {
+  return api.get('/api/v1/discover/shelves', { query, signal });
+}

@@ -1,0 +1,364 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chacha20poly1305::{
+    ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use rand::{TryRng, rngs::SysRng};
+use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+const CIPHER_PREFIX_V1: &str = "v1:";
+const CIPHER_PREFIX_V2: &str = "v2:";
+const NONCE_LEN_V1: usize = 12;
+const NONCE_LEN_V2: usize = 24;
+
+/// Upper bound on password byte length to prevent Argon2id CPU/memory DoS.
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKeySource {
+    EnvVar,
+    File,
+    Ephemeral,
+}
+
+#[derive(Clone)]
+pub struct SecretKey {
+    bytes: Arc<Zeroizing<[u8; 32]>>,
+    pub source: SecretKeySource,
+}
+
+impl std::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKey")
+            .field("source", &self.source)
+            .field("bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SecretKey {
+    pub fn load_or_create(env_value: Option<&str>, config_dir: &Path) -> Result<Self> {
+        if let Some(raw) = env_value {
+            let bytes = decode_key_material(raw)
+                .context("Invalid MARQUEE_SECRET_KEY (expected 32-byte base64 or 64-char hex)")?;
+            return Ok(Self {
+                bytes: Arc::new(bytes),
+                source: SecretKeySource::EnvVar,
+            });
+        }
+
+        std::fs::create_dir_all(config_dir)
+            .with_context(|| format!("Failed to create CONFIG_DIR at {}", config_dir.display()))?;
+
+        let key_path = config_dir.join("secret.key");
+        if let Some(loaded) = read_existing_secret_file(&key_path)? {
+            return Ok(Self {
+                bytes: Arc::new(loaded),
+                source: SecretKeySource::File,
+            });
+        }
+
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        SysRng
+            .try_fill_bytes(&mut *bytes)
+            .map_err(|e| anyhow::anyhow!("OS CSPRNG failure: {e}"))?;
+        let encoded = Zeroizing::new(STANDARD.encode(*bytes));
+
+        match create_secret_file_exclusive(&key_path, encoded.as_str()) {
+            Ok(()) => {
+                tracing::info!(path = %key_path.display(), "generated new secret.key");
+                Ok(Self {
+                    bytes: Arc::new(bytes),
+                    source: SecretKeySource::File,
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let loaded = read_existing_secret_file(&key_path)?
+                    .context("secret.key vanished concurrently")?;
+                Ok(Self {
+                    bytes: Arc::new(loaded),
+                    source: SecretKeySource::File,
+                })
+            }
+            Err(err) => Err(err).with_context(|| format!("Failed to create {}", key_path.display())),
+        }
+    }
+
+    pub fn ephemeral_for_tests() -> Self {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        SysRng
+            .try_fill_bytes(&mut *bytes)
+            .expect("OS CSPRNG unavailable");
+        Self {
+            bytes: Arc::new(bytes),
+            source: SecretKeySource::Ephemeral,
+        }
+    }
+
+    pub fn from_bytes(bytes: [u8; 32], source: SecretKeySource) -> Self {
+        Self {
+            bytes: Arc::new(Zeroizing::new(bytes)),
+            source,
+        }
+    }
+
+    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
+        self.encrypt_with_aad(plaintext, b"")
+    }
+
+    pub fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String> {
+        let cipher = XChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+        let mut nonce_bytes = [0u8; NONCE_LEN_V2];
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| anyhow::anyhow!("OS CSPRNG failure: {e}"))?;
+        let nonce = XNonce::from(nonce_bytes);
+
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("AEAD encryption failed"))?;
+
+        let mut payload = Vec::with_capacity(NONCE_LEN_V2 + ciphertext.len());
+        payload.extend_from_slice(&nonce_bytes);
+        payload.extend_from_slice(&ciphertext);
+
+        Ok(format!("{CIPHER_PREFIX_V2}{}", STANDARD.encode(payload)))
+    }
+
+    pub fn encrypt_secret(&self, secret: &SecretString) -> Result<String> {
+        self.encrypt(secret.expose_secret())
+    }
+
+    pub fn decrypt(&self, encoded: &str) -> Result<SecretString> {
+        self.decrypt_with_aad(encoded, b"")
+    }
+
+    pub fn decrypt_with_aad(&self, encoded: &str, aad: &[u8]) -> Result<SecretString> {
+        let plaintext = if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V2) {
+            let payload = STANDARD
+                .decode(b64)
+                .context("Failed to decode base64 ciphertext")?;
+            if payload.len() <= NONCE_LEN_V2 {
+                bail!("Ciphertext payload too short");
+            }
+            let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V2);
+            let cipher = XChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
+                .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+            let nonce = XNonce::try_from(nonce_bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
+                })?
+        } else if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V1) {
+            let payload = STANDARD
+                .decode(b64)
+                .context("Failed to decode base64 ciphertext")?;
+            if payload.len() <= NONCE_LEN_V1 {
+                bail!("Ciphertext payload too short");
+            }
+            let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V1);
+            let cipher = ChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
+                .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+            let nonce = Nonce::try_from(nonce_bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
+                })?
+        } else {
+            bail!("Unsupported ciphertext version prefix");
+        };
+
+        let s = String::from_utf8(plaintext).context("Decrypted secret is not valid UTF-8")?;
+        Ok(SecretString::from(s))
+    }
+}
+
+fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let contents = match std::fs::read_to_string(key_path) {
+        Ok(c) => Zeroizing::new(c),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to read {}", key_path.display()));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(key_path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %key_path.display(),
+                    mode = format!("{mode:04o}"),
+                    "secret.key permissions are overly permissive; restrict to 0600"
+                );
+            }
+        }
+    }
+
+    let bytes = decode_key_material(contents.trim())
+        .with_context(|| format!("Invalid key material in {}", key_path.display()))?;
+    Ok(Some(bytes))
+}
+
+fn decode_key_material(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64
+        && let Ok(mut decoded) = hex::decode(trimmed)
+        && decoded.len() == 32
+    {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&decoded);
+        decoded.zeroize();
+        return Ok(out);
+    }
+
+    if let Ok(mut decoded) = STANDARD.decode(trimmed)
+        && decoded.len() == 32
+    {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&decoded);
+        decoded.zeroize();
+        return Ok(out);
+    }
+
+    if let Ok(mut decoded) = URL_SAFE_NO_PAD.decode(trimmed)
+        && decoded.len() == 32
+    {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&decoded);
+        decoded.zeroize();
+        return Ok(out);
+    }
+
+    bail!("Secret key must decode to exactly 32 bytes (base64 or hex)");
+}
+
+fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut suffix_bytes = [0u8; 8];
+    let _ = SysRng.try_fill_bytes(&mut suffix_bytes);
+    let tmp_name = format!(
+        ".secret.key.{}.{:016x}.tmp",
+        std::process::id(),
+        u64::from_le_bytes(suffix_bytes)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let link_res = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Some network/FUSE mounts (e.g. SMB/CIFS/Unraid) disallow hard links.
+            // Fall back to atomic `O_CREAT | O_EXCL` directly on `path`.
+            let mut file = opts.open(path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn hash_password(password: &str) -> Result<String> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        bail!("Password must not exceed {MAX_PASSWORD_BYTES} bytes");
+    }
+    let argon2 = Argon2::default();
+    let hash = argon2
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("Password hashing failed: {e}"))?;
+    Ok(hash.to_string())
+}
+
+pub fn verify_password(password: &str, password_hash: &str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return false;
+    }
+    let Ok(parsed) = PasswordHash::new(password_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+pub fn generate_opaque_token() -> String {
+    let mut buf = [0u8; 32];
+    SysRng
+        .try_fill_bytes(&mut buf)
+        .expect("OS CSPRNG unavailable");
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}

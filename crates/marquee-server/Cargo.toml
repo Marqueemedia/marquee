@@ -1,0 +1,52 @@
+[package]
+name = "marquee-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "marquee"
+path = "src/main.rs"
+
+[dependencies]
+marquee-domain.workspace = true
+marquee-db.workspace = true
+marquee-integrations.workspace = true
+marquee-core.workspace = true
+marquee-arr-v3.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+governor.workspace = true
+ipnet.workspace = true
+mime_guess.workspace = true
+moka.workspace = true
+rust-embed.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true

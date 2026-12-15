@@ -1,0 +1,37 @@
+# Marquee v2 — Unraid Docker Compose (PUID=99 nobody / PGID=100 users)
+# For standard Linux, Synology, QNAP, TrueNAS SCALE, or optional PostgreSQL, see docker-compose.yml.
+
+services:
+  marquee:
+    # Version-tag guidance:
+    #   - `:latest`  -> latest stable release from `main`
+    #   - `:2.0`     -> pin minor release series for predictable production upgrades
+    #   - `:develop` -> fast-path testing builds from `develop`
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=99
+      - PGID=100
+      - UMASK=002
+      - TZ=America/New_York
+      - CONFIG_DIR=/config
+      # Set MARQUEE_BIND=[::]:9898 for dual-stack IPv6 + IPv4 if IPv6 is enabled on your Docker network.
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment when placing behind a reverse proxy or tunnel:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+      # Uncomment to use PostgreSQL instead of the default SQLite DB:
+      # - DATABASE_URL=postgres://marquee:password@postgres:5432/marquee
+      # - MARQUEE_SECRET_KEY=<32-byte-base64-or-64-char-hex>
+    volumes:
+      # Prefer Unraid cache/pool path (e.g. /mnt/cache/appdata/marquee) for SQLite WAL performance.
+      - /mnt/user/appdata/marquee:/config
+      # Unified TRaSH-Guides data mount (enables atomic moves & hardlinks across torrents/media):
+      - /mnt/user/data:/data
+      # Or mount read-only while testing initial library scans:
+      # - /mnt/user/data:/data:ro

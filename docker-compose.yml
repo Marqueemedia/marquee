@@ -1,0 +1,82 @@
+# Marquee v2 — Generic Multi-Platform Docker Compose (linux/amd64 & linux/arm64)
+#
+# Quick start (SQLite default):
+#   docker compose up -d
+#
+# Quick start with optional PostgreSQL 17 backend:
+#   1. Set POSTGRES_PASSWORD and DATABASE_URL below (or in a .env file)
+#   2. docker compose --profile postgres up -d
+#
+# Platform UID/GID reference:
+#   - Standard Linux / Docker Desktop : PUID=1000, PGID=1000
+#   - Synology DSM                    : PUID=1026, PGID=100  (check via `id <user>`)
+#   - QNAP Container Station          : PUID=1000, PGID=100
+#   - TrueNAS SCALE                   : PUID=568,  PGID=568  (apps user)
+#   - Unraid                          : PUID=99,   PGID=100  (see also docker-compose.unraid.yml)
+#
+# Hardened non-root deployment (optional):
+#   Pre-chown ./config to your host UID:GID, then uncomment `user:` and `cap_drop: [ALL]`
+#   below. When started directly as a non-root UID/GID, entrypoint.sh skips gosu/chown
+#   and execs marquee directly with zero Linux capabilities.
+
+services:
+  marquee:
+    # For production stability, pin a release tag (e.g. `:2.0` or `:2.0.0`) instead of `:latest`.
+    # Use `:develop` only for testing bleeding-edge builds.
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Uncomment both lines below for rootless / zero-capability execution
+    # (ensure host ./config directory is owned by this UID:GID first):
+    # user: "${PUID:-1000}:${PGID:-1000}"
+    # cap_drop:
+    #   - ALL
+    ports:
+      - "${MARQUEE_PORT:-9898}:9898"
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=${UMASK:-002}
+      - TZ=${TZ:-UTC}
+      - CONFIG_DIR=/config
+      # Set MARQUEE_BIND=[::]:9898 for dual-stack IPv6 + IPv4 on hosts with IPv6 enabled.
+      - MARQUEE_BIND=${MARQUEE_BIND:-0.0.0.0:9898}
+      # Uncomment when placing behind a reverse proxy or tunnel:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+      # Uncomment to use the optional PostgreSQL service below (`--profile postgres`):
+      # - DATABASE_URL=postgres://marquee:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/marquee
+      # Optional explicit 32-byte encryption key (auto-generated in /config/secret.key if omitted):
+      # - MARQUEE_SECRET_KEY=<32-byte-base64-or-64-char-hex>
+    volumes:
+      # Keep /config on local SSD/NVMe storage when using SQLite (avoid NFS/SMB mounts for SQLite WAL).
+      - ./config:/config
+      # Unified TRaSH-Guides data mount (enables atomic moves & hardlinks across torrents/usenet/media):
+      - ./data:/data
+      # Or mount read-only while testing initial library scans:
+      # - ./data:/data:ro
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: marquee-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - POSTGRES_USER=marquee
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_me_in_env}
+      - POSTGRES_DB=marquee
+    volumes:
+      - marquee-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marquee -d marquee"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  marquee-pgdata:

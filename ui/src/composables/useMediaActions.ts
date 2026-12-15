@@ -1,0 +1,302 @@
+import { ref, type ComputedRef, type Ref } from 'vue';
+import {
+  automaticSearch,
+  cancelDelayedGrab,
+  grabDelayedNow,
+  removeQueueItem,
+} from '@/api/acquisition';
+import {
+  refreshMediaMetadata,
+  rescanMedia,
+  type MediaItemDetailResponse,
+} from '@/api/media';
+import type { RoutingSuggestionResponse } from '@/api/routing';
+import { updateTarget, type VersionTargetDetailResponse } from '@/api/targets';
+import { ApiClientError } from '@/lib/api';
+
+export interface MediaBanner {
+  tone: 'ok' | 'warn' | 'err';
+  text: string;
+}
+
+export interface PendingQueueRemoval {
+  clientId: string;
+  externalId: string;
+  blocklist: boolean;
+}
+
+export interface UseMediaActionsOptions {
+  id: Ref<string>;
+  media: Ref<MediaItemDetailResponse | null>;
+  targets: Ref<VersionTargetDetailResponse[]>;
+  activeTargetId: Ref<string | null>;
+  canManage: ComputedRef<boolean>;
+  canGrab: ComputedRef<boolean>;
+  trackItemJob: (jobId: string, kind: string) => void;
+  loadAll: (preferredTargetId?: string) => Promise<void>;
+  loadAuxiliary: () => Promise<void>;
+  loadItemQueue: () => Promise<void>;
+  loadItemHistory: (page?: number, append?: boolean) => Promise<void>;
+}
+
+export function useMediaActions(opts: UseMediaActionsOptions) {
+  const busyAction = ref<string | null>(null);
+  const banner = ref<MediaBanner | null>(null);
+  const pendingSuggestion = ref<{ targetId: string; suggestion: RoutingSuggestionResponse } | null>(null);
+  const pinningSuggestion = ref(false);
+
+  const pendingQueueRemoval = ref<PendingQueueRemoval | null>(null);
+  const removingQueueEntry = ref(false);
+  const removeQueueError = ref<string | null>(null);
+
+  function resetActionState(): void {
+    busyAction.value = null;
+    banner.value = null;
+    pendingSuggestion.value = null;
+    pendingQueueRemoval.value = null;
+    removeQueueError.value = null;
+  }
+
+  function handleRoutingSuggestion(payload: { targetId: string; suggestion: RoutingSuggestionResponse }): void {
+    if (payload.suggestion.auto_move_job_id) {
+      const jobId = String(payload.suggestion.auto_move_job_id);
+      opts.trackItemJob(jobId, 'target_move');
+      pendingSuggestion.value = null;
+      banner.value = {
+        tone: 'ok',
+        text: `Routing rule "${payload.suggestion.matched_rule_name}" automatically queued move to ${payload.suggestion.dest_library_name} (job #${jobId}).`,
+      };
+      return;
+    }
+    pendingSuggestion.value = payload;
+  }
+
+  async function dismissAndPinSuggestion(): Promise<void> {
+    if (!pendingSuggestion.value || !opts.canManage.value) return;
+    const itemId = opts.id.value;
+    const { targetId } = pendingSuggestion.value;
+    pinningSuggestion.value = true;
+    try {
+      await updateTarget(targetId, { routing_mode: 'pinned' });
+      if (opts.id.value !== itemId) return;
+      pendingSuggestion.value = null;
+      banner.value = { tone: 'ok', text: 'Target pinned to its current library.' };
+      await opts.loadAll(targetId);
+    } catch (err) {
+      if (opts.id.value !== itemId) return;
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Failed to pin target.',
+      };
+    } finally {
+      if (opts.id.value === itemId) pinningSuggestion.value = false;
+    }
+  }
+
+  function handleMoveQueued(jobId: string): void {
+    pendingSuggestion.value = null;
+    opts.trackItemJob(jobId, 'target_move');
+    banner.value = { tone: 'ok', text: `Version move queued (job #${jobId}).` };
+  }
+
+  async function handleAutoSearch(scope?: {
+    targetId: string;
+    season?: number;
+    episode?: number;
+  }): Promise<void> {
+    const targetId = scope?.targetId ?? opts.activeTargetId.value;
+    if (!targetId || !opts.canManage.value || !opts.canGrab.value) return;
+    const itemId = opts.id.value;
+    const targetObj = opts.targets.value.find((t) => String(t.summary.id) === targetId);
+    if (targetObj && !targetObj.summary.quality_profile_id) {
+      banner.value = {
+        tone: 'warn',
+        text: 'Assign a quality profile to this version before running Auto Search.',
+      };
+      return;
+    }
+    busyAction.value = 'autoSearch';
+    banner.value = null;
+    try {
+      const res = await automaticSearch({
+        version_target_id: targetId,
+        season: scope?.season ?? undefined,
+        episode: scope?.episode ?? undefined,
+      });
+      if (opts.id.value !== itemId) return;
+      const accepted = res.releases.filter((r) => r.accepted).length;
+      const grabbed = res.grabbed ?? 0;
+      const delayed = res.delayed ?? 0;
+      const grabErrors = res.grab_errors ?? [];
+      const indexerErrors = res.indexer_errors ?? [];
+
+      if (res.indexers_queried === 0) {
+        banner.value = {
+          tone: 'warn',
+          text: 'No eligible indexers were queried (check enabled indexers, tags, or backoff).',
+        };
+      } else {
+        const parts = [
+          `Searched ${res.indexers_queried} indexer(s): ${accepted} acceptable of ${res.releases.length} release(s).`,
+        ];
+        if (grabbed > 0) parts.push(`Grabbed ${grabbed}.`);
+        if (delayed > 0) parts.push(`Queued ${delayed} (delayed).`);
+        if (grabErrors.length > 0) {
+          parts.push(`Grab failed: ${grabErrors.join('; ')}.`);
+        }
+        if (indexerErrors.length > 0) {
+          parts.push(`${indexerErrors.length} indexer warning(s): ${indexerErrors.join('; ')}.`);
+        }
+
+        const tone: 'ok' | 'warn' | 'err' =
+          grabErrors.length > 0 && grabbed === 0 && delayed === 0
+            ? 'err'
+            : grabErrors.length > 0 || indexerErrors.length > 0
+              ? 'warn'
+              : 'ok';
+        banner.value = { tone, text: parts.join(' ') };
+      }
+
+      if (grabbed > 0 || delayed > 0) {
+        void opts.loadAuxiliary();
+      }
+    } catch (err) {
+      if (opts.id.value !== itemId) return;
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Automatic search failed.',
+      };
+    } finally {
+      if (opts.id.value === itemId) busyAction.value = null;
+    }
+  }
+
+  async function handleRescan(): Promise<void> {
+    if (!opts.canManage.value) return;
+    const itemId = opts.id.value;
+    busyAction.value = 'rescan';
+    banner.value = null;
+    try {
+      const res = await rescanMedia(itemId);
+      if (opts.id.value !== itemId) return;
+      opts.trackItemJob(String(res.job_id), res.kind ?? 'library_rescan');
+      banner.value = {
+        tone: 'ok',
+        text: `Disk rescan queued (job #${res.job_id}).`,
+      };
+    } catch (err) {
+      if (opts.id.value !== itemId) return;
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Failed to queue rescan.',
+      };
+    } finally {
+      if (opts.id.value === itemId) busyAction.value = null;
+    }
+  }
+
+  async function handleRefreshMetadata(): Promise<void> {
+    if (!opts.canManage.value) return;
+    const itemId = opts.id.value;
+    busyAction.value = 'refreshMetadata';
+    banner.value = null;
+    try {
+      const updated = await refreshMediaMetadata(itemId);
+      if (opts.id.value !== itemId) return;
+      opts.media.value = updated;
+      banner.value = { tone: 'ok', text: `Metadata refreshed from TMDB for "${updated.title}".` };
+      await opts.loadAll();
+    } catch (err) {
+      if (opts.id.value !== itemId) return;
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Failed to refresh metadata.',
+      };
+    } finally {
+      if (opts.id.value === itemId) busyAction.value = null;
+    }
+  }
+
+  async function handleGrabDelayedNow(delayedGrabId: string): Promise<void> {
+    if (!opts.canGrab.value) return;
+    try {
+      await grabDelayedNow(delayedGrabId);
+      banner.value = { tone: 'ok', text: 'Delayed release sent to download client.' };
+      await Promise.all([opts.loadItemQueue(), opts.loadItemHistory(1, false)]);
+    } catch (err) {
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Failed to grab delayed release.',
+      };
+    }
+  }
+
+  async function handleCancelDelayedGrab(delayedGrabId: string): Promise<void> {
+    if (!opts.canGrab.value) return;
+    try {
+      await cancelDelayedGrab(delayedGrabId);
+      banner.value = { tone: 'ok', text: 'Delayed grab cancelled.' };
+      await opts.loadItemQueue();
+    } catch (err) {
+      banner.value = {
+        tone: 'err',
+        text: err instanceof ApiClientError ? err.message : 'Failed to cancel delayed grab.',
+      };
+    }
+  }
+
+  function handleRemoveQueueEntry(payload: PendingQueueRemoval): void {
+    if (!opts.canGrab.value) return;
+    pendingQueueRemoval.value = payload;
+    removeQueueError.value = null;
+  }
+
+  async function confirmRemoveQueueEntry(): Promise<void> {
+    if (!pendingQueueRemoval.value || !opts.canGrab.value) return;
+    const itemId = opts.id.value;
+    const payload = pendingQueueRemoval.value;
+    removingQueueEntry.value = true;
+    removeQueueError.value = null;
+    try {
+      await removeQueueItem(payload.clientId, payload.externalId, {
+        blocklist: payload.blocklist,
+      });
+      if (opts.id.value !== itemId) return;
+      pendingQueueRemoval.value = null;
+      banner.value = {
+        tone: 'ok',
+        text: payload.blocklist
+          ? 'Removed from queue and added to blocklist.'
+          : 'Removed from download queue.',
+      };
+      await Promise.all([opts.loadItemQueue(), opts.loadItemHistory(1, false)]);
+    } catch (err) {
+      if (opts.id.value !== itemId) return;
+      removeQueueError.value =
+        err instanceof ApiClientError ? err.message : 'Failed to remove queue item.';
+    } finally {
+      if (opts.id.value === itemId) removingQueueEntry.value = false;
+    }
+  }
+
+  return {
+    busyAction,
+    banner,
+    pendingSuggestion,
+    pinningSuggestion,
+    pendingQueueRemoval,
+    removingQueueEntry,
+    removeQueueError,
+    resetActionState,
+    handleRoutingSuggestion,
+    dismissAndPinSuggestion,
+    handleMoveQueued,
+    handleAutoSearch,
+    handleRescan,
+    handleRefreshMetadata,
+    handleGrabDelayedNow,
+    handleCancelDelayedGrab,
+    handleRemoveQueueEntry,
+    confirmRemoveQueueEntry,
+  };
+}

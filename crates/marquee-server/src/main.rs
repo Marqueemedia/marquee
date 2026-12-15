@@ -1,0 +1,322 @@
+use std::future::IntoFuture;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+use marquee_core::{AppRuntime, JobEngine, OutboxDispatcher, SecretKey};
+use marquee_db::DbPools;
+use marquee_integrations::HttpClientFactory;
+use marquee_server::{ProxyConfig, build_router};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "marquee",
+    version,
+    about = "Marquee v2.0 — Self-contained media management platform"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the Marquee HTTP server (default)
+    Serve,
+    /// Probe the local Marquee `/healthz` endpoint (exits 0 on HTTP 200, 1 otherwise)
+    Healthcheck,
+    /// Print the `/api/v1` OpenAPI 3.1 document (used for `ui/src/api/schema.d.ts` codegen)
+    Openapi {
+        /// Write to this file instead of stdout
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Commands::Serve) {
+        Commands::Serve => run_server().await,
+        Commands::Healthcheck => run_healthcheck().await,
+        Commands::Openapi { output } => export_openapi(output),
+    }
+}
+
+fn resolve_healthcheck_target(bind_raw: &str) -> Result<(SocketAddr, String)> {
+    let parsed: SocketAddr = bind_raw
+        .trim()
+        .parse()
+        .with_context(|| format!("Invalid MARQUEE_BIND socket address: '{bind_raw}'"))?;
+    let target_ip = match parsed.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    let port = parsed.port();
+    let target = SocketAddr::new(target_ip, port);
+    let host_header = match target_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    Ok((target, host_header))
+}
+
+async fn probe_healthz(target: SocketAddr, host_header: &str, timeout: Duration) -> Result<()> {
+    let req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: marquee-healthcheck\r\n\r\n"
+    );
+    tokio::time::timeout(timeout, async {
+        let mut stream = tokio::net::TcpStream::connect(target)
+            .await
+            .with_context(|| format!("Failed to connect to {target}"))?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .context("Failed to send healthcheck HTTP request")?;
+        stream
+            .flush()
+            .await
+            .context("Failed to flush healthcheck HTTP request")?;
+
+        let mut reader = BufReader::new(stream.take(4096));
+        let mut status_line = String::new();
+        let n = reader
+            .read_line(&mut status_line)
+            .await
+            .context("Failed to read healthcheck HTTP response")?;
+        if n == 0 {
+            bail!("Healthcheck received empty response from {target}");
+        }
+        let trimmed = status_line.trim();
+        let mut parts = trimmed.split_ascii_whitespace();
+        let proto = parts.next().unwrap_or_default();
+        let code = parts.next().unwrap_or_default();
+        if proto.starts_with("HTTP/") && code == "200" {
+            Ok(())
+        } else {
+            bail!("Healthcheck failed with status line: '{trimmed}'")
+        }
+    })
+    .await
+    .context("Healthcheck timed out")?
+}
+
+async fn run_healthcheck() -> Result<()> {
+    let bind_raw = std::env::var("MARQUEE_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.0.0.0:9898".to_string());
+    let (target, host_header) = resolve_healthcheck_target(&bind_raw)?;
+    probe_healthz(target, &host_header, Duration::from_secs(4)).await
+}
+
+fn export_openapi(output: Option<PathBuf>) -> Result<()> {
+    let doc = marquee_server::openapi_document();
+    let json = serde_json::to_string_pretty(&doc).context("Failed to serialize OpenAPI document")?;
+    match output {
+        Some(path) => std::fs::write(&path, json)
+            .with_context(|| format!("Failed to write {}", path.display()))?,
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+async fn run_server() -> Result<()> {
+    let config_dir = std::env::var("CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./config"));
+    let log_dir = config_dir.join("logs");
+    let _log_guard = marquee_server::logging::init_file_logging(&log_dir, "info")?;
+
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        let db_path = config_dir.join("marquee.sqlite");
+        marquee_db::pools::sqlite_url_for_path(&db_path)
+    });
+    let bind_addr: SocketAddr = std::env::var("MARQUEE_BIND")
+        .unwrap_or_else(|_| "0.0.0.0:9898".to_string())
+        .parse()
+        .context("Invalid MARQUEE_BIND socket address")?;
+    let secret_env = std::env::var("MARQUEE_SECRET_KEY").ok();
+
+    let secret_key = Arc::new(SecretKey::load_or_create(secret_env.as_deref(), &config_dir)?);
+    let db = DbPools::connect_and_migrate(&database_url).await?;
+    let runtime = Arc::new(AppRuntime::with_options(
+        db,
+        secret_key.clone(),
+        secret_key.source,
+        HttpClientFactory::from_config_dir(&config_dir),
+        config_dir.clone(),
+    ));
+
+    // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.
+    let persisted_general = runtime.settings.get_general_saved().await.ok().flatten();
+    if !marquee_server::logging::is_rust_log_overridden()
+        && let Some(ref general) = persisted_general
+    {
+        marquee_server::logging::apply_log_level(&general.log_level);
+    }
+
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind to {bind_addr}"))?;
+
+    let _ = runtime.jobs.recover_all_in_flight_on_startup().await?;
+    let _ = runtime.outbox.recover_all_in_flight_on_startup().await?;
+    if let Err(err) = runtime.settings.get_or_create_calendar_feed_token().await {
+        tracing::warn!(error = %err, "failed pre-seeding calendar feed token on startup");
+    }
+    JobEngine::spawn_workers(runtime.clone());
+    OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
+
+    let proxy = ProxyConfig::from_env_and_general(persisted_general.as_ref());
+    let app = build_router(runtime.clone(), proxy);
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        addr = %bind_addr,
+        log_dir = %log_dir.display(),
+        "marquee v2 listening"
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_token = runtime.shutdown.clone();
+    let mut serve_fut = std::pin::pin!(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // Cancel runtime immediately so long-lived SSE connections terminate and unblock serve drain.
+            shutdown_token.cancel();
+            let _ = shutdown_tx.send(());
+        })
+        .into_future()
+    );
+
+    tokio::select! {
+        res = &mut serve_fut => {
+            res.context("HTTP server exited with error")?;
+        }
+        _ = shutdown_rx => {
+            tracing::info!("shutdown signal received; draining active HTTP connections (max 6s)");
+            match tokio::time::timeout(Duration::from_secs(6), &mut serve_fut).await {
+                Ok(res) => {
+                    res.context("HTTP server exited with error during drain")?;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "HTTP graceful drain timeout (6s) elapsed with active client connections; proceeding to runtime shutdown"
+                    );
+                }
+            }
+        }
+    }
+
+    let drained = runtime.shutdown_gracefully(Duration::from_secs(10)).await;
+    if !drained {
+        tracing::warn!("graceful shutdown drain timeout elapsed with active background tasks");
+    }
+    runtime.db.close_gracefully().await;
+    tracing::info!("marquee v2 shut down cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_healthcheck_target_maps_unspecified_and_preserves_explicit_binds() {
+        let (addr, host) = resolve_healthcheck_target("0.0.0.0:9898").unwrap();
+        assert_eq!(addr, "127.0.0.1:9898".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, "127.0.0.1:9898");
+
+        let (addr, host) = resolve_healthcheck_target("[::]:9898").unwrap();
+        assert_eq!(addr, "[::1]:9898".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, "[::1]:9898");
+
+        let (addr, host) = resolve_healthcheck_target("[::1]:8080").unwrap();
+        assert_eq!(addr, "[::1]:8080".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, "[::1]:8080");
+
+        let (addr, host) = resolve_healthcheck_target("192.168.1.50:9000").unwrap();
+        assert_eq!(addr, "192.168.1.50:9000".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, "192.168.1.50:9000");
+
+        let (addr, host) = resolve_healthcheck_target("[fd00::42]:9898").unwrap();
+        assert_eq!(addr, "[fd00::42]:9898".parse::<SocketAddr>().unwrap());
+        assert_eq!(host, "[fd00::42]:9898");
+
+        assert!(resolve_healthcheck_target("not-a-socket-addr").is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_healthz_accepts_200_and_rejects_503() {
+        // 1. 200 OK succeeds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+        probe_healthz(addr, &addr.to_string(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        // 2. 503 fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        assert!(
+            probe_healthz(addr, &addr.to_string(), Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+    }
+}

@@ -1,0 +1,97 @@
+/**
+ * Typed `/api/v1/events` Server-Sent Events contract (mirrors
+ * `marquee_core::events::DomainEvent`). The shell store owns the single
+ * EventSource; views subscribe through `useSseEvent()`.
+ */
+
+export interface SseEventMap {
+  'job.started': { type: 'job_started'; job_id: string; kind: string; library_id: string | null };
+  'job.progress': {
+    type: 'job_progress';
+    job_id: string;
+    kind: string;
+    current: number;
+    total: number;
+    message: string | null;
+  };
+  'job.completed': { type: 'job_completed'; job_id: string; kind: string };
+  'job.failed': { type: 'job_failed'; job_id: string; kind: string; error: string };
+  'media.updated': { type: 'media_updated'; media_item_id: string; reason: string };
+  'queue.updated': { type: 'queue_updated' };
+  'download.imported': {
+    type: 'download_imported';
+    tracked_download_id: string;
+    media_item_id: string | null;
+    title: string;
+    is_upgrade: boolean;
+  };
+  'download.failed': {
+    type: 'download_failed';
+    tracked_download_id: string;
+    media_item_id: string | null;
+    title: string;
+    reason: string;
+  };
+  'health.updated': { type: 'health_updated' };
+  /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
+  'system.resync': { missed: number };
+}
+
+export type SseEventName = keyof SseEventMap;
+
+export const SSE_EVENT_NAMES: SseEventName[] = [
+  'job.started',
+  'job.progress',
+  'job.completed',
+  'job.failed',
+  'media.updated',
+  'queue.updated',
+  'download.imported',
+  'download.failed',
+  'health.updated',
+  'system.resync',
+];
+
+export type SseHandler<K extends SseEventName> = (payload: SseEventMap[K]) => void;
+
+/** Small typed emitter used by the shell store to fan SSE events out to views. */
+export class SseEmitter {
+  private readonly handlers = new Map<SseEventName, Set<(payload: unknown) => void>>();
+
+  on<K extends SseEventName>(name: K, handler: SseHandler<K>): () => void {
+    let set = this.handlers.get(name);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(name, set);
+    }
+    const wrapped = handler as (payload: unknown) => void;
+    set.add(wrapped);
+    return () => {
+      set?.delete(wrapped);
+    };
+  }
+
+  emit<K extends SseEventName>(name: K, payload: SseEventMap[K]): void {
+    const set = this.handlers.get(name);
+    if (!set) return;
+    for (const handler of [...set]) {
+      try {
+        handler(payload);
+      } catch (err) {
+        console.error(`[sse] handler for ${name} failed`, err);
+      }
+    }
+  }
+
+  clear(): void {
+    this.handlers.clear();
+  }
+}
+
+export function parseSsePayload<K extends SseEventName>(raw: string): SseEventMap[K] | null {
+  try {
+    return JSON.parse(raw) as SseEventMap[K];
+  } catch {
+    return null;
+  }
+}

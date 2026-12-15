@@ -1,0 +1,174 @@
+//! Embedded single-page application serving for the Vue frontend (`ui/dist/`).
+//!
+//! - Hashed Vite bundles under `/assets/*` are served with immutable long-lived caching.
+//! - `index.html` (and every SPA deep link) is served with `no-cache` and a `<base href>`
+//!   injected from `PUBLIC_URL`, so subpath reverse-proxy installs resolve relative assets
+//!   and the router base correctly.
+//! - `/api/*`, `/arr/*`, `/radarr/api*`, and `/sonarr/api*` never fall back to the SPA.
+
+use std::borrow::Cow;
+
+use axum::{
+    body::Body,
+    http::{HeaderValue, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use rust_embed::RustEmbed;
+
+use crate::error::ApiError;
+use crate::proxy::ProxyConfigHandle;
+
+#[derive(RustEmbed)]
+#[folder = "../../ui/dist"]
+#[allow_missing = true]
+struct UiAssets;
+
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+const NO_CACHE: &str = "no-cache";
+
+const MISSING_UI_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Marquee</title></head><body><h1>Marquee</h1><p>The web UI bundle is not embedded in this build. Run <code>npm --prefix ui run build</code> and rebuild <code>marquee-server</code>.</p></body></html>";
+
+/// Returns true when a path belongs to an API surface that must never return the SPA shell.
+fn is_api_path(path: &str) -> bool {
+    let p = path.trim_start_matches('/').to_ascii_lowercase();
+    p == "api"
+        || p.starts_with("api/")
+        || p == "arr"
+        || p.starts_with("arr/")
+        || p.starts_with("radarr/api")
+        || p.starts_with("sonarr/api")
+        || p == "healthz"
+}
+
+fn html_attr_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Injects `<base href="{base_path}/">` right after `<head>` so relative Vite asset URLs
+/// (`./assets/*`) and the client router resolve under the configured `PUBLIC_URL` subpath.
+pub fn inject_base_path(index_html: &str, base_path: &str) -> String {
+    let href = format!("{}/", base_path.trim_end_matches('/'));
+    let tag = format!("<base href=\"{}\" />", html_attr_escape(&href));
+    if let Some(pos) = index_html.find("<head>") {
+        let insert_at = pos + "<head>".len();
+        let mut out = String::with_capacity(index_html.len() + tag.len() + 4);
+        out.push_str(&index_html[..insert_at]);
+        out.push_str("\n    ");
+        out.push_str(&tag);
+        out.push_str(&index_html[insert_at..]);
+        out
+    } else {
+        format!("{tag}{index_html}")
+    }
+}
+
+fn index_response(base_path: &str, head_only: bool) -> Response {
+    let html = match UiAssets::get("index.html") {
+        Some(file) => inject_base_path(&String::from_utf8_lossy(&file.data), base_path),
+        None => MISSING_UI_HTML.to_string(),
+    };
+    let body = if head_only { Body::empty() } else { Body::from(html) };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, NO_CACHE)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn asset_response(path: &str, data: Cow<'static, [u8]>, etag: String, head_only: bool) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path.starts_with("assets/") {
+        IMMUTABLE_CACHE
+    } else {
+        NO_CACHE
+    };
+    let body = if head_only { Body::empty() } else { Body::from(data) };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CACHE_CONTROL, cache);
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        builder = builder.header(header::ETAG, val);
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Router fallback serving embedded UI files and SPA deep links.
+pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: Uri) -> Response {
+    let proxy = proxy_handle.snapshot();
+    let path = uri.path();
+    if is_api_path(path) {
+        return ApiError::NotFound.into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let head_only = method == Method::HEAD;
+    let rel = path.trim_start_matches('/');
+    let mounted_base_path = proxy.mounted_base_path.as_str();
+
+    if rel.is_empty() || rel == "index.html" {
+        return index_response(mounted_base_path, head_only);
+    }
+
+    if !rel.contains("..")
+        && let Some(file) = UiAssets::get(rel)
+    {
+        let hash = file.metadata.sha256_hash();
+        let etag = format!(
+            "\"{}\"",
+            hash.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        return asset_response(rel, file.data, etag, head_only);
+    }
+
+    // Missing hashed bundles must 404 instead of returning HTML (prevents MIME confusion).
+    if rel.starts_with("assets/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    index_response(mounted_base_path, head_only)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_paths_never_fall_back() {
+        assert!(is_api_path("/api/v1/unknown"));
+        assert!(is_api_path("/api"));
+        assert!(is_api_path("/arr/library/1/api/v3/movie"));
+        assert!(is_api_path("/radarr/api/v3/x"));
+        assert!(is_api_path("/sonarr/api"));
+        assert!(!is_api_path("/library/3"));
+        assert!(!is_api_path("/apiary"));
+        assert!(!is_api_path("/settings/general"));
+    }
+
+    #[test]
+    fn base_path_is_injected_and_escaped() {
+        let html = "<!doctype html><html><head><title>x</title></head></html>";
+        let root = inject_base_path(html, "");
+        assert!(root.contains("<base href=\"/\" />"));
+        let sub = inject_base_path(html, "/marquee");
+        assert!(sub.contains("<base href=\"/marquee/\" />"));
+        let hostile = inject_base_path(html, "/a\"><script>");
+        assert!(!hostile.contains("<script>"));
+        assert!(hostile.contains("&quot;&gt;&lt;script&gt;"));
+    }
+}

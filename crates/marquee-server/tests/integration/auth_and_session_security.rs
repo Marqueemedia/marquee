@@ -1,0 +1,710 @@
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use serde_json::json;
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use marquee_core::{
+    AppRuntime, ExternalAuthService, GeneralSettings, UpdateAuthSettingsInput, UpdateUserInput,
+};
+use marquee_server::{ProxyConfig, build_router};
+
+use crate::common::{boot_admin_env, send_json};
+
+async fn boot_env() -> (TempDir, Arc<AppRuntime>, axum::Router, marquee_core::AuthPrincipal, String) {
+    let mut proxy = ProxyConfig::default();
+    proxy.public_origin = Some("https://marquee.example.com".to_string());
+    boot_admin_env("auth_session_security.sqlite", proxy).await
+}
+
+#[tokio::test]
+async fn external_auth_and_session_security() {
+    let (_dir, runtime, app, admin, _api_key) = boot_env().await;
+
+    // 1. REV4-001: External auth with Admin's email + auto_provision=false MUST NOT link to Admin.
+    let mut auth_settings = runtime.settings.get_auth().await.unwrap().settings;
+    auth_settings.forward_auth.enabled = true;
+    auth_settings.forward_auth.auto_provision = false;
+    auth_settings.plex.enabled = true;
+    auth_settings.plex.auto_provision = false;
+    auth_settings.plex.require_server_access = true;
+    auth_settings.plex.allowed_machine_ids = vec!["allowed-machine-1".to_string()];
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_settings.clone(),
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let takeover_attempt = runtime
+        .external_auth
+        .authenticate_forward_auth(
+            "attacker_sub",
+            Some("admin@example.com"),
+            &[],
+            marquee_core::AuditContext::default(),
+        )
+        .await;
+    assert!(
+        takeover_attempt.is_err(),
+        "Unlinked external identity must NOT auto-link to Admin by email"
+    );
+
+    // 2. REV4-002: Plex server access enforcement via /api/v2/resources.
+    let plex_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9001,
+            "code": "ABCD"
+        })))
+        .mount(&plex_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/9001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authToken": "plex-secret-token"
+        })))
+        .mount(&plex_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "clientIdentifier": "unauthorized-machine-9", "provides": "server" }
+        ])))
+        .mount(&plex_mock)
+        .await;
+
+    let ext_auth = ExternalAuthService::new(
+        runtime.db.clone(),
+        runtime.auth.clone(),
+        runtime.settings.clone(),
+        runtime.http_factory.clone(),
+    )
+    .with_plex_api_base(plex_mock.uri());
+
+    let pin = ext_auth.plex_start().await.expect("plex_start");
+    let poll_err = ext_auth
+        .plex_poll(pin.pin_id, marquee_core::AuditContext::default())
+        .await;
+    assert!(
+        matches!(poll_err, Err(marquee_core::CoreError::Forbidden(_))),
+        "Plex poll must reject user without access to allowed_machine_ids, got: {poll_err:?}"
+    );
+
+    // 3. REV4-004: POST /api/v1/auth/login returns 403 when local_auth_enabled=false.
+    let mut disabled_local = auth_settings.clone();
+    disabled_local.local_auth_enabled = false;
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: disabled_local,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    let (login_status, login_err_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "StrongPassword123!" })),
+    )
+    .await;
+    assert_eq!(login_status, StatusCode::FORBIDDEN);
+    // REV4-028: ErrorEnvelope includes request_id on 4xx JSON responses.
+    assert!(
+        login_err_body["request_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "ErrorEnvelope must include request_id: {login_err_body}"
+    );
+
+    // Re-enable local auth for session revocation test.
+    runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_settings,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    // 4. REV4-005 & Audit 07 #1: OIDC callback is POST-only with CSRF guard & state cookie check.
+    let (oidc_get_status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/auth/oidc/callback?state=fake&code=abc",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(oidc_get_status, StatusCode::METHOD_NOT_ALLOWED);
+
+    let oidc_no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/oidc/callback")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "state": "fake", "code": "abc" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oidc_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let (oidc_cb_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/oidc/callback",
+        None,
+        Some(json!({ "state": "fake", "code": "abc" })),
+    )
+    .await;
+    assert_eq!(oidc_cb_status, StatusCode::UNAUTHORIZED);
+
+    let (oidc_start_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/oidc/start",
+        None,
+        Some(json!({ "redirect_uri": "https://evil.attacker.test/callback" })),
+    )
+    .await;
+    assert_eq!(oidc_start_status, StatusCode::BAD_REQUEST);
+
+    // 5. REV4-009: Password change revokes persisted DB sessions (not just cache).
+    let (_p, raw_tok) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login_local");
+    assert!(runtime.auth.authenticate_session(&raw_tok).await.is_ok());
+
+    runtime
+        .iam
+        .update_user(
+            admin.user_id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: Some("NewStrongPassword456!".to_string()),
+                role_ids: None,
+                disabled: None,
+            },
+            Some(admin.user_id),
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("update password");
+
+    let post_change = runtime.auth.authenticate_session(&raw_tok).await;
+    assert!(
+        post_change.is_err(),
+        "Old session token must be rejected from DB after password change"
+    );
+
+    // 6. REV4-008: Backup restore invalidates ConfigStore cache immediately.
+    let orig_gen = GeneralSettings {
+        instance_name: "Original Name".to_string(),
+        ..Default::default()
+    };
+    runtime.settings.update_general(orig_gen).await.unwrap();
+    let backup = runtime.system.create_backup(Some("pre")).await.unwrap();
+
+    let mut changed_gen = runtime.settings.get_general().await.unwrap();
+    changed_gen.instance_name = "Mutated Name".to_string();
+    runtime.settings.update_general(changed_gen).await.unwrap();
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Mutated Name"
+    );
+
+    runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore_backup");
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Original Name",
+        "ConfigStore cache must be invalidated after restore_backup"
+    );
+}
+
+
+#[tokio::test]
+async fn plex_pin_cookie_password_rate_limit_and_subpath_healthz() {
+    let (_dir, runtime, app, _admin, _api_key) = boot_env().await;
+
+    // 1. AUD-B1-001: POST /api/v1/auth/plex/poll must reject requests missing or mismatching marquee_plex_pin cookie.
+    let res_no_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header("X-Requested-With", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"pin_id": 12345}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    let res_wrong_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/plex/poll")
+                .header("X-Requested-With", "Marquee")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, "marquee_plex_pin=99999")
+                .body(Body::from(r#"{"pin_id": 12345}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_wrong_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. AUD-B1-005: POST /api/v1/auth/change-password must be protected by auth_rate_limit_middleware.
+    let (_p, session_tok) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login admin");
+    let mut saw_rate_limit = false;
+    for _ in 0..30 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/change-password")
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("marquee_session={session_tok}"))
+                    .body(Body::from(
+                        r#"{"current_password":"WrongPassword1!","new_password":"AnotherPassword1!"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_rate_limit = true;
+            break;
+        }
+    }
+    assert!(
+        saw_rate_limit,
+        "POST /api/v1/auth/change-password must be rate-limited"
+    );
+
+    // 3. AUD-B1-009: Root /healthz remains reachable when PUBLIC_URL has a subpath.
+    let mut subpath_proxy = ProxyConfig::default();
+    subpath_proxy.base_path = "/marquee".to_string();
+    let subpath_app = build_router(runtime.clone(), subpath_proxy);
+
+    let root_health = subpath_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_health.status(), StatusCode::OK);
+
+    let nested_health = subpath_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/marquee/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nested_health.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn backup_restore_requires_interactive_admin_session_and_import_blocks_symlink_escape() {
+    let (_dir, runtime, app, _admin, admin_api_key) = boot_env().await;
+
+    // Seed a valid backup snapshot on disk.
+    let backup = runtime
+        .system
+        .create_backup(Some("rbac-check"))
+        .await
+        .expect("create backup");
+    let backup_bytes = runtime
+        .system
+        .read_backup_bytes(&backup.filename)
+        .await
+        .expect("read backup");
+    let backup_content = String::from_utf8(backup_bytes).unwrap();
+
+    // 1. Admin API key MUST be rejected with 403 on both restore_backup and restore_backup_upload.
+    let res_api_restore = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/system/backups/{}/restore", backup.filename))
+                .header("X-Api-Key", &admin_api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_api_restore.status(), StatusCode::FORBIDDEN);
+
+    let upload_body = serde_json::json!({
+        "filename": "uploaded.json",
+        "content": backup_content,
+    })
+    .to_string();
+    let res_api_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups/restore-upload")
+                .header("X-Api-Key", &admin_api_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_api_upload.status(), StatusCode::FORBIDDEN);
+
+    // 2. Interactive user with system.settings ONLY (missing system.users) MUST get 403 on restore.
+    let settings_only_role = runtime
+        .iam
+        .create_role(
+            marquee_core::SaveRoleInput {
+                name: "SettingsOnly".to_string(),
+                description: Some("Has system.settings but not system.users".to_string()),
+                permissions: vec!["system.settings".to_string(), "library.view".to_string()],
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create role");
+    runtime
+        .iam
+        .create_user(
+            marquee_core::CreateUserInput {
+                username: "settings_op".to_string(),
+                email: Some("op@example.com".to_string()),
+                password: Some("StrongPassword123!".to_string()),
+                role_ids: vec![settings_only_role.id],
+                disabled: false,
+            },
+            None,
+            marquee_core::AuditContext::default(),
+        )
+        .await
+        .expect("create settings_op");
+    let (_, op_session) = runtime
+        .auth
+        .login_local("settings_op", "StrongPassword123!", None, None)
+        .await
+        .expect("login settings_op");
+
+    let res_op_restore = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/system/backups/{}/restore", backup.filename))
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_op_restore.status(), StatusCode::FORBIDDEN);
+
+    let res_op_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups/restore-upload")
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={op_session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_op_upload.status(), StatusCode::FORBIDDEN);
+
+    // 3. Interactive Admin session (has system.settings + system.users) succeeds with 200 OK.
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .expect("login admin");
+    let res_admin_restore = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/system/backups/{}/restore", backup.filename))
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_admin_restore.status(), StatusCode::OK);
+
+    let res_admin_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/system/backups/restore-upload")
+                .header("X-Requested-With", "Marquee")
+                .header(header::COOKIE, format!("marquee_v2_session={admin_session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_admin_upload.status(), StatusCode::OK);
+
+    // 4. POST /api/v1/media-management/import blocks symlink confinement bypass for non-system.settings callers.
+    #[cfg(unix)]
+    {
+        let media_tmp = tempfile::tempdir().unwrap();
+        let allowed_root = media_tmp.path().join("movies");
+        let outside_dir = media_tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_video = outside_dir.join("Secret.2024.1080p.mkv");
+        std::fs::write(&outside_video, b"secret-data").unwrap();
+        let symlink_sub = allowed_root.join("escape");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_sub).unwrap();
+
+        let _lib = runtime
+            .libraries
+            .create(marquee_core::CreateLibraryInput {
+                name: "Scoped Movies".to_string(),
+                media_type: marquee_domain::MediaType::Movie,
+                default_quality_profile_id: None,
+                scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
+                scan_quality_profile_id: None,
+                scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+                default_monitor_preset: marquee_domain::MonitorPreset::All,
+                default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+                default_use_season_folders: true,
+                monitor_on_scan: false,
+                enabled: true,
+                root_folders: vec![allowed_root.to_string_lossy().to_string()],
+                default_tag_ids: vec![],
+            })
+            .await
+            .expect("create library");
+
+        let mgr_role = runtime
+            .iam
+            .create_role(
+                marquee_core::SaveRoleInput {
+                    name: "LibImporter".to_string(),
+                    description: None,
+                    permissions: vec![
+                        "library.view".to_string(),
+                        "library.manage".to_string(),
+                        "library.delete".to_string(),
+                    ],
+                },
+                None,
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .expect("create mgr role");
+        runtime
+            .iam
+            .create_user(
+                marquee_core::CreateUserInput {
+                    username: "lib_mgr".to_string(),
+                    email: Some("mgr@example.com".to_string()),
+                    password: Some("StrongPassword123!".to_string()),
+                    role_ids: vec![mgr_role.id],
+                    disabled: false,
+                },
+                None,
+                marquee_core::AuditContext::default(),
+            )
+            .await
+            .expect("create lib_mgr");
+        let (_, mgr_session) = runtime
+            .auth
+            .login_local("lib_mgr", "StrongPassword123!", None, None)
+            .await
+            .expect("login lib_mgr");
+
+        let escape_body = serde_json::json!({
+            "source_path": symlink_sub.join("Secret.2024.1080p.mkv").to_string_lossy(),
+            "version_target_id": 1,
+            "mode": "copy",
+            "replace_existing": false
+        })
+        .to_string();
+
+        let res_escape = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/media-management/import")
+                    .header("X-Requested-With", "Marquee")
+                    .header(header::COOKIE, format!("marquee_v2_session={mgr_session}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(escape_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res_escape.status(),
+            StatusCode::FORBIDDEN,
+            "intermediate symlink under allowed root must be rejected with 403"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wave_1b_iam_anti_escalation_over_http_for_delegated_users_and_scoped_keys() {
+    let (_dir, runtime, app, admin, _admin_key) = boot_env().await;
+
+    let roles = runtime.iam.list_roles().await.unwrap();
+    let admin_role_id = roles.iter().find(|r| r.name == "Admin").unwrap().id.as_i64();
+
+    // Create a scoped API key on the Admin account restricted to `system.users` ONLY.
+    let (_, users_only_key) = runtime
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "UsersOnlyKey",
+            Some(vec!["system.users".to_string()]),
+        )
+        .await
+        .unwrap();
+
+    // Scoped key with only `system.users` CANNOT create a role with `system.settings`.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        Some(&users_only_key),
+        Some(json!({
+            "name": "EscalatedRole",
+            "permissions": ["system.settings"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Scoped key with only `system.users` CANNOT create a user with the Admin role.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        Some(&users_only_key),
+        Some(json!({
+            "username": "sneaky_admin",
+            "password": "SneakyPassword123!",
+            "role_ids": [admin_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Scoped key with only `system.users` CANNOT reset Admin's password.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/iam/users/{}", admin.user_id),
+        Some(&users_only_key),
+        Some(json!({ "password": "HijackedPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Scoped key CAN create a role with `system.users` (subset of its own permissions).
+    let (st, created_role) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        Some(&users_only_key),
+        Some(json!({
+            "name": "DelegatedHelper",
+            "permissions": ["system.users"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let helper_role_id = created_role["id"].as_str().unwrap().parse::<i64>().unwrap();
+
+    // Create a user with only `DelegatedHelper`, then verify that user CANNOT grant themselves `system.settings`.
+    let (st, created_user) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        Some(&users_only_key),
+        Some(json!({
+            "username": "helper_user",
+            "password": "HelperPassword123!",
+            "role_ids": [helper_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let helper_uid = created_user["id"].as_str().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/iam/users/{helper_uid}/overrides"),
+        Some(&users_only_key),
+        Some(json!({
+            "overrides": [{ "permission": "system.settings", "effect": "grant" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+

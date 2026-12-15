@@ -1,0 +1,346 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use marquee_domain::QualityProfileId;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use marquee_db::DbPools;
+use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::resilience::HttpResilience;
+
+use crate::acquisition::cdh::{
+    CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler,
+    ProwlarrSyncJobHandler, RssSyncJobHandler, TargetSearchJobHandler,
+};
+use crate::acquisition::{
+    AcquisitionService, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
+    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
+};
+use crate::auth::AuthService;
+use crate::catalog::{
+    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH,
+    MetadataRefreshJobHandler,
+};
+use crate::config_store::ConfigStore;
+use crate::crypto::{SecretKey, SecretKeySource};
+use crate::events::EventBus;
+use crate::external_auth::ExternalAuthService;
+use crate::iam::{
+    AuditLogPruningJobHandler, IamService, JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP,
+    SessionCleanupJobHandler,
+};
+use crate::importer::{
+    ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
+    OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
+};
+use crate::jobs::{JobContext, JobEngine, JobHandler};
+use crate::libraries::LibraryService;
+use crate::media_fs::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+};
+use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
+use crate::notifications::{NotificationOutboxHandler, NotificationService};
+use crate::outbox::{OutboxDispatcher, OutboxHandler, RoutingOutboxHandler};
+use crate::quality::{
+    JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
+};
+use crate::read_models::ReadModelService;
+use crate::routing::{
+    JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
+};
+use crate::scanner::{
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
+    ScannerService,
+};
+use crate::settings::{
+    AnimeMappingSyncJobHandler, CrossSeedOutboxHandler, ImdbRatingsSyncJobHandler,
+    JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, SettingsService,
+};
+use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
+use crate::tags::TagService;
+use crate::targets::{
+    JOB_TARGET_MOVE, TargetLockRegistry, TargetMoveJobHandler, TargetService,
+};
+
+struct RecomputeProfileCutoffsHandler;
+
+#[async_trait]
+impl JobHandler for RecomputeProfileCutoffsHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let profile_id = ctx
+            .payload
+            .get("quality_profile_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+            .ok_or_else(|| anyhow::anyhow!("Missing quality_profile_id in job payload"))?;
+        let recomputed = ctx
+            .runtime
+            .targets
+            .recompute_cutoffs_for_profile(QualityProfileId::new(profile_id))
+            .await?;
+        Ok(Some(json!({
+            "quality_profile_id": profile_id,
+            "targets_recomputed": recomputed,
+        })))
+    }
+}
+
+/// Instance-owned runtime container holding all pools, services, semaphores,
+/// event buses, and cooperative shutdown primitives (zero process-global `OnceLock` statics).
+#[derive(Clone)]
+pub struct AppRuntime {
+    pub db: DbPools,
+    pub secret_key: Arc<SecretKey>,
+    pub config_store: ConfigStore,
+    pub auth: AuthService,
+    pub tags: TagService,
+    pub libraries: LibraryService,
+    pub quality: QualityService,
+    pub routing: RoutingService,
+    pub catalog: CatalogService,
+    pub targets: TargetService,
+    pub scanner: ScannerService,
+    pub importer: ImportService,
+    pub acquisition: AcquisitionService,
+    pub media_servers: MediaServerService,
+    pub notifications: NotificationService,
+    pub settings: SettingsService,
+    pub system: SystemService,
+    pub read_models: ReadModelService,
+    pub iam: IamService,
+    pub external_auth: ExternalAuthService,
+    pub http_factory: HttpClientFactory,
+    pub http_resilience: HttpResilience,
+    pub jobs: JobEngine,
+    pub outbox: OutboxDispatcher,
+    pub events: EventBus,
+    pub shutdown: CancellationToken,
+    pub tasks: TaskTracker,
+    pub ffprobe_semaphore: Arc<Semaphore>,
+    pub started_at: DateTime<Utc>,
+}
+
+impl AppRuntime {
+    pub fn new(db: DbPools, secret_key: Arc<SecretKey>) -> Self {
+        Self::with_http_factory(db, secret_key, HttpClientFactory::new_default())
+    }
+
+    pub fn with_http_factory(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        http_factory: HttpClientFactory,
+    ) -> Self {
+        let data_dir = std::env::var("MARQUEE_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("./data"));
+        let source = secret_key.source;
+        Self::with_options(
+            db,
+            secret_key,
+            source,
+            http_factory,
+            data_dir,
+        )
+    }
+
+    pub fn with_options(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+    ) -> Self {
+        let started_at = Utc::now();
+        let tasks = TaskTracker::new();
+        let events = EventBus::new();
+        let config_store = ConfigStore::new(db.clone(), secret_key.clone());
+        let auth = AuthService::new(db.clone()).with_task_tracker(tasks.clone());
+        let jobs = JobEngine::new(db.clone(), events.clone());
+        let quality = QualityService::new(db.clone())
+            .with_jobs(jobs.clone())
+            .with_config_store(config_store.clone());
+        let tags = TagService::new(db.clone()).with_quality(quality.clone());
+        let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
+        let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
+        let catalog = CatalogService::new(db.clone(), events.clone());
+        let target_locks = Arc::new(TargetLockRegistry::new());
+        let targets = TargetService::new(
+            db.clone(),
+            quality.clone(),
+            config_store.clone(),
+            events.clone(),
+        )
+        .with_routing(routing.clone())
+        .with_jobs(jobs.clone())
+        .with_target_locks(target_locks.clone());
+        let outbox = OutboxDispatcher::new(db.clone());
+        let ffprobe_semaphore = Arc::new(Semaphore::new(2));
+        let http_resilience = HttpResilience::new();
+        let settings = SettingsService::new(config_store.clone(), http_factory.clone())
+            .with_http_resilience(http_resilience.clone());
+        let scanner = ScannerService::new(
+            db.clone(),
+            config_store.clone(),
+            quality.clone(),
+            catalog.clone(),
+            targets.clone(),
+            settings.clone(),
+            events.clone(),
+            ffprobe_semaphore.clone(),
+        )
+        .with_target_locks(target_locks);
+        let importer = ImportService::new(
+            db.clone(),
+            config_store.clone(),
+            quality.clone(),
+            events.clone(),
+            ffprobe_semaphore.clone(),
+        )
+        .with_routing(routing.clone())
+        .with_data_dir(data_dir.clone());
+        let acquisition = AcquisitionService::new(
+            db.clone(),
+            secret_key.clone(),
+            config_store.clone(),
+            quality.clone(),
+            importer.clone(),
+            events.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+        )
+        .with_data_dir(data_dir.clone());
+        let media_servers =
+            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
+        let notifications =
+            NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
+        let system = SystemService::new(
+            db.clone(),
+            config_store.clone(),
+            settings.clone(),
+            started_at,
+            secret_key_source,
+            data_dir,
+        );
+        let read_models =
+            ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+        let iam = IamService::new(db.clone(), auth.clone());
+        let external_auth = ExternalAuthService::new(
+            db.clone(),
+            auth.clone(),
+            settings.clone(),
+            http_factory.clone(),
+        );
+
+        jobs.register_handler_sync(
+            JOB_RECOMPUTE_PROFILE_CUTOFFS,
+            Arc::new(RecomputeProfileCutoffsHandler),
+        );
+        jobs.register_handler_sync(JOB_PROFILE_SYNC, Arc::new(ProfileSyncJobHandler));
+        jobs.register_handler_sync(JOB_LIBRARY_SCAN, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_LIBRARY_RESCAN, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_LIBRARY_SCAN_ALL, Arc::new(LibraryScanJobHandler));
+        jobs.register_handler_sync(JOB_METADATA_REFRESH, Arc::new(MetadataRefreshJobHandler));
+        jobs.register_handler_sync(JOB_COLLECTION_SYNC, Arc::new(CollectionSyncJobHandler));
+        jobs.register_handler_sync(JOB_RECYCLE_BIN_CLEANUP, Arc::new(RecycleBinCleanupJobHandler));
+        jobs.register_handler_sync(JOB_ORGANIZE_APPLY, Arc::new(OrganizeApplyJobHandler));
+        jobs.register_handler_sync(
+            JOB_ORGANIZE_APPLY_BULK,
+            Arc::new(OrganizeApplyBulkJobHandler),
+        );
+        jobs.register_handler_sync(JOB_RSS_SYNC, Arc::new(RssSyncJobHandler));
+        jobs.register_handler_sync(JOB_PROWLARR_SYNC, Arc::new(ProwlarrSyncJobHandler));
+        jobs.register_handler_sync(
+            JOB_MISSING_UPGRADE_SWEEP,
+            Arc::new(MissingUpgradeSweepJobHandler),
+        );
+        jobs.register_handler_sync(JOB_TARGET_SEARCH, Arc::new(TargetSearchJobHandler));
+        jobs.register_handler_sync(JOB_COMPLETED_DOWNLOAD_HANDLING, Arc::new(CdhJobHandler));
+        jobs.register_handler_sync(
+            JOB_PROCESS_DELAYED_GRABS,
+            Arc::new(ProcessDelayedGrabsJobHandler),
+        );
+        jobs.register_handler_sync(JOB_ANIME_MAPPING_SYNC, Arc::new(AnimeMappingSyncJobHandler));
+        jobs.register_handler_sync(JOB_IMDB_RATINGS_SYNC, Arc::new(ImdbRatingsSyncJobHandler));
+        jobs.register_handler_sync(JOB_CONFIG_BACKUP, Arc::new(ConfigBackupJobHandler));
+        jobs.register_handler_sync(JOB_SESSION_CLEANUP, Arc::new(SessionCleanupJobHandler));
+        jobs.register_handler_sync(JOB_AUDIT_LOG_PRUNING, Arc::new(AuditLogPruningJobHandler));
+        jobs.register_handler_sync(JOB_TARGET_MOVE, Arc::new(TargetMoveJobHandler));
+        jobs.register_handler_sync(
+            JOB_ROUTING_RECONCILE_APPLY,
+            Arc::new(RoutingReconcileApplyJobHandler),
+        );
+
+        Self {
+            db,
+            secret_key,
+            config_store,
+            auth,
+            tags,
+            libraries,
+            quality,
+            routing,
+            catalog,
+            targets,
+            scanner,
+            importer,
+            acquisition,
+            media_servers,
+            notifications,
+            settings,
+            system,
+            read_models,
+            iam,
+            external_auth,
+            http_factory,
+            http_resilience,
+            jobs,
+            outbox,
+            events,
+            shutdown: CancellationToken::new(),
+            tasks,
+            ffprobe_semaphore,
+            started_at,
+        }
+    }
+
+    /// Build the default topic-routing `OutboxHandler` wired to `MediaServerService`,
+    /// `NotificationService`, and Cross-Seed webhook delivery.
+    pub fn default_outbox_handler(&self) -> Arc<dyn OutboxHandler> {
+        Arc::new(
+            RoutingOutboxHandler::new()
+                .register(
+                    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+                    Arc::new(MediaServerOutboxHandler::new(self.media_servers.clone())),
+                )
+                .register(
+                    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+                    Arc::new(NotificationOutboxHandler::new(self.notifications.clone())),
+                )
+                .register(
+                    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK,
+                    Arc::new(CrossSeedOutboxHandler::new(
+                        self.settings.clone(),
+                        self.http_factory.clone(),
+                    )),
+                ),
+        )
+    }
+
+    /// Initiate cooperative shutdown and wait up to `drain_timeout` for background
+    /// tasks tracked by `TaskTracker` to finish cleanly, then run SQLite maintenance/checkpoint.
+    pub async fn shutdown_gracefully(&self, drain_timeout: Duration) -> bool {
+        self.shutdown.cancel();
+        self.tasks.close();
+        let drained = tokio::time::timeout(drain_timeout, self.tasks.wait())
+            .await
+            .is_ok();
+        self.db.checkpoint().await;
+        drained
+    }
+}

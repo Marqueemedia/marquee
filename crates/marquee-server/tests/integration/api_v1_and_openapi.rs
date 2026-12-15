@@ -1,0 +1,894 @@
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode};
+use serde_json::json;
+use tempfile::TempDir;
+
+use marquee_core::AppRuntime;
+
+use crate::common::{boot_test_env, send_with_raw as send};
+
+async fn test_env() -> (TempDir, Arc<AppRuntime>, axum::Router) {
+    boot_test_env("api_v1_openapi.sqlite").await
+}
+
+#[tokio::test]
+async fn openapi_spec_covers_all_v1_route_groups() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (status, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let paths = spec["paths"].as_object().expect("paths object");
+
+    let expected_paths = [
+        "/api/v1/health",
+        "/api/v1/dashboard",
+        "/api/v1/events",
+        "/api/v1/auth/status",
+        "/api/v1/auth/providers",
+        "/api/v1/auth/me/preferences",
+        "/api/v1/auth/oidc/start",
+        "/api/v1/auth/oidc/callback",
+        "/api/v1/auth/plex/start",
+        "/api/v1/auth/plex/poll",
+        "/api/v1/auth/jellyfin/login",
+        "/api/v1/auth/forward",
+        "/api/v1/iam/users",
+        "/api/v1/iam/roles",
+        "/api/v1/security/api-keys",
+        "/api/v1/security/sessions",
+        "/api/v1/security/audit-logs",
+        "/api/v1/libraries",
+        "/api/v1/libraries/browse",
+        "/api/v1/libraries/virtual",
+        "/api/v1/media",
+        "/api/v1/media/movies",
+        "/api/v1/media/series",
+        "/api/v1/targets",
+        "/api/v1/targets/bulk-edit",
+        "/api/v1/targets/{id}/move",
+        "/api/v1/routing/settings",
+        "/api/v1/routing/rules",
+        "/api/v1/routing/rules/reorder",
+        "/api/v1/routing/rules/{id}",
+        "/api/v1/routing/evaluate",
+        "/api/v1/routing/reconcile/preview",
+        "/api/v1/routing/reconcile/apply",
+        "/api/v1/episodes/monitoring",
+        "/api/v1/files/{id}",
+        "/api/v1/collections",
+        "/api/v1/wanted/missing",
+        "/api/v1/wanted/cutoff",
+        "/api/v1/calendar",
+        "/api/v1/calendar/feed.ics",
+        "/api/v1/discover/shelves",
+        "/api/v1/tags",
+        "/api/v1/quality/definitions",
+        "/api/v1/quality/profiles",
+        "/api/v1/quality/formats",
+        "/api/v1/quality/release-profiles",
+        "/api/v1/quality/delay-profiles",
+        "/api/v1/quality/sync-sources",
+        "/api/v1/quality/evaluate",
+        "/api/v1/indexers",
+        "/api/v1/indexers/search",
+        "/api/v1/indexers/rss-sync",
+        "/api/v1/downloads/clients",
+        "/api/v1/downloads/mappings",
+        "/api/v1/downloads/queue",
+        "/api/v1/downloads/grab",
+        "/api/v1/downloads/delayed",
+        "/api/v1/downloads/history",
+        "/api/v1/downloads/blocklist",
+        "/api/v1/media-management/config",
+        "/api/v1/media-management/runtime",
+        "/api/v1/media-management/hygiene",
+        "/api/v1/media-management/naming/reference",
+        "/api/v1/media-management/naming/preview",
+        "/api/v1/media-management/organize/preview-bulk",
+        "/api/v1/media-management/organize/apply-bulk",
+        "/api/v1/media-management/exclusions",
+        "/api/v1/media-servers",
+        "/api/v1/notifications",
+        "/api/v1/settings/general",
+        "/api/v1/settings/auth",
+        "/api/v1/settings/automation",
+        "/api/v1/settings/metadata",
+        "/api/v1/jobs",
+        "/api/v1/schedules",
+        "/api/v1/system/status",
+        "/api/v1/system/health",
+        "/api/v1/system/diskspace",
+        "/api/v1/system/diagnostics",
+        "/api/v1/system/fs/browse",
+        "/api/v1/system/backups",
+        "/api/v1/logs/files",
+        "/api/v1/logs/tail",
+    ];
+
+    for p in expected_paths {
+        assert!(
+            paths.contains_key(p),
+            "OpenAPI spec is missing expected path '{p}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_v1_rbac_csrf_secret_redaction_and_core_workflows() {
+    let (dir, _rt, app) = test_env().await;
+
+    // 1. Setup Admin
+    let (status, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 2. CSRF guard rejects cookie-authenticated mutation without X-Requested-With
+    let (status, _, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/general",
+        &[("Cookie", admin_cookie.as_str())],
+        Some(json!({
+            "instance_name": "ShouldFail",
+            "public_url": "",
+            "timezone": "UTC",
+            "language": "en",
+            "log_level": "info",
+            "analytics_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Untrusted proxy must be rejected on /auth/forward
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/forward",
+        &[
+            ("X-Requested-With", "Marquee"),
+            ("Remote-User", "spoofed_admin"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. Create a Viewer user via IAM and verify RBAC enforcement
+    let (status, _, _, roles_json) =
+        send(&app, Method::GET, "/api/v1/iam/roles", &admin_hdrs, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_role_id = roles_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Viewer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "viewer",
+            "password": "ViewerPassword123!",
+            "role_ids": [viewer_role_id],
+            "disabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, viewer_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "viewer",
+            "password": "ViewerPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_cookie = viewer_cookie.expect("viewer session cookie");
+    let viewer_hdrs = [
+        ("Cookie", viewer_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Viewer CAN read dashboard, calendar, browse, system status
+    for allowed in [
+        "/api/v1/dashboard",
+        "/api/v1/calendar",
+        "/api/v1/libraries/browse",
+        "/api/v1/media-management/runtime",
+        "/api/v1/system/status",
+    ] {
+        let (st, _, _, body) = send(&app, Method::GET, allowed, &viewer_hdrs, None).await;
+        assert_eq!(st, StatusCode::OK, "Viewer should be allowed GET {allowed}");
+        if allowed == "/api/v1/media-management/runtime" {
+            assert!(body["read_only_mode"].is_boolean());
+            assert!(body["recycle_bin_path"].is_null());
+        }
+    }
+
+    // Viewer CANNOT read/modify settings, IAM, audit logs, indexers
+    for denied in [
+        "/api/v1/settings/general",
+        "/api/v1/iam/users",
+        "/api/v1/security/audit-logs",
+        "/api/v1/indexers",
+    ] {
+        let (st, _, _, _) = send(&app, Method::GET, denied, &viewer_hdrs, None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Viewer should be forbidden GET {denied}"
+        );
+    }
+
+    // 5. Secret redaction across settings, media-servers, notifications, indexers, download clients
+    let (status, _, raw_meta, meta_json) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        &admin_hdrs,
+        Some(json!({
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": true,
+            "default_episode_ordering": "tmdb_aired",
+            "anime_mapping_sync_enabled": true,
+            "tmdb_api_key": "SUPER_SECRET_TMDB_KEY_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(meta_json["has_tmdb_api_key"], true);
+    assert!(!raw_meta.contains("SUPER_SECRET_TMDB_KEY_999"));
+
+    let (status, _, raw_ms, ms_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-servers",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Home Plex",
+            "server_type": "plex",
+            "base_url": "http://192.168.1.50:32400",
+            "api_token": "SUPER_SECRET_PLEX_TOKEN_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(ms_json["has_api_token"], true);
+    assert!(!raw_ms.contains("SUPER_SECRET_PLEX_TOKEN_999"));
+
+    let (status, _, raw_notif, notif_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Ops Hook",
+            "channel_type": "webhook",
+            "config": { "url": "https://hooks.example.com/marquee" },
+            "secrets": { "signing_secret": "SUPER_SECRET_HMAC_999" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(notif_json["has_signing_secret"], true);
+    assert!(!raw_notif.contains("SUPER_SECRET_HMAC_999"));
+
+    let (status, _, raw_idx, idx_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/indexers",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Local Torznab",
+            "protocol": "torznab",
+            "base_url": "http://192.168.1.51:9696",
+            "api_key": "SUPER_SECRET_INDEXER_KEY_999",
+            "categories": [2000]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(idx_json["has_api_key"], true);
+    assert!(!raw_idx.contains("SUPER_SECRET_INDEXER_KEY_999"));
+
+    let (status, _, raw_dc, dc_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/clients",
+        &admin_hdrs,
+        Some(json!({
+            "name": "qBittorrent",
+            "client_type": "qbittorrent",
+            "base_url": "http://192.168.1.52:8080",
+            "username": "admin",
+            "secret": "SUPER_SECRET_QBIT_PASS_999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(dc_json["has_secret"], true);
+    assert!(!raw_dc.contains("SUPER_SECRET_QBIT_PASS_999"));
+
+    // 6. Catalog, Quality, Library, Target, Virtual Library, Calendar .ics, and 202 Backup Job
+    let movies_dir = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+
+    let (status, _, _, lib_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Movies",
+            "media_type": "movie",
+            "root_folders": [movies_dir.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lib_id = lib_json["id"].as_str().unwrap().to_string();
+    let rf_id = lib_json["root_folders"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, _, movie_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/movies",
+        &admin_hdrs,
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "external_ids": [{ "provider": "tmdb_movie", "external_id": "438631" }],
+            "genres": ["Sci-Fi"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_str().unwrap().to_string();
+
+    let (status, _, _, target_json) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{movie_id}/targets"),
+        &admin_hdrs,
+        Some(json!({
+            "library_id": lib_id,
+            "root_folder_id": rf_id,
+            "folder_path": "Dune (2021)"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(target_json["summary"]["media_item_id"], movie_id);
+
+    let (status, _, _, browse_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/libraries/browse?include_facets=true&include_scrubber=true",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(browse_json["total"], 1);
+    assert!(browse_json["total_size_bytes"].is_number());
+    assert_eq!(browse_json["missing_count"], 1);
+    assert!(browse_json["facets"].is_object());
+    assert!(browse_json["scrubber"].is_array());
+
+    let (status, _, ics_raw, _) = send(
+        &app,
+        Method::GET,
+        "/api/v1/calendar/feed.ics",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ics_raw.contains("BEGIN:VCALENDAR"));
+
+    // Naming preview & async 202 backup job envelope
+    let (status, _, _, cfg_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-management/config",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bulk organize preview: allowed for Admin, forbidden for Viewer
+    let (status, _, _, bulk_prev_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/preview-bulk",
+        &admin_hdrs,
+        Some(json!({ "only_changed": true, "page": 1, "page_size": 50 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bulk_prev_json["total_targets_scanned"], 0);
+
+    let (status, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/organize/preview-bulk",
+        &viewer_hdrs,
+        Some(json!({ "only_changed": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _, ref_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-management/naming/reference",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ref_json["tokens"].as_array().is_some_and(|arr| arr.len() >= 25));
+    assert!(ref_json["presets"]["trash"]["movie_file_format"].as_str().is_some());
+    assert!(ref_json["presets"]["plex"]["movie_file_format"].as_str().is_some());
+    assert!(ref_json["presets"]["jellyfin"]["movie_folder_format"].as_str().is_some());
+    assert!(ref_json["ffprobe_available"].is_boolean());
+    assert!(ref_json["read_only_env_locked"].is_boolean());
+
+    let (status, _, _, preview_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media-management/naming/preview",
+        &admin_hdrs,
+        Some(cfg_json),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview_json["movie_file"].as_str().is_some());
+
+    let (status, _, _, job_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/system/backups",
+        &admin_hdrs,
+        Some(json!({ "label": "ci-check" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(job_json["kind"], "config_backup");
+    assert_eq!(job_json["state"], "queued");
+
+    // Sessions & Audit logs
+    let (status, _, _, sessions_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/sessions",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!sessions_json.as_array().unwrap().is_empty());
+
+    let (status, _, _, audit_json) = send(
+        &app,
+        Method::GET,
+        "/api/v1/security/audit-logs",
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(audit_json["total"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn routing_api_crud_simulation_reconcile_and_rbac_enforcement() {
+    let (dir, _rt, app) = test_env().await;
+
+    // 1. Setup Admin and obtain cookie + CSRF header
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "password": "StrongPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 2. Create a custom "Mover" role with library.view + library.manage (NO library.delete / system.settings)
+    let (st, _, _, role_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/roles",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Mover",
+            "description": "Can manage libraries but not delete files",
+            "permissions": ["library.view", "library.manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mover_role_id = role_json["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &admin_hdrs,
+        Some(json!({
+            "username": "mover",
+            "password": "MoverPassword123!",
+            "role_ids": [mover_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, mover_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "mover",
+            "password": "MoverPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mover_cookie = mover_cookie.expect("mover cookie");
+    let mover_hdrs = [
+        ("Cookie", mover_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 3. Settings GET/PUT + RBAC check
+    let (st, _, _, settings_json) =
+        send(&app, Method::GET, "/api/v1/routing/settings", &mover_hdrs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(settings_json["folder_layout"], "shared_folder");
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/routing/settings",
+        &mover_hdrs,
+        Some(json!({ "folder_layout": "separate_folders", "default_label_from_library": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, updated_settings) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/routing/settings",
+        &admin_hdrs,
+        Some(json!({ "folder_layout": "separate_folders", "default_label_from_library": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_settings["folder_layout"], "separate_folders");
+
+    // 4. Create two libraries, two tags, and a movie target
+    let std_dir = dir.path().join("std-movies");
+    let uhd_dir = dir.path().join("uhd-movies");
+    std::fs::create_dir_all(&std_dir).unwrap();
+    std::fs::create_dir_all(&uhd_dir).unwrap();
+
+    let (st, _, _, std_lib) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Movies",
+            "media_type": "movie",
+            "root_folders": [std_dir.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let std_lib_id = std_lib["id"].as_str().unwrap().to_string();
+    let std_rf_id = std_lib["root_folders"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _, _, uhd_lib) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "4K Movies",
+            "media_type": "movie",
+            "root_folders": [uhd_dir.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let uhd_lib_id = uhd_lib["id"].as_str().unwrap().to_string();
+    let uhd_rf_id = uhd_lib["root_folders"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _, _, tag_4k) = send(
+        &app,
+        Method::POST,
+        "/api/v1/tags",
+        &admin_hdrs,
+        Some(json!({ "name": "4k-route" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tag_4k_id = tag_4k["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, tag_alt) = send(
+        &app,
+        Method::POST,
+        "/api/v1/tags",
+        &admin_hdrs,
+        Some(json!({ "name": "alt-route" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tag_alt_id = tag_alt["id"].as_str().unwrap().to_string();
+
+    // 5. Rule CRUD + Reorder
+    let (st, _, _, rule1) = send(
+        &app,
+        Method::POST,
+        "/api/v1/routing/rules",
+        &admin_hdrs,
+        Some(json!({
+            "name": "4K Tag -> 4K Movies",
+            "priority": 10,
+            "enabled": true,
+            "media_type": "movie",
+            "target_library_id": uhd_lib_id,
+            "target_root_folder_id": uhd_rf_id,
+            "default_label": "4K",
+            "conditions": { "tag_ids": [tag_4k_id] },
+            "relocate_on_import": false,
+            "auto_move_on_retag": false,
+            "import_conflict_policy": "warn_keep_current",
+            "apply_to_unified_arr": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rule1_id = rule1["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, rule2) = send(
+        &app,
+        Method::POST,
+        "/api/v1/routing/rules",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Alt Tag -> 4K Movies",
+            "priority": 20,
+            "enabled": true,
+            "media_type": "movie",
+            "target_library_id": uhd_lib_id,
+            "target_root_folder_id": uhd_rf_id,
+            "conditions": { "tag_ids": [tag_alt_id] }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rule2_id = rule2["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, reordered) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/routing/rules/reorder",
+        &admin_hdrs,
+        Some(json!({ "rule_ids": [rule2_id, rule1_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reordered[0]["id"], rule2_id);
+    assert_eq!(reordered[1]["id"], rule1_id);
+
+    // 6. Live Evaluate
+    let (st, _, _, eval_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/routing/evaluate",
+        &mover_hdrs,
+        Some(json!({
+            "stage": "add",
+            "media_type": "movie",
+            "tag_ids": [tag_4k_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(eval_json["evaluation"]["matched_rule_id"], rule1_id);
+    assert_eq!(eval_json["resolved_label"], "4K");
+    assert_eq!(eval_json["folder_layout"], "separate_folders");
+
+    // 7. Create movie + target, retag to trigger routing_suggestion, preview reconcile
+    let (st, _, _, movie_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/movies",
+        &admin_hdrs,
+        Some(json!({
+            "title": "Dune",
+            "year": 2021,
+            "external_ids": [{ "provider": "tmdb_movie", "external_id": "438631" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, target_json) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{movie_id}/targets"),
+        &admin_hdrs,
+        Some(json!({
+            "library_id": std_lib_id,
+            "root_folder_id": std_rf_id,
+            "label": "Movies",
+            "folder_path": "Dune (2021)"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let target_id = target_json["summary"]["id"].as_str().unwrap().to_string();
+    assert_eq!(target_json["summary"]["routing_mode"], "auto");
+
+    let (st, _, _, patched_target) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/targets/{target_id}"),
+        &mover_hdrs,
+        Some(json!({ "tag_ids": [tag_4k_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        patched_target["routing_suggestion"]["matched_rule_id"],
+        rule1_id
+    );
+    assert_eq!(
+        patched_target["routing_suggestion"]["dest_library_id"],
+        uhd_lib_id
+    );
+
+    let (st, _, _, preview) = send(
+        &app,
+        Method::GET,
+        "/api/v1/routing/reconcile/preview",
+        &mover_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview.as_array().unwrap().len(), 1);
+    assert_eq!(preview[0]["version_target_id"], target_id);
+
+    // 8. RBAC for ReplaceExisting on /targets/{id}/move and /routing/reconcile/apply
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/targets/{target_id}/move"),
+        &mover_hdrs,
+        Some(json!({
+            "dest_library_id": uhd_lib_id,
+            "dest_root_folder_id": uhd_rf_id,
+            "collision_action": { "action": "replace_existing", "replace_target_id": "9999" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, move_job) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/targets/{target_id}/move"),
+        &mover_hdrs,
+        Some(json!({
+            "dest_library_id": uhd_lib_id,
+            "dest_root_folder_id": uhd_rf_id,
+            "collision_action": { "action": "keep_both" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(move_job["kind"], "target_move");
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/routing/reconcile/apply",
+        &mover_hdrs,
+        Some(json!({
+            "items": [{
+                "version_target_id": target_id,
+                "dest_library_id": uhd_lib_id,
+                "dest_root_folder_id": uhd_rf_id,
+                "collision_action": { "action": "replace_existing", "replace_target_id": "9999" }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, reconcile_job) = send(
+        &app,
+        Method::POST,
+        "/api/v1/routing/reconcile/apply",
+        &admin_hdrs,
+        Some(json!({
+            "items": [{
+                "version_target_id": target_id,
+                "dest_library_id": uhd_lib_id,
+                "dest_root_folder_id": uhd_rf_id,
+                "collision_action": { "action": "replace_existing", "replace_target_id": "9999" }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(reconcile_job["kind"], "routing_reconcile_apply");
+
+    // 9. Delete rule
+    let (st, _, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/routing/rules/{rule2_id}"),
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

@@ -1,0 +1,215 @@
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::{ReleaseProfileView, SaveReleaseProfileInput};
+use marquee_domain::quality::compiled::CompileWarning;
+use marquee_domain::{IndexerId, ReleaseProfileId, TagId};
+
+use super::{MAX_RELEASE_TERMS, MAX_TAG_IDS, default_true, validate_vec_bound};
+use crate::error::ApiError;
+use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReleaseProfileResponse {
+    pub id: ReleaseProfileId,
+    pub name: String,
+    pub enabled: bool,
+    pub required: Vec<String>,
+    pub ignored: Vec<String>,
+    pub indexer_id: Option<IndexerId>,
+    pub tag_ids: Vec<TagId>,
+    pub compile_warnings: Vec<CompileWarning>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<ReleaseProfileView> for ReleaseProfileResponse {
+    fn from(v: ReleaseProfileView) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            enabled: v.enabled,
+            required: v.required,
+            ignored: v.ignored,
+            indexer_id: v.indexer_id,
+            tag_ids: v.tag_ids,
+            compile_warnings: v.compile_warnings,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SaveReleaseProfileBody {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub required: Vec<String>,
+    #[serde(default)]
+    pub ignored: Vec<String>,
+    pub indexer_id: Option<IndexerId>,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/release-profiles",
+    tag = "Quality",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "List release profiles", body = [ReleaseProfileResponse]))
+)]
+async fn list_release_profiles(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<ReleaseProfileResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let rows = state.runtime.quality.list_release_profiles().await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/quality/release-profiles",
+    tag = "Quality",
+    request_body = SaveReleaseProfileBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 201, description = "Release profile created", body = ReleaseProfileResponse))
+)]
+async fn create_release_profile(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<SaveReleaseProfileBody>,
+) -> Result<(StatusCode, Json<ReleaseProfileResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    validate_vec_bound("required", body.required.len(), MAX_RELEASE_TERMS)?;
+    validate_vec_bound("ignored", body.ignored.len(), MAX_RELEASE_TERMS)?;
+    validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
+    let saved = state
+        .runtime
+        .quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: body.name,
+            enabled: body.enabled,
+            required: body.required,
+            ignored: body.ignored,
+            indexer_id: body.indexer_id,
+            tag_ids: body.tag_ids,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(saved.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/quality/release-profiles/{id}",
+    tag = "Quality",
+    params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Release profile detail", body = ReleaseProfileResponse))
+)]
+async fn get_release_profile(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<ReleaseProfileResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let rp = state
+        .runtime
+        .quality
+        .get_release_profile(ReleaseProfileId::new(id))
+        .await?;
+    Ok(Json(rp.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/quality/release-profiles/{id}",
+    tag = "Quality",
+    params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
+    request_body = SaveReleaseProfileBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Release profile updated", body = ReleaseProfileResponse))
+)]
+async fn update_release_profile(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<SaveReleaseProfileBody>,
+) -> Result<Json<ReleaseProfileResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    validate_vec_bound("required", body.required.len(), MAX_RELEASE_TERMS)?;
+    validate_vec_bound("ignored", body.ignored.len(), MAX_RELEASE_TERMS)?;
+    validate_vec_bound("tag_ids", body.tag_ids.len(), MAX_TAG_IDS)?;
+    let updated = state
+        .runtime
+        .quality
+        .update_release_profile(
+            ReleaseProfileId::new(id),
+            SaveReleaseProfileInput {
+                name: body.name,
+                enabled: body.enabled,
+                required: body.required,
+                ignored: body.ignored,
+                indexer_id: body.indexer_id,
+                tag_ids: body.tag_ids,
+            },
+        )
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/quality/release-profiles/{id}",
+    tag = "Quality",
+    params(("id" = ReleaseProfileId, Path, description = "Release profile ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Release profile deleted"))
+)]
+async fn delete_release_profile(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    state
+        .runtime
+        .quality
+        .delete_release_profile(ReleaseProfileId::new(id))
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "quality.release_profile_deleted",
+            None,
+            &ctx,
+            json!({ "release_profile_id": id }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_release_profiles, create_release_profile))
+        .routes(routes!(
+            get_release_profile,
+            update_release_profile,
+            delete_release_profile
+        ))
+}

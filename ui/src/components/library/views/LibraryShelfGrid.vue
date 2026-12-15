@@ -1,0 +1,42 @@
+<script setup lang="ts">
+import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
+import type { BrowseTargetCardResponse } from '@/api/libraries';
+import { cardProgress, cardTone, cardVersions } from '@/lib/libraryCard';
+
+defineProps<{
+  items: BrowseTargetCardResponse[];
+  gridClass: string;
+  libraryId: string | null;
+  libraryNames: Record<string, string>;
+  selectMode: boolean;
+  selectedIds: Set<string>;
+  inspectedTargetId: string | null;
+}>();
+
+const emit = defineEmits<{
+  openCard: [card: BrowseTargetCardResponse];
+  toggleSelect: [targetId: string];
+}>();
+</script>
+
+<template>
+  <div class="grid" :class="gridClass">
+    <ObiPosterPlate
+      v-for="card in items"
+      :key="String(card.version_target_id)"
+      :title="card.title"
+      :year="card.year"
+      :poster-url="card.poster_url"
+      :media-type="card.media_type"
+      :status="cardTone(card)"
+      :versions="cardVersions(card, libraryId, libraryNames)"
+      :progress="cardProgress(card)"
+      :monitored="card.monitored"
+      :selectable="selectMode"
+      :checked="selectedIds.has(String(card.version_target_id))"
+      :selected="inspectedTargetId === String(card.version_target_id)"
+      @select="emit('openCard', card)"
+      @toggle-check="emit('toggleSelect', String(card.version_target_id))"
+    />
+  </div>
+</template>

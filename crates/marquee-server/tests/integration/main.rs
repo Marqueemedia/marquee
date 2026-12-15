@@ -1,0 +1,10 @@
+mod common;
+
+mod api_v1_and_openapi;
+mod arr_v3_ecosystem;
+mod audit_logging;
+mod auth_and_session_security;
+mod proxy_and_forward_auth;
+mod smoke;
+mod vertical_slice;
+mod wave4_security_and_automation;

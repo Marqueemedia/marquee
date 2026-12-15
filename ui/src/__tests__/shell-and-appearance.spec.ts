@@ -1,0 +1,185 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import AppShell from '@/components/shell/AppShell.vue';
+import GlobalSearch from '@/components/shell/GlobalSearch.vue';
+import { i18n } from '@/i18n';
+import { routes } from '@/router';
+import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
+import AppearanceSettings from '@/views/account/AppearanceSettings.vue';
+
+function buildTestRouter() {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes,
+  });
+}
+
+function seedAdminAuth() {
+  const auth = useAuthStore();
+  auth.initialized = true;
+  auth.ready = true;
+  auth.demoPreview = true;
+  auth.principal = {
+    user_id: 'u-1',
+    username: 'admin',
+    email: 'admin@example.com',
+    roles: ['Admin'],
+    permissions: [
+      'library.view',
+      'library.manage',
+      'calendar.view',
+      'queue.view',
+      'queue.manage',
+      'system.settings',
+      'system.users',
+    ],
+    read_only_mode: false,
+  };
+
+  const shell = useShellStore();
+  shell.libraries = [
+    {
+      id: '1',
+      name: 'Movies',
+      media_type: 'movie',
+      default_quality_profile_id: null,
+      scan_quality_profile_mode: 'none',
+      scan_label_mode: 'auto',
+      scan_quality_profile_id: null,
+      default_monitor_preset: 'all',
+      default_minimum_availability: 'released',
+      default_use_season_folders: true,
+      monitor_on_scan: false,
+      enabled: true,
+      root_folders: [],
+      default_tags: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+  ];
+  shell.queueSummary = { active_count: 3, downloading_count: 2, failed_count: 0 };
+  shell.unmatchedCount = 7;
+  return { auth, shell };
+}
+
+describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    setActivePinia(createPinia());
+  });
+
+  it('AppShell renders Main mode with operational order, Read-Only banner, and Settings mode filter', async () => {
+    const router = buildTestRouter();
+    await router.push('/library/1');
+    await router.isReady();
+
+    const { auth } = seedAdminAuth();
+
+    const wrapper = mount(AppShell, {
+      global: {
+        plugins: [i18n, router],
+        stubs: { teleport: true },
+      },
+      slots: {
+        default: '<div data-test="workspace-slot">Workspace</div>',
+      },
+    });
+
+    // Topbar breadcrumb shows LIBRARIES / Movies
+    expect(wrapper.find('header').text()).toContain('LIBRARIES');
+    expect(wrapper.find('header').text()).toContain('Movies');
+
+    // Operational activity order: Queue -> Wanted -> Unmatched -> Calendar -> Collections -> Discover
+    const navText = wrapper.find('nav').text();
+    const queueIdx = navText.indexOf('Queue');
+    const wantedIdx = navText.indexOf('Wanted');
+    const unmatchedIdx = navText.indexOf('Unmatched');
+    const calendarIdx = navText.indexOf('Calendar');
+    const collectionsIdx = navText.indexOf('Collections');
+    const discoverIdx = navText.indexOf('Discover');
+    expect(queueIdx).toBeGreaterThan(-1);
+    expect(queueIdx).toBeLessThan(wantedIdx);
+    expect(wantedIdx).toBeLessThan(unmatchedIdx);
+    expect(unmatchedIdx).toBeLessThan(calendarIdx);
+    expect(calendarIdx).toBeLessThan(collectionsIdx);
+    expect(collectionsIdx).toBeLessThan(discoverIdx);
+
+    // Read-Only banner toggles reactively
+    expect(wrapper.find('[data-readonly-banner]').exists()).toBe(false);
+    auth.readOnlyMode = true;
+    await flushPromises();
+    expect(wrapper.find('[data-readonly-banner]').exists()).toBe(true);
+
+    // Switch to Settings Mode and filter live
+    await router.push('/settings/general');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Back to Marquee');
+    const filterInput = wrapper.find('input[placeholder="Filter settings…"]');
+    expect(filterInput.exists()).toBe(true);
+    await filterInput.setValue('qbittorrent');
+    await flushPromises();
+    expect(wrapper.find('nav').text()).toContain('Download Clients');
+    expect(wrapper.find('nav').text()).not.toContain('Users & Roles');
+  });
+
+  it('GlobalSearch renders IN LIBRARY and DISCOVER · TMDB sections in demo preview', async () => {
+    const router = buildTestRouter();
+    await router.push('/');
+    await router.isReady();
+    seedAdminAuth();
+
+    const wrapper = mount(GlobalSearch, {
+      global: {
+        plugins: [i18n, router],
+      },
+    });
+
+    const input = wrapper.find('input[type="search"]');
+    await input.trigger('focus');
+    await input.setValue('Dune');
+    // Wait past 160ms debounce
+    await new Promise((resolve) => setTimeout(resolve, 210));
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('IN LIBRARY');
+    expect(wrapper.text()).toContain('Dune: Part Two');
+    expect(wrapper.text()).toContain('DISCOVER · TMDB');
+    expect(wrapper.text()).toContain('Dune: Messiah');
+  });
+
+  it('AppearanceSettings switches all 7 presets, Dark/Light mode, and Corner Radius live', async () => {
+    const router = buildTestRouter();
+    await router.push('/account/appearance');
+    await router.isReady();
+    seedAdminAuth();
+
+    const wrapper = mount(AppearanceSettings, {
+      global: {
+        plugins: [i18n, router],
+        stubs: { teleport: true },
+      },
+    });
+
+    await wrapper.find('[data-preset-card="emerald"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-preset')).toBe('emerald');
+
+    await wrapper.find('[data-radius-option="rounded"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-radius')).toBe('rounded');
+
+    const lightBtn = wrapper
+      .findAll('[role="radio"]')
+      .find((b) => b.text().includes('Light'));
+    expect(lightBtn).toBeDefined();
+    await lightBtn!.trigger('click');
+    expect(document.documentElement.getAttribute('data-mode')).toBe('light');
+    expect(lightBtn!.attributes('tabindex')).toBe('0');
+
+    // Keyboard arrow navigation across the radiogroup moves selection & roving tabindex
+    await lightBtn!.trigger('keydown', { key: 'ArrowLeft' });
+    expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
+    expect(lightBtn!.attributes('tabindex')).toBe('-1');
+  });
+});

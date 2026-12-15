@@ -1,0 +1,401 @@
+{
+  "app": {
+    "name": "Marquee",
+    "version": "v2.0"
+  },
+  "common": {
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "reset": "Reset",
+    "resetDefaults": "Reset Defaults",
+    "search": "Search",
+    "loading": "Loading…",
+    "empty": "Nothing to display",
+    "auto": "Auto",
+    "defaultBadge": "v2 Default",
+    "add": "Add",
+    "inspect": "Inspect",
+    "filters": "Filters",
+    "active": "Active",
+    "inactive": "Inactive",
+    "monitored": "Monitored",
+    "unmonitored": "Unmonitored",
+    "demoPreview": "Preview Mode",
+    "demoPreviewDesc": "Backend API unreachable in standalone Vite dev mode — running interactive local preview."
+  },
+  "status": {
+    "ok": "Cutoff Met",
+    "warn": "Upgrade Wanted",
+    "err": "Missing",
+    "info": "Downloading",
+    "muted": "Unmonitored",
+    "accent": "Available"
+  },
+  "nav": {
+    "sections": {
+      "overview": "OVERVIEW",
+      "libraries": "LIBRARIES",
+      "virtual": "VIRTUAL",
+      "activity": "ACTIVITY",
+      "account": "ACCOUNT",
+      "settings": "SETTINGS",
+      "search": "SEARCH"
+    },
+    "items": {
+      "dashboard": "Dashboard",
+      "queue": "Queue",
+      "wanted": "Wanted",
+      "unmatched": "Unmatched",
+      "calendar": "Calendar",
+      "collections": "Collections",
+      "discover": "Discover",
+      "settings": "Settings",
+      "backToMarquee": "Back to Marquee",
+      "profile": "Profile",
+      "appearance": "Appearance & Theme",
+      "signOut": "Sign out",
+      "searchPage": "Global Search"
+    },
+    "settingsGroups": {
+      "mediaLibraries": "MEDIA & LIBRARIES",
+      "acquisition": "ACQUISITION",
+      "integrations": "INTEGRATIONS",
+      "accessIdentity": "ACCESS & IDENTITY",
+      "system": "SYSTEM"
+    },
+    "settingsPages": {
+      "libraries": {
+        "label": "Libraries & Roots",
+        "desc": "Manage physical libraries, root folders, and virtual libraries."
+      },
+      "versions": {
+        "label": "Versions & Multi-Library",
+        "desc": "Version folder layout, automatic library routing rules, live simulator, and reconciliation."
+      },
+      "mediaManagement": {
+        "label": "Media Management",
+        "desc": "Naming templates, hardlink behavior, recycle bin, and Safe Mode."
+      },
+      "quality": {
+        "label": "Quality & Profiles",
+        "desc": "Quality definitions, profiles, custom formats, SeaDex scoring, and TRaSH/Profilarr sync."
+      },
+      "indexers": {
+        "label": "Indexers & Profiles",
+        "desc": "Newznab/Torznab indexers, Prowlarr sync, release & delay profiles, and RSS/search automation."
+      },
+      "downloads": {
+        "label": "Download Clients",
+        "desc": "Download clients, remote path mappings, completed download handling, seeding, and stalled cleanup."
+      },
+      "mediaServers": {
+        "label": "Media Servers",
+        "desc": "Plex, Jellyfin, and Emby library refresh integrations."
+      },
+      "integrations": {
+        "label": "External Apps",
+        "desc": "*arr v3 shims, Cross-Seed webhooks, and Native API / Homepage widget."
+      },
+      "metadata": {
+        "label": "Metadata",
+        "desc": "TMDB, TVDB, TVMaze, AniList, and poster language preferences."
+      },
+      "notifications": {
+        "label": "Notifications",
+        "desc": "Discord, ntfy, Gotify, Pushover, Telegram, and webhook alerts."
+      },
+      "auth": {
+        "label": "Authentication",
+        "desc": "Local login, OIDC SSO, Plex, Jellyfin, and Forward-Auth settings."
+      },
+      "iam": {
+        "label": "Users & Roles",
+        "desc": "User accounts, RBAC roles, and per-user permission overrides."
+      },
+      "security": {
+        "label": "Security & API Keys",
+        "desc": "API keys, active sessions, and audit logs."
+      },
+      "general": {
+        "label": "Network & URLs",
+        "desc": "PUBLIC_URL subpath routing, trusted proxies, and proxy diagnostics."
+      },
+      "system": {
+        "label": "System & Health",
+        "desc": "Runtime telemetry, disk space, SSE stream, logs, backups, and tasks."
+      }
+    },
+    "settingsFilterPlaceholder": "Filter settings…",
+    "settingsNoMatches": "No settings match \"{query}\"",
+    "collapseSidebar": "Collapse sidebar",
+    "expandSidebar": "Expand sidebar",
+    "openMenu": "Open navigation menu",
+    "closeMenu": "Close navigation menu",
+    "toggleTheme": "Toggle Dark / Light mode",
+    "openSearch": "Open search",
+    "sseLive": "SSE LIVE",
+    "sseConnecting": "CONNECTING",
+    "sseOffline": "STANDBY",
+    "healthNoticesTooltip": "Settings ({count} health notices)"
+  },
+  "readOnly": {
+    "badge": "READ-ONLY",
+    "message": "Safe Mode is active — file imports, renames, and deletions are blocked.",
+    "envLocked": "Locked via MARQUEE_READ_ONLY",
+    "manageLink": "Media Management →"
+  },
+  "search": {
+    "placeholder": "Search library & discover…",
+    "mobilePlaceholder": "Search library, TMDB, or releases…",
+    "shortcutHint": "⌘K",
+    "inLibrary": "IN LIBRARY",
+    "people": "PEOPLE",
+    "discoverTmdb": "DISCOVER · TMDB",
+    "addAction": "+ Add",
+    "inLibraryBadge": "IN LIBRARY",
+    "inLibraryCount": "{count} in library",
+    "noResults": "No matches for \"{query}\"",
+    "typePrompt": "Type at least 2 characters to search across libraries and TMDB.",
+    "searching": "Searching…",
+    "keyboardHint": "↑↓ Navigate · ↵ Open · Esc Close",
+    "viewAll": "View all →"
+  },
+  "appearance": {
+    "subtitle": "Customize typography-first color themes, Dark/Light mode, language, and architectural corner geometry. Preferences save per user and apply instantly.",
+    "language": {
+      "title": "Language & Locale",
+      "description": "Select the interface display language or follow your browser locale automatically.",
+      "label": "Display Language",
+      "autoOption": "Auto (Browser: {locale})",
+      "activeLabel": "Active: {locale}"
+    },
+    "colorMode": {
+      "title": "Color Mode",
+      "description": "Switch between Dark, Light, or follow your operating system preference.",
+      "resolvedNote": "Currently rendering: {mode}",
+      "modes": {
+        "dark": "Dark",
+        "light": "Light",
+        "system": "System"
+      },
+      "descriptions": {
+        "dark": "Low-glare dark surfaces for comfortable cinema browsing.",
+        "light": "Bright, crisp surfaces for daytime readability.",
+        "system": "Automatically match your operating system appearance."
+      }
+    },
+    "presets": {
+      "title": "Color Theme",
+      "description": "Choose a color palette for surfaces, accents, and highlights across Dark & Light modes.",
+      "active": "Active",
+      "items": {
+        "neutral": {
+          "name": "Neutral",
+          "desc": "Clean monochrome zinc surfaces with crisp high-contrast accents."
+        },
+        "amber": {
+          "name": "Cinema Amber",
+          "desc": "Warm theater gold accents inspired by classic marquee signage."
+        },
+        "cobalt": {
+          "name": "Cobalt",
+          "desc": "Cool slate surfaces paired with a vibrant sapphire blue accent."
+        },
+        "emerald": {
+          "name": "Emerald",
+          "desc": "Deep charcoal neutrals with crisp emerald green highlights."
+        },
+        "violet": {
+          "name": "Violet",
+          "desc": "Subtle indigo-tinted surfaces with an electric violet accent."
+        },
+        "crimson": {
+          "name": "Crimson",
+          "desc": "Bold cinema red accents on neutral dark and light surfaces."
+        },
+        "oled": {
+          "name": "Midnight OLED",
+          "desc": "True pitch-black dark background with crisp sky-blue accents."
+        }
+      }
+    },
+    "radius": {
+      "title": "Corner Radius",
+      "description": "Adjust global corner rounding across cards, inputs, and buttons.",
+      "items": {
+        "sharp": {
+          "label": "Sharp",
+          "value": "2px"
+        },
+        "compact": {
+          "label": "Compact",
+          "value": "4px"
+        },
+        "standard": {
+          "label": "Standard",
+          "value": "6px"
+        },
+        "rounded": {
+          "label": "Rounded",
+          "value": "8px"
+        }
+      }
+    },
+    "preview": {
+      "title": "Live Preview",
+      "description": "Preview buttons, badges, inputs, and active theme colors in real time.",
+      "primaryBtn": "Primary Action",
+      "secondaryBtn": "Secondary",
+      "outlineBtn": "Outline",
+      "badgeRemux": "2160p Remux",
+      "badgeDv": "Dolby Vision",
+      "badgeMonitored": "Monitored",
+      "searchPlaceholder": "Search library...",
+      "activeAccent": "Active accent",
+      "toggleReadOnly": "Preview Read-Only Banner",
+      "openModal": "Open Modal",
+      "modalTitle": "Confirm Version Policy",
+      "modalSubtitle": "ArchitecturalModal closes only via Cancel, X, or Escape — never backdrop clicks.",
+      "modalBody": "This modal verifies corner geometry, 1px hairline framing, keyboard Escape handling, and explicit close controls across Dark and Light presets.",
+      "tabs": {
+        "all": "All Titles",
+        "upgrades": "Upgrades",
+        "missing": "Missing"
+      },
+      "inspectorTitle": "Version Targets",
+      "inspectorSubtitle": "Click any poster card to inspect its targets without losing scroll position.",
+      "selectMode": "Selection Mode",
+      "openDetails": "Inspector Open",
+      "cfScore": "CF Score"
+    },
+    "syncStatus": {
+      "savedLocal": "Saved locally",
+      "syncedAccount": "Synced to account",
+      "saving": "Saving…"
+    },
+    "resetConfirm": {
+      "title": "Reset Appearance to Defaults",
+      "message": "Reset your theme preset, color mode, corner geometry, and display language back to Marquee defaults?",
+      "confirm": "Reset Defaults"
+    }
+  },
+  "auth": {
+    "login": {
+      "title": "Sign in to Marquee",
+      "subtitle": "Enter your local credentials to access your libraries and acquisition pipelines.",
+      "username": "Username",
+      "password": "Password",
+      "submit": "Sign In",
+      "signingIn": "Signing in…",
+      "failed": "Sign in failed. Verify your username and password."
+    },
+    "setup": {
+      "title": "Initialize Marquee v2",
+      "subtitle": "Create the primary administrator account for this instance.",
+      "username": "Admin Username",
+      "email": "Email (Optional)",
+      "password": "Password",
+      "submit": "Create Admin & Continue",
+      "creating": "Creating account…"
+    }
+  },
+  "placeholder": {
+    "phaseNotice": "Scheduled for Phase {phase}",
+    "description": "The v2 AppShell, navigation rail, GlobalSearch, and Modernist Obi token engine are live. Full view implementation for {route} lands in Phase {phase}.",
+    "goAppearance": "Customize Theme & Appearance"
+  },
+  "settingsNetwork": {
+    "subtitle": "Configure your external public URL, reverse-proxy trust, and CSP framing policy, and inspect live proxy headers.",
+    "tabsAria": "Network and URLs sections",
+    "tabProxy": "Proxy & URLs",
+    "tabDiagnostics": "Proxy & Auth Diagnostics",
+    "loading": "Loading network settings…",
+    "retry": "Retry",
+    "loadFailed": "Failed to load network settings.",
+    "diagLoadFailed": "Failed to load proxy diagnostics.",
+    "saveFailed": "Failed to save network settings.",
+    "savedImmediate": "Reverse-proxy settings saved and applied immediately.",
+    "savedRestartRequired": "Reverse-proxy settings saved. Restart Marquee to mount the updated subpath.",
+    "instanceSaved": "Instance identity settings saved.",
+    "unsavedChanges": "Unsaved changes",
+    "unsavedLeaveTitle": "Leave Without Saving?",
+    "unsavedLeaveMessage": "You have unsaved network or instance settings. Leaving this page will discard those changes.",
+    "unsavedLeaveConfirm": "Leave Without Saving",
+    "unsavedLeaveStay": "Stay",
+    "restartBannerTitle": "Restart required to apply subpath change",
+    "restartBannerBody": "Marquee is currently mounted at {mounted}, while your saved Public URL uses {active}. Restart Marquee so routes and assets mount under the new subpath.",
+    "proxyCardTitle": "Reverse Proxy & Public URL",
+    "proxyCardDesc": "Select how Marquee is reached so CSRF origin checks, Secure cookies, and OIDC callbacks work behind tunnels or reverse proxies.",
+    "peerIpLabel": "Peer IP",
+    "trustedBadge": "Trusted Proxy",
+    "untrustedBadge": "Direct / Untrusted",
+    "trustIp": "Trust IP",
+    "presetLabel": "How do you access Marquee?",
+    "recommendedConfig": "Recommended Proxy Snippet",
+    "copy": "Copy",
+    "copied": "Copied",
+    "publicUrlLabel": "Public URL",
+    "useCurrentUrl": "Use Current URL",
+    "publicUrlHint": "External origin used for CSRF validation, OIDC/Plex callbacks, and optional subpath mounting (e.g. https://marquee.example.com). Session cookies set Secure when HTTPS is detected via X-Forwarded-Proto: https.",
+    "trustedProxiesLabel": "Trusted Proxies (CIDRs / IPs)",
+    "trustedProxiesHint": "Comma-separated IPs or CIDRs allowed to supply X-Forwarded-* headers. Never use 0.0.0.0/0.",
+    "frameAncestorsLabel": "CSP frame-ancestors",
+    "frameAncestorsHint": "Controls iframe embedding (e.g. 'self', 'none', or 'self' https://home.example.com for Homarr/Organizr). Wildcard * is blocked.",
+    "liveApplyNote": "Public URL, Trusted Proxies, and CSP apply immediately with no restart.",
+    "saveProxy": "Save Proxy Settings",
+    "saving": "Saving…",
+    "discard": "Discard",
+    "instanceCardTitle": "Instance Identity & Runtime",
+    "instanceCardDesc": "Display name, timezone, default language, and live log verbosity.",
+    "instanceName": "Instance Name",
+    "timezone": "Timezone",
+    "timezoneHint": "Display metadata only — UI timestamps use your browser's local timezone.",
+    "language": "Default Language",
+    "languageHint": "Reserved for future localization (English only at present).",
+    "logLevel": "Log Level",
+    "saveInstance": "Save Instance Settings",
+    "diagTitle": "Live Proxy & Auth Diagnostics",
+    "diagDesc": "Headers, TCP peer IP, TLS detection, and active runtime proxy state observed on this request.",
+    "refresh": "Refresh",
+    "suggestionsTitle": "Configuration Suggestions",
+    "trustPeerAndReview": "Trust {ip} in Proxy & URLs",
+    "tcpPeerIp": "TCP Peer IP",
+    "resolvedClientIp": "Resolved Client IP",
+    "effectiveOriginTls": "Effective Origin & TLS",
+    "httpsSecureCookies": "HTTPS · Secure Cookies",
+    "httpBadge": "HTTP",
+    "activeRuntimeTitle": "Active Runtime Proxy State",
+    "activePublicUrl": "Active Public URL",
+    "activeBasePath": "Mounted / Active Path",
+    "activeTrustedCount": "Trusted Proxy Ranges",
+    "activeFrameAncestors": "Active frame-ancestors",
+    "notSet": "Not set",
+    "rangesCount": "{count} configured",
+    "observedHeadersTitle": "Observed Request Headers",
+    "forwardAuthHeaders": "Forward-Auth Headers",
+    "none": "None",
+    "callbacksTitle": "Derived Auth & Integration URLs",
+    "oidcCallback": "OIDC Redirect URI",
+    "plexCallback": "Plex / Forward-Auth URL",
+    "arrShimBase": "*arr v3 Shim Base",
+    "presets": {
+      "directLabel": "Direct (No Reverse Proxy)",
+      "directTip": "Accessed directly on your LAN without a reverse proxy. X-Forwarded-* headers are ignored.",
+      "pangolinLabel": "Pangolin / Newt Tunnel",
+      "pangolinTip": "Trusts Docker bridge and LAN tunnel subnets used by Pangolin / Newt. Set your Public URL (e.g. https://marquee.example.com) and save to immediately accept HTTPS origins.",
+      "npmLabel": "Nginx Proxy Manager",
+      "npmTip": "Trusts Docker bridge and LAN proxy subnets. Ensure NPM forwards X-Forwarded-Proto and X-Forwarded-Host.",
+      "caddyLabel": "Caddy",
+      "caddyTip": "Caddy forwards standard X-Forwarded-* headers automatically when using reverse_proxy.",
+      "traefikLabel": "Traefik",
+      "traefikTip": "Trusts standard Docker and Kubernetes Traefik ingress networks.",
+      "cloudflareLabel": "Cloudflare Tunnel (cloudflared)",
+      "cloudflareTip": "Trusts local cloudflared bridge subnets. Set TRUST_CF_CONNECTING_IP=true if you want CF-Connecting-IP prioritized.",
+      "tailscaleLabel": "Tailscale Serve",
+      "tailscaleTip": "Trusts loopback and local Tailscale proxy sidecars.",
+      "customLabel": "Custom CIDRs",
+      "customTip": "Enter specific trusted proxy IPs or CIDR ranges (or click + Trust IP on your observed Peer IP)."
+    }
+  }
+}

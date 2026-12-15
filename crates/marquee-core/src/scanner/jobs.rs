@@ -1,0 +1,212 @@
+use async_trait::async_trait;
+use marquee_db::entities::{libraries, version_targets};
+use marquee_domain::{LibraryId, VersionTargetId};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use serde_json::{Value, json};
+
+use crate::jobs::{JobContext, JobHandler};
+use super::JOB_LIBRARY_RESCAN;
+use super::types::{LibraryScanReport, ScanOptions};
+
+const MAX_JOB_RESULT_PREVIEW_ITEMS: usize = 50;
+
+fn compact_scan_report_json(report: &LibraryScanReport) -> Value {
+    let unmatched_preview: Vec<&str> = report
+        .unmatched_files
+        .iter()
+        .take(MAX_JOB_RESULT_PREVIEW_ITEMS)
+        .map(|u| u.relative_path.as_str())
+        .collect();
+    let warnings_preview: Vec<&str> = report
+        .warnings
+        .iter()
+        .take(MAX_JOB_RESULT_PREVIEW_ITEMS)
+        .map(String::as_str)
+        .collect();
+    json!({
+        "library_id": report.library_id,
+        "targets_scanned": report.targets_scanned,
+        "items_discovered": report.items_discovered,
+        "tmdb_matched": report.tmdb_matched,
+        "files_scanned": report.files_scanned,
+        "files_added": report.files_added,
+        "files_updated": report.files_updated,
+        "files_unchanged": report.files_unchanged,
+        "files_probed": report.files_probed,
+        "files_pruned": report.files_pruned,
+        "unmatched_files_count": report.unmatched_files.len(),
+        "unmatched_files_preview": unmatched_preview,
+        "warnings_count": report.warnings.len(),
+        "warnings_preview": warnings_preview,
+    })
+}
+
+pub struct LibraryScanJobHandler;
+
+#[async_trait]
+impl JobHandler for LibraryScanJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let force_reprobe = ctx
+            .payload
+            .get("force_reprobe")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| ctx.kind == JOB_LIBRARY_RESCAN);
+        let prune_missing = ctx
+            .payload
+            .get("prune_missing")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let opts = ScanOptions {
+            force_reprobe,
+            prune_missing,
+        };
+
+        if let Some(tid) = ctx
+            .payload
+            .get("version_target_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+        {
+            ctx.report_progress(0, 1, Some(format!("Scanning target {tid}")))
+                .await?;
+            let report = ctx
+                .runtime
+                .scanner
+                .scan_target(VersionTargetId::new(tid), opts, ctx.cancel.clone())
+                .await?;
+            ctx.report_progress(1, 1, Some("Target scan completed".to_string()))
+                .await?;
+            return Ok(Some(json!({
+                "report": report,
+                "message": format!("Scanned target {tid}"),
+            })));
+        }
+
+        if let Some(mid) = ctx
+            .payload
+            .get("media_item_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+        {
+            let targets = {
+                let conn = ctx.runtime.db.read().conn();
+                version_targets::Entity::find()
+                    .filter(version_targets::Column::MediaItemId.eq(mid))
+                    .order_by_asc(version_targets::Column::Id)
+                    .all(conn)
+                    .await?
+            };
+            let total = i32::try_from(targets.len().max(1)).unwrap_or(i32::MAX);
+            let mut reports = Vec::with_capacity(targets.len());
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_pruned = 0usize;
+            for (idx, target) in targets.into_iter().enumerate() {
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Media rescan job cancelled");
+                }
+                let current = i32::try_from(idx).unwrap_or(i32::MAX);
+                ctx.report_progress(
+                    current,
+                    total,
+                    Some(format!("Rescanning '{}'", target.folder_path)),
+                )
+                .await?;
+                let report = ctx
+                    .runtime
+                    .scanner
+                    .scan_target(VersionTargetId::new(target.id), opts, ctx.cancel.clone())
+                    .await?;
+                total_added += report.files_added;
+                total_updated += report.files_updated;
+                total_pruned += report.files_pruned;
+                reports.push(report);
+            }
+            ctx.report_progress(
+                total,
+                total,
+                Some(format!(
+                    "Rescanned {} target(s) ({} added, {} updated, {} pruned)",
+                    reports.len(),
+                    total_added,
+                    total_updated,
+                    total_pruned
+                )),
+            )
+            .await?;
+            return Ok(Some(json!({
+                "media_item_id": mid,
+                "targets_scanned": reports.len(),
+                "reports": reports,
+                "message": format!(
+                    "Rescanned {} target(s) for media item {} ({} added, {} updated, {} pruned)",
+                    reports.len(),
+                    mid,
+                    total_added,
+                    total_updated,
+                    total_pruned
+                ),
+            })));
+        }
+
+        if let Some(lid) = ctx
+            .payload
+            .get("library_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+        {
+            let report = ctx
+                .runtime
+                .scanner
+                .scan_library_with_progress(
+                    LibraryId::new(lid),
+                    opts,
+                    ctx.cancel.clone(),
+                    Some(&ctx),
+                )
+                .await?;
+            return Ok(Some(json!({
+                "report": compact_scan_report_json(&report),
+                "message": format!(
+                    "Scanned library {} ({} discovered, {} file(s) added, {} pruned)",
+                    lid, report.items_discovered, report.files_added, report.files_pruned
+                ),
+            })));
+        }
+
+        let enabled_libs = {
+            let conn = ctx.runtime.db.read().conn();
+            libraries::Entity::find()
+                .filter(libraries::Column::Enabled.eq(true))
+                .order_by_asc(libraries::Column::Id)
+                .all(conn)
+                .await?
+        };
+        let total = i32::try_from(enabled_libs.len()).unwrap_or(i32::MAX);
+        let mut reports = Vec::with_capacity(enabled_libs.len());
+        for (idx, lib) in enabled_libs.into_iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                anyhow::bail!("Library scan job cancelled");
+            }
+            let current = i32::try_from(idx).unwrap_or(i32::MAX);
+            ctx.report_progress(current, total, Some(format!("Scanning library '{}'", lib.name)))
+                .await?;
+            let report = ctx
+                .runtime
+                .scanner
+                .scan_library_with_progress(
+                    LibraryId::new(lib.id),
+                    opts,
+                    ctx.cancel.clone(),
+                    Some(&ctx),
+                )
+                .await?;
+            reports.push(compact_scan_report_json(&report));
+        }
+        ctx.report_progress(total, total, Some("All enabled libraries scanned".to_string()))
+            .await?;
+
+        Ok(Some(json!({
+            "libraries": reports,
+            "message": format!("Scanned {} enabled library(ies)", total),
+        })))
+    }
+}
+

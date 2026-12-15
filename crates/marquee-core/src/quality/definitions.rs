@@ -1,0 +1,189 @@
+use marquee_db::entities::quality_definitions;
+use marquee_domain::QualityDefinitionId;
+use marquee_domain::quality::{GlobalSizeLimits, TierSizeLimit, preset_size_limits};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+
+use super::types::{QualityDefinitionView, UpdateQualityDefinitionInput};
+use super::QualityService;
+use crate::error::CoreError;
+
+impl QualityService {
+    pub async fn list_quality_definitions(&self) -> Result<Vec<QualityDefinitionView>, CoreError> {
+        let rows = quality_definitions::Entity::find()
+            .order_by_asc(quality_definitions::Column::Id)
+            .all(self.db.read().conn())
+            .await?;
+        Ok(rows.into_iter().map(model_to_definition_view).collect())
+    }
+
+    pub async fn update_quality_definition(
+        &self,
+        id: QualityDefinitionId,
+        input: UpdateQualityDefinitionInput,
+    ) -> Result<QualityDefinitionView, CoreError> {
+        if !input.min_mb_per_min.is_finite() || input.min_mb_per_min < 0.0 {
+            return Err(CoreError::validation(
+                "min_mb_per_min must be a finite non-negative number",
+                Some("min_mb_per_min"),
+            ));
+        }
+        if let Some(max) = input.max_mb_per_min
+            && (!max.is_finite() || max < 0.0 || max < input.min_mb_per_min)
+        {
+            return Err(CoreError::validation(
+                "max_mb_per_min must be finite and >= min_mb_per_min",
+                Some("max_mb_per_min"),
+            ));
+        }
+        if let Some(pref) = input.preferred_mb_per_min {
+            if !pref.is_finite() || pref < input.min_mb_per_min {
+                return Err(CoreError::validation(
+                    "preferred_mb_per_min must be finite and >= min_mb_per_min",
+                    Some("preferred_mb_per_min"),
+                ));
+            }
+            if let Some(max) = input.max_mb_per_min
+                && pref > max
+            {
+                return Err(CoreError::validation(
+                    "preferred_mb_per_min must not exceed max_mb_per_min",
+                    Some("preferred_mb_per_min"),
+                ));
+            }
+        }
+
+        let clean_title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() > 64 {
+                    Err(CoreError::validation(
+                        "Quality definition title must not exceed 64 characters",
+                        Some("title"),
+                    ))
+                } else {
+                    Ok(s.to_string())
+                }
+            })
+            .transpose()?;
+
+        let updated = self
+            .db
+            .write_tx(|tx| {
+                let clean_title = clean_title.clone();
+                Box::pin(async move {
+                    let Some(existing) = quality_definitions::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Quality definition {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let mut active: quality_definitions::ActiveModel = existing.into();
+                    if let Some(title) = clean_title {
+                        active.title = Set(title);
+                    }
+                    active.min_mb_per_min = Set(input.min_mb_per_min);
+                    active.max_mb_per_min = Set(input.max_mb_per_min);
+                    active.preferred_mb_per_min = Set(input.preferred_mb_per_min);
+                    let saved = active.update(tx).await?;
+                    Ok::<_, CoreError>(saved)
+                })
+            })
+            .await?;
+
+        Ok(model_to_definition_view(updated))
+    }
+
+    pub async fn apply_size_limit_preset(
+        &self,
+        preset: &str,
+    ) -> Result<Vec<QualityDefinitionView>, CoreError> {
+        let normalized_preset = match preset.trim().to_ascii_lowercase().as_str() {
+            "balanced" => "balanced",
+            "compact" | "space_saver" => "compact",
+            "relaxed" | "dictionarry" | "permissive" => "relaxed",
+            "trash" => "trash",
+            _ => {
+                return Err(CoreError::validation(
+                    "size limit preset must be 'balanced', 'compact', 'relaxed', or 'trash'",
+                    Some("preset"),
+                ));
+            }
+        };
+        let limits = preset_size_limits(normalized_preset);
+        self.db
+            .write_tx(|tx| {
+                let tiers = limits.tiers.clone();
+                Box::pin(async move {
+                    for tier in tiers {
+                        if let Some(existing) = quality_definitions::Entity::find()
+                            .filter(quality_definitions::Column::QualityName.eq(&tier.name))
+                            .one(tx)
+                            .await?
+                        {
+                            let clamped_pref = existing
+                                .preferred_mb_per_min
+                                .filter(|v| v.is_finite())
+                                .map(|v| {
+                                    let lower_clamped = v.max(tier.min_mb_per_min);
+                                    tier.max_mb_per_min
+                                        .map_or(lower_clamped, |max| lower_clamped.min(max))
+                                });
+                            let mut active: quality_definitions::ActiveModel = existing.into();
+                            active.min_mb_per_min = Set(tier.min_mb_per_min);
+                            active.max_mb_per_min = Set(tier.max_mb_per_min);
+                            active.preferred_mb_per_min = Set(clamped_pref);
+                            active.update(tx).await?;
+                        } else {
+                            quality_definitions::ActiveModel {
+                                quality_name: Set(tier.name.clone()),
+                                title: Set(tier.name),
+                                min_mb_per_min: Set(tier.min_mb_per_min),
+                                max_mb_per_min: Set(tier.max_mb_per_min),
+                                preferred_mb_per_min: Set(None),
+                                ..Default::default()
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        self.list_quality_definitions().await
+    }
+
+    pub async fn global_size_limits(&self) -> Result<GlobalSizeLimits, CoreError> {
+        let defs = self.list_quality_definitions().await?;
+        Ok(GlobalSizeLimits {
+            preset: "custom".to_string(),
+            tiers: defs
+                .into_iter()
+                .map(|d| TierSizeLimit {
+                    name: d.quality_name,
+                    min_mb_per_min: d.min_mb_per_min,
+                    max_mb_per_min: d.max_mb_per_min,
+                })
+                .collect(),
+        })
+    }
+}
+
+pub(super) fn model_to_definition_view(m: quality_definitions::Model) -> QualityDefinitionView {
+    QualityDefinitionView {
+        id: QualityDefinitionId::new(m.id),
+        quality_name: m.quality_name,
+        title: m.title,
+        min_mb_per_min: m.min_mb_per_min,
+        max_mb_per_min: m.max_mb_per_min,
+        preferred_mb_per_min: m.preferred_mb_per_min,
+    }
+}
+

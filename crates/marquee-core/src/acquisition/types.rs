@@ -1,0 +1,253 @@
+use chrono::{DateTime, Utc};
+use marquee_domain::{
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadClientId, DownloadClientType,
+    DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, LibraryId,
+    MediaItemId, MediaType, RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct SaveDownloadClientInput {
+    pub name: String,
+    pub client_type: DownloadClientType,
+    pub base_url: String,
+    pub username: Option<String>,
+    pub secret: Option<String>,
+    pub category_movies: Option<String>,
+    pub category_tv: Option<String>,
+    pub category_anime: Option<String>,
+    pub priority: i32,
+    pub enabled: bool,
+    pub remove_completed: bool,
+    pub remove_failed: bool,
+    pub add_paused: bool,
+    pub ignore_tls_errors: bool,
+    pub seed_relocate_path: Option<String>,
+    pub tag_ids: Vec<TagId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadClientView {
+    pub id: DownloadClientId,
+    pub name: String,
+    pub client_type: DownloadClientType,
+    pub protocol: DownloadProtocol,
+    pub base_url: String,
+    pub username: Option<String>,
+    pub has_secret: bool,
+    pub category_movies: String,
+    pub category_tv: String,
+    pub category_anime: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub remove_completed: bool,
+    pub remove_failed: bool,
+    pub add_paused: bool,
+    pub ignore_tls_errors: bool,
+    pub seed_relocate_path: Option<String>,
+    pub tag_ids: Vec<TagId>,
+    pub source: String,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveRemotePathMappingInput {
+    pub host: String,
+    pub remote_path: String,
+    pub local_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemotePathMappingView {
+    pub id: RemotePathMappingId,
+    pub host: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveIndexerInput {
+    pub name: String,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub categories: Vec<i32>,
+    pub enabled: bool,
+    pub enable_rss: bool,
+    pub enable_interactive_search: bool,
+    pub enable_automatic_search: bool,
+    pub priority: i32,
+    pub rate_limit_per_min: i32,
+    pub minimum_seeders: i32,
+    pub use_proxy: bool,
+    pub download_client_id: Option<DownloadClientId>,
+    pub api_path: Option<String>,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    pub allow_insecure_tls: bool,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+    pub season_pack_seed_time_mins: Option<i32>,
+    pub freeleech_mode: FreeleechMode,
+    pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexerView {
+    pub id: IndexerId,
+    pub name: String,
+    pub protocol: IndexerProtocol,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub categories: Vec<i32>,
+    pub enabled: bool,
+    pub enable_rss: bool,
+    pub enable_interactive_search: bool,
+    pub enable_automatic_search: bool,
+    pub priority: i32,
+    pub rate_limit_per_min: i32,
+    pub minimum_seeders: i32,
+    pub use_proxy: bool,
+    pub download_client_id: Option<DownloadClientId>,
+    pub api_path: String,
+    pub additional_params: Option<String>,
+    pub retention_days: Option<i32>,
+    pub allow_insecure_tls: bool,
+    pub total_queries: i64,
+    pub total_failures: i64,
+    pub consecutive_failures: i32,
+    pub avg_response_ms: i32,
+    pub last_error: Option<String>,
+    pub backoff_until: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub seed_ratio_limit: Option<f64>,
+    pub seed_time_limit_mins: Option<i32>,
+    pub season_pack_seed_time_mins: Option<i32>,
+    pub freeleech_mode: FreeleechMode,
+    pub skip_stalled_strikes: bool,
+    pub tag_ids: Vec<TagId>,
+    pub last_rss_guid: Option<String>,
+    pub last_rss_pub_date: Option<DateTime<Utc>>,
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlocklistEntryView {
+    pub id: BlocklistId,
+    pub media_item_id: Option<MediaItemId>,
+    pub indexer_name: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub release_title: String,
+    pub download_id: Option<String>,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddBlocklistInput {
+    pub media_item_id: Option<MediaItemId>,
+    pub indexer_name: Option<String>,
+    pub protocol: DownloadProtocol,
+    pub release_title: String,
+    pub download_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ActivityHistoryFilter {
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub event_type: Option<ActivityEventType>,
+    #[serde(default)]
+    pub library_id: Option<LibraryId>,
+    #[serde(default)]
+    pub media_types: Option<Vec<MediaType>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivityHistoryView {
+    pub id: ActivityHistoryId,
+    pub event_type: ActivityEventType,
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub episode_id: Option<EpisodeId>,
+    pub tracked_download_id: Option<TrackedDownloadId>,
+    pub source_title: String,
+    pub quality: Option<String>,
+    pub custom_format_score: Option<i32>,
+    pub protocol: Option<DownloadProtocol>,
+    pub indexer_name: Option<String>,
+    pub download_client_name: Option<String>,
+    pub details: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+pub(crate) const KEY_PROWLARR_CONFIG: &str = "prowlarr.config";
+pub(crate) const KEY_PROWLARR_API_KEY: &str = "prowlarr.api_key";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct ProwlarrConfigStored {
+    pub base_url: String,
+    #[serde(default = "default_true_flag")]
+    pub sync_indexers: bool,
+    #[serde(default)]
+    pub sync_download_clients: bool,
+    #[serde(default)]
+    pub tag_filter: String,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub synced_indexer_ids: Vec<i64>,
+    #[serde(default)]
+    pub synced_download_client_ids: Vec<i64>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrConfigView {
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub sync_indexers: bool,
+    pub sync_download_clients: bool,
+    pub tag_filter: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveProwlarrConfigInput {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub sync_indexers: bool,
+    pub sync_download_clients: bool,
+    pub tag_filter: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrTestResult {
+    pub ok: bool,
+    pub app_name: Option<String>,
+    pub version: Option<String>,
+    pub indexer_count: usize,
+    pub download_client_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProwlarrSyncSummary {
+    pub indexers_created: usize,
+    pub indexers_updated: usize,
+    pub download_clients_created: usize,
+    pub download_clients_updated: usize,
+    pub warnings: Vec<String>,
+}
