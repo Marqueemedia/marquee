@@ -272,13 +272,12 @@ impl MigrationTrait for Migration {
                         .await?;
                 }
             }
-            DbBackend::Sqlite => {
+            DbBackend::Sqlite
                 if !manager
                     .has_column("libraries", "scan_custom_label")
-                    .await?
-                {
-                    rebuild_sqlite_libraries(manager, true).await?;
-                }
+                    .await? =>
+            {
+                rebuild_sqlite_libraries(manager, true).await?;
             }
             _ => {}
         }
@@ -328,13 +327,12 @@ impl MigrationTrait for Migration {
                         .await?;
                 }
             }
-            DbBackend::Sqlite => {
+            DbBackend::Sqlite
                 if manager
                     .has_column("libraries", "scan_custom_label")
-                    .await?
-                {
-                    rebuild_sqlite_libraries(manager, false).await?;
-                }
+                    .await? =>
+            {
+                rebuild_sqlite_libraries(manager, false).await?;
             }
             _ => {}
         }
