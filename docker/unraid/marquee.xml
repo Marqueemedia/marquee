@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Marquee</Name>
+  <Repository>ghcr.io/marqueemedia/marquee:latest</Repository>
+  <Registry>https://github.com/Marqueemedia/marquee/pkgs/container/marquee</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Marqueemedia/marquee/issues</Support>
+  <Project>https://github.com/Marqueemedia/marquee</Project>
+  <Overview>Self-contained, single-binary Rust + Vue 3 media manager unifying Movies, TV, Anime, and native Multi-Version libraries (e.g. 4K Remux + 1080p Stream side-by-side) with TRaSH/Profilarr Custom Formats, Radarr/Sonarr v3 API compatibility, and built-in OIDC/Plex/Jellyfin/Forward-Auth RBAC.&#xD;
+&#xD;
+Tips for Unraid:&#xD;
+- Keep /config on a cache/SSD pool (e.g. /mnt/cache/appdata/marquee) for best SQLite WAL performance.&#xD;
+- Use a single unified /data mount (TRaSH Guides layout) so atomic moves and hardlinks work across downloads and media.&#xD;
+- Set MARQUEE_READ_ONLY=true (or mount /data Read Only) to safely test scanning and browsing with zero disk writes.</Overview>
+  <Category>MediaApp:Video MediaServer:Video</Category>
+  <WebUI>http://[IP]:[PORT:9898]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/Marqueemedia/marquee/main/docker/unraid/marquee.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Marqueemedia/marquee/main/docker/unraid/marquee-icon.png</Icon>
+  <ExtraParams>--security-opt no-new-privileges:true</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebUI Port" Target="9898" Default="9898" Mode="tcp" Description="Marquee Web UI and API port." Type="Port" Display="always" Required="true" Mask="false">9898</Config>
+  <Config Name="AppData / Config" Target="/config" Default="/mnt/user/appdata/marquee" Mode="rw" Description="Stores SQLite database (marquee.sqlite), secret.key, backups, certs, and logs. Prefer a cache/SSD path (e.g. /mnt/cache/appdata/marquee) when using SQLite." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/marquee</Config>
+  <Config Name="Unified Media &amp; Downloads (/data)" Target="/data" Default="/mnt/user/data" Mode="rw" Description="Unified TRaSH-Guides data share (e.g. /data/torrents, /data/usenet, /data/media) enabling instant hardlinks and atomic moves. Change Mode to Read Only for safe test scans." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
+  <Config Name="Timezone" Target="TZ" Default="UTC" Mode="" Description="Container timezone (e.g. America/New_York, America/Toronto, Europe/London)." Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
+  <Config Name="Read-Only Safe Mode" Target="MARQUEE_READ_ONLY" Default="false" Mode="" Description="Set to true to hard-lock Read-Only Safe Mode on (blocks all disk writes, imports, renames, and deletions — great for safe initial testing)." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="Unraid user ID (99 = nobody)." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Unraid group ID (100 = users)." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="002" Mode="" Description="File creation mask (002 recommended for Unraid shared folders)." Type="Variable" Display="advanced" Required="false" Mask="false">002</Config>
+  <Config Name="CONFIG_DIR" Target="CONFIG_DIR" Default="/config" Mode="" Description="Internal path to Marquee config directory." Type="Variable" Display="advanced" Required="true" Mask="false">/config</Config>
+  <Config Name="Bind Address" Target="MARQUEE_BIND" Default="0.0.0.0:9898" Mode="" Description="TCP bind address (use [::]:9898 for dual-stack IPv6 + IPv4)." Type="Variable" Display="advanced" Required="false" Mask="false">0.0.0.0:9898</Config>
+  <Config Name="Public URL (Reverse Proxy)" Target="PUBLIC_URL" Default="" Mode="" Description="Optional canonical external URL when behind a reverse proxy or tunnel (e.g. https://marquee.example.com or https://example.com/marquee)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Trusted Proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Optional comma-separated proxy IPs/CIDRs permitted to supply X-Forwarded-* and Forward-Auth headers (e.g. 127.0.0.1/32,172.16.0.0/12,10.0.0.0/8)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Database URL (Optional PostgreSQL)" Target="DATABASE_URL" Default="" Mode="" Description="Leave blank for zero-config SQLite. Or supply a PostgreSQL 17 URL (e.g. postgres://marquee:password@postgres:5432/marquee?sslmode=disable)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Encryption Key (Optional)" Target="MARQUEE_SECRET_KEY" Default="" Mode="" Description="Optional 32-byte key (base64 or 64-char hex) for DB secret encryption. Auto-generated in /config/secret.key if left blank." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+</Container>

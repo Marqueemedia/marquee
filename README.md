@@ -136,6 +136,17 @@ docker run -d \
   ghcr.io/marqueemedia/marquee:latest
 ```
 
+### Option 4: Unraid Docker Template
+
+Install the ready-to-use Unraid template ([`docker/unraid/marquee.xml`](./docker/unraid/marquee.xml)) directly from the Unraid terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Marqueemedia/marquee/main/docker/unraid/marquee.xml \
+  -o /boot/config/plugins/dockerMan/templates-user/my-marquee.xml
+```
+
+Then open the Unraid WebUI → **Docker** → **Add Container** → **Select a template** → **Marquee**, adjust `/data` and `TZ`, and click **Apply**. (Prefer Docker Compose on Unraid? See [`docker-compose.unraid.yml`](./docker-compose.unraid.yml).)
+
 ### Quick Install Tips
 
 - **Use one unified `/data` mount:** Following the [TRaSH Guides folder structure](https://trash-guides.info/File-and-Folder-Structure/How-to-set-up/Docker/) (e.g. `/data/torrents`, `/data/usenet`, `/data/media`) ensures Marquee and your download clients share a single filesystem for instant **hardlinks** and **atomic moves**.
