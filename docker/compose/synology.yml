@@ -1,0 +1,34 @@
+# Marquee v2 — Synology DSM (Container Manager)
+#
+# Notes for Synology DSM:
+#   1. Verify your Docker user's UID/GID over SSH with: id <your_docker_user>
+#      (Common defaults: PUID=1026, PGID=100 for users or 65536 for a custom group).
+#   2. Create /volume1/docker/marquee/config before starting the project.
+#   3. Keep downloads and media inside one shared folder (/volume1/data) so
+#      hardlinks and atomic moves work instantaneously (TRaSH Guides layout).
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=1026
+      - PGID=100
+      - UMASK=002
+      - TZ=America/New_York
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment if behind Synology Reverse Proxy or another proxy:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      # Store SQLite DB & config on local volume (prefer SSD/NVMe volume if available):
+      - /volume1/docker/marquee/config:/config
+      # Unified TRaSH-Guides data folder (/volume1/data/{torrents,usenet,media}):
+      - /volume1/data:/data
+      # Tip: append :ro during initial test scans for read-only safety.

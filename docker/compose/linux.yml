@@ -1,0 +1,33 @@
+# Marquee v2 — Linux / Proxmox LXC / Raspberry Pi (amd64 & arm64)
+#
+# Notes:
+#   1. Check your user's UID/GID with: id
+#      (Most Ubuntu/Debian/Proxmox/Pi setups use PUID=1000, PGID=1000).
+#   2. Works natively on both linux/amd64 and linux/arm64 (Raspberry Pi 4/5, Oracle ARM, etc.).
+#   3. For Proxmox LXC: bind-mount your host storage into the LXC at /data, and
+#      keep /opt/marquee/config on local container SSD storage (avoid NFS/SMB for SQLite).
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=002
+      - TZ=UTC
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment when behind a reverse proxy or tunnel:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      - /opt/marquee/config:/config
+      # Unified TRaSH-Guides data directory (/data/{torrents,usenet,media}):
+      - /data:/data
+      # Tip: mount /data:/data:ro while testing initial library scans.

@@ -1,0 +1,35 @@
+# Marquee v2 — TrueNAS SCALE (Electric Eel / Fangtooth Custom App YAML)
+#
+# Notes for TrueNAS SCALE:
+#   1. Built-in `apps` user/group is UID 568 / GID 568.
+#   2. Replace `tank` below with your actual ZFS pool name.
+#   3. ZFS Hardlink Tip: Keep torrents/usenet and media inside the SAME ZFS dataset
+#      (e.g. /mnt/tank/data/torrents and /mnt/tank/data/media as subdirectories, NOT
+#      separate child datasets) so hardlinks and instant atomic moves work.
+#   4. Ensure the `apps` (568:568) user has read/write ACL/permissions on both datasets.
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=568
+      - PGID=568
+      - UMASK=002
+      - TZ=UTC
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment when behind a reverse proxy (Traefik, Nginx Proxy Manager, Caddy, etc.):
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      # Prefer an SSD/NVMe app pool dataset for SQLite WAL performance:
+      - /mnt/tank/apps/marquee/config:/config
+      # Single unified dataset for downloads + media:
+      - /mnt/tank/data:/data
+      # Tip: mount /mnt/tank/data:/data:ro while testing initial scans.

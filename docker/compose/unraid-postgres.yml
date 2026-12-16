@@ -1,0 +1,70 @@
+# Marquee v2 — Unraid Docker Compose with PostgreSQL 17
+# For simpler zero-config SQLite on Unraid, see ../../docker-compose.unraid.yml
+# or the Unraid Docker Template XML at ../unraid/marquee.xml.
+#
+# Create a .env file next to this file (or set variables in Unraid Compose Manager):
+#   POSTGRES_USER=marquee
+#   POSTGRES_PASSWORD=choose_a_strong_password
+#   POSTGRES_DB=marquee
+#   TZ=America/New_York
+
+services:
+  marquee-postgres:
+    image: postgres:17-alpine
+    container_name: marquee-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-marquee}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-marquee}
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      # Keep Postgres data on a cache/NVMe pool (e.g. /mnt/cache/appdata/marquee/postgres).
+      - /mnt/cache/appdata/marquee/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-marquee} -d ${POSTGRES_DB:-marquee}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - marquee-net
+
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      marquee-postgres:
+        condition: service_healthy
+    ports:
+      - "9898:9898"
+    environment:
+      PUID: "99"
+      PGID: "100"
+      UMASK: "002"
+      TZ: ${TZ:-America/New_York}
+      CONFIG_DIR: /config
+      MARQUEE_BIND: 0.0.0.0:9898
+      DATABASE_URL: postgres://${POSTGRES_USER:-marquee}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@marquee-postgres:5432/${POSTGRES_DB:-marquee}?sslmode=disable
+      # Optional: auto-generated at /config/secret.key if omitted
+      # MARQUEE_SECRET_KEY: ${MARQUEE_SECRET_KEY}
+      # Uncomment when behind a reverse proxy (SWAG, Nginx Proxy Manager, Pangolin, Traefik, etc.):
+      # PUBLIC_URL: https://marquee.example.com
+      # TRUSTED_PROXIES: 127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      - /mnt/cache/appdata/marquee/config:/config
+      # Unified TRaSH-Guides data share (enables atomic moves & hardlinks).
+      # Use :ro while testing initial library scans for read-only safety.
+      - /mnt/user/data:/data
+    labels:
+      net.unraid.docker.webui: "http://[IP]:[PORT:9898]/"
+      net.unraid.docker.icon: "https://raw.githubusercontent.com/Marqueemedia/marquee/main/docker/unraid/marquee-icon.png"
+    networks:
+      - marquee-net
+
+networks:
+  marquee-net:
+    driver: bridge

@@ -1,0 +1,44 @@
+# Marquee v2 — Reverse Proxy Ready (Traefik v3)
+#
+# Demonstrates running Marquee behind Traefik without exposing port 9898 directly
+# to the host. Adjust the external network name (`proxy`), domain, and certresolver
+# to match your Traefik setup.
+#
+# Note: Marquee ONLY trusts X-Forwarded-* and Forward-Auth headers when the proxy's
+# IP matches TRUSTED_PROXIES. Replace the CIDR below with your Docker proxy network
+# subnet (check with: docker network inspect proxy).
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - UMASK=002
+      - TZ=UTC
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      - PUBLIC_URL=https://marquee.example.com
+      - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      - ./config:/config
+      - /data:/data
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.marquee.rule=Host(`marquee.example.com`)"
+      - "traefik.http.routers.marquee.entrypoints=websecure"
+      - "traefik.http.routers.marquee.tls=true"
+      - "traefik.http.routers.marquee.tls.certresolver=letsencrypt"
+      - "traefik.http.services.marquee.loadbalancer.server.port=9898"
+      # Optional: if using Authelia / Authentik Forward-Auth middleware:
+      # - "traefik.http.routers.marquee.middlewares=authelia@docker"
+
+networks:
+  proxy:
+    external: true
