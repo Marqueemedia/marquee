@@ -127,20 +127,23 @@ impl AcquisitionService {
         );
         let targeted_text_query = target_modifiers.as_ref().map(|mods| {
             let mut parts = vec![ctx.item.title.clone()];
-            if ctx.item.media_type == "movie"
-                && let Some(year) = ctx.item.year
-            {
-                let y = year.to_string();
-                if !ctx.item.title.contains(&y) {
-                    parts.push(y);
+            if ctx.item.media_type == "movie" {
+                if let Some(year) = ctx.item.year {
+                    let y = year.to_string();
+                    if !ctx.item.title.contains(&y) {
+                        parts.push(y);
+                    }
+                }
+            } else if let Some(s) = season {
+                if let Some(e) = episode {
+                    parts.push(format!("S{:02}E{:02}", s.max(0), e.max(0)));
+                } else {
+                    parts.push(format!("S{:02}", s.max(0)));
                 }
             }
             parts.push(mods.clone());
             parts.join(" ")
         });
-        let had_structured_ids = query_params.imdb_id.is_some()
-            || query_params.tmdb_id.is_some()
-            || query_params.tvdb_id.is_some();
         if let Some(ref q) = custom_query {
             query_params.query = Some(q.clone());
             query_params.imdb_id = None;
@@ -148,18 +151,9 @@ impl AcquisitionService {
             query_params.tvdb_id = None;
             query_params.season = None;
             query_params.episode = None;
-        } else if let Some(ref mods) = target_modifiers {
-            // Keep structured IDs for ID-capable indexers while steering text-only indexers
-            // and text fallbacks with the target's language/edition modifiers.
-            query_params.query = Some(format!("{} {}", ctx.item.title, mods));
         }
         let mut query_used = custom_query
             .clone()
-            .or_else(|| {
-                target_modifiers
-                    .as_ref()
-                    .map(|mods| format!("{} {}", ctx.item.title, mods))
-            })
             .unwrap_or_else(|| ctx.item.title.clone());
 
         let (raw_hits, mut indexer_errors, mut indexer_telemetry) = self
@@ -221,11 +215,11 @@ impl AcquisitionService {
             evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
         }
 
-        // When a target pins a specific language and/or edition and the ID-based search yielded
-        // zero accepted releases (e.g. truncated to English/theatrical results), run a secondary
-        // targeted text search (`"{title} [year] {language} {edition}"`) and merge unique hits.
+        // When a target pins a non-English language and/or edition and the primary search yielded
+        // zero accepted releases (e.g. truncated to English/theatrical results on a busy indexer),
+        // run a secondary targeted text search (`"{title} [year|S01E02] {language} {edition}"`)
+        // and merge unique hits.
         if custom_query.is_none()
-            && had_structured_ids
             && !evaluated.iter().any(|r| r.accepted)
             && let Some(ref text_q) = targeted_text_query
         {
@@ -234,6 +228,10 @@ impl AcquisitionService {
             text_params.imdb_id = None;
             text_params.tmdb_id = None;
             text_params.tvdb_id = None;
+            if ctx.item.media_type != "movie" && season.is_some() {
+                text_params.season = None;
+                text_params.episode = None;
+            }
             let (extra_hits, extra_errors, _extra_telemetry) = self
                 .query_eligible_indexers(&ctx.eligible_indexers, &text_params)
                 .await;

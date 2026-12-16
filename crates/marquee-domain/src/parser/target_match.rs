@@ -111,7 +111,15 @@ pub fn release_matches_target_language(
         let has_explicit_french_audio = tokens.iter().any(|t| {
             matches!(
                 t.text,
-                "FRENCH" | "TRUEFRENCH" | "VFF" | "VFQ" | "VFI" | "VF2" | "FRA" | "FRE"
+                "FRENCH"
+                    | "TRUEFRENCH"
+                    | "VFF"
+                    | "VFQ"
+                    | "VFI"
+                    | "VFB"
+                    | "VF2"
+                    | "FRA"
+                    | "FRE"
             )
         });
         if !has_explicit_french_audio {
@@ -226,8 +234,13 @@ pub fn release_matches_target_edition(
     has_contiguous_tokens(&meta_tokens, &target_tokens)
 }
 
-/// Build an indexer-friendly search modifier suffix for a version target's `preferred_language`
-/// and/or `edition` (stripping apostrophes that commonly break Torznab/Newznab text queries).
+/// Build an indexer-friendly secondary search modifier suffix for a version target's
+/// `preferred_language` and/or `edition` (stripping apostrophes that commonly break
+/// Torznab/Newznab text queries).
+///
+/// `"English"` is intentionally omitted because standard English scene/P2P release titles rarely
+/// include the literal word `"English"` — appending it to an indexer text query causes false
+/// zero-result searches.
 pub fn build_target_search_terms(
     preferred_language: Option<&str>,
     edition: Option<&str>,
@@ -238,7 +251,9 @@ pub fn build_target_search_terms(
         .filter(|s| !s.is_empty())
     {
         let canonical = normalize_target_language(lang).unwrap_or(lang);
-        parts.push(canonical.to_string());
+        if !canonical.eq_ignore_ascii_case("English") {
+            parts.push(canonical.to_string());
+        }
     }
     if let Some(ed) = edition.map(str::trim).filter(|s| !s.is_empty()) {
         let cleaned = ed.replace(['\'', '’'], "");
@@ -361,6 +376,13 @@ mod tests {
     #[test]
     fn build_search_terms_formats_clean_indexer_modifiers() {
         assert_eq!(build_target_search_terms(None, None), None);
+        // English is intentionally omitted so text queries don't miss untagged English releases.
+        assert_eq!(build_target_search_terms(Some("English"), None), None);
+        assert_eq!(build_target_search_terms(Some("en"), None), None);
+        assert_eq!(
+            build_target_search_terms(Some("English"), Some("Director's Cut")).as_deref(),
+            Some("Directors Cut")
+        );
         assert_eq!(
             build_target_search_terms(Some("fr"), None).as_deref(),
             Some("French")

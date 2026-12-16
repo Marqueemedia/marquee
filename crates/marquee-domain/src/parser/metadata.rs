@@ -554,7 +554,7 @@ pub(super) fn extract_languages_with_tokens(
     const LANG_ENTRIES: &[(&[&str], &[&str], &str)] = &[
         (&["ENGLISH"], &["ENG"], "English"),
         (
-            &["FRENCH", "TRUEFRENCH", "VFF", "VFQ", "VFI", "VF2", "SUBFRENCH"],
+            &["FRENCH", "TRUEFRENCH", "VFF", "VFQ", "VFI", "VFB", "VF2", "SUBFRENCH"],
             &["FRA", "FRE"],
             "French",
         ),
