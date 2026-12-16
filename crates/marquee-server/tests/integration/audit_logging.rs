@@ -357,6 +357,8 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
     );
 
     // 4c. Auth rate-limit trigger records security.rate_limited.
+    //     Send minimal JSON so the auth rate-limit middleware runs before Argon2id,
+    //     avoiding slow debug hashing letting the GCRA token bucket refill on loaded CI runners.
     let mut saw_429 = false;
     for _ in 0..15 {
         let resp = app
@@ -367,9 +369,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
                     .uri("/api/v1/auth/login")
                     .header("x-requested-with", "Marquee")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({ "username": "nobody", "password": "wrong" }).to_string(),
-                    ))
+                    .body(Body::from("{}"))
                     .unwrap(),
             )
             .await

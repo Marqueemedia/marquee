@@ -288,29 +288,30 @@ async fn plex_pin_cookie_password_rate_limit_and_subpath_healthz() {
         .login_local("admin", "StrongPassword123!", None, None)
         .await
         .expect("login admin");
-    let mut saw_rate_limit = false;
-    for _ in 0..30 {
-        let res = app
-            .clone()
-            .oneshot(
+    let burst = futures::future::join_all((0..15).map(|_| {
+        let app = app.clone();
+        let cookie = format!("marquee_session={session_tok}");
+        async move {
+            app.oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v1/auth/change-password")
                     .header("X-Requested-With", "Marquee")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::COOKIE, format!("marquee_session={session_tok}"))
+                    .header(header::COOKIE, cookie)
                     .body(Body::from(
                         r#"{"current_password":"WrongPassword1!","new_password":"AnotherPassword1!"}"#,
                     ))
                     .unwrap(),
             )
             .await
-            .unwrap();
-        if res.status() == StatusCode::TOO_MANY_REQUESTS {
-            saw_rate_limit = true;
-            break;
+            .unwrap()
         }
-    }
+    }))
+    .await;
+    let saw_rate_limit = burst
+        .iter()
+        .any(|res| res.status() == StatusCode::TOO_MANY_REQUESTS);
     assert!(
         saw_rate_limit,
         "POST /api/v1/auth/change-password must be rate-limited"

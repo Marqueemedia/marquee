@@ -296,21 +296,22 @@ async fn server_rate_limit_proxy_headers_sse_shutdown_and_double_option() {
     assert_eq!(status, StatusCode::CREATED);
     let cookie = cookie.unwrap();
 
-    let mut saw_429 = false;
-    for _ in 0..15 {
-        let (st, _, _) = send(
-            &app,
-            Method::POST,
-            "/api/v1/auth/login",
-            &[("X-Requested-With", "Marquee")],
-            Some(json!({ "username": "admin", "password": "wrong-password" })),
-        )
-        .await;
-        if st == StatusCode::TOO_MANY_REQUESTS {
-            saw_429 = true;
-            break;
+    let burst = futures::future::join_all((0..15).map(|_| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                Method::POST,
+                "/api/v1/auth/login",
+                &[("X-Requested-With", "Marquee")],
+                Some(json!({ "username": "admin", "password": "wrong-password" })),
+            )
+            .await
+            .0
         }
-    }
+    }))
+    .await;
+    let saw_429 = burst.into_iter().any(|st| st == StatusCode::TOO_MANY_REQUESTS);
     assert!(saw_429, "login endpoint must enforce 429 rate limiting");
 
     // 2. Reverse-proxy multi-XFF + missing ConnectInfo safety
