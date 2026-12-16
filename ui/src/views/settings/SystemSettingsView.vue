@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   Archive,
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Loader2,
   Play,
@@ -19,6 +21,7 @@ import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import { getGeneralSettings, putGeneralSettings } from '@/api/settings';
+import { copyToClipboard } from '@/lib/clipboard';
 import {
   backupDownloadUrl,
   createBackup,
@@ -240,6 +243,31 @@ function syncLogAutoRefresh(): void {
 }
 
 const savedLogLevel = ref('info');
+const copiedLogs = ref(false);
+let copiedLogsTimer: ReturnType<typeof setTimeout> | null = null;
+
+const logDownloadFilename = computed(() => {
+  const f = selectedLogFile.value;
+  if (!f) return 'marquee.txt';
+  if (f.endsWith('.log') || f.endsWith('.json')) {
+    return `${f.replace(/\.(log|json)$/i, '')}.txt`;
+  }
+  return f.endsWith('.txt') ? f : `${f}.txt`;
+});
+
+async function copyVisibleLogs(): Promise<void> {
+  const text = filteredLogLines.value.join('\n');
+  if (!text) return;
+  const ok = await copyToClipboard(text);
+  if (ok) {
+    copiedLogs.value = true;
+    if (copiedLogsTimer !== null) clearTimeout(copiedLogsTimer);
+    copiedLogsTimer = setTimeout(() => {
+      copiedLogs.value = false;
+      copiedLogsTimer = null;
+    }, 2000);
+  }
+}
 
 async function updateLiveLogLevel(): Promise<void> {
   savingLogLevel.value = true;
@@ -274,7 +302,13 @@ watch([selectedLogFile, logLineCount, logLevelFilter], () => {
   if (activeTab.value === 'logs') void loadLogTail();
 });
 onMounted(() => void loadTab());
-onUnmounted(stopLogAutoRefresh);
+onUnmounted(() => {
+  stopLogAutoRefresh();
+  if (copiedLogsTimer !== null) {
+    clearTimeout(copiedLogsTimer);
+    copiedLogsTimer = null;
+  }
+});
 </script>
 
 <template>
@@ -539,15 +573,28 @@ onUnmounted(stopLogAutoRefresh);
             <RefreshCw class="h-3.5 w-3.5" />
             <span>Refresh</span>
           </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="filteredLogLines.length === 0"
+            aria-label="Copy visible logs"
+            title="Copy visible log lines to clipboard"
+            @click="copyVisibleLogs"
+          >
+            <Check v-if="copiedLogs" class="h-3.5 w-3.5 text-ok" />
+            <Copy v-else class="h-3.5 w-3.5" />
+            <span>{{ copiedLogs ? 'Copied' : 'Copy' }}</span>
+          </button>
           <a
             v-if="selectedLogFile"
             :href="logFileDownloadUrl(selectedLogFile)"
-            :download="selectedLogFile"
+            :download="logDownloadFilename"
             class="btn btn-sm"
-            aria-label="Download full log file"
-            title="Download full secret-redacted log file"
+            aria-label="Download full log file as plain text"
+            title="Download full secret-redacted log file (.txt)"
           >
             <Download class="h-3.5 w-3.5" />
+            <span>.txt</span>
           </a>
         </div>
       </div>

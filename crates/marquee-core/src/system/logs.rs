@@ -1,3 +1,5 @@
+use std::io::{Read, Seek, SeekFrom};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -161,16 +163,48 @@ impl SystemService {
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("tail_logs join failed: {e}")))?
     }
 
-    /// Reads an entire confined log file (up to `MAX_LOG_DOWNLOAD_BYTES`) and redacts
-    /// embedded URL and auth-header secrets before returning bytes for download.
+    /// Reads a confined log file (tail-truncated to the last `MAX_LOG_DOWNLOAD_BYTES` if larger)
+    /// and redacts embedded URL and auth-header secrets before returning plain-text bytes.
     pub async fn read_log_file_redacted(&self, filename: &str) -> Result<Vec<u8>, CoreError> {
         let safe = validate_safe_filename(filename)?;
         let dir = self.log_dir.clone();
         tokio::task::spawn_blocking(move || {
             let path = resolve_confined_regular_file(&dir, &safe, "Log file")?;
-            let raw = read_confined_file_bounded(&path, MAX_LOG_DOWNLOAD_BYTES, "Log file", &safe)?;
+            let meta = std::fs::metadata(&path).map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("Failed stating log file '{safe}': {e}"))
+            })?;
+            let (raw, truncated) = if meta.len() > MAX_LOG_DOWNLOAD_BYTES {
+                let mut f = std::fs::File::open(&path).map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed opening log file '{safe}': {e}"))
+                })?;
+                let start = meta.len().saturating_sub(MAX_LOG_DOWNLOAD_BYTES);
+                f.seek(SeekFrom::Start(start)).map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed seeking log file '{safe}': {e}"))
+                })?;
+                let mut buf = Vec::with_capacity(MAX_LOG_DOWNLOAD_BYTES as usize);
+                f.take(MAX_LOG_DOWNLOAD_BYTES)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        CoreError::Internal(anyhow::anyhow!(
+                            "Failed reading tail of log file '{safe}': {e}"
+                        ))
+                    })?;
+                if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                    buf.drain(..=nl);
+                }
+                (buf, true)
+            } else {
+                let buf = read_confined_file_bounded(&path, MAX_LOG_DOWNLOAD_BYTES, "Log file", &safe)?;
+                (buf, false)
+            };
             let text = String::from_utf8_lossy(&raw);
-            let mut out = String::with_capacity(text.len());
+            let mut out = String::with_capacity(text.len() + 64);
+            if truncated {
+                out.push_str(&format!(
+                    "# [Truncated: showing last {} MiB of {safe}]\n",
+                    MAX_LOG_DOWNLOAD_BYTES / (1024 * 1024)
+                ));
+            }
             for (idx, line) in text.lines().enumerate() {
                 if idx > 0 {
                     out.push('\n');
