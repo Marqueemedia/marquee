@@ -3,7 +3,6 @@ import { computed, onMounted, ref, toRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { onKeyStroke, useMediaQuery } from '@vueuse/core';
 import { Loader2, Plus, RefreshCw, RotateCcw } from 'lucide-vue-next';
-import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vue';
 import LibraryScrubber from '@/components/library/LibraryScrubber.vue';
 import MassEditModal from '@/components/library/MassEditModal.vue';
 import LibraryCompactList from '@/components/library/views/LibraryCompactList.vue';
@@ -45,7 +44,6 @@ const router = useRouter();
 const auth = useAuthStore();
 const jobs = useJobsStore();
 const shell = useShellStore();
-const isDesktopViewport = useMediaQuery('(min-width: 768px)');
 const isLgViewport = useMediaQuery('(min-width: 1024px)');
 
 const libraryIdRef = toRef(props, 'libraryId');
@@ -247,12 +245,6 @@ const {
 });
 pruneSelectionFn = pruneSelection;
 
-const showOverlayInspector = computed(() => {
-  if (!inspectedCard.value) return false;
-  if (viewMode.value === 'split') return !isLgViewport.value;
-  return !isDesktopViewport.value;
-});
-
 const showStatusFilter = computed(
   () => (facets.value?.statuses?.length ?? 0) > 1 || Boolean(filterStatus.value),
 );
@@ -302,18 +294,16 @@ function setViewMode(mode: LibraryViewMode): void {
 }
 
 function openCard(card: BrowseTargetCardResponse): void {
-  if (isDesktopViewport.value) {
-    void router.push(`/media/${card.media_item_id}?target=${card.version_target_id}`);
+  void router.push(`/media/${card.media_item_id}?target=${card.version_target_id}`);
+}
+
+function handleSplitInspect(card: BrowseTargetCardResponse | null): void {
+  if (!isLgViewport.value) {
+    if (card) openCard(card);
     return;
   }
   inspectedCard.value = card;
 }
-
-watch(isDesktopViewport, (desktop) => {
-  if (desktop && viewMode.value !== 'split') {
-    inspectedCard.value = null;
-  }
-});
 
 watch(
   [
@@ -375,10 +365,10 @@ async function triggerLibraryScan(): Promise<void> {
 onKeyStroke(['ArrowDown', 'ArrowUp'], (e) => {
   if (
     viewMode.value !== 'split' ||
+    !isLgViewport.value ||
     items.value.length === 0 ||
     addModalOpen.value ||
-    massEditOpen.value ||
-    showOverlayInspector.value
+    massEditOpen.value
   ) {
     return;
   }
@@ -562,7 +552,7 @@ onMounted(async () => {
       :selected-ids="selectedIds"
       :profile-names="profileNames"
       :profiles="profiles"
-      @inspect="inspectedCard = $event"
+      @inspect="handleSplitInspect"
       @toggle-select="toggleSelectCard"
       @updated="fetchBrowse(false)"
     />
@@ -660,16 +650,6 @@ onMounted(async () => {
         Showing {{ formatNumber(items.length) }} of {{ formatNumber(total) }}
       </span>
     </div>
-
-    <LibraryQuickInspector
-      :open="showOverlayInspector"
-      :card="inspectedCard"
-      mode="overlay"
-      :profile-names="profileNames"
-      :profiles="profiles"
-      @close="inspectedCard = null"
-      @updated="fetchBrowse(false)"
-    />
 
     <AddMediaModal
       :open="addModalOpen"

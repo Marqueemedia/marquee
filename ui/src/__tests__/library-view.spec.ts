@@ -364,7 +364,7 @@ describe('LibraryView', () => {
     }
   });
 
-  it('opens the bottom quick-inspector card on mobile when clicking a media title', async () => {
+  it('navigates directly to the media detail page on mobile without opening a bottom drawer', async () => {
     mockMatchMedia(390);
 
     const router = createRouter({
@@ -386,10 +386,9 @@ describe('LibraryView', () => {
     await wrapper.find('article[role="button"]').trigger('click');
     await flushPromises();
 
-    expect(router.currentRoute.value.path).toBe('/library/1');
-    const dialog = document.body.querySelector('[role="dialog"]');
-    expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('Open Full Details');
+    expect(router.currentRoute.value.path).toBe('/media/10');
+    expect(router.currentRoute.value.query.target).toBe('100');
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     wrapper.unmount();
   });
 
