@@ -12,6 +12,9 @@ import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
 import IamSettingsView from '@/views/settings/IamSettingsView.vue';
 import SecuritySettingsView from '@/views/settings/SecuritySettingsView.vue';
 import SystemSettingsView from '@/views/settings/SystemSettingsView.vue';
+import * as securityApi from '@/api/security';
+import { formatAuditEvent } from '@/lib/auditFormat';
+import { useAuthStore } from '@/stores/auth';
 
 vi.mock('@/api/integrations', () => ({
   listMediaServers: vi.fn().mockResolvedValue([
@@ -550,6 +553,90 @@ describe('Settings — Integrations, Access & System', () => {
     await flushPromises();
     expect(checkedScopes()).toEqual(
       expect.arrayContaining(['library.view', 'library.manage', 'library.delete', 'queue.view']),
+    );
+  });
+
+  it('formats audit log events into user-friendly language and paginates at 25/50 per page', async () => {
+    const formatted = formatAuditEvent({
+      id: '1',
+      event_type: 'media.target_deleted',
+      user_id: null,
+      provider: null,
+      ip_address: '203.0.113.10',
+      details: { add_import_exclusion: false, delete_files: false, target_id: 18941 },
+      created_at: '2026-12-16T02:17:00Z',
+    });
+    expect(formatted.label).toBe('Library Entry Removed');
+    expect(formatted.summary).toBe('Removed target #18941 (files kept on disk).');
+
+    const deletedWithFiles = formatAuditEvent({
+      id: '2',
+      event_type: 'media.target_deleted',
+      user_id: null,
+      provider: null,
+      ip_address: null,
+      details: { add_import_exclusion: true, delete_files: true, target_id: 42 },
+      created_at: '2026-12-16T02:18:00Z',
+    });
+    expect(deletedWithFiles.summary).toBe(
+      'Removed target #42 (files deleted from disk, added to import exclusions).',
+    );
+
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.audit', 'system.settings'],
+      read_only_mode: false,
+    });
+
+    const listAuditLogsMock = vi.mocked(securityApi.listAuditLogs);
+    listAuditLogsMock.mockClear().mockResolvedValue({
+      items: [
+        {
+          id: '101',
+          event_type: 'media.target_deleted',
+          user_id: null,
+          provider: null,
+          ip_address: '203.0.113.10',
+          details: { add_import_exclusion: false, delete_files: false, target_id: 18941 },
+          created_at: '2026-12-16T02:17:00Z',
+        },
+      ],
+      total: 60,
+      page: 1,
+      page_size: 25,
+      has_more: true,
+    });
+
+    const wrapper = mount(SecuritySettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+
+    const auditTab = wrapper.findAll('button').find((b) => b.text().includes('Audit Log'));
+    expect(auditTab).toBeDefined();
+    await auditTab!.trigger('click');
+    await flushPromises();
+
+    expect(listAuditLogsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: 25 }),
+    );
+    expect(wrapper.text()).toContain('Library Entry Removed');
+    expect(wrapper.text()).toContain('Removed target #18941 (files kept on disk).');
+    expect(wrapper.text()).toContain('Page 1 of 3');
+    expect(wrapper.find('pre').exists()).toBe(false);
+
+    const rawToggle = wrapper.findAll('button').find((b) => b.text().includes('Show raw details'));
+    expect(rawToggle).toBeDefined();
+    await rawToggle!.trigger('click');
+    expect(wrapper.find('pre').text()).toContain('media.target_deleted');
+
+    const perPageSelect = wrapper.find('select[aria-label="Audit entries per page"]');
+    await perPageSelect.setValue('50');
+    await flushPromises();
+    expect(listAuditLogsMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 1, page_size: 50 }),
     );
   });
 

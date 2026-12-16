@@ -30,6 +30,7 @@ import {
 } from '@/api/security';
 import { getGeneralSettings } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
+import { formatAuditEvent, type FormattedAuditEvent } from '@/lib/auditFormat';
 import { copyToClipboard } from '@/lib/clipboard';
 import { formatDateTime, formatRelative } from '@/lib/format';
 import { resolvePublicOrigin } from '@/lib/formUtils';
@@ -156,10 +157,18 @@ const endpointOriginMode = ref<'public' | 'local'>('public');
 const auditCategory = ref<AuditCategory>('');
 const auditSearch = ref('');
 const auditPage = ref(1);
+const auditPageSize = ref<25 | 50>(25);
 const auditTotal = ref(0);
 const auditHasMore = ref(false);
-const AUDIT_PAGE_SIZE = 100;
+const expandedAuditIds = ref<Set<string>>(new Set());
 let loadSeq = 0;
+
+function toggleAuditRaw(id: string): void {
+  const next = new Set(expandedAuditIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedAuditIds.value = next;
+}
 
 const deleteTarget = ref<{
   kind: 'key' | 'session' | 'other_sessions';
@@ -248,11 +257,17 @@ const availableScopes = computed(() => {
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
 
+const formattedAuditLogs = computed<Array<{ ev: AuditLogResponse; fmt: FormattedAuditEvent }>>(() =>
+  auditLogs.value.map((ev) => ({ ev, fmt: formatAuditEvent(ev) })),
+);
+
 const filteredAuditLogs = computed(() => {
   const q = auditSearch.value.trim().toLowerCase();
-  if (!q) return auditLogs.value;
-  return auditLogs.value.filter((ev) => {
+  if (!q) return formattedAuditLogs.value;
+  return formattedAuditLogs.value.filter(({ ev, fmt }) => {
     const hay = [
+      fmt.label,
+      fmt.summary,
       ev.event_type,
       ev.user_id ?? '',
       ev.provider ?? '',
@@ -264,6 +279,10 @@ const filteredAuditLogs = computed(() => {
     return hay.includes(q);
   });
 });
+
+const auditTotalPages = computed(() =>
+  Math.max(1, Math.ceil((auditTotal.value || auditLogs.value.length) / auditPageSize.value)),
+);
 
 const tabs = computed(() => [
   { id: 'keys', label: 'API Keys', count: apiKeys.value.length },
@@ -335,7 +354,7 @@ async function loadTab(): Promise<void> {
     } else {
       const page = await listAuditLogs({
         page: auditPage.value,
-        page_size: AUDIT_PAGE_SIZE,
+        page_size: auditPageSize.value,
         event_type: auditCategory.value || undefined,
       });
       if (seq !== loadSeq) return;
@@ -425,8 +444,9 @@ async function confirmDelete(): Promise<void> {
 }
 
 watch(activeTab, () => void loadTab());
-watch(auditCategory, () => {
+watch([auditCategory, auditPageSize], () => {
   auditPage.value = 1;
+  expandedAuditIds.value = new Set();
   if (activeTab.value === 'audit') void loadTab();
 });
 onMounted(() => {
@@ -746,23 +766,39 @@ onMounted(() => {
           No audit events match the current filter.
         </div>
         <div
-          v-for="ev in filteredAuditLogs"
+          v-for="{ ev, fmt } in filteredAuditLogs"
           :key="String(ev.id)"
           class="p-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2 text-xs min-w-0"
         >
-          <div class="min-w-0 space-y-1">
+          <div class="min-w-0 flex-1 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span
-                class="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-chip"
+                class="px-2 py-0.5 text-[11px] font-medium border rounded-chip"
                 :class="auditBadgeClass(ev.event_type)"
+                :title="fmt.rawType"
               >
-                {{ ev.event_type }}
+                {{ fmt.label }}
               </span>
               <span v-if="ev.provider" class="font-mono text-[11px] text-muted">{{ ev.provider }}</span>
               <span v-if="ev.ip_address" class="font-mono text-[11px] text-subtle">{{ ev.ip_address }}</span>
             </div>
-            <div v-if="ev.details" class="font-mono text-[11px] text-muted break-all">
-              {{ JSON.stringify(ev.details) }}
+            <p v-if="fmt.summary" class="text-xs text-fg break-words">
+              {{ fmt.summary }}
+            </p>
+            <div v-if="fmt.rawDetails" class="pt-0.5">
+              <button
+                type="button"
+                class="font-mono text-[10px] text-muted hover:text-fg underline-offset-2 hover:underline cursor-pointer"
+                :aria-expanded="expandedAuditIds.has(String(ev.id))"
+                @click="toggleAuditRaw(String(ev.id))"
+              >
+                {{ expandedAuditIds.has(String(ev.id)) ? 'Hide details' : 'Show raw details' }}
+              </button>
+              <pre
+                v-if="expandedAuditIds.has(String(ev.id))"
+                class="mt-1.5 p-2 rounded-ui border border-border bg-bg font-mono text-[11px] text-muted overflow-x-auto whitespace-pre-wrap break-all"
+              >{{ fmt.rawType }}
+{{ fmt.rawDetails }}</pre>
             </div>
           </div>
           <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
@@ -772,35 +808,48 @@ onMounted(() => {
       </div>
 
       <div
-        v-if="auditPage > 1 || auditHasMore"
-        class="flex items-center justify-between gap-2 pt-1 font-mono text-xs text-muted"
+        v-if="auditTotal > 0 || auditPage > 1 || auditHasMore"
+        class="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-xs text-muted"
       >
         <span>
-          Page {{ auditPage }} · {{ auditTotal }} total event{{ auditTotal === 1 ? '' : 's' }}
+          Page {{ auditPage }} of {{ auditTotalPages }} · {{ auditTotal }} event{{ auditTotal === 1 ? '' : 's' }}
         </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="loading || auditPage <= 1"
-            @click="
-              auditPage -= 1;
-              void loadTab();
-            "
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="loading || !auditHasMore"
-            @click="
-              auditPage += 1;
-              void loadTab();
-            "
-          >
-            Next
-          </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="inline-flex items-center gap-1.5 text-[11px]">
+            <span>Per page</span>
+            <select
+              v-model.number="auditPageSize"
+              aria-label="Audit entries per page"
+              class="field h-7 py-0 px-2 text-base sm:text-xs font-mono"
+            >
+              <option :value="25">25</option>
+              <option :value="50">50</option>
+            </select>
+          </label>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="loading || auditPage <= 1"
+              @click="
+                auditPage -= 1;
+                void loadTab();
+              "
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="loading || !auditHasMore"
+              @click="
+                auditPage += 1;
+                void loadTab();
+              "
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
     </section>
