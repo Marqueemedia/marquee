@@ -949,6 +949,179 @@ async fn delete_exclusion(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ManualImportScanBody {
+    pub folder: String,
+    pub version_target_id: Option<VersionTargetId>,
+    #[serde(default = "default_true_scan")]
+    pub filter_existing_files: bool,
+}
+
+fn default_true_scan() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ManualImportCandidateResponse {
+    pub path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub quality: String,
+    pub parsed_title: String,
+    pub parsed_year: Option<i32>,
+    pub parsed_season: Option<i32>,
+    pub parsed_episodes: Vec<i32>,
+    pub parsed_absolute_episode: Option<i32>,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub release_group: Option<String>,
+    pub media_item_id: Option<marquee_domain::MediaItemId>,
+    pub media_title: Option<String>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub episode_ids: Vec<EpisodeId>,
+    pub rejections: Vec<String>,
+}
+
+impl From<marquee_core::ManualImportCandidateView> for ManualImportCandidateResponse {
+    fn from(v: marquee_core::ManualImportCandidateView) -> Self {
+        let parsed_episodes = if !v.parsed.episodes.is_empty() {
+            v.parsed.episodes
+        } else {
+            v.parsed.episode.into_iter().collect()
+        };
+        Self {
+            path: v.path,
+            relative_path: v.relative_path,
+            name: v.name,
+            size_bytes: v.size_bytes,
+            quality: v.quality,
+            parsed_title: v.parsed.title,
+            parsed_year: v.parsed.year,
+            parsed_season: v.parsed.season,
+            parsed_episodes,
+            parsed_absolute_episode: v.parsed.absolute_episode,
+            resolution: v.parsed.resolution,
+            video_codec: v.parsed.video_codec,
+            audio_codec: v.parsed.audio_codec,
+            release_group: v.parsed.release_group,
+            media_item_id: v.media_item_id,
+            media_title: v.media_title,
+            version_target_id: v.version_target_id,
+            episode_ids: v.episode_ids,
+            rejections: v.rejections,
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/media-management/import/scan",
+    tag = "MediaManagement",
+    request_body = ManualImportScanBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Read-only scan of folder for manual import candidates", body = [ManualImportCandidateResponse]))
+)]
+async fn scan_manual_import(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ManualImportScanBody>,
+) -> Result<Json<Vec<ManualImportCandidateResponse>>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let trimmed = body.folder.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::validation("folder", "Invalid folder path"));
+    }
+    let items = state
+        .runtime
+        .importer
+        .scan_manual_import(
+            std::path::Path::new(trimmed),
+            body.version_target_id,
+            body.filter_existing_files,
+        )
+        .await?;
+    Ok(Json(items.into_iter().map(Into::into).collect()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ParseReleaseBody {
+    pub title: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ParseReleaseResponse {
+    pub raw_title: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub absolute_episode: Option<i32>,
+    pub air_date: Option<String>,
+    pub quality: String,
+    pub resolution: Option<String>,
+    pub quality_source: Option<String>,
+    pub video_codec: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<String>,
+    pub edition: Option<String>,
+    pub release_group: Option<String>,
+    pub languages: Vec<String>,
+    pub is_batch: bool,
+    pub dual_audio: bool,
+    pub bit_depth: Option<u8>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/releases/parse",
+    tag = "MediaManagement",
+    request_body = ParseReleaseBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Parsed release metadata and resolved quality tier", body = ParseReleaseResponse))
+)]
+async fn parse_release_title(
+    AuthUser(principal): AuthUser,
+    Json(body): Json<ParseReleaseBody>,
+) -> Result<Json<ParseReleaseResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let raw = body.title.trim();
+    if raw.is_empty() || raw.chars().count() > 1024 {
+        return Err(ApiError::validation(
+            "title",
+            "title must be between 1 and 1024 characters",
+        ));
+    }
+    let parsed = marquee_domain::parser::parse_release_name(raw);
+    let quality = marquee_domain::quality::resolve_quality_name(&parsed);
+    Ok(Json(ParseReleaseResponse {
+        raw_title: raw.to_string(),
+        title: parsed.title,
+        year: parsed.year,
+        season: parsed.season,
+        episode: parsed.episode,
+        episodes: parsed.episodes,
+        absolute_episode: parsed.absolute_episode,
+        air_date: parsed.air_date,
+        quality,
+        resolution: parsed.resolution,
+        quality_source: parsed.quality_source,
+        video_codec: parsed.video_codec,
+        hdr_format: parsed.hdr_format,
+        audio_codec: parsed.audio_codec,
+        audio_channels: parsed.audio_channels,
+        edition: parsed.edition,
+        release_group: parsed.release_group,
+        languages: parsed.languages,
+        is_batch: parsed.is_batch,
+        dual_audio: parsed.dual_audio,
+        bit_depth: parsed.bit_depth,
+    }))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_runtime_flags))
@@ -961,6 +1134,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(organize_preview_bulk))
         .routes(routes!(organize_apply_bulk))
         .routes(routes!(import_file))
+        .routes(routes!(scan_manual_import))
+        .routes(routes!(parse_release_title))
         .routes(routes!(trigger_recycle_bin_cleanup))
         .routes(routes!(list_exclusions, add_exclusion))
         .routes(routes!(delete_exclusion))

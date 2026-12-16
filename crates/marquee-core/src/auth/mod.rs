@@ -85,6 +85,7 @@ pub struct ApiKeySummary {
     pub name: String,
     pub key_prefix: String,
     pub scopes: Option<Vec<String>>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }

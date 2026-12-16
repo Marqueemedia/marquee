@@ -30,6 +30,7 @@ pub struct ApiKeyResponse {
     pub name: String,
     pub key_prefix: String,
     pub scopes: Option<Vec<String>>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -41,6 +42,7 @@ impl From<ApiKeySummary> for ApiKeyResponse {
             name: s.name,
             key_prefix: s.key_prefix,
             scopes: s.scopes,
+            expires_at: s.expires_at,
             last_used_at: s.last_used_at,
             created_at: s.created_at,
         }
@@ -51,6 +53,16 @@ impl From<ApiKeySummary> for ApiKeyResponse {
 pub struct CreateApiKeyBody {
     pub name: String,
     pub scopes: Option<Vec<String>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateApiKeyBody {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub scopes: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -135,10 +147,11 @@ async fn create_api_key(
     let (summary, raw_key) = state
         .runtime
         .auth
-        .create_api_key_with_audit(
+        .create_api_key_with_options(
             principal.user_id,
             &body.name,
             body.scopes,
+            body.expires_at,
             ctx.audit_context(),
         )
         .await?;
@@ -149,6 +162,52 @@ async fn create_api_key(
             raw_key,
         }),
     ))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/security/api-keys/{id}",
+    tag = "Security",
+    params(("id" = ApiKeyId, Path, description = "API key ID")),
+    request_body = UpdateApiKeyBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "API key updated", body = ApiKeyResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Session authentication required", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_api_key(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateApiKeyBody>,
+) -> Result<Json<ApiKeyResponse>, ApiError> {
+    require_session_auth(principal.auth_method)?;
+    if let Some(Some(ref scopes)) = body.scopes
+        && scopes.len() > MAX_API_KEY_SCOPES
+    {
+        return Err(ApiError::validation(
+            "scopes",
+            format!("scopes must contain at most {MAX_API_KEY_SCOPES} entries"),
+        ));
+    }
+    let updated = state
+        .runtime
+        .auth
+        .update_api_key_with_audit(
+            principal.user_id,
+            ApiKeyId::new(id),
+            body.name.as_deref(),
+            body.scopes,
+            body.expires_at,
+            ctx.audit_context(),
+        )
+        .await?;
+    Ok(Json(updated.into()))
 }
 
 #[utoipa::path(
@@ -398,7 +457,7 @@ async fn list_audit_logs(
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_api_keys, create_api_key))
-        .routes(routes!(delete_api_key))
+        .routes(routes!(update_api_key, delete_api_key))
         .routes(routes!(list_sessions))
         .routes(routes!(revoke_other_sessions))
         .routes(routes!(revoke_session))

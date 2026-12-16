@@ -166,11 +166,35 @@ pub struct AddBlocklistInput {
 pub struct ActivityHistoryFilter {
     pub media_item_id: Option<MediaItemId>,
     pub version_target_id: Option<VersionTargetId>,
+    pub episode_id: Option<EpisodeId>,
     pub event_type: Option<ActivityEventType>,
+    pub download_id: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub library_id: Option<LibraryId>,
     #[serde(default)]
     pub media_types: Option<Vec<MediaType>>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct QueueStatusView {
+    pub total_count: usize,
+    pub count: usize,
+    pub unknown_count: usize,
+    pub errors: bool,
+    pub warnings: bool,
+    pub unknown_errors: bool,
+    pub unknown_warnings: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarkFailedResult {
+    pub blocklisted: bool,
+    pub blocklist_entry_id: Option<BlocklistId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub media_item_id: Option<MediaItemId>,
+    pub release_title: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

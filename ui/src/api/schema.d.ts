@@ -580,6 +580,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downloads/history/{id}/mark-failed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["mark_history_failed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/mappings": {
         parameters: {
             query?: never;
@@ -628,6 +644,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downloads/queue/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["bulk_remove_queue_items"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/downloads/queue/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["queue_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/queue/{client_id}/{external_id}": {
         parameters: {
             query?: never;
@@ -660,6 +708,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downloads/tracked/{id}/mark-failed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["mark_tracked_download_failed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/episodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_episodes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/episodes/monitoring": {
         parameters: {
             query?: never;
@@ -674,6 +754,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["set_episodes_monitoring"];
+        trace?: never;
+    };
+    "/api/v1/episodes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_episode"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/events": {
@@ -692,6 +788,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_media_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/{id}": {
         parameters: {
             query?: never;
@@ -699,13 +811,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        get: operations["get_media_file"];
         put?: never;
         post?: never;
         delete: operations["delete_media_file"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_media_file"];
         trace?: never;
     };
     "/api/v1/files/{id}/assign-episodes": {
@@ -1380,6 +1492,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media-management/import/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["scan_manual_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media-management/naming/preview": {
         parameters: {
             query?: never;
@@ -1694,6 +1822,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["upsert_movie"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["request_media"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2340,6 +2484,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/releases/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["parse_release_title"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routing/evaluate": {
         parameters: {
             query?: never;
@@ -2513,7 +2673,7 @@ export interface paths {
         delete: operations["delete_api_key"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_api_key"];
         trace?: never;
     };
     "/api/v1/security/audit-logs": {
@@ -3286,6 +3446,8 @@ export interface components {
         ApiKeyResponse: {
             /** Format: date-time */
             created_at: string;
+            /** Format: date-time */
+            expires_at?: string | null;
             id: components["schemas"]["ApiKeyId"];
             key_prefix: string;
             /** Format: date-time */
@@ -3525,6 +3687,19 @@ export interface components {
             /** Format: int32 */
             year?: number | null;
         };
+        BulkRemoveQueueBody: {
+            blocklist?: boolean;
+            delete_files?: boolean;
+            items: components["schemas"]["BulkRemoveQueueItem"][];
+        };
+        BulkRemoveQueueItem: {
+            client_id: components["schemas"]["DownloadClientId"];
+            external_id: string;
+        };
+        BulkRemoveQueueResponse: {
+            failed: string[];
+            removed: number;
+        };
         BulkSearchTargetsBody: {
             target_ids: components["schemas"]["VersionTargetId"][];
         };
@@ -3675,6 +3850,8 @@ export interface components {
             source: string;
         };
         CreateApiKeyBody: {
+            /** Format: date-time */
+            expires_at?: string | null;
             name: string;
             scopes?: string[] | null;
         };
@@ -3692,6 +3869,7 @@ export interface components {
             monitor_on_scan?: boolean;
             name: string;
             root_folders?: string[];
+            scan_custom_label?: string | null;
             scan_label_mode?: components["schemas"]["ScanLabelMode"] | null;
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
@@ -3937,6 +4115,35 @@ export interface components {
             qualities?: components["schemas"]["QualityTierConfig"][];
             simple_config?: components["schemas"]["SimpleProfileConfig"] | null;
             upgrade_allowed?: boolean;
+        };
+        EpisodeDetailResponse: {
+            /** Format: int32 */
+            absolute_number?: number | null;
+            air_date?: string | null;
+            /** Format: date-time */
+            air_timestamp?: string | null;
+            cutoff_met?: boolean | null;
+            /** Format: int32 */
+            episode_number: number;
+            has_file?: boolean | null;
+            id: components["schemas"]["EpisodeId"];
+            media_file_id?: components["schemas"]["MediaFileId"] | null;
+            media_item_id: components["schemas"]["MediaItemId"];
+            monitored?: boolean | null;
+            overview?: string | null;
+            /** Format: int32 */
+            runtime_mins?: number | null;
+            /** Format: int32 */
+            scene_absolute_number?: number | null;
+            /** Format: int32 */
+            scene_episode_number?: number | null;
+            /** Format: int32 */
+            scene_season_number?: number | null;
+            season_id: components["schemas"]["SeasonId"];
+            /** Format: int32 */
+            season_number: number;
+            title?: string | null;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
         };
         /** @example 1 */
         EpisodeId: string;
@@ -4447,6 +4654,7 @@ export interface components {
             monitor_on_scan: boolean;
             name: string;
             root_folders: components["schemas"]["RootFolderResponse"][];
+            scan_custom_label?: string | null;
             scan_label_mode: components["schemas"]["ScanLabelMode"];
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode: components["schemas"]["ScanProfileMode"];
@@ -4487,6 +4695,48 @@ export interface components {
             episode_ids?: components["schemas"]["EpisodeId"][];
             file_path: string;
             version_target_id: components["schemas"]["VersionTargetId"];
+        };
+        ManualImportCandidateResponse: {
+            audio_codec?: string | null;
+            episode_ids: components["schemas"]["EpisodeId"][];
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_title?: string | null;
+            name: string;
+            /** Format: int32 */
+            parsed_absolute_episode?: number | null;
+            parsed_episodes: number[];
+            /** Format: int32 */
+            parsed_season?: number | null;
+            parsed_title: string;
+            /** Format: int32 */
+            parsed_year?: number | null;
+            path: string;
+            quality: string;
+            rejections: string[];
+            relative_path: string;
+            release_group?: string | null;
+            resolution?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+            video_codec?: string | null;
+        };
+        ManualImportScanBody: {
+            filter_existing_files?: boolean;
+            folder: string;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+        };
+        MarkFailedBody: {
+            blocklist?: boolean;
+            trigger_search?: boolean;
+        };
+        MarkFailedResponse: {
+            blocklist_entry_id?: components["schemas"]["BlocklistId"] | null;
+            blocklisted: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            release_title: string;
+            search_job_id?: components["schemas"]["JobId"] | null;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
         };
         MarqueeUserOptionResponse: {
             email?: string | null;
@@ -4978,6 +5228,45 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        Paginated_EpisodeDetailResponse: {
+            has_more: boolean;
+            items: {
+                /** Format: int32 */
+                absolute_number?: number | null;
+                air_date?: string | null;
+                /** Format: date-time */
+                air_timestamp?: string | null;
+                cutoff_met?: boolean | null;
+                /** Format: int32 */
+                episode_number: number;
+                has_file?: boolean | null;
+                id: components["schemas"]["EpisodeId"];
+                media_file_id?: components["schemas"]["MediaFileId"] | null;
+                media_item_id: components["schemas"]["MediaItemId"];
+                monitored?: boolean | null;
+                overview?: string | null;
+                /** Format: int32 */
+                runtime_mins?: number | null;
+                /** Format: int32 */
+                scene_absolute_number?: number | null;
+                /** Format: int32 */
+                scene_episode_number?: number | null;
+                /** Format: int32 */
+                scene_season_number?: number | null;
+                season_id: components["schemas"]["SeasonId"];
+                /** Format: int32 */
+                season_number: number;
+                title?: string | null;
+                version_target_id?: components["schemas"]["VersionTargetId"] | null;
+            }[];
+            next_cursor?: string | null;
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
         Paginated_ImportExclusionResponse: {
             has_more: boolean;
             items: {
@@ -5027,6 +5316,43 @@ export interface components {
                 /** Format: date-time */
                 started_at?: string | null;
                 state: components["schemas"]["JobState"];
+            }[];
+            next_cursor?: string | null;
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
+        Paginated_MediaFileResponse: {
+            has_more: boolean;
+            items: {
+                audio_channels?: string | null;
+                audio_codec?: string | null;
+                audio_languages?: string | null;
+                /** Format: int32 */
+                custom_format_score?: number | null;
+                /** Format: date-time */
+                discovered_at: string;
+                edition?: string | null;
+                episode_ids: components["schemas"]["EpisodeId"][];
+                hdr_format?: string | null;
+                id: components["schemas"]["MediaFileId"];
+                media_info_json?: string | null;
+                original_filename?: string | null;
+                /** Format: int32 */
+                part_number?: number | null;
+                quality_source?: string | null;
+                quality_tier?: string | null;
+                relative_path: string;
+                release_group?: string | null;
+                resolution?: string | null;
+                /** Format: int64 */
+                size_bytes: number;
+                subtitle_languages?: string | null;
+                version_target_id: components["schemas"]["VersionTargetId"];
+                video_codec?: string | null;
             }[];
             next_cursor?: string | null;
             /** Format: int64 */
@@ -5152,6 +5478,37 @@ export interface components {
             page_size: number;
             /** Format: int64 */
             total: number;
+        };
+        ParseReleaseBody: {
+            title: string;
+        };
+        ParseReleaseResponse: {
+            /** Format: int32 */
+            absolute_episode?: number | null;
+            air_date?: string | null;
+            audio_channels?: string | null;
+            audio_codec?: string | null;
+            /** Format: int32 */
+            bit_depth?: number | null;
+            dual_audio: boolean;
+            edition?: string | null;
+            /** Format: int32 */
+            episode?: number | null;
+            episodes: number[];
+            hdr_format?: string | null;
+            is_batch: boolean;
+            languages: string[];
+            quality: string;
+            quality_source?: string | null;
+            raw_title: string;
+            release_group?: string | null;
+            resolution?: string | null;
+            /** Format: int32 */
+            season?: number | null;
+            title: string;
+            video_codec?: string | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         ParsedRelease: {
             /** Format: int32 */
@@ -5517,6 +5874,15 @@ export interface components {
             status_detail?: string | null;
             title: string;
         };
+        QueueStatusResponse: {
+            count: number;
+            errors: boolean;
+            total_count: number;
+            unknown_count: number;
+            unknown_errors: boolean;
+            unknown_warnings: boolean;
+            warnings: boolean;
+        };
         ReconcileApplyBody: {
             items: components["schemas"]["ReconcileApplyItemBody"][];
         };
@@ -5641,6 +6007,36 @@ export interface components {
         };
         ReorderRoutingRulesBody: {
             rule_ids: components["schemas"]["RoutingRuleId"][];
+        };
+        RequestMediaBody: {
+            backdrop_url?: string | null;
+            folder_path?: string | null;
+            imdb_id?: string | null;
+            label?: string | null;
+            library_id?: components["schemas"]["LibraryId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
+            monitor_preset?: components["schemas"]["MonitorPreset"] | null;
+            monitored?: boolean;
+            overview?: string | null;
+            poster_url?: string | null;
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            search_on_add?: boolean;
+            tag_ids?: components["schemas"]["TagId"][];
+            title: string;
+            /** Format: int32 */
+            tmdb_id?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            use_season_folders?: boolean;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        RequestMediaResponse: {
+            media_item: components["schemas"]["MediaItemDetailResponse"];
+            search_job_id?: components["schemas"]["JobId"] | null;
+            target: components["schemas"]["VersionTargetDetailResponse"];
         };
         RestoreBackupUploadBody: {
             content: string;
@@ -5922,7 +6318,7 @@ export interface components {
             rules?: components["schemas"]["VirtualLibraryRulesDto"];
         };
         /** @enum {string} */
-        ScanLabelMode: "auto" | "library_name" | "default";
+        ScanLabelMode: "auto" | "library_name" | "default" | "custom";
         /** @enum {string} */
         ScanProfileMode: "none" | "library_default" | "explicit" | "best_match";
         ScrubberBucketResponse: {
@@ -6362,6 +6758,12 @@ export interface components {
             unmatched_files: components["schemas"]["UnmatchedFileResponse"][];
             unmatched_items: components["schemas"]["UnmatchedItemResponse"][];
         };
+        UpdateApiKeyBody: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            name?: string | null;
+            scopes?: string[] | null;
+        };
         UpdateAuthSettingsBody: {
             forward_auth?: components["schemas"]["ForwardAuthConfigDto"];
             jellyfin?: components["schemas"]["JellyfinAuthConfigDto"];
@@ -6445,9 +6847,19 @@ export interface components {
             enabled?: boolean | null;
             monitor_on_scan?: boolean | null;
             name?: string | null;
+            scan_custom_label?: string | null;
             scan_label_mode?: components["schemas"]["ScanLabelMode"] | null;
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
+        };
+        UpdateMediaFileBody: {
+            audio_languages?: string | null;
+            edition?: string | null;
+            quality_source?: string | null;
+            quality_tier?: string | null;
+            release_group?: string | null;
+            resolution?: string | null;
+            subtitle_languages?: string | null;
         };
         UpdateMediaItemBody: {
             aliases?: components["schemas"]["MediaAliasDto"][] | null;
@@ -8087,7 +8499,11 @@ export interface operations {
             query?: {
                 media_item_id?: number | null;
                 version_target_id?: number | null;
+                episode_id?: number | null;
                 event_type?: components["schemas"]["ActivityEventType"] | null;
+                download_id?: string | null;
+                since?: string | null;
+                until?: string | null;
                 page?: number | null;
                 page_size?: number | null;
             };
@@ -8104,6 +8520,31 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Paginated_ActivityHistoryResponse"];
+                };
+            };
+        };
+    };
+    mark_history_failed: {
+        parameters: {
+            query?: {
+                trigger_search?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Activity history entry ID */
+                id: components["schemas"]["ActivityHistoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description History grab marked failed and blocklisted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarkFailedResponse"];
                 };
             };
         };
@@ -8220,6 +8661,50 @@ export interface operations {
             };
         };
     };
+    bulk_remove_queue_items: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkRemoveQueueBody"];
+            };
+        };
+        responses: {
+            /** @description Bulk queue removal result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkRemoveQueueResponse"];
+                };
+            };
+        };
+    };
+    queue_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lightweight download queue summary counts and warning/error flags */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueStatusResponse"];
+                };
+            };
+        };
+    };
     remove_queue_item: {
         parameters: {
             query?: {
@@ -8273,6 +8758,63 @@ export interface operations {
             };
         };
     };
+    mark_tracked_download_failed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Tracked download ID */
+                id: components["schemas"]["TrackedDownloadId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkFailedBody"];
+            };
+        };
+        responses: {
+            /** @description Tracked download marked failed, optionally blocklisted and re-searched */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarkFailedResponse"];
+                };
+            };
+        };
+    };
+    list_episodes: {
+        parameters: {
+            query?: {
+                media_item_id?: number | null;
+                version_target_id?: number | null;
+                season_number?: number | null;
+                monitored?: boolean | null;
+                has_file?: boolean | null;
+                air_date_from?: string | null;
+                air_date_to?: string | null;
+                page?: number | null;
+                page_size?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated episodes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paginated_EpisodeDetailResponse"];
+                };
+            };
+        };
+    };
     set_episodes_monitoring: {
         parameters: {
             query?: never;
@@ -8297,9 +8839,46 @@ export interface operations {
             };
         };
     };
+    get_episode: {
+        parameters: {
+            query?: {
+                version_target_id?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description Episode ID */
+                id: components["schemas"]["EpisodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Episode detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EpisodeDetailResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     sse_events: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional comma-separated list of event names to subscribe to (e.g. `download.imported,media.updated`). */
+                events?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8342,6 +8921,65 @@ export interface operations {
             };
         };
     };
+    list_media_files: {
+        parameters: {
+            query?: {
+                media_item_id?: number | null;
+                version_target_id?: number | null;
+                episode_id?: number | null;
+                library_id?: number | null;
+                page?: number | null;
+                page_size?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated tracked media files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paginated_MediaFileResponse"];
+                };
+            };
+        };
+    };
+    get_media_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tracked media file detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaFileResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     delete_media_file: {
         parameters: {
             query?: never;
@@ -8355,6 +8993,42 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Media file deleted from disk or moved to recycle bin and rollups updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaFileResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_media_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media file ID */
+                id: components["schemas"]["MediaFileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMediaFileBody"];
+            };
+        };
+        responses: {
+            /** @description Tracked media file metadata updated and rollups recomputed */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -9838,6 +10512,17 @@ export interface operations {
                 year?: number | null;
                 genre?: string | null;
                 collection_id?: number | null;
+                tmdb_id?: number | null;
+                tvdb_id?: number | null;
+                imdb_id?: string | null;
+                library_id?: number | null;
+                tag_id?: number | null;
+                monitored?: boolean | null;
+                has_file?: boolean | null;
+                /** @description Sort column: `title` (default), `year`, `created_at`, `updated_at`, `tmdb_rating`, `imdb_rating` */
+                sort_by?: string | null;
+                /** @description Sort direction: `asc` (default) or `desc` */
+                sort_dir?: string | null;
                 page?: number | null;
                 page_size?: number | null;
             };
@@ -10034,6 +10719,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportFileResultResponse"];
+                };
+            };
+        };
+    };
+    scan_manual_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualImportScanBody"];
+            };
+        };
+        responses: {
+            /** @description Read-only scan of folder for manual import candidates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualImportCandidateResponse"][];
                 };
             };
         };
@@ -10576,6 +11285,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MediaItemDetailResponse"];
+                };
+            };
+        };
+    };
+    request_media: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequestMediaBody"];
+            };
+        };
+        responses: {
+            /** @description Media item and version target created atomically */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestMediaResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -12090,6 +12832,30 @@ export interface operations {
             };
         };
     };
+    parse_release_title: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ParseReleaseBody"];
+            };
+        };
+        responses: {
+            /** @description Parsed release metadata and resolved quality tier */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ParseReleaseResponse"];
+                };
+            };
+        };
+    };
     evaluate_routing: {
         parameters: {
             query?: never;
@@ -12597,6 +13363,69 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Session authentication required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_api_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description API key ID */
+                id: components["schemas"]["ApiKeyId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateApiKeyBody"];
+            };
+        };
+        responses: {
+            /** @description API key updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKeyResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description Unauthorized */
             401: {

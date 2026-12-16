@@ -273,6 +273,7 @@ describe('Confirmation dialog safeguards', () => {
           scan_quality_profile_mode: 'none',
           scan_quality_profile_id: null,
           scan_label_mode: 'auto',
+          scan_custom_label: null,
           default_monitor_preset: 'all',
           default_minimum_availability: 'released',
           default_use_season_folders: true,
@@ -303,6 +304,63 @@ describe('Confirmation dialog safeguards', () => {
     await flushPromises();
 
     expect(librariesApi.removeRootFolder).toHaveBeenCalledWith('55');
+    wrapper.unmount();
+  });
+
+  it('LibraryFormModal validates and submits a custom scan version label', async () => {
+    vi.mocked(librariesApi.createLibrary).mockResolvedValue({ id: '9' } as never);
+
+    const wrapper = mount(LibraryFormModal, {
+      props: {
+        open: true,
+        editing: null,
+        profiles: [],
+      },
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+
+    const nameInput = document.body.querySelector<HTMLInputElement>('input[placeholder*="Movies"]');
+    expect(nameInput).not.toBeNull();
+    nameInput!.value = 'Archive Movies';
+    nameInput!.dispatchEvent(new Event('input'));
+
+    const selects = Array.from(document.body.querySelectorAll<HTMLSelectElement>('select'));
+    const labelModeSelect = selects.find((s) =>
+      Array.from(s.options).some((o) => o.value === 'custom'),
+    );
+    expect(labelModeSelect).toBeDefined();
+    labelModeSelect!.value = 'custom';
+    labelModeSelect!.dispatchEvent(new Event('change'));
+    await flushPromises();
+
+    // Submitting without a custom label shows validation error and does not call API
+    const form = document.body.querySelector<HTMLFormElement>('form');
+    expect(form).not.toBeNull();
+    form!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+    expect(librariesApi.createLibrary).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('Enter a custom version label');
+
+    const customInput = document.body.querySelector<HTMLInputElement>(
+      'input[placeholder*="Old Movies"]',
+    );
+    expect(customInput).not.toBeNull();
+    customInput!.value = '  Old Movies  ';
+    customInput!.dispatchEvent(new Event('input'));
+    await flushPromises();
+
+    form!.dispatchEvent(new Event('submit', { cancelable: true }));
+    await flushPromises();
+
+    expect(librariesApi.createLibrary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Archive Movies',
+        scan_quality_profile_mode: 'none',
+        scan_label_mode: 'custom',
+        scan_custom_label: 'Old Movies',
+      }),
+    );
     wrapper.unmount();
   });
 
@@ -463,6 +521,7 @@ describe('Confirmation dialog safeguards', () => {
         scan_quality_profile_mode: 'none',
         scan_quality_profile_id: null,
         scan_label_mode: 'auto',
+        scan_custom_label: null,
         default_monitor_preset: 'all',
         default_minimum_availability: 'released',
         default_use_season_folders: true,

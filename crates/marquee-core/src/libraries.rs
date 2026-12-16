@@ -43,6 +43,29 @@ fn validate_library_name(raw: &str) -> Result<String, CoreError> {
     Ok(clean.to_string())
 }
 
+fn validate_scan_custom_label(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let clean = val.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if clean.chars().count() > 64 {
+        return Err(CoreError::validation(
+            "Custom version label must be 64 characters or fewer",
+            Some("scan_custom_label"),
+        ));
+    }
+    if clean.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "Custom version label must not contain control characters",
+            Some("scan_custom_label"),
+        ));
+    }
+    Ok(Some(clean.to_string()))
+}
+
 fn validate_root_folder_path(
     raw: &str,
     data_dir: Option<&Path>,
@@ -101,6 +124,7 @@ pub struct LibraryView {
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
+    pub scan_custom_label: Option<String>,
     pub default_monitor_preset: MonitorPreset,
     pub default_minimum_availability: MinimumAvailability,
     pub default_use_season_folders: bool,
@@ -120,6 +144,7 @@ pub struct CreateLibraryInput {
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
+    pub scan_custom_label: Option<String>,
     pub default_monitor_preset: MonitorPreset,
     pub default_minimum_availability: MinimumAvailability,
     pub default_use_season_folders: bool,
@@ -136,6 +161,7 @@ pub struct UpdateLibraryInput {
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
     pub scan_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_label_mode: Option<ScanLabelMode>,
+    pub scan_custom_label: Option<Option<String>>,
     pub default_monitor_preset: Option<MonitorPreset>,
     pub default_minimum_availability: Option<MinimumAvailability>,
     pub default_use_season_folders: Option<bool>,
@@ -197,6 +223,14 @@ impl LibraryService {
             ));
         }
 
+        let scan_custom_label = validate_scan_custom_label(input.scan_custom_label.as_deref())?;
+        if input.scan_label_mode == ScanLabelMode::Custom && scan_custom_label.is_none() {
+            return Err(CoreError::validation(
+                "scan_custom_label is required when scan_label_mode is 'custom'",
+                Some("scan_custom_label"),
+            ));
+        }
+
         if input.root_folders.len() > MAX_ROOT_FOLDERS_PER_LIBRARY {
             return Err(CoreError::validation(
                 format!("Cannot specify more than {MAX_ROOT_FOLDERS_PER_LIBRARY} root folders"),
@@ -242,6 +276,7 @@ impl LibraryService {
             .db
             .write_tx(|tx| {
                 let name = name.clone();
+                let scan_custom_label = scan_custom_label.clone();
                 let clean_roots = clean_roots.clone();
                 let tag_ids = tag_ids.clone();
                 Box::pin(async move {
@@ -271,6 +306,7 @@ impl LibraryService {
                             .scan_quality_profile_id
                             .map(QualityProfileId::as_i64)),
                         scan_label_mode: Set(input.scan_label_mode.as_str().to_string()),
+                        scan_custom_label: Set(scan_custom_label),
                         default_monitor_preset: Set(input
                             .default_monitor_preset
                             .as_str()
@@ -380,6 +416,27 @@ impl LibraryService {
                         ));
                     }
 
+                    let effective_label_mode = input
+                        .scan_label_mode
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_else(|| existing.scan_label_mode.clone());
+                    let next_custom_label = match input.scan_custom_label {
+                        Some(raw) => Some(validate_scan_custom_label(raw.as_deref())?),
+                        None => None,
+                    };
+                    let effective_custom_label = match &next_custom_label {
+                        Some(v) => v.as_deref(),
+                        None => existing.scan_custom_label.as_deref(),
+                    };
+                    if effective_label_mode == ScanLabelMode::Custom.as_str()
+                        && effective_custom_label.is_none()
+                    {
+                        return Err(CoreError::validation(
+                            "scan_custom_label is required when scan_label_mode is 'custom'",
+                            Some("scan_custom_label"),
+                        ));
+                    }
+
                     let mut active: libraries::ActiveModel = existing.into();
                     if let Some(raw_name) = input.name {
                         let clean = validate_library_name(&raw_name)?;
@@ -399,6 +456,9 @@ impl LibraryService {
                     }
                     if let Some(label_mode) = input.scan_label_mode {
                         active.scan_label_mode = Set(label_mode.as_str().to_string());
+                    }
+                    if let Some(custom_label) = next_custom_label {
+                        active.scan_custom_label = Set(custom_label);
                     }
                     if let Some(preset) = input.default_monitor_preset {
                         active.default_monitor_preset = Set(preset.as_str().to_string());
@@ -799,6 +859,7 @@ async fn hydrate_libraries<C: ConnectionTrait>(
             scan_quality_profile_mode: l.scan_quality_profile_mode.parse()?,
             scan_quality_profile_id: l.scan_quality_profile_id.map(QualityProfileId::new),
             scan_label_mode: l.scan_label_mode.parse()?,
+            scan_custom_label: l.scan_custom_label,
             default_monitor_preset: l.default_monitor_preset.parse()?,
             default_minimum_availability: l.default_minimum_availability.parse()?,
             default_use_season_folders: l.default_use_season_folders,

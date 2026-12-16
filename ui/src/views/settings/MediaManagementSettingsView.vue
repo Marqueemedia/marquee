@@ -4,21 +4,17 @@ import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import BulkOrganizeTab from '@/components/settings/media-management/BulkOrganizeTab.vue';
-import FileHygieneTab from '@/components/settings/media-management/FileHygieneTab.vue';
 import ImportExclusionsTab from '@/components/settings/media-management/ImportExclusionsTab.vue';
 import ImportingSafetyTab from '@/components/settings/media-management/ImportingSafetyTab.vue';
 import NamingTemplatesTab from '@/components/settings/media-management/NamingTemplatesTab.vue';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import {
   cleanupRecycleBin,
-  getHygienePolicy,
   getMediaManagementConfig,
   getNamingReference,
   listImportExclusions,
   previewNaming,
-  putHygienePolicy,
   putMediaManagementConfig,
-  type HygienePolicy,
   type ImportExclusionResponse,
   type MediaManagementConfig,
   type NamingPresetsResponse,
@@ -44,7 +40,7 @@ const PRESET_LABELS: Record<'trash' | 'plex' | 'jellyfin', string> = {
 const auth = useAuthStore();
 const jobsStore = useJobsStore();
 
-const activeTab = ref<'naming' | 'importing' | 'hygiene' | 'organize' | 'exclusions'>('naming');
+const activeTab = ref<'naming' | 'importing' | 'organize' | 'exclusions'>('naming');
 const loading = ref(true);
 const saving = ref(false);
 const error = ref('');
@@ -54,8 +50,6 @@ const config = ref<MediaManagementConfig | null>(null);
 const savedConfigSnapshot = ref('');
 const automationBase = ref<AutomationSettingsDto | null>(null);
 const warnOnCopyFallback = ref(true);
-const hygiene = ref<HygienePolicy | null>(null);
-const blockedExtText = ref('');
 const extraExtText = ref('');
 const preview = ref<NamingPreviewSet | null>(null);
 const tokens = ref<TokenDoc[]>([]);
@@ -98,7 +92,6 @@ const isImportingDirty = computed(() => {
 const tabs = computed(() => [
   { id: 'naming', label: 'Naming & Folders' },
   { id: 'importing', label: 'Importing & Safety' },
-  { id: 'hygiene', label: 'File Hygiene' },
   { id: 'organize', label: 'Bulk Organize' },
   { id: 'exclusions', label: 'Import Exclusions', count: exclusions.value.length },
 ]);
@@ -107,9 +100,8 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [cfg, hyg, exc, libs, auto, namingRef] = await Promise.all([
+    const [cfg, exc, libs, auto, namingRef] = await Promise.all([
       getMediaManagementConfig(),
-      getHygienePolicy(),
       listImportExclusions({ page: 1, page_size: 100 }),
       listLibraries(),
       getAutomationSettings().catch(() => null),
@@ -128,8 +120,6 @@ async function loadAll(): Promise<void> {
       ffprobeAvailable.value = namingRef.ffprobe_available;
       readOnlyEnvLocked.value = namingRef.read_only_env_locked;
     }
-    hygiene.value = hyg;
-    blockedExtText.value = hyg.blocked_extensions.join(', ');
     exclusions.value = exc.items;
     libraries.value = libs;
     preview.value = await previewNaming(cfg).catch(() => null);
@@ -208,27 +198,6 @@ function applyPreset(name: 'trash' | 'plex' | 'jellyfin'): void {
     anime_episode_format: p.anime_episode_format,
   };
   feedback.value = `Applied ${PRESET_LABELS[name]} preset. Save settings to persist.`;
-}
-
-async function saveHygiene(): Promise<void> {
-  if (!hygiene.value) return;
-  saving.value = true;
-  error.value = '';
-  feedback.value = '';
-  try {
-    hygiene.value = await putHygienePolicy({
-      block_no_video_torrents: hygiene.value.block_no_video_torrents,
-      blocked_extensions: blockedExtText.value
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    });
-    feedback.value = 'File hygiene policy saved.';
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to save hygiene policy.';
-  } finally {
-    saving.value = false;
-  }
 }
 
 async function handleCleanupRecycleBin(): Promise<void> {
@@ -345,14 +314,6 @@ onBeforeUnmount(() => {
       :cleaning-recycle-bin="cleaningRecycleBin"
       @save="saveConfig"
       @request-cleanup="cleanupError = null; confirmCleanupOpen = true"
-    />
-
-    <FileHygieneTab
-      v-else-if="activeTab === 'hygiene' && hygiene"
-      v-model:blocked-ext-text="blockedExtText"
-      :hygiene="hygiene"
-      :saving="saving"
-      @save="saveHygiene"
     />
 
     <BulkOrganizeTab

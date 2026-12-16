@@ -1,4 +1,5 @@
 mod activity;
+mod integrations;
 mod media;
 mod quality;
 mod system;
@@ -15,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, Uri, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -794,8 +795,75 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
         .route("/history/since", get(activity::list_history_since))
         .route("/history/movie", get(activity::list_history_movie))
         .route("/history/series", get(activity::list_history_series))
+        .route("/history/failed/{id}", post(activity::mark_history_failed))
+        .route(
+            "/manualimport",
+            get(activity::manual_import_scan).post(activity::manual_import_execute),
+        )
+        .route("/rename", get(activity::rename_preview))
         .route("/wanted/missing", get(activity::list_wanted_missing))
         .route("/wanted/cutoff", get(activity::list_wanted_cutoff))
+        // Indexers, Download Clients, Remote Path Mappings, Notifications, Collections
+        .route("/indexer/schema", get(integrations::indexer_schema))
+        .route("/indexer/test", post(integrations::test_indexer))
+        .route(
+            "/indexer",
+            get(integrations::list_indexers).post(integrations::create_indexer),
+        )
+        .route(
+            "/indexer/{id}",
+            get(integrations::get_indexer)
+                .put(integrations::update_indexer)
+                .delete(integrations::delete_indexer),
+        )
+        .route(
+            "/downloadclient/schema",
+            get(integrations::download_client_schema),
+        )
+        .route(
+            "/downloadclient/test",
+            post(integrations::test_download_client),
+        )
+        .route(
+            "/downloadclient",
+            get(integrations::list_download_clients).post(integrations::create_download_client),
+        )
+        .route(
+            "/downloadclient/{id}",
+            get(integrations::get_download_client)
+                .put(integrations::update_download_client)
+                .delete(integrations::delete_download_client),
+        )
+        .route(
+            "/remotepathmapping",
+            get(integrations::list_remote_path_mappings)
+                .post(integrations::create_remote_path_mapping),
+        )
+        .route(
+            "/remotepathmapping/{id}",
+            put(integrations::update_remote_path_mapping)
+                .delete(integrations::delete_remote_path_mapping),
+        )
+        .route(
+            "/notification/schema",
+            get(integrations::notification_schema),
+        )
+        .route("/notification/test", post(integrations::test_notification))
+        .route(
+            "/notification",
+            get(integrations::list_notifications).post(integrations::create_notification),
+        )
+        .route(
+            "/notification/{id}",
+            get(integrations::get_notification)
+                .put(integrations::update_notification)
+                .delete(integrations::delete_notification),
+        )
+        .route("/collection", get(integrations::list_collections))
+        .route(
+            "/collection/{id}",
+            get(integrations::get_collection).put(integrations::update_collection),
+        )
 }
 
 fn core_v3_routes(runtime: Arc<AppRuntime>) -> Router<Arc<AppRuntime>> {

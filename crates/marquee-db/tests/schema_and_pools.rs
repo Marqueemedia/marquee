@@ -1723,12 +1723,13 @@ async fn migrations_000004_and_000003_down_and_up_roundtrip_preserves_sqlite_seq
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(9))
+    let steps_to_000003 = (Migrator::migrations().len() - 2) as u32;
+    Migrator::down(&conn, Some(steps_to_000003))
         .await
-        .expect("down 000011..=000003 must succeed cleanly");
+        .expect("down latest..=000003 must succeed cleanly");
     Migrator::up(&conn, None)
         .await
-        .expect("re-up 000003..=000011 must succeed cleanly");
+        .expect("re-up 000003..=latest must succeed cleanly");
 
     // Verify kept library survived (remapped from best_match -> none by 000003::down) and
     // inserting a new library gets an ID strictly greater than deleted_lib_id (sqlite_sequence preserved!).
@@ -2607,9 +2608,10 @@ async fn migration_000007_sqlite_check_parity_and_down_up_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(5))
+    let steps_to_000007 = (Migrator::migrations().len() - 6) as u32;
+    Migrator::down(&conn, Some(steps_to_000007))
         .await
-        .expect("000011..=000007::down must succeed cleanly with zero FK violations");
+        .expect("latest..=000007::down must succeed cleanly with zero FK violations");
 
     // Pre-000007 SQLite allows a legacy invalid outbox_events.attempts = -5 and negative media_files.size_bytes.
     let now_str = Utc::now().to_rfc3339();

@@ -23,9 +23,9 @@ pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{
     AnimeMappingQuery, AnimeMappingView, CollectionDetail, CollectionPartView, CollectionSummary,
-    EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView, MediaAliasView, MediaCatalogFilter,
-    MediaCreditView, MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView,
-    SeriesDetailsView,
+    EpisodeDetailView, EpisodeListFilter, EpisodeSyncSummary, EpisodeView, ExternalIdView,
+    GenreView, MediaAliasView, MediaCatalogFilter, MediaCreditView, MediaItemDetail,
+    MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
     UnmatchedCountView, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
     UpdateCollectionInput, UpdateMediaItemInput, UpsertAliasInput, UpsertCollectionInput,
     UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,

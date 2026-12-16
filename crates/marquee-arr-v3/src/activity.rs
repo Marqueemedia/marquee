@@ -17,15 +17,16 @@ use marquee_core::jobs::{
 };
 use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AppRuntime, AuthPrincipal, BlocklistEntryView,
-    CoreError, EnqueueJobRequest, EvaluatedReleaseView, GrabReleaseRequest, JOB_COLLECTION_SYNC,
-    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN,
-    JOB_LIBRARY_SCAN_ALL, JOB_METADATA_REFRESH, JOB_MISSING_UPGRADE_SWEEP, JOB_ORGANIZE_APPLY,
-    JOB_ORGANIZE_APPLY_BULK, JOB_ROUTING_RECONCILE_APPLY, JOB_RSS_SYNC, JOB_TARGET_MOVE,
-    JOB_TARGET_SEARCH, JobView, PageRequest, TargetListFilter, WantedFilter,
+    CoreError, EnqueueJobRequest, EvaluatedReleaseView, GrabReleaseRequest, ImportFileRequest,
+    ImportMode, JOB_COLLECTION_SYNC, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP,
+    JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, JOB_METADATA_REFRESH,
+    JOB_MISSING_UPGRADE_SWEEP, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
+    JOB_ROUTING_RECONCILE_APPLY, JOB_RSS_SYNC, JOB_TARGET_MOVE, JOB_TARGET_SEARCH, JobView,
+    PageRequest, TargetListFilter, WantedFilter,
 };
 use marquee_domain::{
-    ActivityEventType, BlocklistId, DownloadProtocol, DownloadState, EpisodeId, IndexerId, JobId,
-    JobState, LibraryId, MediaItemId, MediaType, QueueClass, VersionTargetId,
+    ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, DownloadState, EpisodeId,
+    IndexerId, JobId, JobState, LibraryId, MediaItemId, MediaType, QueueClass, VersionTargetId,
 };
 
 use crate::media::{
@@ -322,6 +323,9 @@ fn canonical_arr_command_name(raw: &str) -> Option<&'static str> {
         "RefreshSeries",
         "RescanSeries",
         "RescanFolders",
+        "RenameFiles",
+        "RenameMovie",
+        "ClearBlocklist",
     ];
     KNOWN
         .iter()
@@ -367,10 +371,17 @@ pub async fn run_command(
         | "MissingMoviesSearch"
         | "MissingEpisodeSearch"
         | "CutoffUnmetMoviesSearch"
-        | "CutoffUnmetEpisodeSearch" => {
+        | "CutoffUnmetEpisodeSearch"
+        | "ClearBlocklist" => {
             principal.require_permission("queue.manage")?;
         }
-        "RefreshMovie" | "RescanMovie" | "RefreshSeries" | "RescanSeries" | "RescanFolders" => {
+        "RefreshMovie"
+        | "RescanMovie"
+        | "RefreshSeries"
+        | "RescanSeries"
+        | "RescanFolders"
+        | "RenameFiles"
+        | "RenameMovie" => {
             principal.require_permission("library.manage")?;
         }
         _ => unreachable!("canonical_arr_command_name only returns known commands"),
@@ -419,6 +430,70 @@ pub async fn run_command(
     let scoped_library_id = base_payload.get("library_id").and_then(Value::as_i64);
 
     match name {
+        "ClearBlocklist" => {
+            let deleted = runtime.acquisition.clear_blocklist().await?;
+            return Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": 0,
+                    "name": "ClearBlocklist",
+                    "commandName": "Clear Blocklist",
+                    "message": format!("Cleared {deleted} blocklist entries"),
+                    "status": "completed",
+                    "result": "successful",
+                })),
+            ));
+        }
+        "RenameFiles" | "RenameMovie" => {
+            let target_ids = if name == "RenameMovie" {
+                collect_body_i64_ids(body_obj, "movieId", "movieIds")
+            } else {
+                collect_body_i64_ids(body_obj, "seriesId", "seriesIds")
+            };
+            if target_ids.is_empty() {
+                return Err(ArrError::bad_request(
+                    "Rename command requires movieId/movieIds or seriesId",
+                ));
+            }
+            let first_tid = target_ids[0];
+            let enqueued = if target_ids.len() == 1 {
+                runtime
+                    .jobs
+                    .enqueue(EnqueueJobRequest {
+                        kind: JOB_ORGANIZE_APPLY.to_string(),
+                        queue_class: QueueClass::DiskIo,
+                        dedup_key: Some(format!("organize:target:{first_tid}")),
+                        priority: 5,
+                        payload: json!({
+                            "target_id": first_tid,
+                            "arr_command": name,
+                            "arr_scope": scope.scope_tag(),
+                        }),
+                        max_attempts: 1,
+                        created_by_user_id: Some(principal.user_id),
+                    })
+                    .await?
+            } else {
+                runtime
+                    .jobs
+                    .enqueue(EnqueueJobRequest {
+                        kind: JOB_ORGANIZE_APPLY_BULK.to_string(),
+                        queue_class: QueueClass::DiskIo,
+                        dedup_key: None,
+                        priority: 5,
+                        payload: json!({
+                            "target_ids": target_ids,
+                            "arr_command": name,
+                            "arr_scope": scope.scope_tag(),
+                        }),
+                        max_attempts: 1,
+                        created_by_user_id: Some(principal.user_id),
+                    })
+                    .await?
+            };
+            let job = runtime.jobs.get(enqueued.job_id).await?;
+            return Ok((StatusCode::CREATED, Json(job_to_arr_command(&job))));
+        }
         // Targeted searches -> JOB_TARGET_SEARCH
         "MoviesSearch" => {
             let movie_ids = collect_body_i64_ids(body_obj, "movieId", "movieIds");
@@ -2658,6 +2733,209 @@ pub async fn list_wanted_cutoff(
         "totalRecords": res.total,
         "records": records,
     })))
+}
+
+pub async fn manual_import_scan(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    query: ArrQuery,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.manage")?;
+    let folder = query
+        .get_non_empty_str("folder")
+        .ok_or_else(|| ArrError::bad_request("Query parameter 'folder' is required"))?;
+    let target_id = query
+        .get_i64("movieId")
+        .or_else(|| query.get_i64("seriesId"))
+        .filter(|&id| id > 0)
+        .map(VersionTargetId::new);
+    let filter_existing = query.get_bool("filterExistingFiles").unwrap_or(true);
+
+    let candidates = runtime
+        .importer
+        .scan_manual_import(std::path::Path::new(folder), target_id, filter_existing)
+        .await?;
+
+    let items: Vec<Value> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let rejections: Vec<Value> = c
+                .rejections
+                .into_iter()
+                .map(|r| json!({ "reason": r, "type": "permanent" }))
+                .collect();
+            json!({
+                "id": (idx as i64) + 1,
+                "path": c.path,
+                "relativePath": c.relative_path,
+                "name": c.name,
+                "size": c.size_bytes,
+                "movieId": c.version_target_id.map(|t| t.as_i64()),
+                "seriesId": c.version_target_id.map(|t| t.as_i64()),
+                "seasonNumber": c.parsed.season,
+                "episodes": c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect::<Vec<_>>(),
+                "quality": arr_quality_payload(Some(&c.quality)),
+                "releaseGroup": c.parsed.release_group,
+                "rejections": rejections,
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(items)))
+}
+
+pub async fn manual_import_execute(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.manage")?;
+    let items: Vec<&Value> = if let Some(arr) = body.as_array() {
+        arr.iter().collect()
+    } else if body.is_object() {
+        vec![&body]
+    } else {
+        return Err(ArrError::bad_request(
+            "Expected JSON array or object for manual import",
+        ));
+    };
+
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| ArrError::bad_request("Each manual import item must be an object"))?;
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ArrError::bad_request("path is required"))?;
+        let target_id = obj
+            .get("movieId")
+            .or_else(|| obj.get("seriesId"))
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| ArrError::bad_request("movieId or seriesId is required"))?;
+        let episode_ids: Vec<EpisodeId> = obj
+            .get("episodeIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_i64)
+                    .filter(|&id| id > 0)
+                    .map(EpisodeId::new)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mode = match obj
+            .get("importMode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "copy" => ImportMode::Copy,
+            "move" => ImportMode::Move,
+            _ => ImportMode::Auto,
+        };
+        let res = runtime
+            .importer
+            .import_file(ImportFileRequest {
+                source_path: std::path::PathBuf::from(path),
+                version_target_id: VersionTargetId::new(target_id),
+                episode_ids,
+                mode,
+                replace_existing: true,
+                tracked_download_id: None,
+                source_title: obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                protocol: None,
+                indexer_name: None,
+                download_client_name: None,
+            })
+            .await?;
+        results.push(json!({
+            "path": res.destination_path.to_string_lossy(),
+            "relativePath": res.relative_path,
+            "movieId": target_id,
+            "seriesId": target_id,
+            "mediaFileId": res.media_file.id.as_i64(),
+        }));
+    }
+    Ok(Json(Value::Array(results)))
+}
+
+pub async fn rename_preview(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    query: ArrQuery,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("library.view")?;
+    let target_id = query
+        .get_i64("movieId")
+        .or_else(|| query.get_i64("seriesId"))
+        .filter(|&id| id > 0)
+        .ok_or_else(|| ArrError::bad_request("Query parameter 'movieId' or 'seriesId' is required"))?;
+    let is_movie = query.get_i64("movieId").is_some();
+    let _ = load_scoped_target_and_item(
+        &runtime,
+        scope,
+        VersionTargetId::new(target_id),
+        is_movie,
+        if is_movie { "Movie" } else { "Series" },
+    )
+    .await?;
+
+    let previews = runtime
+        .importer
+        .preview_organize(VersionTargetId::new(target_id))
+        .await?;
+    let items: Vec<Value> = previews
+        .into_iter()
+        .filter(|p| p.changed)
+        .map(|p| {
+            json!({
+                "movieId": if is_movie { Some(target_id) } else { None },
+                "seriesId": if !is_movie { Some(target_id) } else { None },
+                "movieFileId": if is_movie { Some(p.media_file_id.as_i64()) } else { None },
+                "episodeFileId": if !is_movie { Some(p.media_file_id.as_i64()) } else { None },
+                "existingPath": p.current_relative_path,
+                "newPath": p.proposed_relative_path,
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(items)))
+}
+
+pub async fn mark_history_failed(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrPrincipal(principal): ArrPrincipal,
+    ArrId(id): ArrId,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("queue.manage")?;
+    let res = runtime
+        .acquisition
+        .mark_history_failed(ActivityHistoryId::new(id))
+        .await?;
+    if let Some(tid) = res.version_target_id {
+        let _ = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                priority: 10,
+                payload: json!({ "version_target_id": tid.as_i64() }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await;
+    }
+    Ok(Json(json!({})))
 }
 
 #[cfg(test)]

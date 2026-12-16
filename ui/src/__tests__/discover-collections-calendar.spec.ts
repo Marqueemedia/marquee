@@ -182,6 +182,7 @@ vi.mock('@/api/libraries', () => ({
       monitor_on_scan: true,
       scan_quality_profile_mode: 'library_default',
       scan_label_mode: 'auto',
+      scan_custom_label: null,
     },
   ]),
   listVirtualLibraries: vi.fn().mockResolvedValue([]),

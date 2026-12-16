@@ -43,13 +43,16 @@ describe('navigation security & RBAC helpers', () => {
 
   it('selects the remembered or first accessible settings path for RBAC roles', () => {
     const permSet = (perms: string[]) => (required: string[]) =>
-      required.some((r) => perms.includes(r));
+      required.length === 0 || required.some((r) => perms.includes(r));
 
     expect(firstAccessibleSettingsPath(permSet(['system.settings']))).toBe('/settings/libraries');
     expect(firstAccessibleSettingsPath(permSet(['library.manage']))).toBe('/settings/libraries');
     expect(firstAccessibleSettingsPath(permSet(['system.users']))).toBe('/settings/iam');
     expect(firstAccessibleSettingsPath(permSet(['system.audit']))).toBe('/settings/security');
     expect(firstAccessibleSettingsPath(permSet(['library.view']))).toBeNull();
+    expect(
+      firstAccessibleSettingsPath(permSet(['library.view']), '/account/appearance'),
+    ).toBeNull();
 
     // Honors remembered settings route when permitted, falls back when unauthorized or unknown
     expect(

@@ -20,7 +20,7 @@ import { qualityProfileOptionLabel } from '@/lib/quality';
 import { useJobsStore } from '@/stores/jobs';
 
 type ScanProfileMode = 'none' | 'library_default' | 'explicit' | 'best_match';
-type ScanLabelMode = 'auto' | 'library_name' | 'default';
+type ScanLabelMode = 'auto' | 'library_name' | 'default' | 'custom';
 
 const props = withDefaults(
   defineProps<{
@@ -54,6 +54,7 @@ const form = reactive({
   scan_quality_profile_mode: 'none' as ScanProfileMode,
   scan_quality_profile_id: '',
   scan_label_mode: 'auto' as ScanLabelMode,
+  scan_custom_label: '',
   default_monitor_preset: 'all' as MonitorPreset,
   default_minimum_availability: 'released' as MinimumAvailability,
   default_use_season_folders: true,
@@ -123,6 +124,7 @@ watch(
         ? String(lib.scan_quality_profile_id)
         : '';
       form.scan_label_mode = lib.scan_label_mode ?? 'auto';
+      form.scan_custom_label = lib.scan_custom_label ?? '';
       form.default_monitor_preset = lib.default_monitor_preset;
       form.default_minimum_availability = lib.default_minimum_availability;
       form.default_use_season_folders = lib.default_use_season_folders;
@@ -136,6 +138,7 @@ watch(
       form.scan_quality_profile_mode = 'none';
       form.scan_quality_profile_id = '';
       form.scan_label_mode = 'auto';
+      form.scan_custom_label = '';
       form.default_monitor_preset = 'all';
       form.default_minimum_availability = 'released';
       form.default_use_season_folders = true;
@@ -226,7 +229,11 @@ async function submit(): Promise<void> {
     return;
   }
   if (form.scan_quality_profile_mode === 'explicit' && !form.scan_quality_profile_id) {
-    error.value = 'Select a scan quality profile or choose "Keep existing" / "Use library default".';
+    error.value = 'Select a scan quality profile or choose "None (Keep existing)" / "Library default".';
+    return;
+  }
+  if (form.scan_label_mode === 'custom' && !form.scan_custom_label.trim()) {
+    error.value = 'Enter a custom version label (e.g. "Old Movies") or choose another label mode.';
     return;
   }
 
@@ -251,6 +258,8 @@ async function submit(): Promise<void> {
             ? form.scan_quality_profile_id || null
             : null,
         scan_label_mode: form.scan_label_mode,
+        scan_custom_label:
+          form.scan_label_mode === 'custom' ? form.scan_custom_label.trim() || null : null,
         default_monitor_preset: form.default_monitor_preset,
         default_minimum_availability: form.default_minimum_availability,
         default_use_season_folders: form.default_use_season_folders,
@@ -275,6 +284,8 @@ async function submit(): Promise<void> {
             ? form.scan_quality_profile_id || null
             : null,
         scan_label_mode: form.scan_label_mode,
+        scan_custom_label:
+          form.scan_label_mode === 'custom' ? form.scan_custom_label.trim() || null : null,
         default_monitor_preset: form.default_monitor_preset,
         default_minimum_availability: form.default_minimum_availability,
         default_use_season_folders: form.default_use_season_folders,
@@ -370,86 +381,108 @@ async function submit(): Promise<void> {
         </label>
       </div>
 
-      <!-- Existing Files on Scan Behavior (v1 Safety Parity) -->
-      <div class="space-y-2.5 rounded-ui border border-border bg-obi/60 p-3.5">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label
-            class="block space-y-1"
-            :class="form.scan_quality_profile_mode === 'explicit' ? '' : 'sm:col-span-2'"
+      <!-- Initial Scan Behavior (Quality Profile + Version Label) -->
+      <div class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
+        <div class="space-y-1.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label
+              class="block space-y-1"
+              :class="form.scan_quality_profile_mode === 'explicit' ? '' : 'sm:col-span-2'"
+            >
+              <span class="micro-label">Quality Profile on Scan</span>
+              <select v-model="form.scan_quality_profile_mode" class="field text-base sm:text-sm">
+                <option value="none">None (Keep existing)</option>
+                <option value="best_match">Auto-match (Simple profile)</option>
+                <option value="library_default">Library default</option>
+                <option value="explicit">Specific profile</option>
+              </select>
+            </label>
+
+            <label v-if="form.scan_quality_profile_mode === 'explicit'" class="block space-y-1">
+              <span class="micro-label">Scan Quality Profile</span>
+              <select v-model="form.scan_quality_profile_id" class="field text-base sm:text-sm">
+                <option value="">Select profile…</option>
+                <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
+                  {{ qualityProfileOptionLabel(p) }}
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <div
+            v-if="form.scan_quality_profile_mode === 'none'"
+            class="flex items-start gap-2 text-xs text-muted"
           >
-            <span class="micro-label">Existing Files on Scan</span>
-            <select v-model="form.scan_quality_profile_mode" class="field text-base sm:text-sm">
-              <option value="none">Keep existing (do not assign a profile)</option>
-              <option value="best_match">Auto-select best matching Simple profile</option>
-              <option value="library_default">Apply library default quality profile</option>
-              <option value="explicit">Apply a specific quality profile</option>
-            </select>
-          </label>
-
-          <label v-if="form.scan_quality_profile_mode === 'explicit'" class="block space-y-1">
-            <span class="micro-label">Scan Quality Profile</span>
-            <select v-model="form.scan_quality_profile_id" class="field text-base sm:text-sm">
-              <option value="">Select profile…</option>
-              <option v-for="p in compatibleProfiles" :key="String(p.id)" :value="String(p.id)">
-                {{ qualityProfileOptionLabel(p) }}
-              </option>
-            </select>
-          </label>
-        </div>
-
-        <div
-          v-if="form.scan_quality_profile_mode === 'none'"
-          class="flex items-start gap-2 text-xs text-muted"
-        >
-          <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
-          <span>
-            Existing media discovered on disk is cataloged safely without assigning a quality profile or triggering upgrades.
-          </span>
-        </div>
-        <div
-          v-else-if="form.scan_quality_profile_mode === 'best_match'"
-          class="space-y-1 rounded-ui border border-info/40 bg-info-soft px-3 py-2 text-xs text-fg"
-        >
-          <div class="flex items-start gap-2">
             <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
             <span>
-              Each discovered title or version is automatically matched to the Simple quality profile that best fits its scanned files (ideal for mixed-quality or multi-version libraries). Falls back to the library default if no Simple profile matches.
+              Catalogs existing files with no quality profile assigned. Files are still probed with ffprobe and assigned version labels, but Monitor on Scan won't trigger upgrades until you assign a profile.
             </span>
           </div>
-          <p v-if="form.monitor_on_scan" class="pl-5.5 font-medium text-warn">
-            Monitor on Scan is enabled — files below their matched profile's cutoff may be upgraded automatically.
-          </p>
-        </div>
-        <div
-          v-else
-          class="space-y-1 rounded-ui border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn"
-        >
-          <div class="flex items-start gap-2">
-            <ShieldAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              Existing files discovered on scan will be evaluated against the selected quality profile.
-            </span>
+          <div
+            v-else-if="form.scan_quality_profile_mode === 'best_match'"
+            class="space-y-1 rounded-ui border border-info/40 bg-info-soft px-3 py-2 text-xs text-fg"
+          >
+            <div class="flex items-start gap-2">
+              <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
+              <span>
+                Picks the closest enabled Simple profile per title from scanned files (ideal for mixed-quality libraries). Falls back to the library default if no Simple profile matches.
+              </span>
+            </div>
+            <p v-if="form.monitor_on_scan" class="pl-5.5 font-medium text-warn">
+              Monitor on Scan is enabled — files below their matched profile's cutoff may be upgraded automatically.
+            </p>
           </div>
-          <p v-if="form.monitor_on_scan" class="pl-5.5 font-medium">
-            Monitor on Scan is enabled — existing files below cutoff may be upgraded automatically.
-          </p>
+          <div
+            v-else
+            class="space-y-1 rounded-ui border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn"
+          >
+            <div class="flex items-start gap-2">
+              <ShieldAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                Evaluates existing files discovered on scan against the selected quality profile.
+              </span>
+            </div>
+            <p v-if="form.monitor_on_scan" class="pl-5.5 font-medium">
+              Monitor on Scan is enabled — existing files below cutoff may be upgraded automatically.
+            </p>
+          </div>
         </div>
 
         <div class="border-t border-border pt-2.5 space-y-1.5">
-          <label class="block space-y-1">
-            <span class="micro-label">Version Label on Scan</span>
-            <select v-model="form.scan_label_mode" class="field text-base sm:text-sm">
-              <option value="auto">Auto (Edition / Resolution — e.g. 4K, 1080p, Director's Cut)</option>
-              <option value="library_name">Library Name (use this library's name)</option>
-              <option value="default">Default (only label editions &amp; multi-version copies)</option>
-            </select>
-          </label>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label
+              class="block space-y-1"
+              :class="form.scan_label_mode === 'custom' ? '' : 'sm:col-span-2'"
+            >
+              <span class="micro-label">Version Label on Scan</span>
+              <select v-model="form.scan_label_mode" class="field text-base sm:text-sm">
+                <option value="auto">Auto-match (Edition / Resolution — e.g. 4K, 1080p, Director's Cut)</option>
+                <option value="library_name">Library name (use this library's name)</option>
+                <option value="custom">Custom label</option>
+                <option v-if="form.scan_label_mode === 'default'" value="default">Default (legacy)</option>
+              </select>
+            </label>
+
+            <label v-if="form.scan_label_mode === 'custom'" class="block space-y-1">
+              <span class="micro-label">Custom Version Label</span>
+              <input
+                v-model="form.scan_custom_label"
+                type="text"
+                maxlength="64"
+                placeholder="e.g. Old Movies, Archive"
+                class="field text-base sm:text-sm"
+              />
+            </label>
+          </div>
           <p class="text-[11px] text-muted">
             <template v-if="form.scan_label_mode === 'auto'">
-              Newly discovered files are labeled by edition (if present) or detected video resolution after probing. Existing labels are never overwritten on rescan.
+              Labels newly discovered files from edition tags or ffprobe video resolution. Existing labels are never overwritten on rescan.
             </template>
             <template v-else-if="form.scan_label_mode === 'library_name'">
-              Newly discovered files inherit this library's name (ideal for dedicated 4K / HD / Kids libraries).
+              Labels newly discovered files with this library's name (ideal for dedicated 4K / HD / Kids libraries). Existing labels are never overwritten on rescan.
+            </template>
+            <template v-else-if="form.scan_label_mode === 'custom'">
+              Stamps newly discovered files with your custom label (e.g. "Old Movies"). Editions and multi-version copies still disambiguate automatically; existing labels are never overwritten on rescan.
             </template>
             <template v-else>
               Single-version titles without an edition tag are labeled "Default"; editions and additional versions are disambiguated automatically.

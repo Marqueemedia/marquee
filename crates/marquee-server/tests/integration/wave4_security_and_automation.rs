@@ -416,6 +416,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,

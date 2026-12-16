@@ -6,8 +6,12 @@ use chrono::Utc;
 use marquee_domain::{
     EpisodeId, LibraryId, MediaFileId, MediaItemId, QualityProfileId, VersionTargetId,
 };
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use marquee_db::{PageRequest, Paginated};
+use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
+};
 use serde_json::json;
 
 use marquee_db::entities::{
@@ -24,7 +28,7 @@ use crate::media_fs::{
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use super::{MAX_BATCH_INPUT, TargetService};
 use super::crud::{DiskFileDeletion, delete_disk_files};
-use super::types::{MediaFileView, UpsertMediaFileInput};
+use super::types::{MediaFileListFilter, MediaFileView, UpdateMediaFileInput, UpsertMediaFileInput};
 use super::validation::{clean_opt_len, model_to_media_file_view, validate_relative_file_path};
 
 impl TargetService {
@@ -446,5 +450,200 @@ impl TargetService {
         }
 
         Ok(model_to_media_file_view(deleted_row, ep_ids))
+    }
+
+    pub async fn list_files(
+        &self,
+        filter: MediaFileListFilter,
+        page: PageRequest,
+    ) -> Result<Paginated<MediaFileView>, CoreError> {
+        let conn = self.db.read().conn();
+        let norm = page.normalized();
+        let mut cond = Condition::all();
+
+        if let Some(tid) = filter.version_target_id {
+            cond = cond.add(media_files::Column::VersionTargetId.eq(tid.as_i64()));
+        }
+        if filter.media_item_id.is_some() || filter.library_id.is_some() {
+            let mut target_sub = Query::select();
+            target_sub
+                .column(version_targets::Column::Id)
+                .from(version_targets::Entity);
+            if let Some(mid) = filter.media_item_id {
+                target_sub.and_where(
+                    Expr::col(version_targets::Column::MediaItemId).eq(mid.as_i64()),
+                );
+            }
+            if let Some(lib_id) = filter.library_id {
+                target_sub.and_where(
+                    Expr::col(version_targets::Column::LibraryId).eq(lib_id.as_i64()),
+                );
+            }
+            cond = cond.add(media_files::Column::VersionTargetId.in_subquery(target_sub));
+        }
+        if let Some(ep_id) = filter.episode_id {
+            let ep_sub = Query::select()
+                .column(media_file_episodes::Column::MediaFileId)
+                .from(media_file_episodes::Entity)
+                .and_where(
+                    Expr::col(media_file_episodes::Column::EpisodeId).eq(ep_id.as_i64()),
+                )
+                .to_owned();
+            cond = cond.add(media_files::Column::Id.in_subquery(ep_sub));
+        }
+
+        let total = media_files::Entity::find()
+            .filter(cond.clone())
+            .count(conn)
+            .await?;
+        let rows = media_files::Entity::find()
+            .filter(cond)
+            .order_by_asc(media_files::Column::VersionTargetId)
+            .order_by_asc(media_files::Column::RelativePath)
+            .order_by_asc(media_files::Column::Id)
+            .offset(norm.offset)
+            .limit(norm.page_size)
+            .all(conn)
+            .await?;
+
+        let mut ep_map: HashMap<i64, Vec<EpisodeId>> = HashMap::new();
+        if !rows.is_empty() {
+            let file_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+            let links = media_file_episodes::Entity::find()
+                .filter(media_file_episodes::Column::MediaFileId.is_in(file_ids))
+                .order_by_asc(media_file_episodes::Column::EpisodeId)
+                .all(conn)
+                .await?;
+            for link in links {
+                ep_map
+                    .entry(link.media_file_id)
+                    .or_default()
+                    .push(EpisodeId::new(link.episode_id));
+            }
+        }
+
+        let items = rows
+            .into_iter()
+            .map(|r| {
+                let eps = ep_map.remove(&r.id).unwrap_or_default();
+                model_to_media_file_view(r, eps)
+            })
+            .collect();
+        Ok(Paginated::new(items, norm, total))
+    }
+
+    pub async fn get_file(&self, id: MediaFileId) -> Result<MediaFileView, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(row) = media_files::Entity::find_by_id(id.as_i64())
+            .one(conn)
+            .await?
+        else {
+            return Err(CoreError::NotFound(format!(
+                "Media file {} not found",
+                id.as_i64()
+            )));
+        };
+        let eps: Vec<EpisodeId> = media_file_episodes::Entity::find()
+            .filter(media_file_episodes::Column::MediaFileId.eq(row.id))
+            .order_by_asc(media_file_episodes::Column::EpisodeId)
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|l| EpisodeId::new(l.episode_id))
+            .collect();
+        Ok(model_to_media_file_view(row, eps))
+    }
+
+    pub async fn update_file(
+        &self,
+        id: MediaFileId,
+        input: UpdateMediaFileInput,
+    ) -> Result<MediaFileView, CoreError> {
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let (saved, media_item_id, ep_ids) = self
+            .db
+            .write_tx(|tx| {
+                let input = input.clone();
+                let ruleset = Arc::clone(&ruleset);
+                Box::pin(async move {
+                    let Some(existing) = media_files::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Media file {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let target_id = existing.version_target_id;
+                    let mut active: media_files::ActiveModel = existing.into();
+                    if let Some(v) = input.quality_tier {
+                        active.quality_tier = Set(clean_opt_len(v, 64));
+                    }
+                    if let Some(v) = input.quality_source {
+                        active.quality_source = Set(clean_opt_len(v, 32));
+                    }
+                    if let Some(v) = input.resolution {
+                        active.resolution = Set(clean_opt_len(v, 32));
+                    }
+                    if let Some(v) = input.edition {
+                        active.edition = Set(clean_opt_len(v, 128));
+                    }
+                    if let Some(v) = input.release_group {
+                        active.release_group = Set(clean_opt_len(v, 64));
+                    }
+                    if let Some(v) = input.audio_languages {
+                        active.audio_languages = Set(clean_opt_len(v, 255));
+                    }
+                    if let Some(v) = input.subtitle_languages {
+                        active.subtitle_languages = Set(clean_opt_len(v, 255));
+                    }
+                    let saved = active.update(tx).await?;
+                    let ep_ids: Vec<EpisodeId> = media_file_episodes::Entity::find()
+                        .filter(media_file_episodes::Column::MediaFileId.eq(saved.id))
+                        .order_by_asc(media_file_episodes::Column::EpisodeId)
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|l| EpisodeId::new(l.episode_id))
+                        .collect();
+
+                    let target = version_targets::Entity::find_by_id(target_id)
+                        .one(tx)
+                        .await?;
+                    if let Some(ref t) = target {
+                        let profile = match t.quality_profile_id {
+                            Some(pid) => {
+                                load_domain_quality_profile_in_tx(tx, QualityProfileId::new(pid))
+                                    .await?
+                            }
+                            None => None,
+                        };
+                        recompute_target_rollups(
+                            tx,
+                            VersionTargetId::new(t.id),
+                            profile.as_ref(),
+                            Some(ruleset.as_ref()),
+                        )
+                        .await?;
+                    }
+
+                    Ok::<_, CoreError>((
+                        saved,
+                        target.map(|t| MediaItemId::new(t.media_item_id)),
+                        ep_ids,
+                    ))
+                })
+            })
+            .await?;
+
+        if let Some(mid) = media_item_id {
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: mid,
+                reason: "target.file_updated".to_string(),
+            });
+        }
+
+        Ok(model_to_media_file_view(saved, ep_ids))
     }
 }

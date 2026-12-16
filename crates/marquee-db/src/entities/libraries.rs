@@ -13,6 +13,7 @@ pub struct Model {
     pub scan_quality_profile_mode: String,
     pub scan_quality_profile_id: Option<i64>,
     pub scan_label_mode: String,
+    pub scan_custom_label: Option<String>,
     pub default_monitor_preset: String,
     pub default_minimum_availability: String,
     pub default_use_season_folders: bool,

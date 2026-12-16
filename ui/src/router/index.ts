@@ -149,6 +149,10 @@ export const routes: RouteRecordRaw[] = [
     'system.settings',
     'library.manage',
   ]),
+  settings('tags', 'tags', () => import('@/views/settings/TagsSettingsView.vue'), [
+    'system.settings',
+    'library.manage',
+  ]),
   settings('versions', 'versions', () => import('@/views/settings/VersionsSettingsView.vue'), [
     'system.settings',
     'library.manage',

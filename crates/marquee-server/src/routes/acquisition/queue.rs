@@ -13,15 +13,17 @@ use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::DEDUP_CDH;
+use marquee_core::jobs::{DEDUP_CDH, target_search_dedup_key};
 use marquee_core::{
     EnqueueJobRequest, GrabOutcome, GrabReleaseRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
-    PendingDelayedGrabView, QueueEntryView, TrackedDownloadView,
+    JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView, QueueEntryView, QueueStatusView,
+    TrackedDownloadView,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
-    DelayedGrabState, DownloadClientId, DownloadProtocol, DownloadState, EpisodeId, IndexerId,
-    MediaItemId, PendingDelayedGrabId, QueueClass, TrackedDownloadId, VersionTargetId,
+    BlocklistId, DelayedGrabState, DownloadClientId, DownloadProtocol, DownloadState, EpisodeId,
+    IndexerId, JobId, MediaItemId, PendingDelayedGrabId, QueueClass, TrackedDownloadId,
+    VersionTargetId,
 };
 use marquee_integrations::QueueItem;
 use marquee_integrations::http::redact_url_secrets;
@@ -502,12 +504,227 @@ async fn cancel_delayed_grab(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QueueStatusResponse {
+    pub total_count: usize,
+    pub count: usize,
+    pub unknown_count: usize,
+    pub errors: bool,
+    pub warnings: bool,
+    pub unknown_errors: bool,
+    pub unknown_warnings: bool,
+}
+
+impl From<QueueStatusView> for QueueStatusResponse {
+    fn from(v: QueueStatusView) -> Self {
+        Self {
+            total_count: v.total_count,
+            count: v.count,
+            unknown_count: v.unknown_count,
+            errors: v.errors,
+            warnings: v.warnings,
+            unknown_errors: v.unknown_errors,
+            unknown_warnings: v.unknown_warnings,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BulkRemoveQueueItem {
+    pub client_id: DownloadClientId,
+    pub external_id: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BulkRemoveQueueBody {
+    pub items: Vec<BulkRemoveQueueItem>,
+    #[serde(default)]
+    pub delete_files: bool,
+    #[serde(default)]
+    pub blocklist: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BulkRemoveQueueResponse {
+    pub removed: usize,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MarkFailedBody {
+    #[serde(default = "default_true_bool")]
+    pub blocklist: bool,
+    #[serde(default)]
+    pub trigger_search: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MarkFailedResponse {
+    pub blocklisted: bool,
+    pub blocklist_entry_id: Option<BlocklistId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub media_item_id: Option<MediaItemId>,
+    pub release_title: String,
+    pub search_job_id: Option<JobId>,
+}
+
+impl MarkFailedResponse {
+    pub(crate) fn from_result(r: MarkFailedResult, search_job_id: Option<JobId>) -> Self {
+        Self {
+            blocklisted: r.blocklisted,
+            blocklist_entry_id: r.blocklist_entry_id,
+            version_target_id: r.version_target_id,
+            media_item_id: r.media_item_id,
+            release_title: r.release_title,
+            search_job_id,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/downloads/queue/status",
+    tag = "Downloads",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Lightweight download queue summary counts and warning/error flags", body = QueueStatusResponse))
+)]
+async fn queue_status(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<QueueStatusResponse>, ApiError> {
+    principal.require_permission("queue.view")?;
+    let status = state.runtime.acquisition.queue_status().await?;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/downloads/queue/bulk",
+    tag = "Downloads",
+    request_body = BulkRemoveQueueBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Bulk queue removal result", body = BulkRemoveQueueResponse))
+)]
+async fn bulk_remove_queue_items(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<BulkRemoveQueueBody>,
+) -> Result<Json<BulkRemoveQueueResponse>, ApiError> {
+    principal.require_permission("queue.manage")?;
+    if body.items.is_empty() || body.items.len() > 200 {
+        return Err(ApiError::validation(
+            "items",
+            "items must contain between 1 and 200 entries",
+        ));
+    }
+    let mut removed = 0usize;
+    let mut failed = Vec::new();
+    for entry in &body.items {
+        let ext = entry.external_id.trim();
+        if ext.is_empty() || ext.chars().count() > MAX_EXTERNAL_ID_LEN {
+            failed.push(format!("{}: invalid external_id", entry.client_id.as_i64()));
+            continue;
+        }
+        match state
+            .runtime
+            .acquisition
+            .remove_queue_item(entry.client_id, ext, body.delete_files, body.blocklist)
+            .await
+        {
+            Ok(()) => removed += 1,
+            Err(err) => failed.push(format!("{}:{}: {err}", entry.client_id.as_i64(), ext)),
+        }
+    }
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "queue.bulk_removed",
+            None,
+            &ctx,
+            json!({
+                "requested": body.items.len(),
+                "removed": removed,
+                "failed": failed.len(),
+                "delete_files": body.delete_files,
+                "blocklist": body.blocklist,
+            }),
+        )
+        .await;
+    Ok(Json(BulkRemoveQueueResponse { removed, failed }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/downloads/tracked/{id}/mark-failed",
+    tag = "Downloads",
+    params(("id" = TrackedDownloadId, Path, description = "Tracked download ID")),
+    request_body = MarkFailedBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Tracked download marked failed, optionally blocklisted and re-searched", body = MarkFailedResponse))
+)]
+async fn mark_tracked_download_failed(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<MarkFailedBody>,
+) -> Result<Json<MarkFailedResponse>, ApiError> {
+    principal.require_permission("queue.manage")?;
+    let res = state
+        .runtime
+        .acquisition
+        .mark_tracked_download_failed(TrackedDownloadId::new(id), body.blocklist)
+        .await?;
+    let mut search_job_id = None;
+    if body.trigger_search
+        && let Some(tid) = res.version_target_id
+        && let Ok(enqueued) = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                priority: 10,
+                payload: json!({ "version_target_id": tid.as_i64() }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await
+    {
+        search_job_id = Some(enqueued.job_id);
+    }
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.marked_failed",
+            None,
+            &ctx,
+            json!({
+                "tracked_download_id": id,
+                "blocklist": body.blocklist,
+                "trigger_search": body.trigger_search,
+                "search_job_id": search_job_id.map(|j| j.as_i64()),
+            }),
+        )
+        .await;
+    Ok(Json(MarkFailedResponse::from_result(res, search_job_id)))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_queue))
+        .routes(routes!(queue_status))
+        .routes(routes!(bulk_remove_queue_items))
         .routes(routes!(remove_queue_item))
         .routes(routes!(grab_release))
         .routes(routes!(manual_import_download))
+        .routes(routes!(mark_tracked_download_failed))
         .routes(routes!(trigger_cdh))
         .routes(routes!(list_delayed_grabs))
         .routes(routes!(grab_delayed_now))

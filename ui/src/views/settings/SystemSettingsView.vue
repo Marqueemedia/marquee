@@ -51,6 +51,81 @@ import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
 
+const TASK_META: Record<string, { label: string; description: string }> = {
+  session_cleanup: {
+    label: 'Session Cleanup',
+    description: 'Prune expired user login sessions from the database.',
+  },
+  audit_log_pruning: {
+    label: 'Audit Log Pruning',
+    description: 'Trim aged security audit log entries past retention.',
+  },
+  housekeeping_pruning: {
+    label: 'Housekeeping & Job Pruning',
+    description: 'Clean up completed job history and delivered outbox events.',
+  },
+  config_backup: {
+    label: 'Scheduled Config Backup',
+    description: 'Create an automatic snapshot of Marquee settings.',
+  },
+  recycle_bin_cleanup: {
+    label: 'Recycle Bin Cleanup',
+    description: 'Delete recycled media files older than your retention window.',
+  },
+  completed_download_handling: {
+    label: 'Completed Download Handling',
+    description: 'Poll download clients, import finished releases, and clean stalled items.',
+  },
+  process_delayed_grabs: {
+    label: 'Process Delayed Grabs',
+    description: 'Evaluate releases held by Delay Profiles and grab ready candidates.',
+  },
+  rss_sync: {
+    label: 'RSS Sync',
+    description: 'Fetch latest indexer RSS feeds and grab matching wanted releases.',
+  },
+  missing_upgrade_sweep: {
+    label: 'Missing & Upgrade Sweep',
+    description: 'Search indexers for monitored missing items and quality upgrades.',
+  },
+  profile_sync: {
+    label: 'Community Profile Sync',
+    description: 'Refresh TRaSH Guides, Profilarr, and Bad Groups feeds.',
+  },
+  prowlarr_sync: {
+    label: 'Prowlarr Sync',
+    description: 'Sync indexers and download clients from Prowlarr.',
+  },
+  anime_mapping_sync: {
+    label: 'Anime ID Mapping Sync',
+    description: 'Refresh Fribb TMDB / AniList / MAL / AniDB mappings.',
+  },
+  imdb_ratings_sync: {
+    label: 'IMDb Ratings Sync',
+    description: 'Update ratings from the public non-commercial IMDb dataset.',
+  },
+  metadata_refresh: {
+    label: 'Metadata Refresh',
+    description: 'Refresh catalog titles, episode air dates, and artwork from TMDB/TVMaze.',
+  },
+  library_rescan: {
+    label: 'Library Disk Rescan',
+    description: 'Scan configured root folders for new, moved, or removed files.',
+  },
+  collection_sync: {
+    label: 'Collection Sync',
+    description: 'Refresh TMDB movie collections and monitored sequels.',
+  },
+};
+
+function taskLabel(taskKey: string): string {
+  return TASK_META[taskKey]?.label ?? taskKey;
+}
+
+function taskDescription(taskKey: string): string | null {
+  return TASK_META[taskKey]?.description ?? null;
+}
+
 const activeTab = ref<'status' | 'tasks' | 'backups' | 'logs'>('status');
 const loading = ref(true);
 const error = ref('');
@@ -446,7 +521,18 @@ onUnmounted(() => {
         class="p-3.5 flex items-center justify-between gap-2 text-xs min-w-0"
       >
         <div class="min-w-0 space-y-0.5">
-          <div class="font-mono font-semibold text-fg truncate">{{ task.task_key }}</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold text-fg truncate">{{ taskLabel(task.task_key) }}</span>
+            <span
+              v-if="taskLabel(task.task_key) !== task.task_key"
+              class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-obi text-muted rounded-chip"
+            >
+              {{ task.task_key }}
+            </span>
+          </div>
+          <p v-if="taskDescription(task.task_key)" class="text-xs text-muted">
+            {{ taskDescription(task.task_key) }}
+          </p>
           <div class="font-mono text-[11px] text-muted tabular-nums">
             Every {{ formatDuration(task.interval_secs) }}
             <template v-if="task.last_run_at"> · Last {{ formatRelative(task.last_run_at) }}</template>

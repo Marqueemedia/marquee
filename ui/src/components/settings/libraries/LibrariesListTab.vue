@@ -29,18 +29,21 @@ function profileName(profileId: number | string | null | undefined): string {
 }
 
 function scanProfileLabel(lib: LibraryResponse): string {
-  if (lib.scan_quality_profile_mode === 'none') return 'Scan: Keep Existing';
-  if (lib.scan_quality_profile_mode === 'best_match') return 'Scan: Best Match (Simple)';
+  if (lib.scan_quality_profile_mode === 'none') return 'Scan Profile: None';
+  if (lib.scan_quality_profile_mode === 'best_match') return 'Scan Profile: Auto-match (Simple)';
   if (lib.scan_quality_profile_mode === 'explicit' && lib.scan_quality_profile_id != null) {
-    return `Scan: ${profileName(lib.scan_quality_profile_id)}`;
+    return `Scan Profile: ${profileName(lib.scan_quality_profile_id)}`;
   }
-  return 'Scan: Library Default';
+  return 'Scan Profile: Library Default';
 }
 
 function scanLabelModeText(lib: LibraryResponse): string {
-  if (lib.scan_label_mode === 'library_name') return 'Labels: Library Name';
-  if (lib.scan_label_mode === 'default') return 'Labels: Default';
-  return 'Labels: Auto';
+  if (lib.scan_label_mode === 'library_name') return 'Scan Labels: Library Name';
+  if (lib.scan_label_mode === 'custom' && lib.scan_custom_label) {
+    return `Scan Labels: ${lib.scan_custom_label}`;
+  }
+  if (lib.scan_label_mode === 'default') return 'Scan Labels: Default';
+  return 'Scan Labels: Auto-match';
 }
 </script>
 

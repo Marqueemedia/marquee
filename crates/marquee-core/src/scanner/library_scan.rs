@@ -676,6 +676,7 @@ impl ScannerService {
                 LibraryId::new(ctx.library.id),
                 &ctx.library.name,
                 ctx.scan_label_mode,
+                ctx.library.scan_custom_label.as_deref(),
                 hints.effective_edition.as_deref(),
                 hints.effective_resolution.as_deref(),
                 candidate.is_multi_version_sibling,
@@ -908,6 +909,7 @@ impl ScannerService {
                 LibraryId::new(ctx.library.id),
                 &ctx.library.name,
                 ctx.scan_label_mode,
+                ctx.library.scan_custom_label.as_deref(),
                 probed_edition.as_deref(),
                 probed_resolution.as_deref(),
                 is_multi_version_sibling,
@@ -959,6 +961,7 @@ impl ScannerService {
         library_id: LibraryId,
         library_name: &str,
         mode: ScanLabelMode,
+        custom_label: Option<&str>,
         edition: Option<&str>,
         resolution: Option<&str>,
         is_multi_version_sibling: bool,
@@ -983,6 +986,7 @@ impl ScannerService {
 
         let clean_edition = edition.map(str::trim).filter(|s| !s.is_empty());
         let clean_library = library_name.trim();
+        let clean_custom = custom_label.map(str::trim).filter(|s| !s.is_empty());
         let res_label = format_resolution_label(resolution);
 
         let mut preferred_candidates: Vec<String> = Vec::new();
@@ -1048,6 +1052,31 @@ impl ScannerService {
                 }
                 preferred_candidates.push("Default".to_string());
             }
+            ScanLabelMode::Custom => {
+                if let Some(custom) = clean_custom {
+                    if let Some(ed) = clean_edition {
+                        preferred_candidates.push(format!("{custom} ({ed})"));
+                        preferred_candidates.push(ed.to_string());
+                        if let Some(rl) = res_label {
+                            preferred_candidates.push(format!("{custom} ({ed} {rl})"));
+                            preferred_candidates.push(format!("{ed} {rl}"));
+                        }
+                    }
+                    preferred_candidates.push(custom.to_string());
+                    if let Some(rl) = res_label {
+                        preferred_candidates.push(format!("{custom} {rl}"));
+                        preferred_candidates.push(rl.to_string());
+                    }
+                } else {
+                    if let Some(ed) = clean_edition {
+                        preferred_candidates.push(ed.to_string());
+                    }
+                    if let Some(rl) = res_label {
+                        preferred_candidates.push(rl.to_string());
+                    }
+                }
+                preferred_candidates.push("Default".to_string());
+            }
         }
 
         for candidate in &preferred_candidates {
@@ -1062,6 +1091,7 @@ impl ScannerService {
         }
 
         let base = clean_edition
+            .or((mode == ScanLabelMode::Custom).then_some(clean_custom).flatten())
             .or(res_label)
             .or((mode == ScanLabelMode::LibraryName && !clean_library.is_empty())
                 .then_some(clean_library))

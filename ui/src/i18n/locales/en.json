@@ -62,12 +62,17 @@
       "acquisition": "ACQUISITION",
       "integrations": "INTEGRATIONS",
       "accessIdentity": "ACCESS & IDENTITY",
-      "system": "SYSTEM"
+      "system": "SYSTEM",
+      "account": "PERSONAL"
     },
     "settingsPages": {
       "libraries": {
         "label": "Libraries & Roots",
         "desc": "Manage physical libraries, root folders, and virtual libraries."
+      },
+      "tags": {
+        "label": "Tags",
+        "desc": "Create and manage tags shared across libraries, routing rules, indexers, download clients, and delay profiles."
       },
       "versions": {
         "label": "Versions & Multi-Library",
@@ -75,7 +80,7 @@
       },
       "mediaManagement": {
         "label": "Media Management",
-        "desc": "Naming templates, hardlink behavior, recycle bin, and Safe Mode."
+        "desc": "Naming templates, hardlink behavior, recycle bin, bulk organize, import exclusions, and Safe Mode."
       },
       "quality": {
         "label": "Quality & Profiles",
@@ -87,7 +92,7 @@
       },
       "downloads": {
         "label": "Download Clients",
-        "desc": "Download clients, remote path mappings, completed download handling, seeding, and stalled cleanup."
+        "desc": "Download clients, remote path mappings, completed download handling, download hygiene, seeding, and stalled cleanup."
       },
       "mediaServers": {
         "label": "Media Servers",
@@ -99,7 +104,7 @@
       },
       "metadata": {
         "label": "Metadata",
-        "desc": "TMDB, TVDB, TVMaze, AniList, and poster language preferences."
+        "desc": "TMDB, TVMaze, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
       },
       "notifications": {
         "label": "Notifications",
@@ -115,15 +120,23 @@
       },
       "security": {
         "label": "Security & API Keys",
-        "desc": "API keys, active sessions, and audit logs."
+        "desc": "Your API keys, active sessions, and instance audit logs."
       },
       "general": {
-        "label": "Network & URLs",
-        "desc": "PUBLIC_URL subpath routing, trusted proxies, and proxy diagnostics."
+        "label": "General & Network",
+        "desc": "Instance identity, timezone, log level, PUBLIC_URL subpath routing, trusted proxies, and proxy diagnostics."
       },
       "system": {
         "label": "System & Health",
-        "desc": "Runtime telemetry, disk space, SSE stream, logs, backups, and tasks."
+        "desc": "Runtime telemetry, disk space, SSE stream, logs, backups, and scheduled tasks."
+      },
+      "appearance": {
+        "label": "Appearance & Theme",
+        "desc": "Personal color theme, dark/light mode, corner radius, and display language."
+      },
+      "profile": {
+        "label": "Profile & Password",
+        "desc": "Your account roles, password, personal API keys, and active sessions."
       }
     },
     "settingsFilterPlaceholder": "Filter settings…",
@@ -306,8 +319,8 @@
     "goAppearance": "Customize Theme & Appearance"
   },
   "settingsNetwork": {
-    "subtitle": "Configure your external public URL, reverse-proxy trust, and CSP framing policy, and inspect live proxy headers.",
-    "tabsAria": "Network and URLs sections",
+    "subtitle": "Configure instance identity, external public URL, reverse-proxy trust, and CSP framing policy, and inspect live proxy headers.",
+    "tabsAria": "General and network sections",
     "tabProxy": "Proxy & URLs",
     "tabDiagnostics": "Proxy & Auth Diagnostics",
     "loading": "Loading network settings…",
@@ -347,7 +360,7 @@
     "saving": "Saving…",
     "discard": "Discard",
     "instanceCardTitle": "Instance Identity & Runtime",
-    "instanceCardDesc": "Display name, timezone, default language, and live log verbosity.",
+    "instanceCardDesc": "Display name, timezone, and live log verbosity.",
     "instanceName": "Instance Name",
     "timezone": "Timezone",
     "timezoneHint": "Display metadata only — UI timestamps use your browser's local timezone.",

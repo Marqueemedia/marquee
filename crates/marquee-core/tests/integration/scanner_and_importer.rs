@@ -109,6 +109,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -129,6 +130,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -419,6 +421,7 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -598,6 +601,7 @@ async fn importer_series_multi_episode_and_organize_preview_apply() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -807,6 +811,7 @@ async fn importer_enforces_read_only_mode_hygiene_and_path_confinement() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -961,6 +966,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -1180,6 +1186,7 @@ async fn fs_scanner_importer_hardening() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -1296,6 +1303,7 @@ async fn fs_scanner_importer_hardening() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -1423,6 +1431,7 @@ async fn standalone_movie_organize_and_minimum_free_space_guard() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -1526,6 +1535,7 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -1697,6 +1707,7 @@ async fn routing_rule_blocks_standalone_root_folder_delete_and_counts_tag_usage(
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -1894,6 +1905,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
             scan_quality_profile_mode: ScanProfileMode::BestMatch,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -1975,6 +1987,7 @@ async fn rescan_media_item_job_only_scans_that_items_targets_without_duplicating
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -2101,6 +2114,7 @@ async fn delete_standalone_and_multi_version_movie_files_removes_from_disk_and_s
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -2204,6 +2218,7 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -2224,6 +2239,7 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -2294,6 +2310,7 @@ async fn organize_skips_unmatched_tv_files_and_relocates_matching_sidecars() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -2481,6 +2498,7 @@ async fn bulk_organize_preview_paginates_and_apply_coalesces_refreshes() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
         })
         .await
         .unwrap();
@@ -2682,6 +2700,7 @@ async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mas
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
         })
         .await
         .unwrap();
@@ -2880,6 +2899,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
         })
         .await
         .unwrap();
@@ -3033,6 +3053,7 @@ async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: true,
@@ -3233,6 +3254,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -3287,6 +3309,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::LibraryName,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -3331,6 +3354,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             scan_quality_profile_mode: ScanProfileMode::None,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Default,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: false,
@@ -3343,7 +3367,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
         .expect("create default library");
 
     rt.scanner
-        .scan_library(lib_default.id, opts, cancel)
+        .scan_library(lib_default.id, opts, cancel.clone())
         .await
         .expect("scan default library");
 
@@ -3357,6 +3381,89 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
         .expect("browse default library");
     assert_eq!(default_browse.total, 1);
     assert_eq!(default_browse.items[0].label, "Default");
+
+    // 4. Custom mode: requires non-empty custom label, stamps discovered titles with it
+    let invalid_custom = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Invalid Custom".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Custom,
+            scan_custom_label: Some("   ".to_string()),
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(matches!(invalid_custom, Err(CoreError::Validation { .. })));
+
+    let custom_root = tmp.path().join("custom-movies");
+    std::fs::create_dir_all(custom_root.join("The Matrix (1999)")).unwrap();
+    std::fs::write(
+        custom_root.join("The Matrix (1999)/The.Matrix.1999.1080p.mkv"),
+        b"fake-1080p",
+    )
+    .unwrap();
+    std::fs::create_dir_all(custom_root.join("Aliens (1986) {edition-Director's Cut}")).unwrap();
+    std::fs::write(
+        custom_root.join("Aliens (1986) {edition-Director's Cut}/Aliens.1986.1080p.mkv"),
+        b"fake-edition",
+    )
+    .unwrap();
+
+    let lib_custom = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Legacy Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Custom,
+            scan_custom_label: Some("  Old Movies  ".to_string()),
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            root_folders: vec![custom_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create custom library");
+    assert_eq!(lib_custom.scan_custom_label.as_deref(), Some("Old Movies"));
+
+    rt.scanner
+        .scan_library(lib_custom.id, opts, cancel)
+        .await
+        .expect("scan custom library");
+
+    let custom_browse = rt
+        .read_models
+        .browse(marquee_core::LibraryBrowseQuery {
+            library_id: Some(lib_custom.id),
+            ..Default::default()
+        })
+        .await
+        .expect("browse custom library");
+    assert_eq!(custom_browse.total, 2);
+    let custom_label_for = |title_substr: &str| {
+        custom_browse
+            .items
+            .iter()
+            .find(|c| c.title.contains(title_substr))
+            .map(|c| c.label.clone())
+            .unwrap()
+    };
+    assert_eq!(custom_label_for("Matrix"), "Old Movies");
+    assert_eq!(custom_label_for("Aliens"), "Old Movies (Director's Cut)");
 }
 
 

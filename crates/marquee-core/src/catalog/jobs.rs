@@ -1032,6 +1032,7 @@ mod tests {
                 scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
                 scan_quality_profile_id: None,
                 scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+                scan_custom_label: None,
                 enabled: true,
                 default_tag_ids: Vec::new(),
             })

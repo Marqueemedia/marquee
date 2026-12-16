@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderName, HeaderValue, header},
     response::{
         IntoResponse,
@@ -12,8 +13,10 @@ use axum::{
     },
 };
 use futures::{StreamExt as _, future, stream::Stream};
+use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
+use utoipa::IntoParams;
 
 use marquee_core::events::DomainEvent;
 use marquee_domain::UserId;
@@ -58,10 +61,17 @@ fn event_allowed_for_principal(
     }
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct SseEventsQuery {
+    /// Optional comma-separated list of event names to subscribe to (e.g. `download.imported,media.updated`).
+    pub events: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/events",
     tag = "Events",
+    params(SseEventsQuery),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Server-Sent Events stream for real-time domain updates"),
@@ -73,10 +83,20 @@ fn event_allowed_for_principal(
 pub async fn sse_events(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
+    Query(q): Query<SseEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("library.view")?;
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
+    let allowed_names: Option<HashSet<String>> = q.events.and_then(|raw| {
+        let set: HashSet<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        (!set.is_empty()).then_some(set)
+    });
 
     let user_guard = {
         let mut guard = state
@@ -101,6 +121,7 @@ pub async fn sse_events(
     })?;
 
     let keep_guards = Arc::new((permit, user_guard));
+    let event_seq = Arc::new(AtomicU64::new(1));
     let rx = state.runtime.events.subscribe();
     let shutdown = state.runtime.shutdown.clone().cancelled_owned();
 
@@ -110,6 +131,8 @@ pub async fn sse_events(
                 .take_until(shutdown)
                 .filter_map(move |msg| {
                     let _keep = Arc::clone(&keep_guards);
+                    let seq = Arc::clone(&event_seq);
+                    let filter = allowed_names.clone();
                     future::ready(match msg {
                         Ok(event)
                             if event_allowed_for_principal(
@@ -119,14 +142,24 @@ pub async fn sse_events(
                             ) =>
                         {
                             let name = event.event_name();
+                            if let Some(ref set) = filter
+                                && !set.contains(name)
+                            {
+                                return future::ready(None);
+                            }
+                            let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
                             let payload =
                                 serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
-                            Some(Ok(Event::default().event(name).data(payload)))
+                            Some(Ok(Event::default().id(id).event(name).data(payload)))
                         }
                         Ok(_) => None,
                         Err(BroadcastStreamRecvError::Lagged(missed)) => {
+                            let id = seq.fetch_add(1, Ordering::Relaxed).to_string();
                             let payload = json!({ "missed": missed }).to_string();
-                            Some(Ok(Event::default().event("system.resync").data(payload)))
+                            Some(Ok(Event::default()
+                                .id(id)
+                                .event("system.resync")
+                                .data(payload)))
                         }
                     })
                 }),

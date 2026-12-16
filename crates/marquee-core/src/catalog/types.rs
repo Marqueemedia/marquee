@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use marquee_domain::{
     AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
     LibraryId, MediaFileId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset, PersonId,
-    QualityProfileId, RootFolderId, SeasonId, SeriesType, VersionTargetId,
+    QualityProfileId, RootFolderId, SeasonId, SeriesType, TagId, VersionTargetId,
 };
 use serde::Serialize;
 
@@ -296,6 +296,49 @@ pub struct MediaCatalogFilter {
     pub year: Option<i32>,
     pub genre: Option<String>,
     pub collection_id: Option<CollectionId>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub library_id: Option<LibraryId>,
+    pub tag_id: Option<TagId>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub sort_by: Option<String>,
+    pub sort_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeListFilter {
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub season_number: Option<i32>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub air_date_from: Option<String>,
+    pub air_date_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EpisodeDetailView {
+    pub id: EpisodeId,
+    pub media_item_id: MediaItemId,
+    pub season_id: SeasonId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub cutoff_met: Option<bool>,
+    pub media_file_id: Option<MediaFileId>,
 }
 
 #[derive(Debug, Clone, Serialize)]

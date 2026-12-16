@@ -11,14 +11,18 @@ use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
+    EnqueueJobRequest, JOB_TARGET_SEARCH,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, BlocklistId, DownloadProtocol, EpisodeId, MediaItemId,
-    TrackedDownloadId, VersionTargetId,
+    QueueClass, TrackedDownloadId, VersionTargetId,
 };
+
+use super::queue::MarkFailedResponse;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
@@ -72,7 +76,11 @@ pub struct BlocklistQueryParams {
 pub struct HistoryQueryParams {
     pub media_item_id: Option<i64>,
     pub version_target_id: Option<i64>,
+    pub episode_id: Option<i64>,
     pub event_type: Option<ActivityEventType>,
+    pub download_id: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
 }
@@ -146,7 +154,11 @@ async fn list_history(
             ActivityHistoryFilter {
                 media_item_id: q.media_item_id.map(MediaItemId::new),
                 version_target_id: q.version_target_id.map(VersionTargetId::new),
+                episode_id: q.episode_id.map(EpisodeId::new),
                 event_type: q.event_type,
+                download_id: q.download_id,
+                since: q.since,
+                until: q.until,
                 ..Default::default()
             },
             page,
@@ -272,9 +284,75 @@ async fn clear_blocklist(
     Ok(Json(DeletedCountResponse { deleted }))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct MarkHistoryFailedQuery {
+    #[serde(default)]
+    pub trigger_search: bool,
+}
+
+#[utoipa::path(
+    post,
+    path = "/downloads/history/{id}/mark-failed",
+    tag = "Downloads",
+    params(
+        ("id" = ActivityHistoryId, Path, description = "Activity history entry ID"),
+        MarkHistoryFailedQuery
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "History grab marked failed and blocklisted", body = MarkFailedResponse))
+)]
+async fn mark_history_failed(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<MarkHistoryFailedQuery>,
+) -> Result<Json<MarkFailedResponse>, ApiError> {
+    principal.require_permission("queue.manage")?;
+    let res = state
+        .runtime
+        .acquisition
+        .mark_history_failed(ActivityHistoryId::new(id))
+        .await?;
+    let mut search_job_id = None;
+    if q.trigger_search
+        && let Some(tid) = res.version_target_id
+        && let Ok(enqueued) = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                priority: 10,
+                payload: json!({ "version_target_id": tid.as_i64() }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await
+    {
+        search_job_id = Some(enqueued.job_id);
+    }
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "downloads.history_marked_failed",
+            None,
+            &ctx,
+            json!({
+                "history_id": id,
+                "trigger_search": q.trigger_search,
+                "search_job_id": search_job_id.map(|j| j.as_i64()),
+            }),
+        )
+        .await;
+    Ok(Json(MarkFailedResponse::from_result(res, search_job_id)))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_history))
+        .routes(routes!(mark_history_failed))
         .routes(routes!(list_blocklist, add_blocklist, clear_blocklist))
         .routes(routes!(delete_blocklist_entry))
 }

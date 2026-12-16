@@ -446,7 +446,7 @@ onMounted(() => {
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Create scoped API keys for *arr clients and automation, review active user sessions, and inspect the security audit log.
+      Manage your account's scoped API keys and active sessions, and inspect the instance-wide security audit log.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Security sections" />
@@ -662,8 +662,12 @@ onMounted(() => {
 
     <!-- Tab 2: Active Sessions -->
     <section v-else-if="activeTab === 'sessions'" class="space-y-3">
-      <div v-if="otherSessionsCount > 0" class="flex justify-end">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="text-xs text-muted">
+          Showing active browser sessions for your signed-in account.
+        </p>
         <button
+          v-if="otherSessionsCount > 0"
           type="button"
           class="btn btn-sm text-err"
           @click="requestDelete({ kind: 'other_sessions', id: 'others', label: `${otherSessionsCount} other session(s)` })"

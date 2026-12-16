@@ -3,6 +3,7 @@ mod jobs;
 mod naming;
 mod organize;
 mod relocation;
+mod scan;
 mod transfer;
 
 use std::collections::HashMap;
@@ -43,6 +44,7 @@ use crate::targets::MediaFileView;
 pub use self::jobs::{
     OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };
+pub use self::scan::ManualImportCandidateView;
 use self::naming::clean_opt_len;
 
 pub const JOB_RECYCLE_BIN_CLEANUP: &str = "recycle_bin_cleanup";

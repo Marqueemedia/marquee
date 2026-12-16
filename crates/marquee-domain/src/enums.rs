@@ -105,6 +105,7 @@ define_str_enum!(ScanLabelMode, "scan_label_mode" {
     Auto => "auto",
     LibraryName => "library_name",
     Default => "default",
+    Custom => "custom",
 });
 
 #[allow(clippy::derivable_impls)]
@@ -335,6 +336,7 @@ mod tests {
             ScanLabelMode::Auto,
             ScanLabelMode::LibraryName,
             ScanLabelMode::Default,
+            ScanLabelMode::Custom,
         ]);
         assert_roundtrip(&[
             SourceKind::Manual,

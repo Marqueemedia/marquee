@@ -28,14 +28,16 @@ pub use marquee_db::{PageRequest, Paginated};
 pub use marquee_integrations::http::{
     redact_secrets_in_text, redact_url_secrets, redact_urls_in_text,
 };
+pub use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig};
 pub use acquisition::{
     AcquisitionService, ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput,
     AutoSearchOutcome, BlocklistEntryView, CdhCycleSummary, DelayedProcessSummary,
     DownloadClientView, EvaluatedReleaseView, GrabOutcome, GrabReleaseRequest,
     IndexerSearchTelemetry, IndexerView,
     JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS,
-    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, PendingDelayedGrabView, ProwlarrConfigView,
-    ProwlarrSyncSummary, ProwlarrTestResult, QueueEntryView, RemotePathMappingView, RssSyncSummary,
+    JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH, MarkFailedResult, PendingDelayedGrabView,
+    ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult, QueueEntryView, QueueStatusView,
+    RemotePathMappingView, RssSyncSummary,
     SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
     SaveRemotePathMappingInput, SweepSummary, TargetSearchJobHandler, TargetSearchResult,
     TrackedDownloadView,
@@ -46,7 +48,8 @@ pub use auth::{
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
-    CollectionSummary, EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView,
+    CollectionSummary, EpisodeDetailView, EpisodeListFilter, EpisodeSyncSummary, EpisodeView,
+    ExternalIdView, GenreView,
     JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH, MediaAliasView, MediaCatalogFilter,
     MediaCreditView, MediaItemDetail, MediaItemSummary, MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedCountView, UnmatchedFileView,
@@ -75,7 +78,8 @@ pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
     BulkOrganizePreviewResponse, BulkOrganizeTargetFailure, BulkOrganizeTargetPreview,
     ImportFileRequest, ImportFileResult, ImportMode, ImportService, JOB_ORGANIZE_APPLY,
-    JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler,
+    JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, ManualImportCandidateView,
+    OrganizeApplyBulkJobHandler,
     OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
 };
 pub use jobs::{
@@ -148,7 +152,8 @@ pub use system::{
 pub use tags::{TagService, TagSummary};
 pub use targets::{
     AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
-    JOB_TARGET_MOVE, MediaFileView, MoveCollisionAction, MoveTargetRequest, MoveTargetResult,
-    TargetEpisodeView, TargetListFilter, TargetMoveJobHandler, TargetService,
-    UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
+    JOB_TARGET_MOVE, MediaFileListFilter, MediaFileView, MoveCollisionAction, MoveTargetRequest,
+    MoveTargetResult, TargetEpisodeView, TargetListFilter, TargetMoveJobHandler, TargetService,
+    UpdateMediaFileInput, UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail,
+    VersionTargetSummary,
 };

@@ -12,6 +12,7 @@ pub struct Model {
     #[sea_orm(unique)]
     pub key_hash: String,
     pub scopes_json: Option<String>,
+    pub expires_at: Option<DateTimeWithTimeZone>,
     pub last_used_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
 }

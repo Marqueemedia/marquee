@@ -71,6 +71,7 @@ pub struct LibraryResponse {
     pub scan_quality_profile_mode: ScanProfileMode,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: ScanLabelMode,
+    pub scan_custom_label: Option<String>,
     pub default_monitor_preset: MonitorPreset,
     pub default_minimum_availability: MinimumAvailability,
     pub default_use_season_folders: bool,
@@ -92,6 +93,7 @@ impl From<LibraryView> for LibraryResponse {
             scan_quality_profile_mode: v.scan_quality_profile_mode,
             scan_quality_profile_id: v.scan_quality_profile_id,
             scan_label_mode: v.scan_label_mode,
+            scan_custom_label: v.scan_custom_label,
             default_monitor_preset: v.default_monitor_preset,
             default_minimum_availability: v.default_minimum_availability,
             default_use_season_folders: v.default_use_season_folders,
@@ -128,6 +130,7 @@ pub struct CreateLibraryBody {
     pub scan_quality_profile_mode: Option<ScanProfileMode>,
     pub scan_quality_profile_id: Option<QualityProfileId>,
     pub scan_label_mode: Option<ScanLabelMode>,
+    pub scan_custom_label: Option<String>,
     pub default_monitor_preset: Option<MonitorPreset>,
     pub default_minimum_availability: Option<MinimumAvailability>,
     #[serde(default = "default_true")]
@@ -153,6 +156,9 @@ pub struct UpdateLibraryBody {
     #[schema(value_type = Option<QualityProfileId>)]
     pub scan_quality_profile_id: Option<Option<QualityProfileId>>,
     pub scan_label_mode: Option<ScanLabelMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub scan_custom_label: Option<Option<String>>,
     pub default_monitor_preset: Option<MonitorPreset>,
     pub default_minimum_availability: Option<MinimumAvailability>,
     pub default_use_season_folders: Option<bool>,
@@ -228,6 +234,7 @@ async fn create_library(
                 .unwrap_or(ScanProfileMode::None),
             scan_quality_profile_id: body.scan_quality_profile_id,
             scan_label_mode: body.scan_label_mode.unwrap_or_default(),
+            scan_custom_label: body.scan_custom_label,
             default_monitor_preset: body.default_monitor_preset.unwrap_or(MonitorPreset::All),
             default_minimum_availability: body
                 .default_minimum_availability
@@ -315,6 +322,7 @@ async fn update_library(
                 scan_quality_profile_mode: body.scan_quality_profile_mode,
                 scan_quality_profile_id: body.scan_quality_profile_id,
                 scan_label_mode: body.scan_label_mode,
+                scan_custom_label: body.scan_custom_label,
                 default_monitor_preset: body.default_monitor_preset,
                 default_minimum_availability: body.default_minimum_availability,
                 default_use_season_folders: body.default_use_season_folders,

@@ -58,6 +58,7 @@ async fn create_library_with_root(
             scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
             scan_quality_profile_id: None,
             scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
             default_monitor_preset: MonitorPreset::All,
             default_minimum_availability: MinimumAvailability::Released,
             default_use_season_folders: use_season_folders,

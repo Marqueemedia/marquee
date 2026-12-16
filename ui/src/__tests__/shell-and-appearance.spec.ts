@@ -48,6 +48,7 @@ function seedAdminAuth() {
       default_quality_profile_id: null,
       scan_quality_profile_mode: 'none',
       scan_label_mode: 'auto',
+      scan_custom_label: null,
       scan_quality_profile_id: null,
       default_monitor_preset: 'all',
       default_minimum_availability: 'released',

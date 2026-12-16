@@ -15,8 +15,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::jobs::{target_move_dedup_key, target_search_dedup_key};
 use marquee_core::{
     BulkUpdateTargetsInput, CreateVersionTargetInput, EnqueueJobRequest, JOB_TARGET_MOVE,
-    JOB_TARGET_SEARCH, MediaFileView, MoveTargetRequest, TargetEpisodeView, TargetListFilter,
-    UpdateVersionTargetInput, VersionTargetDetail, VersionTargetSummary,
+    JOB_TARGET_SEARCH, MediaFileListFilter, MediaFileView, MoveTargetRequest, TargetEpisodeView,
+    TargetListFilter, UpdateMediaFileInput, UpdateVersionTargetInput, VersionTargetDetail,
+    VersionTargetSummary,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
@@ -842,6 +843,150 @@ async fn bulk_edit_targets(
     Ok(Json(updated.into_iter().map(Into::into).collect()))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListFilesQuery {
+    pub media_item_id: Option<i64>,
+    pub version_target_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    pub library_id: Option<i64>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateMediaFileBody {
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub quality_tier: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub quality_source: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub resolution: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub edition: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub release_group: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub audio_languages: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub subtitle_languages: Option<Option<String>>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/files",
+    tag = "Files",
+    params(ListFilesQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated tracked media files", body = Paginated<MediaFileResponse>)
+    )
+)]
+async fn list_media_files(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<ListFilesQuery>,
+) -> Result<Json<Paginated<MediaFileResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .targets
+        .list_files(
+            MediaFileListFilter {
+                media_item_id: q.media_item_id.map(MediaItemId::new),
+                version_target_id: q.version_target_id.map(VersionTargetId::new),
+                episode_id: q.episode_id.map(EpisodeId::new),
+                library_id: q.library_id.map(LibraryId::new),
+            },
+            page,
+        )
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/files/{id}",
+    tag = "Files",
+    params(("id" = MediaFileId, Path, description = "Media file ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Tracked media file detail", body = MediaFileResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_media_file(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<Json<MediaFileResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let file = state
+        .runtime
+        .targets
+        .get_file(MediaFileId::new(id))
+        .await?;
+    Ok(Json(file.into()))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/files/{id}",
+    tag = "Files",
+    params(("id" = MediaFileId, Path, description = "Media file ID")),
+    request_body = UpdateMediaFileBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Tracked media file metadata updated and rollups recomputed", body = MediaFileResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_media_file(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateMediaFileBody>,
+) -> Result<Json<MediaFileResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .targets
+        .update_file(
+            MediaFileId::new(id),
+            UpdateMediaFileInput {
+                quality_tier: body.quality_tier,
+                quality_source: body.quality_source,
+                resolution: body.resolution,
+                edition: body.edition,
+                release_group: body.release_group,
+                audio_languages: body.audio_languages,
+                subtitle_languages: body.subtitle_languages,
+            },
+        )
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.file_updated",
+            None,
+            &ctx,
+            json!({ "media_file_id": id }),
+        )
+        .await;
+    Ok(Json(updated.into()))
+}
+
 #[utoipa::path(
     delete,
     path = "/files/{id}",
@@ -890,5 +1035,6 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(apply_target_monitor_preset))
         .routes(routes!(set_season_monitoring))
         .routes(routes!(set_episodes_monitoring))
-        .routes(routes!(delete_media_file))
+        .routes(routes!(list_media_files))
+        .routes(routes!(get_media_file, update_media_file, delete_media_file))
 }

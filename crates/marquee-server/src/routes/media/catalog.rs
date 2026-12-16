@@ -11,20 +11,23 @@ use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use marquee_core::jobs::target_search_dedup_key;
 use marquee_core::{
-    EnqueueJobRequest, EpisodeSyncSummary, EpisodeView, ExternalIdView, GenreView,
-    JOB_LIBRARY_RESCAN, MediaAliasView, MediaCatalogFilter, MediaCreditView, MediaItemDetail,
-    MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
-    UpdateMediaItemInput, UpsertAliasInput, UpsertEpisodeInput, UpsertMovieInput,
-    UpsertSeasonInput, UpsertSeriesInput,
+    CreateVersionTargetInput, EnqueueJobRequest, EpisodeDetailView, EpisodeListFilter,
+    EpisodeSyncSummary, EpisodeView, EvaluateRoutingInput, ExternalIdView, GenreView,
+    JOB_LIBRARY_RESCAN, JOB_TARGET_SEARCH, MediaAliasView, MediaCatalogFilter, MediaCreditView,
+    MediaItemDetail, MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView,
+    SeriesDetailsView, UpdateMediaItemInput, UpsertAliasInput, UpsertEpisodeInput,
+    UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
-    CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId, MediaItemId, MediaType,
-    PersonId, QueueClass, SeasonId, SeriesType,
+    CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId, LibraryId, MediaFileId,
+    MediaItemId, MediaType, MinimumAvailability, MonitorPreset, PersonId, QualityProfileId,
+    QueueClass, RootFolderId, SeasonId, SeriesType, SourceKind, TagId, VersionTargetId,
 };
 
-use super::targets::DeleteTargetQuery;
+use super::targets::{DeleteTargetQuery, VersionTargetDetailResponse};
 use super::{
     MAX_QUERY_TEXT_CHARS, default_true, deserialize_double_option, validate_image_url_opt,
     validate_overview_opt, validate_query_text_opt,
@@ -499,6 +502,17 @@ pub struct ListMediaQuery {
     pub year: Option<i32>,
     pub genre: Option<String>,
     pub collection_id: Option<i64>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub library_id: Option<i64>,
+    pub tag_id: Option<i64>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    /// Sort column: `title` (default), `year`, `created_at`, `updated_at`, `tmdb_rating`, `imdb_rating`
+    pub sort_by: Option<String>,
+    /// Sort direction: `asc` (default) or `desc`
+    pub sort_dir: Option<String>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
 }
@@ -521,6 +535,7 @@ async fn list_media(
     principal.require_permission("library.view")?;
     validate_query_text_opt("search", q.search.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     validate_query_text_opt("genre", q.genre.as_deref(), MAX_QUERY_TEXT_CHARS)?;
+    validate_query_text_opt("imdb_id", q.imdb_id.as_deref(), 32)?;
     let page = PageRequest {
         page: q.page,
         page_size: q.page_size,
@@ -535,6 +550,15 @@ async fn list_media(
                 year: q.year,
                 genre: q.genre,
                 collection_id: q.collection_id.map(CollectionId::new),
+                tmdb_id: q.tmdb_id,
+                tvdb_id: q.tvdb_id,
+                imdb_id: q.imdb_id,
+                library_id: q.library_id.map(LibraryId::new),
+                tag_id: q.tag_id.map(TagId::new),
+                monitored: q.monitored,
+                has_file: q.has_file,
+                sort_by: q.sort_by,
+                sort_dir: q.sort_dir,
             },
             page,
         )
@@ -991,13 +1015,441 @@ async fn rescan_media_item(
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListEpisodesQuery {
+    pub media_item_id: Option<i64>,
+    pub version_target_id: Option<i64>,
+    pub season_number: Option<i32>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub air_date_from: Option<String>,
+    pub air_date_to: Option<String>,
+    pub page: Option<u64>,
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct GetEpisodeQuery {
+    pub version_target_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EpisodeDetailResponse {
+    pub id: EpisodeId,
+    pub media_item_id: MediaItemId,
+    pub season_id: SeasonId,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub absolute_number: Option<i32>,
+    pub scene_season_number: Option<i32>,
+    pub scene_episode_number: Option<i32>,
+    pub scene_absolute_number: Option<i32>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub air_date: Option<String>,
+    pub air_timestamp: Option<DateTime<Utc>>,
+    pub runtime_mins: Option<i32>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub monitored: Option<bool>,
+    pub has_file: Option<bool>,
+    pub cutoff_met: Option<bool>,
+    pub media_file_id: Option<MediaFileId>,
+}
+
+impl From<EpisodeDetailView> for EpisodeDetailResponse {
+    fn from(v: EpisodeDetailView) -> Self {
+        Self {
+            id: v.id,
+            media_item_id: v.media_item_id,
+            season_id: v.season_id,
+            season_number: v.season_number,
+            episode_number: v.episode_number,
+            absolute_number: v.absolute_number,
+            scene_season_number: v.scene_season_number,
+            scene_episode_number: v.scene_episode_number,
+            scene_absolute_number: v.scene_absolute_number,
+            title: v.title,
+            overview: v.overview,
+            air_date: v.air_date,
+            air_timestamp: v.air_timestamp,
+            runtime_mins: v.runtime_mins,
+            version_target_id: v.version_target_id,
+            monitored: v.monitored,
+            has_file: v.has_file,
+            cutoff_met: v.cutoff_met,
+            media_file_id: v.media_file_id,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/episodes",
+    tag = "Media",
+    params(ListEpisodesQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Paginated episodes", body = Paginated<EpisodeDetailResponse>)
+    )
+)]
+async fn list_episodes(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(q): Query<ListEpisodesQuery>,
+) -> Result<Json<Paginated<EpisodeDetailResponse>>, ApiError> {
+    principal.require_permission("library.view")?;
+    let page = PageRequest {
+        page: q.page,
+        page_size: q.page_size,
+    };
+    let res = state
+        .runtime
+        .catalog
+        .list_episodes(
+            EpisodeListFilter {
+                media_item_id: q.media_item_id.map(MediaItemId::new),
+                version_target_id: q.version_target_id.map(VersionTargetId::new),
+                season_number: q.season_number,
+                monitored: q.monitored,
+                has_file: q.has_file,
+                air_date_from: q.air_date_from,
+                air_date_to: q.air_date_to,
+            },
+            page,
+        )
+        .await?;
+    Ok(Json(Paginated {
+        items: res.items.into_iter().map(Into::into).collect(),
+        page: res.page,
+        page_size: res.page_size,
+        total: res.total,
+        has_more: res.has_more,
+        next_cursor: res.next_cursor,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/episodes/{id}",
+    tag = "Media",
+    params(
+        ("id" = EpisodeId, Path, description = "Episode ID"),
+        GetEpisodeQuery
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Episode detail", body = EpisodeDetailResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_episode(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+    Query(q): Query<GetEpisodeQuery>,
+) -> Result<Json<EpisodeDetailResponse>, ApiError> {
+    principal.require_permission("library.view")?;
+    let ep = state
+        .runtime
+        .catalog
+        .get_episode(
+            EpisodeId::new(id),
+            q.version_target_id.map(VersionTargetId::new),
+        )
+        .await?;
+    Ok(Json(ep.into()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RequestMediaBody {
+    pub media_type: MediaType,
+    pub title: String,
+    pub year: Option<i32>,
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    /// Optional explicit library ID; if omitted, Marquee evaluates routing rules or picks the default library for `media_type`.
+    pub library_id: Option<LibraryId>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub label: Option<String>,
+    pub folder_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default)]
+    pub monitor_preset: Option<MonitorPreset>,
+    #[serde(default)]
+    pub minimum_availability: Option<MinimumAvailability>,
+    #[serde(default = "default_true")]
+    pub use_season_folders: bool,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+    #[serde(default)]
+    pub search_on_add: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RequestMediaResponse {
+    pub media_item: MediaItemDetailResponse,
+    pub target: VersionTargetDetailResponse,
+    pub search_job_id: Option<marquee_domain::JobId>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/media/request",
+    tag = "Media",
+    request_body = RequestMediaBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Media item and version target created atomically", body = RequestMediaResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope)
+    )
+)]
+async fn request_media(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<RequestMediaBody>,
+) -> Result<(StatusCode, Json<RequestMediaResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    if body.search_on_add {
+        principal.require_permission("queue.manage")?;
+    }
+    validate_overview_opt("overview", body.overview.as_deref())?;
+    validate_image_url_opt("poster_url", body.poster_url.as_deref())?;
+    validate_image_url_opt("backdrop_url", body.backdrop_url.as_deref())?;
+
+    let mut external_ids = Vec::new();
+    if let Some(tid) = body.tmdb_id {
+        let provider = match body.media_type {
+            MediaType::Movie => ExternalIdProvider::TmdbMovie,
+            MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
+        };
+        external_ids.push((provider, tid.to_string()));
+    }
+    if let Some(tvdb) = body.tvdb_id {
+        external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
+    }
+    if let Some(ref imdb) = body.imdb_id
+        && !imdb.trim().is_empty()
+    {
+        external_ids.push((ExternalIdProvider::Imdb, imdb.trim().to_string()));
+    }
+
+    let media_item = match body.media_type {
+        MediaType::Movie => {
+            state
+                .runtime
+                .catalog
+                .upsert_movie(UpsertMovieInput {
+                    title: body.title.clone(),
+                    year: body.year,
+                    overview: body.overview.clone(),
+                    status: None,
+                    poster_url: body.poster_url.clone(),
+                    backdrop_url: body.backdrop_url.clone(),
+                    runtime_mins: None,
+                    content_rating: None,
+                    original_language: None,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    collection_id: None,
+                    external_ids,
+                    aliases: Vec::new(),
+                    genres: Vec::new(),
+                    synced_now: false,
+                })
+                .await?
+        }
+        MediaType::Series | MediaType::Anime => {
+            state
+                .runtime
+                .catalog
+                .upsert_series(UpsertSeriesInput {
+                    media_type: body.media_type,
+                    title: body.title.clone(),
+                    year: body.year,
+                    overview: body.overview.clone(),
+                    status: None,
+                    poster_url: body.poster_url.clone(),
+                    backdrop_url: body.backdrop_url.clone(),
+                    runtime_mins: None,
+                    content_rating: None,
+                    original_language: None,
+                    series_type: if body.media_type == MediaType::Anime {
+                        SeriesType::Anime
+                    } else {
+                        SeriesType::Standard
+                    },
+                    broadcast_type: None,
+                    network_name: None,
+                    episode_ordering: EpisodeOrdering::TmdbAired,
+                    tmdb_episode_group_id: None,
+                    external_ids,
+                    aliases: Vec::new(),
+                    genres: Vec::new(),
+                    synced_now: false,
+                })
+                .await?
+        }
+    };
+
+    // Resolve target library: explicit -> routing rules -> first library matching media_type.
+    let libs = state.runtime.libraries.list().await?;
+    let chosen_lib_id = if let Some(explicit) = body.library_id {
+        explicit
+    } else {
+        let routed = state
+            .runtime
+            .routing
+            .evaluate_for_context(EvaluateRoutingInput {
+                stage: marquee_domain::RoutingStage::Add,
+                media_type: body.media_type,
+                media_item_id: Some(media_item.id),
+                moving_target_id: None,
+                tag_ids: body.tag_ids.clone(),
+                genre_ids: media_item.genres.iter().map(|g| g.id).collect(),
+                quality_profile_id: body.quality_profile_id,
+                has_file: false,
+                file_resolution: None,
+                file_hdr_format: None,
+                content_rating: media_item.content_rating.clone(),
+                original_language: media_item.original_language.clone(),
+                edition: None,
+                proposed_folder_path: body.folder_path.clone(),
+                proposed_label: body.label.clone(),
+            })
+            .await
+            .ok()
+            .and_then(|out| out.evaluation.target_library_id);
+        routed
+            .or_else(|| {
+                libs.iter()
+                    .find(|l| l.media_type == body.media_type && l.enabled)
+                    .map(|l| l.id)
+            })
+            .or_else(|| libs.first().map(|l| l.id))
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "No library is configured; create a library or pass library_id".to_string(),
+                )
+            })?
+    };
+
+    let lib = state.runtime.libraries.get(chosen_lib_id).await?;
+    let root_folder_id = body
+        .root_folder_id
+        .or_else(|| {
+            lib.root_folders
+                .iter()
+                .find(|rf| rf.is_default)
+                .or_else(|| lib.root_folders.first())
+                .map(|rf| rf.id)
+        })
+        .ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "Library '{}' has no root folders configured",
+                lib.name
+            ))
+        })?;
+
+    let folder_path = body.folder_path.unwrap_or_else(|| {
+        let safe_title: String = media_item
+            .title
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        match media_item.year {
+            Some(y) => format!("{} ({y})", safe_title.trim()),
+            None => safe_title.trim().to_string(),
+        }
+    });
+
+    let target = state
+        .runtime
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: media_item.id,
+            library_id: chosen_lib_id,
+            root_folder_id,
+            label: body.label.unwrap_or_else(|| "Default".to_string()),
+            folder_path,
+            quality_profile_id: body.quality_profile_id.or(lib.default_quality_profile_id),
+            monitored: body.monitored,
+            monitor_preset: body.monitor_preset.unwrap_or(MonitorPreset::All),
+            edition: None,
+            preferred_language: None,
+            minimum_availability: body
+                .minimum_availability
+                .unwrap_or(MinimumAvailability::Released),
+            use_season_folders: body.use_season_folders,
+            source_kind: SourceKind::Manual,
+            tag_ids: body.tag_ids,
+            inherit_library_defaults: true,
+        })
+        .await?;
+
+    let mut search_job_id = None;
+    if body.search_on_add {
+        let tid = target.summary.id;
+        if let Ok(enqueued) = state
+            .runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_TARGET_SEARCH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                dedup_key: Some(target_search_dedup_key(tid.as_i64())),
+                priority: 10,
+                payload: json!({ "version_target_id": tid.as_i64() }),
+                max_attempts: 1,
+                created_by_user_id: Some(principal.user_id),
+            })
+            .await
+        {
+            search_job_id = Some(enqueued.job_id);
+        }
+    }
+
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "media.requested",
+            None,
+            &ctx,
+            json!({
+                "media_item_id": media_item.id.as_i64(),
+                "version_target_id": target.summary.id.as_i64(),
+                "library_id": chosen_lib_id.as_i64(),
+                "search_on_add": body.search_on_add,
+            }),
+        )
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RequestMediaResponse {
+            media_item: media_item.into(),
+            target: target.into(),
+            search_job_id,
+        }),
+    ))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_media))
+        .routes(routes!(request_media))
         .routes(routes!(upsert_movie))
         .routes(routes!(upsert_series))
         .routes(routes!(list_genres))
         .routes(routes!(get_media_item, update_media_item, delete_media_item))
         .routes(routes!(sync_media_episodes))
         .routes(routes!(rescan_media_item))
+        .routes(routes!(list_episodes))
+        .routes(routes!(get_episode))
 }

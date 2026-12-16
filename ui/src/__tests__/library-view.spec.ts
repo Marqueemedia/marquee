@@ -262,6 +262,7 @@ describe('LibraryView', () => {
         monitor_on_scan: true,
         scan_quality_profile_mode: 'library_default',
         scan_label_mode: 'auto',
+        scan_custom_label: null,
         created_at: '2026-01-01T00:00:00Z',
         updated_at: '2026-01-01T00:00:00Z',
       },

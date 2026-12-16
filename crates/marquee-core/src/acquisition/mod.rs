@@ -23,9 +23,9 @@ pub use search::{
 };
 pub use types::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
-    DownloadClientView, IndexerView, ProwlarrConfigView, ProwlarrSyncSummary, ProwlarrTestResult,
-    RemotePathMappingView, SaveDownloadClientInput, SaveIndexerInput, SaveProwlarrConfigInput,
-    SaveRemotePathMappingInput,
+    DownloadClientView, IndexerView, MarkFailedResult, ProwlarrConfigView, ProwlarrSyncSummary,
+    ProwlarrTestResult, QueueStatusView, RemotePathMappingView, SaveDownloadClientInput,
+    SaveIndexerInput, SaveProwlarrConfigInput, SaveRemotePathMappingInput,
 };
 
 pub(crate) use validation::{

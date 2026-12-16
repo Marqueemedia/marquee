@@ -5,6 +5,7 @@ import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import FolderBrowser from '@/components/common/FolderBrowser.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import DownloadClientFormModal from '@/components/settings/DownloadClientFormModal.vue';
+import FileHygieneTab from '@/components/settings/media-management/FileHygieneTab.vue';
 import {
   createRemotePathMapping,
   deleteDownloadClient,
@@ -16,6 +17,11 @@ import {
   type DownloadClientResponse,
   type RemotePathMappingResponse,
 } from '@/api/acquisition';
+import {
+  getHygienePolicy,
+  putHygienePolicy,
+  type HygienePolicy,
+} from '@/api/mediaManagement';
 import {
   getAutomationSettings,
   putAutomationSettings,
@@ -65,6 +71,9 @@ function closeDeleteModal(): void {
 // Completed download handling, seeding limits & queue hygiene (via /api/v1/settings/automation)
 const automationBase = ref<AutomationSettingsDto | null>(null);
 const savingHandling = ref(false);
+const hygiene = ref<HygienePolicy | null>(null);
+const blockedExtText = ref('');
+const savingHygiene = ref(false);
 const handling = reactive({
   cdh_interval_seconds: 60,
   max_concurrent_downloads: 0,
@@ -86,15 +95,20 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [c, m, auto, tagList] = await Promise.all([
+    const [c, m, auto, tagList, hyg] = await Promise.all([
       listDownloadClients(),
       listRemotePathMappings(),
       getAutomationSettings().catch(() => null),
       listTags().catch(() => [] as TagResponse[]),
+      getHygienePolicy().catch(() => null),
     ]);
     clients.value = c;
     mappings.value = m;
     tags.value = tagList;
+    if (hyg) {
+      hygiene.value = hyg;
+      blockedExtText.value = hyg.blocked_extensions.join(', ');
+    }
     if (auto) {
       automationBase.value = auto;
       handling.cdh_interval_seconds = auto.cdh_interval_seconds;
@@ -247,6 +261,28 @@ async function saveHandling(): Promise<void> {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save download handling settings.';
   } finally {
     savingHandling.value = false;
+  }
+}
+
+async function saveHygiene(): Promise<void> {
+  if (!hygiene.value) return;
+  savingHygiene.value = true;
+  error.value = '';
+  feedback.value = '';
+  try {
+    hygiene.value = await putHygienePolicy({
+      block_no_video_torrents: hygiene.value.block_no_video_torrents,
+      blocked_extensions: blockedExtText.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
+    blockedExtText.value = hygiene.value.blocked_extensions.join(', ');
+    feedback.value = 'Download hygiene policy saved.';
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to save hygiene policy.';
+  } finally {
+    savingHygiene.value = false;
   }
 }
 
@@ -474,77 +510,86 @@ onMounted(() => void loadAll());
       </div>
     </section>
 
-    <form
-      v-else
-      class="border border-border bg-card rounded-ui overflow-hidden"
-      @submit.prevent="saveHandling"
-    >
-      <header class="border-b border-border bg-obi px-4 py-2.5">
-        <span class="micro-label">COMPLETED DOWNLOAD HANDLING, SEEDING &amp; STALLED CLEANUP</span>
-      </header>
-      <div class="p-4 space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">CDH Poll Interval (sec)</span>
-            <input v-model.number="handling.cdh_interval_seconds" type="number" min="15" max="3600" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Concurrent DLs (0 = unlimited)</span>
-            <input v-model.number="handling.max_concurrent_downloads" type="number" min="0" max="100" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Default Seed Ratio</span>
-            <input
-              v-model.number="handling.default_seed_ratio_limit"
-              type="number"
-              step="0.1"
-              min="0"
-              class="field font-mono text-base sm:text-sm"
-              placeholder="Client default"
-            />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Default Seed Time (min)</span>
-            <input
-              v-model.number="handling.default_seed_time_limit_mins"
-              type="number"
-              min="0"
-              class="field font-mono text-base sm:text-sm"
-              placeholder="Client default"
-            />
-          </label>
-        </div>
+    <div v-else class="space-y-4">
+      <form
+        class="border border-border bg-card rounded-ui overflow-hidden"
+        @submit.prevent="saveHandling"
+      >
+        <header class="border-b border-border bg-obi px-4 py-2.5">
+          <span class="micro-label">COMPLETED DOWNLOAD HANDLING, SEEDING &amp; STALLED CLEANUP</span>
+        </header>
+        <div class="p-4 space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label class="block space-y-1">
+              <span class="micro-label">CDH Poll Interval (sec)</span>
+              <input v-model.number="handling.cdh_interval_seconds" type="number" min="15" max="3600" class="field font-mono text-base sm:text-sm" />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Max Concurrent DLs (0 = unlimited)</span>
+              <input v-model.number="handling.max_concurrent_downloads" type="number" min="0" max="100" class="field font-mono text-base sm:text-sm" />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Default Seed Ratio</span>
+              <input
+                v-model.number="handling.default_seed_ratio_limit"
+                type="number"
+                step="0.1"
+                min="0"
+                class="field font-mono text-base sm:text-sm"
+                placeholder="Client default"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Default Seed Time (min)</span>
+              <input
+                v-model.number="handling.default_seed_time_limit_mins"
+                type="number"
+                min="0"
+                class="field font-mono text-base sm:text-sm"
+                placeholder="Client default"
+              />
+            </label>
+          </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label class="block space-y-1">
-            <span class="micro-label">Max Stalled Time (min)</span>
-            <input v-model.number="handling.max_stalled_mins" type="number" min="1" max="43200" class="field font-mono text-base sm:text-sm" />
-          </label>
-          <label class="block space-y-1">
-            <span class="micro-label">Max Metadata Wait (min)</span>
-            <input v-model.number="handling.max_metadata_mins" type="number" min="1" max="10080" class="field font-mono text-base sm:text-sm" />
-          </label>
-        </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="micro-label">Max Stalled Time (min)</span>
+              <input v-model.number="handling.max_stalled_mins" type="number" min="1" max="43200" class="field font-mono text-base sm:text-sm" />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Max Metadata Wait (min)</span>
+              <input v-model.number="handling.max_metadata_mins" type="number" min="1" max="10080" class="field font-mono text-base sm:text-sm" />
+            </label>
+          </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="handling.auto_blocklist_on_failure" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto-blocklist failed downloads</span>
-          </label>
-          <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="handling.stalled_cleanup_enabled" type="checkbox" class="accent-[var(--accent)]" />
-            <span>Auto-remove stalled &amp; metadata-stuck torrents</span>
-          </label>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="handling.auto_blocklist_on_failure" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Auto-blocklist failed downloads</span>
+            </label>
+            <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="handling.stalled_cleanup_enabled" type="checkbox" class="accent-[var(--accent)]" />
+              <span>Auto-remove stalled &amp; metadata-stuck torrents</span>
+            </label>
+          </div>
         </div>
-      </div>
-      <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
-        <button type="submit" class="btn btn-primary" :disabled="savingHandling">
-          <Loader2 v-if="savingHandling" class="h-3.5 w-3.5 animate-spin" />
-          <Save v-else class="h-3.5 w-3.5" />
-          <span>Save Download Handling</span>
-        </button>
-      </footer>
-    </form>
+        <footer class="border-t border-border bg-obi px-4 py-2.5 flex justify-end">
+          <button type="submit" class="btn btn-primary" :disabled="savingHandling">
+            <Loader2 v-if="savingHandling" class="h-3.5 w-3.5 animate-spin" />
+            <Save v-else class="h-3.5 w-3.5" />
+            <span>Save Download Handling</span>
+          </button>
+        </footer>
+      </form>
+
+      <FileHygieneTab
+        v-if="hygiene"
+        v-model:blocked-ext-text="blockedExtText"
+        :hygiene="hygiene"
+        :saving="savingHygiene"
+        @save="saveHygiene"
+      />
+    </div>
 
     <DownloadClientFormModal
       :open="clientModalOpen"

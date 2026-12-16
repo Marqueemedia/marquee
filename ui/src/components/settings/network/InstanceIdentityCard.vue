@@ -26,7 +26,7 @@ const emit = defineEmits<{
       <span class="text-xs text-muted hidden sm:inline">{{ t('settingsNetwork.instanceCardDesc') }}</span>
     </header>
 
-    <div class="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="p-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
       <label class="block space-y-1">
         <span class="micro-label">{{ t('settingsNetwork.instanceName') }}</span>
         <input
@@ -44,15 +44,6 @@ const emit = defineEmits<{
           class="field font-mono text-base sm:text-sm"
         />
         <span class="block text-[11px] text-muted">{{ t('settingsNetwork.timezoneHint') }}</span>
-      </label>
-      <label class="block space-y-1">
-        <span class="micro-label">{{ t('settingsNetwork.language') }}</span>
-        <input
-          v-model="form.language"
-          type="text"
-          class="field font-mono text-base sm:text-sm"
-        />
-        <span class="block text-[11px] text-muted">{{ t('settingsNetwork.languageHint') }}</span>
       </label>
       <label class="block space-y-1">
         <span class="micro-label">{{ t('settingsNetwork.logLevel') }}</span>

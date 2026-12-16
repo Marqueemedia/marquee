@@ -82,7 +82,7 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
 ];
 
 /**
- * All 5 RBAC-gated groups (14 pages) for Settings Mode.
+ * All 6 groups (16 settings pages + 2 personal account shortcuts) for Settings Mode.
  */
 export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
@@ -94,9 +94,18 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/libraries',
         labelKey: 'nav.settingsPages.libraries.label',
         descKey: 'nav.settingsPages.libraries.desc',
-        keywords: ['libraries', 'root', 'folders', 'scan', 'virtual', 'paths'],
+        keywords: ['libraries', 'root', 'folders', 'scan', 'virtual', 'paths', 'monitor', 'availability'],
         permissions: ['system.settings', 'library.manage'],
         actionPrefixes: ['/settings/libraries'],
+      },
+      {
+        id: 'tags',
+        to: '/settings/tags',
+        labelKey: 'nav.settingsPages.tags.label',
+        descKey: 'nav.settingsPages.tags.desc',
+        keywords: ['tags', 'labels', 'organize', 'routing', 'delay', 'indexers', 'clients'],
+        permissions: ['system.settings', 'library.manage'],
+        actionPrefixes: ['/settings/tags'],
       },
       {
         id: 'versions',
@@ -112,7 +121,11 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/media-management',
         labelKey: 'nav.settingsPages.mediaManagement.label',
         descKey: 'nav.settingsPages.mediaManagement.desc',
-        keywords: ['naming', 'rename', 'hardlink', 'import', 'recycle', 'readonly', 'safe mode'],
+        keywords: [
+          'naming', 'rename', 'hardlink', 'import', 'recycle', 'readonly', 'safe mode',
+          'organize', 'bulk', 'exclusions', 'subtitles', 'sidecar', 'ffprobe', 'mediainfo',
+          'chmod', 'permissions', 'free space', 'empty folders',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/media-management'],
       },
@@ -121,7 +134,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/quality',
         labelKey: 'nav.settingsPages.quality.label',
         descKey: 'nav.settingsPages.quality.desc',
-        keywords: ['quality', 'profiles', 'custom formats', 'trash', 'profilarr', '4k', 'hdr', 'bad groups', 'seadex', 'scoring'],
+        keywords: ['quality', 'profiles', 'custom formats', 'trash', 'profilarr', '4k', 'hdr', 'bad groups', 'seadex', 'scoring', 'size limits'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/quality'],
       },
@@ -136,7 +149,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/indexers',
         labelKey: 'nav.settingsPages.indexers.label',
         descKey: 'nav.settingsPages.indexers.desc',
-        keywords: ['indexers', 'prowlarr', 'torznab', 'newznab', 'rss', 'sweep', 'automation', 'protocol', 'tracker', 'release profiles', 'delay', 'backoff'],
+        keywords: ['indexers', 'prowlarr', 'torznab', 'newznab', 'rss', 'sweep', 'automation', 'protocol', 'tracker', 'release profiles', 'delay', 'backoff', 'search'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/indexers'],
       },
@@ -145,7 +158,11 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/downloads',
         labelKey: 'nav.settingsPages.downloads.label',
         descKey: 'nav.settingsPages.downloads.desc',
-        keywords: ['download', 'clients', 'qbittorrent', 'sabnzbd', 'nzbget', 'transmission', 'deluge', 'rtorrent', 'remote path', 'cdh', 'stalled', 'seed', 'blocklist'],
+        keywords: [
+          'download', 'clients', 'qbittorrent', 'sabnzbd', 'nzbget', 'transmission', 'deluge',
+          'rtorrent', 'remote path', 'cdh', 'stalled', 'seed', 'blocklist', 'hygiene',
+          'blocked extensions', 'extensions', 'no video',
+        ],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/downloads'],
       },
@@ -169,7 +186,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/integrations',
         labelKey: 'nav.settingsPages.integrations.label',
         descKey: 'nav.settingsPages.integrations.desc',
-        keywords: ['recyclarr', 'profilarr', 'cross-seed', 'webhook', 'arr', 'seerr', 'jellyseerr', 'bazarr', 'homepage', 'external'],
+        keywords: ['recyclarr', 'profilarr', 'cross-seed', 'webhook', 'arr', 'seerr', 'jellyseerr', 'bazarr', 'homepage', 'external', 'openapi', 'radarr', 'sonarr'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/integrations'],
       },
@@ -178,7 +195,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/metadata',
         labelKey: 'nav.settingsPages.metadata.label',
         descKey: 'nav.settingsPages.metadata.desc',
-        keywords: ['tmdb', 'tvdb', 'tvmaze', 'anilist', 'fribb', 'posters', 'metadata'],
+        keywords: ['tmdb', 'tvmaze', 'anime', 'fribb', 'imdb', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/metadata'],
       },
@@ -187,7 +204,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/notifications',
         labelKey: 'nav.settingsPages.notifications.label',
         descKey: 'nav.settingsPages.notifications.desc',
-        keywords: ['notifications', 'discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook'],
+        keywords: ['notifications', 'discord', 'ntfy', 'gotify', 'pushover', 'telegram', 'webhook', 'alerts'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/notifications'],
       },
@@ -202,7 +219,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/auth',
         labelKey: 'nav.settingsPages.auth.label',
         descKey: 'nav.settingsPages.auth.desc',
-        keywords: ['auth', 'oidc', 'sso', 'plex', 'jellyfin', 'forward auth', 'authelia'],
+        keywords: ['auth', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward auth', 'authelia', 'authentik', 'session lifetime', 'login'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/auth'],
       },
@@ -211,7 +228,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/iam',
         labelKey: 'nav.settingsPages.iam.label',
         descKey: 'nav.settingsPages.iam.desc',
-        keywords: ['users', 'roles', 'rbac', 'permissions', 'admin', 'iam'],
+        keywords: ['users', 'roles', 'rbac', 'permissions', 'admin', 'iam', 'accounts'],
         permissions: ['system.users'],
         actionPrefixes: ['/settings/iam'],
       },
@@ -220,7 +237,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/security',
         labelKey: 'nav.settingsPages.security.label',
         descKey: 'nav.settingsPages.security.desc',
-        keywords: ['security', 'api keys', 'sessions', 'audit', 'tokens'],
+        keywords: ['security', 'api keys', 'sessions', 'audit', 'tokens', 'presets'],
         permissions: ['system.settings', 'system.audit', 'system.users'],
         actionPrefixes: ['/settings/security'],
       },
@@ -235,7 +252,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/general',
         labelKey: 'nav.settingsPages.general.label',
         descKey: 'nav.settingsPages.general.desc',
-        keywords: ['network', 'urls', 'public_url', 'proxy', 'trusted', 'headers', 'diagnostics'],
+        keywords: ['general', 'instance', 'name', 'timezone', 'log', 'log level', 'network', 'urls', 'public_url', 'proxy', 'trusted', 'headers', 'diagnostics', 'csp', 'iframe', 'frame'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/general'],
       },
@@ -244,9 +261,33 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/system',
         labelKey: 'nav.settingsPages.system.label',
         descKey: 'nav.settingsPages.system.desc',
-        keywords: ['system', 'health', 'logs', 'backups', 'tasks', 'disk', 'sse', 'ffprobe'],
+        keywords: ['system', 'health', 'logs', 'backups', 'restore', 'tasks', 'schedules', 'cron', 'disk', 'sse', 'ffprobe', 'version', 'database'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/system'],
+      },
+    ],
+  },
+  {
+    id: 'account',
+    labelKey: 'nav.settingsGroups.account',
+    items: [
+      {
+        id: 'account-appearance',
+        to: '/account/appearance',
+        labelKey: 'nav.settingsPages.appearance.label',
+        descKey: 'nav.settingsPages.appearance.desc',
+        keywords: ['appearance', 'theme', 'dark', 'light', 'color', 'radius', 'language', 'locale', 'ui'],
+        permissions: [],
+        actionPrefixes: [],
+      },
+      {
+        id: 'account-profile',
+        to: '/account/profile',
+        labelKey: 'nav.settingsPages.profile.label',
+        descKey: 'nav.settingsPages.profile.desc',
+        keywords: ['profile', 'account', 'password', 'change password', 'sessions', 'personal', 'api keys'],
+        permissions: [],
+        actionPrefixes: [],
       },
     ],
   },
@@ -330,10 +371,12 @@ export function firstAccessibleSettingsPath(
   hasAnyPermission: (perms: string[]) => boolean,
   preferredPath?: string | null,
 ): string | null {
-  if (preferredPath) {
+  if (preferredPath && preferredPath.startsWith('/settings/')) {
     for (const group of SETTINGS_NAV_GROUPS) {
       const hit = group.items.find(
-        (item) => preferredPath === item.to || preferredPath.startsWith(`${item.to}/`),
+        (item) =>
+          item.to.startsWith('/settings/') &&
+          (preferredPath === item.to || preferredPath.startsWith(`${item.to}/`)),
       );
       if (hit && hasAnyPermission(hit.permissions)) {
         return hit.to;
@@ -342,7 +385,7 @@ export function firstAccessibleSettingsPath(
   }
   for (const group of SETTINGS_NAV_GROUPS) {
     for (const item of group.items) {
-      if (hasAnyPermission(item.permissions)) {
+      if (item.to.startsWith('/settings/') && hasAnyPermission(item.permissions)) {
         return item.to;
       }
     }

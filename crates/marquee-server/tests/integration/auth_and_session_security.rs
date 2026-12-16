@@ -526,6 +526,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
                 scan_quality_profile_mode: marquee_domain::ScanProfileMode::LibraryDefault,
                 scan_quality_profile_id: None,
                 scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+                scan_custom_label: None,
                 default_monitor_preset: marquee_domain::MonitorPreset::All,
                 default_minimum_availability: marquee_domain::MinimumAvailability::Released,
                 default_use_season_folders: true,

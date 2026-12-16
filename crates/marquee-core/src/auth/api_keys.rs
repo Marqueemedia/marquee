@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
@@ -38,6 +38,18 @@ impl AuthService {
         scopes: Option<Vec<String>>,
         audit: AuditContext,
     ) -> Result<(ApiKeySummary, String), CoreError> {
+        self.create_api_key_with_options(user_id, name, scopes, None, audit)
+            .await
+    }
+
+    pub async fn create_api_key_with_options(
+        &self,
+        user_id: UserId,
+        name: &str,
+        scopes: Option<Vec<String>>,
+        expires_at: Option<DateTime<Utc>>,
+        audit: AuditContext,
+    ) -> Result<(ApiKeySummary, String), CoreError> {
         let clean_name = name.trim();
         if clean_name.is_empty() || clean_name.len() > 128 {
             return Err(CoreError::validation(
@@ -49,6 +61,14 @@ impl AuthService {
             return Err(CoreError::validation(
                 "API key name must not contain control characters",
                 Some("name"),
+            ));
+        }
+        if let Some(exp) = expires_at
+            && exp <= Utc::now()
+        {
+            return Err(CoreError::validation(
+                "expires_at must be in the future",
+                Some("expires_at"),
             ));
         }
 
@@ -87,6 +107,7 @@ impl AuthService {
             .transpose()
             .map_err(|e| CoreError::Internal(e.into()))?;
         let now = Utc::now().fixed_offset();
+        let expires_fixed = expires_at.map(|dt| dt.fixed_offset());
 
         let inserted = self
             .db
@@ -126,6 +147,7 @@ impl AuthService {
                         key_prefix: Set(prefix),
                         key_hash: Set(hash),
                         scopes_json: Set(scopes_json),
+                        expires_at: Set(expires_fixed),
                         last_used_at: Set(None),
                         created_at: Set(now),
                         ..Default::default()
@@ -153,11 +175,136 @@ impl AuthService {
                 name: inserted.name,
                 key_prefix: inserted.key_prefix,
                 scopes: clean_scopes,
+                expires_at: inserted.expires_at.map(|dt| dt.with_timezone(&Utc)),
                 last_used_at: None,
                 created_at: inserted.created_at.with_timezone(&Utc),
             },
             raw_key,
         ))
+    }
+
+    pub async fn update_api_key_with_audit(
+        &self,
+        user_id: UserId,
+        id: ApiKeyId,
+        name: Option<&str>,
+        scopes: Option<Option<Vec<String>>>,
+        expires_at: Option<Option<DateTime<Utc>>>,
+        audit: AuditContext,
+    ) -> Result<ApiKeySummary, CoreError> {
+        let clean_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 {
+                    return Err(CoreError::validation(
+                        "API key name must be between 1 and 128 characters",
+                        Some("name"),
+                    ));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err(CoreError::validation(
+                        "API key name must not contain control characters",
+                        Some("name"),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+
+        let clean_scopes_update: Option<Option<String>> = match scopes {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(list)) => {
+                let mut deduped = BTreeSet::new();
+                for item in list {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        if !ALL_PERMISSIONS.contains(&trimmed) {
+                            return Err(CoreError::validation(
+                                format!("Unknown permission scope '{trimmed}'"),
+                                Some("scopes"),
+                            ));
+                        }
+                        deduped.insert(trimmed.to_string());
+                    }
+                }
+                if deduped.is_empty() {
+                    return Err(CoreError::validation(
+                        "Scoped API keys must include at least one valid permission; set scopes to null for an unrestricted key",
+                        Some("scopes"),
+                    ));
+                }
+                let encoded = serde_json::to_string(&deduped.into_iter().collect::<Vec<_>>())
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                Some(Some(encoded))
+            }
+        };
+
+        if let Some(Some(exp)) = expires_at
+            && exp <= Utc::now()
+        {
+            return Err(CoreError::validation(
+                "expires_at must be in the future",
+                Some("expires_at"),
+            ));
+        }
+
+        let updated = self
+            .db
+            .write_tx(|tx| {
+                let uid = user_id.to_string();
+                let clean_name = clean_name.clone();
+                let clean_scopes_update = clean_scopes_update.clone();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let Some(existing) = api_keys::Entity::find()
+                        .filter(api_keys::Column::Id.eq(id.as_i64()))
+                        .filter(api_keys::Column::UserId.eq(&uid))
+                        .one(tx)
+                        .await?
+                    else {
+                        return Err(CoreError::NotFound("API key not found".to_string()));
+                    };
+
+                    let mut active: api_keys::ActiveModel = existing.into();
+                    if let Some(n) = clean_name {
+                        active.name = Set(n);
+                    }
+                    if let Some(sc) = clean_scopes_update {
+                        active.scopes_json = Set(sc);
+                    }
+                    if let Some(exp) = expires_at {
+                        active.expires_at = Set(exp.map(|dt| dt.fixed_offset()));
+                    }
+                    let saved = active.update(tx).await?;
+                    record_audit_tx(
+                        tx,
+                        Some(&uid),
+                        "api_key.updated",
+                        None,
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(serde_json::json!({ "api_key_id": saved.id, "name": saved.name })),
+                    )
+                    .await?;
+                    Ok::<_, CoreError>(saved)
+                })
+            })
+            .await?;
+
+        Ok(ApiKeySummary {
+            id: ApiKeyId::new(updated.id),
+            name: updated.name,
+            key_prefix: updated.key_prefix,
+            scopes: updated
+                .scopes_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
+            expires_at: updated.expires_at.map(|dt| dt.with_timezone(&Utc)),
+            last_used_at: updated.last_used_at.map(|dt| dt.with_timezone(&Utc)),
+            created_at: updated.created_at.with_timezone(&Utc),
+        })
     }
 
     pub async fn list_api_keys(&self, user_id: UserId) -> Result<Vec<ApiKeySummary>, CoreError> {
@@ -177,6 +324,7 @@ impl AuthService {
                     .scopes_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
+                expires_at: r.expires_at.map(|dt| dt.with_timezone(&Utc)),
                 last_used_at: r.last_used_at.map(|dt| dt.with_timezone(&Utc)),
                 created_at: r.created_at.with_timezone(&Utc),
             })
@@ -238,6 +386,12 @@ impl AuthService {
         else {
             return Err(CoreError::Unauthorized("Invalid API key".to_string()));
         };
+
+        if let Some(exp) = key_row.expires_at
+            && exp.with_timezone(&Utc) <= Utc::now()
+        {
+            return Err(CoreError::Unauthorized("API key has expired".to_string()));
+        }
 
         let Some(user) = users::Entity::find_by_id(&key_row.user_id)
             .one(self.db.read().conn())

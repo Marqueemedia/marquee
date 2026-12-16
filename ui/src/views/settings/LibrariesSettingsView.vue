@@ -7,7 +7,6 @@ import LibraryFormModal from '@/components/settings/LibraryFormModal.vue';
 import LibrariesListTab from '@/components/settings/libraries/LibrariesListTab.vue';
 import VirtualLibrariesTab from '@/components/settings/libraries/VirtualLibrariesTab.vue';
 import VirtualLibraryFormModal from '@/components/settings/libraries/VirtualLibraryFormModal.vue';
-import TagsTab from '@/components/settings/libraries/TagsTab.vue';
 import {
   deleteLibrary,
   deleteVirtualLibrary,
@@ -22,7 +21,7 @@ import {
 import { listGenres, type GenreResponse } from '@/api/media';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { cancelJob } from '@/api/system';
-import { deleteTag, listTags, type TagResponse } from '@/api/tags';
+import { listTags, type TagResponse } from '@/api/tags';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -35,7 +34,7 @@ const auth = useAuthStore();
 const canManage = computed(() => auth.hasPermission('library.manage'));
 const canDelete = computed(() => auth.hasPermission('library.delete'));
 
-const activeTab = ref<'libraries' | 'virtual' | 'tags'>('libraries');
+const activeTab = ref<'libraries' | 'virtual'>('libraries');
 const loading = ref(true);
 const error = ref('');
 const feedback = ref('');
@@ -58,7 +57,7 @@ const vlibEditing = ref<VirtualLibraryResponse | null>(null);
 const togglingVlibId = ref<string | null>(null);
 
 const deleteTarget = ref<{
-  kind: 'library' | 'vlib' | 'tag';
+  kind: 'library' | 'vlib';
   id: string;
   label: string;
   rootFolderCount?: number;
@@ -69,8 +68,7 @@ const deleteError = ref<string | null>(null);
 const deleteModalTitle = computed(() => {
   if (!deleteTarget.value) return 'Confirm Deletion';
   if (deleteTarget.value.kind === 'library') return 'Delete Library';
-  if (deleteTarget.value.kind === 'vlib') return 'Delete Virtual Library';
-  return 'Delete Tag';
+  return 'Delete Virtual Library';
 });
 
 const deleteModalMessage = computed(() => {
@@ -82,14 +80,11 @@ const deleteModalMessage = computed(() => {
       roots > 0 ? ` and its ${roots} configured root folder${roots === 1 ? '' : 's'}` : '';
     return `Delete library '${target.label}'? This removes the library${rootsNote} along with all tracked titles, version targets, and metadata links from Marquee. Media files on disk are not deleted.`;
   }
-  if (target.kind === 'vlib') {
-    return `Delete virtual library '${target.label}'? Underlying libraries and media items will not be affected.`;
-  }
-  return `Delete tag '${target.label}'? It will be unassigned from any matching titles and rules.`;
+  return `Delete virtual library '${target.label}'? Underlying libraries and media items will not be affected.`;
 });
 
 function requestDelete(target: {
-  kind: 'library' | 'vlib' | 'tag';
+  kind: 'library' | 'vlib';
   id: string;
   label: string;
   rootFolderCount?: number;
@@ -107,7 +102,6 @@ function closeDeleteModal(): void {
 const tabs = computed(() => [
   { id: 'libraries', label: 'Libraries & Roots', count: libraries.value.length },
   { id: 'virtual', label: 'Virtual Libraries', count: virtualLibraries.value.length },
-  { id: 'tags', label: 'Tags', count: tags.value.length },
 ]);
 
 async function loadAll(): Promise<void> {
@@ -278,7 +272,6 @@ async function confirmDelete(): Promise<void> {
     const { kind, id } = deleteTarget.value;
     if (kind === 'library') await deleteLibrary(id);
     else if (kind === 'vlib') await deleteVirtualLibrary(id);
-    else if (kind === 'tag') await deleteTag(id);
     closeDeleteModal();
     await Promise.all([loadAll(), shell.refreshLibraries()]);
   } catch (err) {
@@ -298,7 +291,7 @@ onMounted(() => {
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Manage media libraries, root storage folders, smart virtual libraries, and organizational tags.
+      Manage physical media libraries, root storage folders, and smart virtual libraries.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Libraries sections" />
@@ -378,7 +371,7 @@ onMounted(() => {
     />
 
     <VirtualLibrariesTab
-      v-else-if="activeTab === 'virtual'"
+      v-else
       :virtual-libraries="virtualLibraries"
       :libraries="libraries"
       :profiles="profiles"
@@ -391,16 +384,6 @@ onMounted(() => {
       @edit="openEditVlib"
       @toggle="toggleVlibEnabled"
       @delete="(v) => requestDelete({ kind: 'vlib', id: String(v.id), label: v.name })"
-    />
-
-    <TagsTab
-      v-else
-      :tags="tags"
-      :can-manage="canManage"
-      :can-delete="canDelete"
-      @created="loadAll"
-      @delete="(t) => requestDelete({ kind: 'tag', id: String(t.id), label: t.name })"
-      @error="(msg) => (error = msg)"
     />
 
     <LibraryFormModal

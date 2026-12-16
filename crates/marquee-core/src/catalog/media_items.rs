@@ -4,7 +4,7 @@ use chrono::Utc;
 use marquee_db::entities::{
     collection_parts, collections, episodes, genres, libraries, media_aliases, media_external_ids,
     media_item_credits, media_item_genres, media_items, movie_details, people, seasons,
-    series_details, version_targets,
+    series_details, version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
@@ -812,13 +812,164 @@ impl CatalogService {
             cond = cond.add(media_items::Column::Id.in_subquery(genre_subquery));
         }
 
+        if let Some(tmdb_id) = filter.tmdb_id {
+            let ext_subquery = Query::select()
+                .column(media_external_ids::Column::MediaItemId)
+                .from(media_external_ids::Entity)
+                .and_where(
+                    media_external_ids::Column::Provider.is_in(["tmdb_movie", "tmdb_tv"]),
+                )
+                .and_where(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
+                .to_owned();
+            cond = cond.add(media_items::Column::Id.in_subquery(ext_subquery));
+        }
+        if let Some(tvdb_id) = filter.tvdb_id {
+            let ext_subquery = Query::select()
+                .column(media_external_ids::Column::MediaItemId)
+                .from(media_external_ids::Entity)
+                .and_where(media_external_ids::Column::Provider.eq("tvdb"))
+                .and_where(media_external_ids::Column::ExternalId.eq(tvdb_id.to_string()))
+                .to_owned();
+            cond = cond.add(media_items::Column::Id.in_subquery(ext_subquery));
+        }
+        if let Some(imdb_id) = filter
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ext_subquery = Query::select()
+                .column(media_external_ids::Column::MediaItemId)
+                .from(media_external_ids::Entity)
+                .and_where(media_external_ids::Column::Provider.eq("imdb"))
+                .and_where(
+                    Expr::expr(Func::lower(Expr::col(
+                        media_external_ids::Column::ExternalId,
+                    )))
+                    .eq(imdb_id.to_ascii_lowercase()),
+                )
+                .to_owned();
+            cond = cond.add(media_items::Column::Id.in_subquery(ext_subquery));
+        }
+        if filter.library_id.is_some()
+            || filter.tag_id.is_some()
+            || filter.monitored.is_some()
+            || filter.has_file.is_some()
+        {
+            let mut target_subquery = Query::select();
+            target_subquery
+                .column((
+                    version_targets::Entity,
+                    version_targets::Column::MediaItemId,
+                ))
+                .from(version_targets::Entity);
+            if let Some(lib_id) = filter.library_id {
+                target_subquery.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::LibraryId))
+                        .eq(lib_id.as_i64()),
+                );
+            }
+            if let Some(monitored) = filter.monitored {
+                target_subquery.and_where(
+                    Expr::col((version_targets::Entity, version_targets::Column::Monitored))
+                        .eq(monitored),
+                );
+            }
+            if let Some(has_file) = filter.has_file {
+                if has_file {
+                    target_subquery.and_where(
+                        Expr::col((version_targets::Entity, version_targets::Column::FileCount))
+                            .gt(0),
+                    );
+                } else {
+                    target_subquery.and_where(
+                        Expr::col((version_targets::Entity, version_targets::Column::FileCount))
+                            .eq(0),
+                    );
+                }
+            }
+            if let Some(tag_id) = filter.tag_id {
+                target_subquery
+                    .inner_join(
+                        version_target_tags::Entity,
+                        Expr::col((
+                            version_target_tags::Entity,
+                            version_target_tags::Column::VersionTargetId,
+                        ))
+                        .equals((version_targets::Entity, version_targets::Column::Id)),
+                    )
+                    .and_where(
+                        Expr::col((
+                            version_target_tags::Entity,
+                            version_target_tags::Column::TagId,
+                        ))
+                        .eq(tag_id.as_i64()),
+                    );
+            }
+            cond = cond.add(media_items::Column::Id.in_subquery(target_subquery));
+        }
+
         let total = media_items::Entity::find()
             .filter(cond.clone())
             .count(conn)
             .await?;
-        let rows = media_items::Entity::find()
-            .filter(cond)
-            .order_by_asc(media_items::Column::SortTitle)
+        let mut query = media_items::Entity::find().filter(cond);
+        let desc = filter
+            .sort_dir
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+        match filter
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("title")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "year" => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::Year)
+                } else {
+                    query.order_by_asc(media_items::Column::Year)
+                };
+            }
+            "created_at" | "added" => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::CreatedAt)
+                } else {
+                    query.order_by_asc(media_items::Column::CreatedAt)
+                };
+            }
+            "updated_at" => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::UpdatedAt)
+                } else {
+                    query.order_by_asc(media_items::Column::UpdatedAt)
+                };
+            }
+            "rating" | "tmdb_rating" => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::TmdbRating)
+                } else {
+                    query.order_by_asc(media_items::Column::TmdbRating)
+                };
+            }
+            "imdb_rating" => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::ImdbRating)
+                } else {
+                    query.order_by_asc(media_items::Column::ImdbRating)
+                };
+            }
+            _ => {
+                query = if desc {
+                    query.order_by_desc(media_items::Column::SortTitle)
+                } else {
+                    query.order_by_asc(media_items::Column::SortTitle)
+                };
+            }
+        }
+        let rows = query
             .order_by_asc(media_items::Column::Id)
             .offset(norm.offset)
             .limit(norm.page_size)

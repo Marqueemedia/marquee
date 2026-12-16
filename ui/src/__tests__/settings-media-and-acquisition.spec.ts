@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { i18n } from '@/i18n';
+import { useAuthStore } from '@/stores/auth';
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>();
@@ -17,6 +18,7 @@ import MediaManagementSettingsView from '@/views/settings/MediaManagementSetting
 import QualitySettingsView from '@/views/settings/QualitySettingsView.vue';
 import IndexersSettingsView from '@/views/settings/IndexersSettingsView.vue';
 import DownloadsSettingsView from '@/views/settings/DownloadsSettingsView.vue';
+import TagsSettingsView from '@/views/settings/TagsSettingsView.vue';
 
 vi.mock('@/api/settings', () => ({
   getGeneralSettings: vi.fn().mockResolvedValue({
@@ -82,6 +84,7 @@ vi.mock('@/api/libraries', () => ({
       monitor_on_scan: true,
       scan_quality_profile_mode: 'library_default',
       scan_label_mode: 'auto',
+      scan_custom_label: null,
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
@@ -1074,5 +1077,41 @@ describe('Settings — Media & Acquisition', () => {
       '1',
       expect.objectContaining({ enabled: false, api_key: null }),
     );
+  });
+
+  it('renders dedicated TagsSettingsView with existing tags', async () => {
+    const auth = useAuthStore();
+    auth.$patch({
+      principal: {
+        user_id: 'u1',
+        username: 'admin',
+        email: null,
+        roles: ['Admin'],
+        permissions: ['system.settings', 'library.manage', 'library.delete'],
+        read_only_mode: false,
+      },
+    });
+    const wrapper = mount(TagsSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('uhd');
+    expect(wrapper.text()).toContain('Add Tag');
+  });
+
+  it('renders Download Hygiene Policy inside DownloadsSettingsView Download Handling tab', async () => {
+    const mmApi = await import('@/api/mediaManagement');
+    const wrapper = mount(DownloadsSettingsView, { global: { plugins: [i18n] } });
+    await flushPromises();
+    const handlingTab = wrapper.findAll('button').find((b) => b.text().includes('Download Handling'));
+    expect(handlingTab).toBeDefined();
+    await handlingTab!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
+    const saveHygieneBtn = wrapper
+      .findAll('button[type="submit"]')
+      .find((b) => b.text().includes('Save Hygiene Policy'));
+    expect(saveHygieneBtn).toBeDefined();
+    await saveHygieneBtn!.element.closest('form')!.dispatchEvent(new Event('submit'));
+    await flushPromises();
+    expect(mmApi.putHygienePolicy).toHaveBeenCalled();
   });
 });

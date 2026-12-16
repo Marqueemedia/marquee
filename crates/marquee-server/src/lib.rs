@@ -1,3 +1,4 @@
+pub mod docs_ui;
 pub mod error;
 pub mod logging;
 pub mod middleware;

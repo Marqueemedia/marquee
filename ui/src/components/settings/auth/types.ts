@@ -182,7 +182,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Configure your reverse proxy (Traefik, Nginx, or Caddy) to use Authelia Forward-Auth middleware in front of Marquee.',
       'Ensure your reverse proxy forwards the Remote-User, Remote-Email, and Remote-Groups response headers from Authelia.',
-      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General & Network.',
     ],
   },
   {
@@ -196,7 +196,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Create a Proxy Provider (Forward auth — single application or domain level) and attach it to your Authentik Outpost.',
       'Configure your reverse proxy to forward X-authentik-username, X-authentik-email, and X-authentik-groups headers.',
-      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General & Network.',
     ],
   },
   {
@@ -210,7 +210,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Enable Platform SSO / Identity Headers on your Marquee resource in Pangolin.',
       'Verify Pangolin sends Remote-User, Remote-Email, and Remote-Groups headers to the upstream Marquee container.',
-      'Add the Newt / Pangolin tunnel peer IP or CIDR to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add the Newt / Pangolin tunnel peer IP or CIDR to Trusted Proxies under Settings → General & Network.',
     ],
   },
   {
@@ -224,7 +224,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Expose Marquee via `tailscale serve` so Tailscale injects Tailscale-User-Login headers on tailnet requests.',
       'Leave Groups Header blank (Tailscale Serve does not send group headers) and pick the Default Role below.',
-      'Add the Tailscale node / localhost proxy IP to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add the Tailscale node / localhost proxy IP to Trusted Proxies under Settings → General & Network.',
     ],
   },
   {
@@ -238,7 +238,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Protect your Marquee hostname with a Cloudflare Zero Trust Access application behind your Cloudflare Tunnel.',
       'Ensure Cloudflare Access policies restrict who can reach Marquee; Cloudflare injects Cf-Access-Authenticated-User-Email.',
-      'Add your cloudflared / reverse proxy peer IP to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add your cloudflared / reverse proxy peer IP to Trusted Proxies under Settings → General & Network.',
     ],
   },
   {
@@ -252,7 +252,7 @@ export const FORWARD_AUTH_PRESETS = [
     setupSteps: [
       'Configure your reverse proxy to authenticate requests and strip any client-supplied copies of these headers before setting them.',
       'Enter the exact User, Email, and (optional) Groups header names and delimiter emitted by your proxy below.',
-      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General → Network & URLs.',
+      'Add your reverse proxy IP or CIDR to Trusted Proxies under Settings → General & Network.',
     ],
   },
 ] as const;

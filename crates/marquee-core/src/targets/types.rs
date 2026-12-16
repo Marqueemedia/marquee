@@ -235,3 +235,23 @@ pub struct AddImportExclusionInput {
     pub year: Option<i32>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MediaFileListFilter {
+    pub media_item_id: Option<MediaItemId>,
+    pub version_target_id: Option<VersionTargetId>,
+    pub episode_id: Option<EpisodeId>,
+    pub library_id: Option<LibraryId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateMediaFileInput {
+    pub quality_tier: Option<Option<String>>,
+    pub quality_source: Option<Option<String>>,
+    pub resolution: Option<Option<String>>,
+    pub edition: Option<Option<String>>,
+    pub release_group: Option<Option<String>>,
+    pub audio_languages: Option<Option<String>>,
+    pub subtitle_languages: Option<Option<String>>,
+}
+
+

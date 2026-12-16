@@ -212,7 +212,7 @@ onMounted(() => void loadAll());
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
     <p class="text-sm text-muted">
-      Configure Newznab/Torznab indexers, required/ignored release profiles, and protocol delay profiles.
+      Configure Newznab/Torznab indexers, Prowlarr sync, release &amp; delay profiles, and RSS/search automation.
     </p>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="Indexers sections" />
