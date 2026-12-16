@@ -806,7 +806,19 @@ async fn download_log_file(
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
     let bytes = state.runtime.system.read_log_file_redacted(&filename).await?;
-    let safe_disp = safe_attachment_disposition(&filename);
+    // Serve log downloads with a `.txt` extension so iOS Safari and Android Chrome
+    // consistently download and open them as plain text instead of rejecting `.log`.
+    let download_name = if let Some(stem) = filename
+        .strip_suffix(".log")
+        .or_else(|| filename.strip_suffix(".json"))
+    {
+        format!("{stem}.txt")
+    } else if filename.ends_with(".txt") {
+        filename.clone()
+    } else {
+        format!("{filename}.txt")
+    };
+    let safe_disp = safe_attachment_disposition(&download_name);
     tracing::info!(
         user_id = %principal.user_id,
         filename = %filename,

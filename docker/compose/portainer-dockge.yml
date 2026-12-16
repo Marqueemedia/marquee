@@ -1,0 +1,34 @@
+# Marquee v2 — Portainer / Dockge / Komodo Stack
+#
+# Paste this file into Portainer Stacks, Dockge, or Komodo and customize the
+# environment variables in the UI (or in an adjacent .env file):
+#   PUID=1000
+#   PGID=1000
+#   TZ=America/New_York
+#   MARQUEE_PORT=9898
+#   CONFIG_PATH=/opt/stacks/marquee/config
+#   DATA_PATH=/data
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:${MARQUEE_TAG:-latest}
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${MARQUEE_PORT:-9898}:9898"
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      UMASK: ${UMASK:-002}
+      TZ: ${TZ:-UTC}
+      CONFIG_DIR: /config
+      MARQUEE_BIND: 0.0.0.0:9898
+      MARQUEE_READ_ONLY: ${MARQUEE_READ_ONLY:-false}
+      # Optional reverse-proxy settings (uncomment or pass via stack env):
+      # PUBLIC_URL: ${PUBLIC_URL}
+      # TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,172.16.0.0/12,10.0.0.0/8}
+    volumes:
+      - ${CONFIG_PATH:-./config}:/config
+      - ${DATA_PATH:-/data}:/data

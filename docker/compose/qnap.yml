@@ -1,0 +1,31 @@
+# Marquee v2 — QNAP (Container Station)
+#
+# Notes for QNAP:
+#   1. Verify your user's UID/GID over SSH with: id <username>
+#      (Common non-admin defaults: PUID=1000, PGID=100).
+#   2. Replace /share/CACHEDEV1_DATA/... or /share/... paths with your QNAP volume paths.
+#   3. Keep downloads and media under one shared folder (/share/data) for hardlinks.
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9898:9898"
+    environment:
+      - PUID=1000
+      - PGID=100
+      - UMASK=002
+      - TZ=UTC
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=0.0.0.0:9898
+      # Uncomment when behind a reverse proxy:
+      # - PUBLIC_URL=https://marquee.example.com
+      # - TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12,10.0.0.0/8
+    volumes:
+      - /share/Container/marquee/config:/config
+      - /share/data:/data
+      # Tip: mount /share/data:/data:ro while testing initial scans.

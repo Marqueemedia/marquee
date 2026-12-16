@@ -71,7 +71,7 @@ Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to Git
 
 ### Option 1: Docker Compose (SQLite — Recommended Default)
 
-Save as `docker-compose.yml` (or use the full [`docker-compose.yml`](./docker-compose.yml) / [`docker-compose.unraid.yml`](./docker-compose.unraid.yml) in this repo):
+Save as `docker-compose.yml`, or grab a ready-made file for your platform in [**`docker/compose/`**](./docker/compose/README.md) (Unraid SQLite & PostgreSQL, Synology DSM, TrueNAS SCALE, QNAP, Proxmox/Linux/Pi, Portainer/Dockge/Komodo, and Traefik):
 
 ```yaml
 services:
