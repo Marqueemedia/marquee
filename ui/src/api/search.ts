@@ -17,6 +17,7 @@ export interface InLibrarySearchMatch {
   title: string;
   year: number | null;
   media_type: 'movie' | 'series' | 'anime';
+  poster_url?: string | null;
   library_name?: string;
   quality_summary?: string;
   status: SearchLifecycleTone;
@@ -84,6 +85,7 @@ function mapInLibrary(cards: BrowseTargetCardResponse[], options?: GlobalSearchO
       title: card.title,
       year: card.year ?? null,
       media_type: card.media_type,
+      poster_url: card.poster_url ?? null,
       library_name: options?.libraryNames?.[String(card.library_id)],
       quality_summary: qualitySummary(card),
       status: browseCardTone(card),

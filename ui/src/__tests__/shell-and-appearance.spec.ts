@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
@@ -126,7 +126,7 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     expect(wrapper.find('nav').text()).not.toContain('Users & Roles');
   });
 
-  it('GlobalSearch renders IN LIBRARY and DISCOVER · TMDB sections in demo preview', async () => {
+  it('GlobalSearch renders media before people and opens full-page /search on Enter', async () => {
     const router = buildTestRouter();
     await router.push('/');
     await router.isReady();
@@ -145,10 +145,19 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await new Promise((resolve) => setTimeout(resolve, 210));
     await flushPromises();
 
-    expect(wrapper.text()).toContain('IN LIBRARY');
-    expect(wrapper.text()).toContain('Dune: Part Two');
-    expect(wrapper.text()).toContain('DISCOVER · TMDB');
-    expect(wrapper.text()).toContain('Dune: Messiah');
+    const text = wrapper.text();
+    expect(text).toContain('IN LIBRARY');
+    expect(text).toContain('Dune: Part Two');
+    expect(text).toContain('DISCOVER · TMDB');
+    expect(text).toContain('Dune: Messiah');
+    expect(text.indexOf('IN LIBRARY')).toBeLessThan(text.indexOf('DISCOVER · TMDB'));
+
+    // Pressing Enter without arrow-selecting opens the full-page search view
+    await input.trigger('keydown', { key: 'Enter' });
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/search');
+      expect(router.currentRoute.value.query.q).toBe('Dune');
+    });
   });
 
   it('AppearanceSettings switches all 7 presets, Dark/Light mode, and Corner Radius live', async () => {

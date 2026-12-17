@@ -13,6 +13,7 @@ import {
   Layers,
   LayoutGrid,
   Music,
+  Search,
   Sparkles,
   Tv,
 } from 'lucide-vue-next';
@@ -94,6 +95,25 @@ function activityIcon(icon: ActivityIconName) {
   >
     <Home class="h-4 w-4 shrink-0" />
     <span v-if="!isCollapsed" class="flex-1 truncate">{{ t('nav.items.dashboard') }}</span>
+  </button>
+
+  <!-- Full-Page Search -->
+  <button
+    type="button"
+    aria-label="Search"
+    :aria-current="isActive('/search') ? 'page' : undefined"
+    class="relative flex items-center rounded-md transition-colors cursor-pointer"
+    :class="[
+      isCollapsed ? 'mx-auto h-10 w-10 justify-center p-0' : 'w-full gap-2.5 px-3 text-left text-sm',
+      mode === 'mobile' ? 'min-h-[40px] py-2' : !isCollapsed ? 'py-2' : '',
+      isActive('/search')
+        ? 'bg-rail-hover text-rail-fg font-medium'
+        : 'text-rail-muted font-normal hover:bg-rail-hover/60 hover:text-rail-fg',
+    ]"
+    @click="emit('goTo', '/search')"
+  >
+    <Search class="h-4 w-4 shrink-0" />
+    <span v-if="!isCollapsed" class="flex-1 truncate">Search</span>
   </button>
 
   <!-- Physical Libraries -->

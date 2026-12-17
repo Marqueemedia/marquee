@@ -137,7 +137,7 @@ async function handleSignOut(): Promise<void> {
         </div>
 
         <!-- Center: Unified Command Search (Desktop md+) -->
-        <div class="hidden md:block flex-1 max-w-[420px] min-w-0">
+        <div class="hidden md:block flex-1 max-w-2xl min-w-0">
           <GlobalSearch variant="desktop" />
         </div>
 

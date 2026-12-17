@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { onClickOutside, useDebounceFn } from '@vueuse/core';
-import { Plus, Search, User, X } from 'lucide-vue-next';
+import { Film, Plus, Search, Tv, User, X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import {
   type DiscoverSearchMatch,
@@ -104,13 +104,13 @@ const DEMO_PEOPLE: PersonSearchMatch[] = [
 
 type FlatResult =
   | { kind: 'library'; item: InLibrarySearchMatch }
-  | { kind: 'person'; item: PersonSearchMatch }
-  | { kind: 'discover'; item: DiscoverSearchMatch };
+  | { kind: 'discover'; item: DiscoverSearchMatch }
+  | { kind: 'person'; item: PersonSearchMatch };
 
 const flatResults = computed<FlatResult[]>(() => [
   ...inLibrary.value.map((item) => ({ kind: 'library' as const, item })),
-  ...people.value.map((item) => ({ kind: 'person' as const, item })),
   ...discover.value.map((item) => ({ kind: 'discover' as const, item })),
+  ...people.value.map((item) => ({ kind: 'person' as const, item })),
 ]);
 
 const canManageLibrary = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
@@ -192,7 +192,7 @@ async function runSearch(raw: string): Promise<void> {
       discover.value = DEMO_DISCOVER.filter((d) =>
         d.title.toLowerCase().includes(lower),
       ).slice(0, 6);
-      activeIndex.value = flatResults.value.length > 0 ? 0 : -1;
+      activeIndex.value = -1;
       return;
     }
 
@@ -207,7 +207,7 @@ async function runSearch(raw: string): Promise<void> {
       people.value = [];
       discover.value = [];
     }
-    activeIndex.value = flatResults.value.length > 0 ? 0 : -1;
+    activeIndex.value = -1;
   } catch (err) {
     if (abortController !== controller) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -368,7 +368,7 @@ watch(
   <div ref="containerRef" class="relative w-full">
     <div class="relative flex items-center">
       <Search
-        class="pointer-events-none absolute left-3 h-3.5 w-3.5 text-subtle"
+        class="pointer-events-none absolute left-3 h-4 w-4 text-subtle"
         aria-hidden="true"
       />
       <input
@@ -385,8 +385,8 @@ watch(
         class="w-full border border-border bg-obi text-fg placeholder:text-subtle rounded-ui transition-colors focus:border-border-strong focus:outline-none"
         :class="
           variant === 'mobile'
-            ? 'h-10 pl-9 pr-10 text-base'
-            : 'h-8 pl-8 pr-14 text-base sm:text-xs'
+            ? 'h-10 pl-9.5 pr-10 text-base'
+            : 'h-9.5 pl-9.5 pr-16 text-base sm:text-sm'
         "
         @focus="open = true"
         @keydown="handleKeydown"
@@ -394,15 +394,15 @@ watch(
       <button
         v-if="query.length > 0"
         type="button"
-        class="absolute right-1.5 flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center text-muted hover:text-fg cursor-pointer"
+        class="absolute right-2 flex h-8 w-8 sm:h-7 sm:w-7 items-center justify-center text-muted hover:text-fg cursor-pointer"
         :aria-label="t('common.close')"
         @click="clearQuery"
       >
-        <X class="h-3.5 w-3.5" />
+        <X class="h-4 w-4" />
       </button>
       <kbd
         v-else-if="variant === 'desktop'"
-        class="pointer-events-none absolute right-2 border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-subtle rounded-chip"
+        class="pointer-events-none absolute right-2.5 border border-border bg-bg px-1.5 py-0.5 font-mono text-[11px] text-subtle rounded-chip"
       >
         {{ t('search.shortcutHint') }}
       </kbd>
@@ -413,21 +413,21 @@ watch(
       v-if="open"
       :id="listboxId"
       role="listbox"
-      class="absolute left-0 right-0 z-40 mt-1 border border-border-strong bg-card rounded-ui max-h-[75dvh] overflow-y-auto"
+      class="absolute left-0 right-0 z-40 mt-1.5 border border-border-strong bg-card rounded-ui shadow-xl max-h-[78dvh] overflow-y-auto"
     >
       <div
         v-if="query.trim().length < 2"
-        class="px-3 py-3 text-xs text-muted"
+        class="px-3.5 py-3.5 text-sm text-muted"
       >
         {{ t('search.typePrompt') }}
       </div>
 
-      <div v-else-if="loading" class="px-3 py-3 font-mono text-xs text-muted">
+      <div v-else-if="loading" class="px-3.5 py-3.5 font-mono text-xs text-muted">
         {{ t('search.searching') }}
       </div>
 
       <template v-else-if="inLibrary.length === 0 && people.length === 0 && discover.length === 0">
-        <div class="px-3 py-3 text-xs text-muted">
+        <div class="px-3.5 py-3.5 text-sm text-muted">
           {{ t('search.noResults', { query: query.trim() }) }}
         </div>
       </template>
@@ -435,9 +435,9 @@ watch(
       <template v-else>
         <!-- IN LIBRARY -->
         <template v-if="inLibrary.length > 0">
-          <div class="flex items-center justify-between border-b border-border bg-obi px-3 py-1.5">
+          <div class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2">
             <span class="micro-label">{{ t('search.inLibrary') }}</span>
-            <span class="font-mono text-[10px] tabular-nums text-subtle">{{ inLibrary.length }}</span>
+            <span class="font-mono text-[11px] tabular-nums text-subtle">{{ inLibrary.length }}</span>
           </div>
           <div class="divide-y divide-border">
             <button
@@ -447,25 +447,110 @@ watch(
               type="button"
               role="option"
               :aria-selected="activeIndex === idx"
-              class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer"
+              class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
               :class="activeIndex === idx ? 'bg-obi text-fg' : 'hover:bg-obi text-fg'"
               @click="navigateToLibraryMatch(item)"
             >
-              <div class="flex items-center gap-2 min-w-0">
-                <span
-                  class="h-2 w-2 shrink-0 rounded-[1px]"
-                  :style="{ backgroundColor: dotColor(item.status) }"
+              <div class="flex items-center gap-3 min-w-0">
+                <img
+                  v-if="item.poster_url"
+                  :src="item.poster_url"
+                  :alt="item.title"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  class="h-11 w-7.5 shrink-0 border border-border object-cover rounded-ui"
                 />
-                <span class="font-medium truncate">{{ item.title }}</span>
-                <span class="font-mono text-[10px] text-subtle shrink-0">
-                  {{ item.year ?? '—' }} · {{ formatMediaTag(item.media_type) }}
+                <span
+                  v-else
+                  class="flex h-11 w-7.5 shrink-0 items-center justify-center border border-border bg-obi text-subtle rounded-ui"
+                >
+                  <Film v-if="item.media_type === 'movie'" class="h-4 w-4" aria-hidden="true" />
+                  <Tv v-else class="h-4 w-4" aria-hidden="true" />
                 </span>
+                <div class="min-w-0 space-y-0.5">
+                  <div class="text-sm font-semibold truncate">{{ item.title }}</div>
+                  <div class="flex items-center gap-2 font-mono text-[11px] text-muted">
+                    <span
+                      class="h-2 w-2 shrink-0 rounded-[1px]"
+                      :style="{ backgroundColor: dotColor(item.status) }"
+                    />
+                    <span>{{ item.year ?? '—' }} · {{ formatMediaTag(item.media_type) }}</span>
+                    <span v-if="item.library_name" class="truncate text-subtle">· {{ item.library_name }}</span>
+                  </div>
+                </div>
               </div>
               <span
                 v-if="item.quality_summary"
-                class="font-mono text-[10px] text-muted shrink-0"
+                class="border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-fg rounded-chip shrink-0"
               >
                 {{ item.quality_summary }}
+              </span>
+            </button>
+          </div>
+        </template>
+
+        <!-- DISCOVER · TMDB -->
+        <template v-if="discover.length > 0">
+          <div
+            class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2"
+            :class="inLibrary.length > 0 ? 'border-t' : ''"
+          >
+            <span class="micro-label">{{ t('search.discoverTmdb') }}</span>
+            <span class="font-mono text-[11px] tabular-nums text-subtle">{{ discover.length }}</span>
+          </div>
+          <div class="divide-y divide-border">
+            <button
+              v-for="(item, dIdx) in discover"
+              :id="`${listboxId}-opt-${inLibrary.length + dIdx}`"
+              :key="`tmdb-${item.tmdb_id}`"
+              type="button"
+              role="option"
+              :aria-selected="activeIndex === inLibrary.length + dIdx"
+              class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
+              :class="
+                activeIndex === inLibrary.length + dIdx
+                  ? 'bg-obi text-fg'
+                  : 'hover:bg-obi text-fg'
+              "
+              @click="handleDiscoverAction(item)"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <img
+                  v-if="item.poster_url"
+                  :src="item.poster_url"
+                  :alt="item.title"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  class="h-11 w-7.5 shrink-0 border border-border object-cover rounded-ui"
+                />
+                <span
+                  v-else
+                  class="flex h-11 w-7.5 shrink-0 items-center justify-center border border-border bg-obi text-subtle rounded-ui"
+                >
+                  <Film v-if="item.media_type === 'movie'" class="h-4 w-4" aria-hidden="true" />
+                  <Tv v-else class="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div class="min-w-0 space-y-0.5">
+                  <div class="text-sm font-semibold truncate">{{ item.title }}</div>
+                  <div class="font-mono text-[11px] text-muted">
+                    {{ item.year ?? '—' }} · {{ formatMediaTag(item.media_type) }}
+                  </div>
+                </div>
+              </div>
+              <span
+                v-if="item.in_library"
+                class="bg-ok-soft px-2 py-1 font-mono text-[11px] font-semibold text-ok rounded-chip shrink-0"
+              >
+                {{ t('search.inLibraryBadge') }}
+              </span>
+              <span
+                v-else-if="canManageLibrary"
+                class="inline-flex items-center gap-1 bg-accent-soft px-2 py-1 font-mono text-[11px] font-semibold text-accent rounded-chip shrink-0"
+              >
+                <Plus class="h-3.5 w-3.5" />
+                {{ t('search.addAction').replace(/^\+\s*/, '') }}
               </span>
             </button>
           </div>
@@ -474,29 +559,29 @@ watch(
         <!-- PEOPLE -->
         <template v-if="people.length > 0">
           <div
-            class="flex items-center justify-between border-b border-border bg-obi px-3 py-1.5"
-            :class="inLibrary.length > 0 ? 'border-t' : ''"
+            class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2"
+            :class="inLibrary.length > 0 || discover.length > 0 ? 'border-t' : ''"
           >
             <span class="micro-label">{{ t('search.people') }}</span>
-            <span class="font-mono text-[10px] tabular-nums text-subtle">{{ people.length }}</span>
+            <span class="font-mono text-[11px] tabular-nums text-subtle">{{ people.length }}</span>
           </div>
           <div class="divide-y divide-border">
             <button
               v-for="(person, pIdx) in people"
-              :id="`${listboxId}-opt-${inLibrary.length + pIdx}`"
+              :id="`${listboxId}-opt-${inLibrary.length + discover.length + pIdx}`"
               :key="`person-${person.tmdb_id}`"
               type="button"
               role="option"
-              :aria-selected="activeIndex === inLibrary.length + pIdx"
-              class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer"
+              :aria-selected="activeIndex === inLibrary.length + discover.length + pIdx"
+              class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
               :class="
-                activeIndex === inLibrary.length + pIdx
+                activeIndex === inLibrary.length + discover.length + pIdx
                   ? 'bg-obi text-fg'
                   : 'hover:bg-obi text-fg'
               "
               @click="navigateToPersonMatch(person)"
             >
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-3 min-w-0">
                 <img
                   v-if="person.profile_url"
                   :src="person.profile_url"
@@ -504,27 +589,27 @@ watch(
                   loading="lazy"
                   decoding="async"
                   referrerpolicy="no-referrer"
-                  class="h-6 w-6 rounded-full object-cover object-top shrink-0 border border-border"
+                  class="h-10 w-10 rounded-full object-cover object-top shrink-0 border border-border"
                 />
                 <span
                   v-else
-                  class="flex h-6 w-6 items-center justify-center rounded-full bg-obi text-subtle shrink-0 border border-border"
+                  class="flex h-10 w-10 items-center justify-center rounded-full bg-obi text-subtle shrink-0 border border-border"
                 >
-                  <User class="h-3 w-3" aria-hidden="true" />
+                  <User class="h-4 w-4" aria-hidden="true" />
                 </span>
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5 min-w-0">
-                    <span class="font-medium truncate">{{ person.name }}</span>
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-sm font-semibold truncate">{{ person.name }}</span>
                     <span
                       v-if="person.known_for_department"
-                      class="font-mono text-[10px] uppercase text-subtle shrink-0"
+                      class="font-mono text-[11px] uppercase text-subtle shrink-0"
                     >
                       {{ person.known_for_department }}
                     </span>
                   </div>
                   <div
                     v-if="person.known_for_titles.length > 0"
-                    class="truncate text-[10px] text-muted"
+                    class="truncate text-xs text-muted"
                   >
                     {{ person.known_for_titles.join(' · ') }}
                   </div>
@@ -532,54 +617,9 @@ watch(
               </div>
               <span
                 v-if="person.library_count > 0"
-                class="bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ok rounded-chip shrink-0"
+                class="bg-ok-soft px-2 py-1 font-mono text-[11px] font-semibold text-ok rounded-chip shrink-0"
               >
                 {{ t('search.inLibraryCount', { count: person.library_count }) }}
-              </span>
-            </button>
-          </div>
-        </template>
-
-        <!-- DISCOVER · TMDB -->
-        <template v-if="discover.length > 0">
-          <div class="flex items-center justify-between border-y border-border bg-obi px-3 py-1.5">
-            <span class="micro-label">{{ t('search.discoverTmdb') }}</span>
-            <span class="font-mono text-[10px] tabular-nums text-subtle">{{ discover.length }}</span>
-          </div>
-          <div class="divide-y divide-border">
-            <button
-              v-for="(item, dIdx) in discover"
-              :id="`${listboxId}-opt-${inLibrary.length + people.length + dIdx}`"
-              :key="`tmdb-${item.tmdb_id}`"
-              type="button"
-              role="option"
-              :aria-selected="activeIndex === inLibrary.length + people.length + dIdx"
-              class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer"
-              :class="
-                activeIndex === inLibrary.length + people.length + dIdx
-                  ? 'bg-obi text-fg'
-                  : 'hover:bg-obi text-fg'
-              "
-              @click="handleDiscoverAction(item)"
-            >
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="font-medium truncate">{{ item.title }}</span>
-                <span class="font-mono text-[10px] text-subtle shrink-0">
-                  {{ item.year ?? '—' }} · {{ formatMediaTag(item.media_type) }}
-                </span>
-              </div>
-              <span
-                v-if="item.in_library"
-                class="bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ok rounded-chip shrink-0"
-              >
-                {{ t('search.inLibraryBadge') }}
-              </span>
-              <span
-                v-else-if="canManageLibrary"
-                class="inline-flex items-center gap-1 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent rounded-chip shrink-0"
-              >
-                <Plus class="h-3 w-3" />
-                {{ t('search.addAction').replace(/^\+\s*/, '') }}
               </span>
             </button>
           </div>
@@ -587,11 +627,11 @@ watch(
       </template>
 
       <!-- Footer -->
-      <div class="flex items-center justify-between border-t border-border bg-bg px-3 py-2 font-mono text-[11px] text-muted">
+      <div class="flex items-center justify-between border-t border-border bg-bg px-3.5 py-2.5 font-mono text-xs text-muted">
         <span class="hidden sm:inline">{{ t('search.keyboardHint') }}</span>
         <button
           type="button"
-          class="ml-auto font-medium text-accent hover:underline cursor-pointer"
+          class="ml-auto font-semibold text-accent hover:underline cursor-pointer"
           @click="goToFullSearch"
         >
           {{ t('search.viewAll') }}
