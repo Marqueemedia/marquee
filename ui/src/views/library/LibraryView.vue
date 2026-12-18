@@ -116,6 +116,32 @@ watch(
   },
 );
 
+function handleMassSaved(payload?: { count: number; searched: boolean }): void {
+  clearSelection();
+  if (payload && payload.count > 0 && !payload.searched) {
+    bulkSearchNotice.value = `Updated ${payload.count} title(s).`;
+  } else if (payload && payload.count > 0 && payload.searched) {
+    bulkSearchNotice.value = `Updated ${payload.count} title(s) and queued background search.`;
+  }
+  void fetchBrowse(false);
+}
+
+const selectedMediaTypeForMassEdit = computed<'movie' | 'series' | 'anime' | null>(() => {
+  if (currentLibrary.value) {
+    const mt = currentLibrary.value.media_type;
+    if (mt === 'movie' || mt === 'series' || mt === 'anime') return mt;
+  }
+  const types = new Set<string>();
+  for (const card of items.value) {
+    if (selectedIds.value.has(String(card.version_target_id))) {
+      types.add(card.media_type);
+    }
+  }
+  if (types.size !== 1) return null;
+  const only = Array.from(types)[0];
+  return only === 'movie' || only === 'series' || only === 'anime' ? only : null;
+});
+
 function handleBulkSearchQueued(payload: { jobId: string; count: number }): void {
   activeBulkSearchJobId.value = payload.jobId;
   const tracked = jobs.get(payload.jobId);
@@ -230,7 +256,6 @@ const {
   selectedIds,
   allLoadedSelected,
   selectedLibraryForMassEdit,
-  selectAllLoaded,
   toggleSelectAllLoaded,
   toggleSelectCard,
   clearSelection,
@@ -461,17 +486,47 @@ onMounted(async () => {
       :active-bulk-search="activeBulkSearch"
       :bulk-search-notice="bulkSearchNotice"
       :select-mode="selectMode"
-      :selected-count="selectedIds.size"
-      :loaded-count="items.length"
       @set-view-mode="setViewMode"
       @toggle-select-mode="selectMode ? clearSelection() : (selectMode = true)"
       @trigger-scan="triggerLibraryScan"
       @open-add="addModalOpen = true"
       @reset-filters="resetFilters"
-      @select-all-loaded="selectAllLoaded"
-      @open-mass-edit="massEditOpen = true"
-      @clear-selection="clearSelection"
     />
+
+    <!-- Floating / Sticky Select-Mode Action Bar -->
+    <div
+      v-if="selectMode"
+      data-select-mode-bar
+      class="sticky top-[4.25rem] z-20 flex flex-wrap items-center justify-between gap-2 border border-accent/60 bg-card/95 backdrop-blur-md px-3.5 py-2.5 text-xs rounded-xl shadow-lg ring-1 ring-accent/20"
+    >
+      <span class="font-mono font-semibold text-accent tabular-nums">
+        {{ selectedIds.size }} selected
+      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="h-9 sm:h-8 border border-border bg-bg px-2.5 text-xs text-fg hover:border-border-strong rounded-ui cursor-pointer"
+          @click="toggleSelectAllLoaded"
+        >
+          {{ allLoadedSelected ? `Deselect Loaded (${items.length})` : `Select Loaded (${items.length})` }}
+        </button>
+        <button
+          type="button"
+          :disabled="selectedIds.size === 0"
+          class="h-9 sm:h-8 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
+          @click="massEditOpen = true"
+        >
+          Mass Edit
+        </button>
+        <button
+          type="button"
+          class="h-9 sm:h-8 border border-border bg-bg px-2.5 text-xs text-muted hover:text-fg hover:border-border-strong rounded-ui cursor-pointer"
+          @click="clearSelection"
+        >
+          Done
+        </button>
+      </div>
+    </div>
 
     <!-- Error -->
     <div v-if="errorMsg" role="alert" class="alert alert-err text-xs text-err">
@@ -662,6 +717,7 @@ onMounted(async () => {
     <MassEditModal
       :open="massEditOpen"
       :target-ids="Array.from(selectedIds)"
+      :media-type="selectedMediaTypeForMassEdit"
       :profiles="profiles"
       :tags="tags"
       :root-folders="selectedLibraryForMassEdit?.root_folders ?? []"
@@ -671,10 +727,7 @@ onMounted(async () => {
       :read-only-mode="readOnlyMode"
       :recycle-bin-path="recycleBinPath"
       @close="massEditOpen = false"
-      @saved="
-        clearSelection();
-        fetchBrowse(false);
-      "
+      @saved="handleMassSaved"
       @search-queued="handleBulkSearchQueued"
       @removed="handleMassRemoved"
     />

@@ -18,6 +18,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     targetIds: string[];
+    mediaType?: 'movie' | 'series' | 'anime' | null;
     profiles?: QualityProfileResponse[];
     tags?: TagResponse[];
     rootFolders?: RootFolderResponse[];
@@ -28,6 +29,7 @@ const props = withDefaults(
     recycleBinPath?: string | null;
   }>(),
   {
+    mediaType: null,
     profiles: undefined,
     tags: undefined,
     rootFolders: () => [],
@@ -41,7 +43,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   close: [];
-  saved: [];
+  saved: [payload?: { count: number; searched: boolean }];
   removed: [targetIds: string[]];
   searchQueued: [payload: { jobId: string; count: number }];
 }>();
@@ -49,9 +51,22 @@ const emit = defineEmits<{
 const fetchedProfiles = ref<QualityProfileResponse[]>([]);
 const fetchedTags = ref<TagResponse[]>([]);
 
-const effectiveProfiles = computed(() =>
+const rawProfiles = computed(() =>
   props.profiles && props.profiles.length > 0 ? props.profiles : fetchedProfiles.value,
 );
+const effectiveProfiles = computed(() => {
+  const mt = props.mediaType;
+  if (!mt) return rawProfiles.value;
+  return rawProfiles.value.filter(
+    (p) => !p.media_type || p.media_type === 'any' || p.media_type === mt,
+  );
+});
+function formatProfileOption(p: QualityProfileResponse): string {
+  const base = qualityProfileOptionLabel(p);
+  if (props.mediaType || !p.media_type || p.media_type === 'any') return base;
+  const scope = p.media_type === 'series' ? 'TV' : p.media_type === 'anime' ? 'Anime' : 'Movie';
+  return `${base} · ${scope}`;
+}
 const effectiveTags = computed(() =>
   props.tags && props.tags.length > 0 ? props.tags : fetchedTags.value,
 );
@@ -176,7 +191,7 @@ async function applyBulk(andSearch = false): Promise<void> {
       jobsStore.track(String(job.job_id), job.kind || 'target_search');
       emit('searchQueued', { jobId: String(job.job_id), count: ids.length });
     }
-    emit('saved');
+    emit('saved', { count: ids.length, searched: andSearch });
     emit('close');
   } catch (err) {
     const msg = errorMessage(err, 'Bulk update failed.');
@@ -288,7 +303,11 @@ watch(
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      workingTargetIds.value = [];
+      savedTargetIds.value = new Set();
+      return;
+    }
     workingTargetIds.value = [...props.targetIds];
     savedTargetIds.value = new Set();
     errorMsg.value = '';
@@ -390,7 +409,7 @@ watch(
             <option value="">No Change</option>
             <option value="__clear__">Clear (No Profile)</option>
             <option v-for="p in effectiveProfiles" :key="String(p.id)" :value="String(p.id)">
-              {{ qualityProfileOptionLabel(p) }}
+              {{ formatProfileOption(p) }}
             </option>
           </select>
         </div>
@@ -527,15 +546,6 @@ watch(
             Runs in the background paced to your indexer rate limits so you can close this modal and keep browsing.
           </p>
           <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
-            <button
-              v-if="hasChanges"
-              type="button"
-              class="btn btn-sm"
-              :disabled="isBusy || activeTargetIds.length === 0"
-              @click="runBulkSearch"
-            >
-              Search Without Saving
-            </button>
             <button
               type="button"
               class="btn btn-sm"
