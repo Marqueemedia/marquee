@@ -296,7 +296,11 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
                 "priority": 10,
                 "tags": [1],
                 "fields": [{ "name": "minimumSeeders", "value": 2 }],
-                "capabilities": { "categories": [{ "id": 5070 }, { "id": 9999 }] }
+                "capabilities": {
+                    "categories": [{ "id": 5070 }, { "id": 9999 }],
+                    "searchParams": ["q"],
+                    "tvSearchParams": ["q", "season", "ep"]
+                }
             }
         ])))
         .mount(&srv)
@@ -335,6 +339,14 @@ async fn prowlarr_snapshot_sync_and_url_helpers() {
     assert_eq!(snap.indexers[0].categories, vec![5070]);
     assert_eq!(snap.indexers[0].minimum_seeders, 2);
     assert_eq!(snap.indexers[0].prowlarr_remote_labels, vec!["flaresolverr"]);
+    let synced_caps = snap.indexers[0]
+        .capabilities
+        .as_ref()
+        .expect("prowlarr caps should be parsed");
+    assert!(synced_caps.supports_search);
+    assert!(synced_caps.supports_tv);
+    assert!(!synced_caps.supports_movies);
+    assert_eq!(synced_caps.tv_search_params, vec!["q", "season", "ep"]);
 
     assert_eq!(snap.download_clients.len(), 1);
     assert_eq!(snap.download_clients[0].base_url, "http://[::1]:8080");

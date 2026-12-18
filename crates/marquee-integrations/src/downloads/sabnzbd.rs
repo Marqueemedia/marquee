@@ -115,22 +115,82 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let valid_url = crate::downloads::validate_download_url(&add.download_url, false)?;
-    let mut params = vec![
-        ("mode", "addurl".to_string()),
-        ("name", valid_url.to_string()),
-        ("nzbname", add.title.clone()),
-    ];
-    if !add.category.trim().is_empty() {
-        params.push(("cat", add.category.clone()));
-    }
-    if add.paused {
-        params.push(("priority", "-2".to_string()));
-    }
+    let val = if let Some(nzb_bytes) = &add.nzb_bytes {
+        let url = api_url(&conn.base_url);
+        let mut query: Vec<(&str, String)> = vec![
+            ("mode", "addfile".to_string()),
+            ("output", "json".to_string()),
+            ("nzbname", add.title.clone()),
+        ];
+        if let Some(key) = conn.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("apikey", key.to_string()));
+        }
+        if !add.category.trim().is_empty() {
+            query.push(("cat", add.category.clone()));
+        }
+        if add.paused {
+            query.push(("priority", "-2".to_string()));
+        }
+        let safe_name: String = add
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(120)
+            .collect();
+        let filename = if safe_name.trim().is_empty() {
+            "release.nzb".to_string()
+        } else if safe_name.trim().to_ascii_lowercase().ends_with(".nzb") {
+            safe_name.trim().to_string()
+        } else {
+            format!("{}.nzb", safe_name.trim())
+        };
+        let part = reqwest::multipart::Part::bytes(nzb_bytes.clone())
+            .file_name(filename)
+            .mime_str("application/x-nzb")
+            .expect("static MIME type is valid");
+        let form = reqwest::multipart::Form::new().part("name", part);
+        let res = http
+            .post(&url)
+            .query(&query)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .with_context(|| format!("SABnzbd addfile failed at {}", redact_url_secrets(&url)))?;
+        if !res.status().is_success() {
+            bail!("SABnzbd addfile returned HTTP {}", res.status());
+        }
+        let v: Value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .context("Invalid SABnzbd addfile JSON")?;
+        if let Some(err) = v.get("error").and_then(Value::as_str) {
+            bail!("SABnzbd error: {err}");
+        }
+        v
+    } else {
+        let valid_url = crate::downloads::validate_download_url(&add.download_url, false)?;
+        let mut params = vec![
+            ("mode", "addurl".to_string()),
+            ("name", valid_url.to_string()),
+            ("nzbname", add.title.clone()),
+        ];
+        if !add.category.trim().is_empty() {
+            params.push(("cat", add.category.clone()));
+        }
+        if add.paused {
+            params.push(("priority", "-2".to_string()));
+        }
+        sab_post(http, conn, &params).await?
+    };
 
-    let val = sab_post(http, conn, &params).await?;
     if val.get("status").and_then(Value::as_bool) == Some(false) {
-        bail!("SABnzbd rejected NZB URL");
+        bail!("SABnzbd rejected NZB");
     }
     let nzo_id = val
         .get("nzo_ids")

@@ -454,7 +454,7 @@ pub(super) fn match_episodes_for_file(
         parsed.episodes.clone()
     } else if let Some(ep) = parsed.episode {
         vec![ep]
-    } else if folder_season.is_some() {
+    } else if folder_season.is_some() && parsed.air_date.is_none() {
         extract_bare_episode_number(file_name).into_iter().collect()
     } else {
         Vec::new()
@@ -602,5 +602,39 @@ mod tests {
             .unwrap();
         assert!(dune_1080.is_multi_version_sibling);
         assert!(dune_2160.is_multi_version_sibling);
+    }
+
+    #[test]
+    fn daily_air_date_takes_precedence_over_bare_number_in_year_season_folder() {
+        use super::match_episodes_for_file;
+        use marquee_db::entities::episodes;
+        use marquee_domain::EpisodeId;
+        use marquee_domain::parser::parse_release_name;
+
+        let mk = |id: i64, season: i32, ep: i32, air_date: &str| episodes::Model {
+            id,
+            media_item_id: 1,
+            season_id: season as i64,
+            season_number: season,
+            episode_number: ep,
+            absolute_number: None,
+            scene_season_number: None,
+            scene_episode_number: None,
+            scene_absolute_number: None,
+            title: None,
+            overview: None,
+            air_date: Some(air_date.to_string()),
+            air_timestamp: None,
+            runtime_mins: None,
+        };
+        let eps = vec![
+            mk(15, 2026, 15, "2026-01-20"),
+            mk(42, 2026, 42, "2026-03-15"),
+        ];
+
+        let fname = "The Daily Show - 2026-03-15 - Episode 15.mkv";
+        let parsed = parse_release_name(fname);
+        let matched = match_episodes_for_file("series", &parsed, fname, Some("Season 2026"), &eps);
+        assert_eq!(matched, vec![EpisodeId::new(42)]);
     }
 }

@@ -274,9 +274,13 @@ impl AcquisitionService {
                     skip_stalled_strikes: matched.is_some_and(|m| m.skip_stalled_strikes),
                     tag_ids: matched.map(|m| m.tag_ids.clone()).unwrap_or_default(),
                 };
+                let remote_caps = remote.capabilities;
                 if let Some(m) = matched {
                     match self.update_indexer(m.id, input).await {
                         Ok(updated) => {
+                            if let Some(caps) = remote_caps {
+                                self.indexer_caps_cache.insert(updated.id.as_i64(), caps).await;
+                            }
                             summary.indexers_updated += 1;
                             if !stored.synced_indexer_ids.contains(&updated.id.as_i64()) {
                                 stored.synced_indexer_ids.push(updated.id.as_i64());
@@ -289,6 +293,9 @@ impl AcquisitionService {
                 } else {
                     match self.create_indexer(input).await {
                         Ok(created) => {
+                            if let Some(caps) = remote_caps {
+                                self.indexer_caps_cache.insert(created.id.as_i64(), caps).await;
+                            }
                             summary.indexers_created += 1;
                             if !stored.synced_indexer_ids.contains(&created.id.as_i64()) {
                                 stored.synced_indexer_ids.push(created.id.as_i64());

@@ -20,10 +20,12 @@ use utoipa::ToSchema;
 use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::http::{
-    HttpClientFactory, is_ssrf_blocked_error, redact_url_secrets, reject_cloud_metadata_url,
+    HttpClientFactory, check_proxy_target_ssrf, is_ssrf_blocked_error, redact_url_secrets,
+    reject_cloud_metadata_url,
 };
 
 const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NZB_BYTES: usize = 32 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const PREFETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,12 +81,15 @@ pub struct ClientTestResult {
     pub message: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AddDownloadRequest {
     pub download_url: String,
     /// Optional raw `.torrent` file bytes pre-fetched by Marquee (e.g. from Prowlarr)
     /// so download clients behind VPNs/separate networks do not have to reach the indexer.
     pub torrent_bytes: Option<Vec<u8>>,
+    /// Optional raw `.nzb` XML bytes pre-fetched by Marquee so SABnzbd/NZBGet behind VPNs,
+    /// separate Docker networks, or indexer proxies do not have to fetch the URL directly.
+    pub nzb_bytes: Option<Vec<u8>>,
     pub title: String,
     pub category: String,
     pub tags: Vec<String>,
@@ -109,9 +114,14 @@ impl std::fmt::Debug for AddDownloadRequest {
             .torrent_bytes
             .as_ref()
             .map(|b| format!("<{} bytes>", b.len()));
+        let nzb_bytes_desc = self
+            .nzb_bytes
+            .as_ref()
+            .map(|b| format!("<{} bytes>", b.len()));
         f.debug_struct("AddDownloadRequest")
             .field("download_url", &url_display)
             .field("torrent_bytes", &bytes_desc)
+            .field("nzb_bytes", &nzb_bytes_desc)
             .field("title", &self.title)
             .field("category", &self.category)
             .field("tags", &self.tags)
@@ -317,7 +327,7 @@ impl DownloadClient for HttpDownloadClient {
     }
 
     async fn add(&self, req: &AddDownloadRequest) -> Result<AddDownloadResult> {
-        if req.torrent_bytes.is_none() {
+        if req.torrent_bytes.is_none() && req.nzb_bytes.is_none() {
             let allow_magnet = !matches!(
                 self.conn.client_type,
                 DownloadClientType::Sabnzbd
@@ -584,6 +594,34 @@ pub enum ResolvedTorrentPayload {
     TorrentBytes(Vec<u8>),
 }
 
+#[derive(Debug, Clone)]
+pub enum ResolvedNzbPayload {
+    /// Fallback HTTP/HTTPS URL to hand to SABnzbd/NZBGet when pre-fetch did not yield valid NZB XML.
+    Url(String),
+    /// Raw `.nzb` XML bytes fetched directly by Marquee.
+    NzbBytes(Vec<u8>),
+}
+
+/// Returns `true` if `bytes` looks like a valid NZB XML document (starts with optional UTF-8 BOM +
+/// whitespace followed by `<nzb` or `<?xml` containing `<nzb` in the leading 4 KiB).
+pub fn looks_like_nzb_xml(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(bytes);
+    let head_len = trimmed.len().min(4096);
+    let Ok(head) = std::str::from_utf8(&trimmed[..head_len]) else {
+        return false;
+    };
+    let head_trim = head.trim_start();
+    if !(starts_with_ascii_ci(head_trim, b"<?xml")
+        || starts_with_ascii_ci(head_trim, b"<nzb")
+        || starts_with_ascii_ci(head_trim, b"<!doctype nzb"))
+    {
+        return false;
+    }
+    head_trim.to_ascii_lowercase().contains("<nzb")
+}
+
 #[inline]
 pub(crate) fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
     s.as_bytes()
@@ -627,16 +665,31 @@ pub async fn resolve_torrent_payload(
     download_url: &str,
     allow_insecure_tls: bool,
 ) -> Result<ResolvedTorrentPayload> {
+    resolve_torrent_payload_with_proxy(http_factory, download_url, allow_insecure_tls, None).await
+}
+
+/// Proxy-aware variant of [`resolve_torrent_payload`], routing through `proxy_url` (with explicit
+/// pre-dial SSRF validation on every hop) when the originating indexer has `use_proxy = true`.
+pub async fn resolve_torrent_payload_with_proxy(
+    http_factory: &HttpClientFactory,
+    download_url: &str,
+    allow_insecure_tls: bool,
+    proxy_url: Option<&str>,
+) -> Result<ResolvedTorrentPayload> {
     let trimmed = validate_download_url(download_url, true)?;
     if starts_with_ascii_ci(trimmed, b"magnet:") {
         return Ok(ResolvedTorrentPayload::Url(trimmed.to_string()));
     }
 
-    let client = http_factory.build_no_redirects(allow_insecure_tls, None)?;
+    let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let client = http_factory.build_no_redirects(allow_insecure_tls, clean_proxy)?;
 
     let mut current_url = trimmed.to_string();
     for _ in 0..=MAX_REDIRECT_HOPS {
         validate_download_url(&current_url, false)?;
+        if clean_proxy.is_some() {
+            check_proxy_target_ssrf(&current_url).await?;
+        }
         let mut res = match client
             .get(&current_url)
             .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
@@ -749,6 +802,136 @@ pub async fn resolve_torrent_payload(
     }
 
     bail!("Torrent download URL exceeded {MAX_REDIRECT_HOPS} redirect hops without resolving")
+}
+
+/// Pre-fetches an HTTP/HTTPS `.nzb` download URL on the Marquee server (optionally via `proxy_url`)
+/// so SABnzbd/NZBGet behind VPNs or separate networks do not need direct access to Prowlarr or the
+/// indexer. Falls back to [`ResolvedNzbPayload::Url`] on transient network or non-NZB responses,
+/// while failing closed on SSRF blocks, disallowed schemes, or redirect exhaustion.
+pub async fn resolve_nzb_payload_with_proxy(
+    http_factory: &HttpClientFactory,
+    download_url: &str,
+    allow_insecure_tls: bool,
+    proxy_url: Option<&str>,
+) -> Result<ResolvedNzbPayload> {
+    let trimmed = validate_download_url(download_url, false)?;
+    let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    let client = http_factory.build_no_redirects(allow_insecure_tls, clean_proxy)?;
+
+    let mut current_url = trimmed.to_string();
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        validate_download_url(&current_url, false)?;
+        if clean_proxy.is_some() {
+            check_proxy_target_ssrf(&current_url).await?;
+        }
+        let mut res = match client
+            .get(&current_url)
+            .header("User-Agent", format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(PREFETCH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if is_ssrf_blocked_error(&err) {
+                    bail!(
+                        "Blocked NZB URL targeting restricted cloud metadata/link-local address"
+                    );
+                }
+                let err_detail = format!("{:#}", anyhow::Error::from(err.without_url()));
+                tracing::warn!(
+                    url = %redact_url_secrets(&current_url),
+                    error = %err_detail,
+                    "failed to pre-fetch NZB payload from indexer; falling back to passing URL to client"
+                );
+                return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+            }
+        };
+
+        if matches!(
+            res.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            let Some(loc_raw) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                bail!("NZB download redirect response omitted Location header");
+            };
+            let loc = loc_raw.trim();
+            if loc.chars().any(char::is_control) {
+                bail!("NZB redirect Location contains disallowed control characters");
+            }
+            let next_url = if let Ok(base) = Url::parse(&current_url) {
+                base.join(loc)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| loc.to_string())
+            } else {
+                loc.to_string()
+            };
+            validate_download_url(&next_url, false)?;
+            current_url = next_url;
+            continue;
+        }
+
+        if !res.status().is_success() {
+            tracing::warn!(
+                url = %redact_url_secrets(&current_url),
+                status = %res.status(),
+                "indexer NZB download URL returned non-success status; falling back to passing URL to client"
+            );
+            return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+        }
+
+        if let Some(len) = res.content_length()
+            && len > MAX_NZB_BYTES as u64
+        {
+            tracing::warn!(
+                url = %redact_url_secrets(&current_url),
+                len,
+                "pre-fetched NZB payload exceeds 32 MiB limit; falling back to passing URL to client"
+            );
+            return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_NZB_BYTES {
+                        tracing::warn!(
+                            url = %redact_url_secrets(&current_url),
+                            "pre-fetched NZB payload exceeded 32 MiB streaming limit; falling back to passing URL to client"
+                        );
+                        return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        url = %redact_url_secrets(&current_url),
+                        error = %err.without_url(),
+                        "failed reading NZB payload bytes; falling back to passing URL to client"
+                    );
+                    return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+                }
+            }
+        }
+
+        if looks_like_nzb_xml(&buf) {
+            return Ok(ResolvedNzbPayload::NzbBytes(buf));
+        }
+        tracing::warn!(
+            url = %redact_url_secrets(&current_url),
+            len = buf.len(),
+            "pre-fetched payload was not valid NZB XML; falling back to passing URL to client"
+        );
+        return Ok(ResolvedNzbPayload::Url(trimmed.to_string()));
+    }
+
+    bail!("NZB download URL exceeded {MAX_REDIRECT_HOPS} redirect hops without resolving")
 }
 
 /// Extract lowercase hex BitTorrent infohash from raw bencoded `.torrent` bytes (`info` dict).

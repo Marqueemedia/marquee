@@ -321,6 +321,10 @@ pub async fn add_download(
         && let Some(prefetched) = &add.torrent_bytes
     {
         ("torrent", prefetched.clone())
+    } else if conn.client_type == DownloadClientType::UsenetBlackhole
+        && let Some(prefetched) = &add.nzb_bytes
+    {
+        ("nzb", prefetched.clone())
     } else if conn.client_type == DownloadClientType::TorrentBlackhole && is_magnet(url) {
         ("magnet", url.as_bytes().to_vec())
     } else {
@@ -717,6 +721,7 @@ mod tests {
         let req = AddDownloadRequest {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "SafeMovie".to_string(),
             category: String::new(),
             tags: Vec::new(),
@@ -805,6 +810,7 @@ mod tests {
         let req = AddDownloadRequest {
             download_url: format!("{}/bad-magnet", srv.uri()),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "BadMagnet".to_string(),
             category: String::new(),
             tags: Vec::new(),
@@ -830,6 +836,7 @@ mod tests {
         let req = AddDownloadRequest {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "SafeMovie".to_string(),
             category: String::new(),
             tags: Vec::new(),

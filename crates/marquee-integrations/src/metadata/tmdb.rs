@@ -117,6 +117,8 @@ pub struct TmdbMovieDetails {
     pub collection_tmdb_id: Option<i32>,
     pub collection_name: Option<String>,
     #[serde(default)]
+    pub alternative_titles: Vec<String>,
+    #[serde(default)]
     pub credits: Vec<TmdbCreditPerson>,
 }
 
@@ -161,6 +163,10 @@ pub struct TmdbTvDetails {
     pub vote_count: Option<i32>,
     pub original_language: Option<String>,
     pub network_name: Option<String>,
+    #[serde(default)]
+    pub show_type: Option<String>,
+    #[serde(default)]
+    pub alternative_titles: Vec<String>,
     pub seasons: Vec<TmdbSeasonSummary>,
     #[serde(default)]
     pub credits: Vec<TmdbCreditPerson>,
@@ -535,6 +541,62 @@ struct TmdbPersonCreditRaw {
     popularity: f64,
 }
 
+#[derive(Default, Deserialize)]
+struct TmdbMovieAlternativeTitlesWrapper {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    titles: Vec<TmdbAlternativeTitleEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct TmdbTvAlternativeTitlesWrapper {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    results: Vec<TmdbAlternativeTitleEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbAlternativeTitleEntry {
+    #[serde(default)]
+    iso_3166_1: String,
+    #[serde(default)]
+    title: String,
+}
+
+fn collect_tmdb_alternative_titles(
+    entries: &[TmdbAlternativeTitleEntry],
+    preferred_region: &str,
+    primary_title: &str,
+) -> Vec<String> {
+    const MAX_ALT_TITLES: usize = 12;
+    let is_relevant_region = |iso: &str| {
+        iso.is_empty()
+            || iso.eq_ignore_ascii_case(preferred_region)
+            || matches!(
+                iso.to_ascii_uppercase().as_str(),
+                "US" | "GB" | "UK" | "CA" | "AU"
+            )
+    };
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = vec![primary_title.trim().to_ascii_lowercase()];
+    for entry in entries {
+        if !is_relevant_region(entry.iso_3166_1.trim()) {
+            continue;
+        }
+        let t = entry.title.trim();
+        if t.is_empty() || t.chars().count() > 200 {
+            continue;
+        }
+        let key = t.to_ascii_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(t.to_string());
+            if out.len() >= MAX_ALT_TITLES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Deserialize)]
 struct TmdbMovieDetailRaw {
     id: i32,
@@ -557,6 +619,8 @@ struct TmdbMovieDetailRaw {
     external_ids: TmdbExternalIds,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     release_dates: TmdbReleaseDatesWrapper,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    alternative_titles: TmdbMovieAlternativeTitlesWrapper,
     belongs_to_collection: Option<TmdbCollectionRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     credits: TmdbMovieCreditsRaw,
@@ -592,6 +656,8 @@ struct TmdbTvDetailRaw {
     first_air_date: Option<String>,
     overview: Option<String>,
     status: Option<String>,
+    #[serde(rename = "type", default)]
+    show_type: Option<String>,
     original_language: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
@@ -607,6 +673,8 @@ struct TmdbTvDetailRaw {
     external_ids: TmdbExternalIds,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     content_ratings: TmdbContentRatingsWrapper,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    alternative_titles: TmdbTvAlternativeTitlesWrapper,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     seasons: Vec<TmdbSeasonRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -979,7 +1047,10 @@ impl TmdbClient {
         }
         let path = format!("/movie/{tmdb_id}");
         let params = [
-            ("append_to_response", "external_ids,release_dates,credits"),
+            (
+                "append_to_response",
+                "external_ids,release_dates,credits,alternative_titles",
+            ),
             ("language", self.preferences.language.as_str()),
         ];
         let raw: TmdbMovieDetailRaw = self
@@ -1063,6 +1134,11 @@ impl TmdbClient {
         }
 
         let credits = extract_movie_credits(raw.credits);
+        let alternative_titles = collect_tmdb_alternative_titles(
+            &raw.alternative_titles.titles,
+            &self.preferences.region,
+            &raw.title,
+        );
 
         Ok(TmdbMovieDetails {
             tmdb_id: raw.id,
@@ -1088,6 +1164,7 @@ impl TmdbClient {
             physical_release_date,
             collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
             collection_name: raw.belongs_to_collection.map(|c| c.name),
+            alternative_titles,
             credits,
         })
     }
@@ -1098,7 +1175,10 @@ impl TmdbClient {
         }
         let path = format!("/tv/{tmdb_id}");
         let params = [
-            ("append_to_response", "external_ids,content_ratings,aggregate_credits"),
+            (
+                "append_to_response",
+                "external_ids,content_ratings,aggregate_credits,alternative_titles",
+            ),
             ("language", self.preferences.language.as_str()),
         ];
         let raw: TmdbTvDetailRaw = self
@@ -1135,6 +1215,11 @@ impl TmdbClient {
             });
 
         let credits = extract_tv_credits(raw.created_by, raw.aggregate_credits, raw.credits);
+        let alternative_titles = collect_tmdb_alternative_titles(
+            &raw.alternative_titles.results,
+            &self.preferences.region,
+            &raw.name,
+        );
 
         Ok(TmdbTvDetails {
             tmdb_id: raw.id,
@@ -1160,6 +1245,8 @@ impl TmdbClient {
                 .networks
                 .into_iter()
                 .find_map(|n| non_empty_trimmed(Some(n.name))),
+            show_type: non_empty_trimmed(raw.show_type),
+            alternative_titles,
             seasons: raw
                 .seasons
                 .into_iter()

@@ -126,6 +126,16 @@ fn plan_series_import_files(
     }
 
     if best_by_eps.is_empty() {
+        // Obfuscated single-episode NZBs often include a small sample video alongside the real
+        // episode (`a1b2c3d4.mkv` + `a1b2c3d4-sample.mkv`). When this tracked download targets
+        // exactly one known episode and no unextracted archives remain, fall back to the largest
+        // video file instead of bouncing to NeedsManualImport.
+        if td_ep_ids.len() == 1
+            && !has_archives
+            && let Some((largest_path, _, _)) = video_files.iter().max_by_key(|(_, _, sz)| *sz)
+        {
+            return Ok(vec![(largest_path.clone(), td_ep_ids.to_vec())]);
+        }
         let first = unmatched_files
             .first()
             .map(String::as_str)
@@ -452,6 +462,29 @@ mod tests {
         let err = plan_series_import_files("series", &eps, &video_files, &all_paths, &td_eps)
             .unwrap_err();
         assert!(err.contains("unextracted archive"));
+    }
+
+    #[test]
+    fn obfuscated_single_episode_with_sample_picks_largest_video() {
+        let eps = vec![mk_ep(101, 1, 1)];
+        let td_eps = vec![EpisodeId::new(101)];
+        let video_files = vec![
+            (
+                PathBuf::from("/dl/job1/a1b2c3d4e5f6-sample.mkv"),
+                Some("job1".to_string()),
+                35_000_000,
+            ),
+            (
+                PathBuf::from("/dl/job1/a1b2c3d4e5f6.mkv"),
+                Some("job1".to_string()),
+                2_400_000_000,
+            ),
+        ];
+
+        let plan = plan_series_import_files("series", &eps, &video_files, &[], &td_eps).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].0, PathBuf::from("/dl/job1/a1b2c3d4e5f6.mkv"));
+        assert_eq!(plan[0].1, vec![EpisodeId::new(101)]);
     }
 
     #[cfg(unix)]

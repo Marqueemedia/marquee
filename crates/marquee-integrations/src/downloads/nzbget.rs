@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -74,7 +75,11 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let valid_url = crate::downloads::validate_download_url(&add.download_url, false)?;
+    let content = if let Some(bytes) = &add.nzb_bytes {
+        BASE64_STANDARD.encode(bytes)
+    } else {
+        crate::downloads::validate_download_url(&add.download_url, false)?.to_string()
+    };
     let filename = if add.title.ends_with(".nzb") {
         add.title.clone()
     } else {
@@ -86,7 +91,7 @@ pub async fn add_download(
         "append",
         json!([
             filename,
-            valid_url,
+            content,
             add.category,
             0,
             false,

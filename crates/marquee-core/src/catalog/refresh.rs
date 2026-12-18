@@ -44,6 +44,48 @@ use crate::settings::SettingsService;
 const MAX_CONCURRENT_SEASON_FETCHES: usize = 6;
 const MAX_ANILIST_COURS_PER_REFRESH: usize = 8;
 
+/// Heuristic to auto-detect `SeriesType::Daily` (e.g. *The Daily Show*, *The Late Show*,
+/// *Jeopardy!*) without misclassifying weekly talk/news shows (e.g. *Last Week Tonight*):
+/// requires talk/news metadata AND at least one regular season with >= 3 distinct episode
+/// air dates falling within a 7-day window.
+pub(crate) fn detect_daily_series(
+    show_type: Option<&str>,
+    genres: &[String],
+    seasons: &[UpsertSeasonInput],
+) -> bool {
+    let is_talk_or_news = show_type.is_some_and(|st| {
+        let low = st.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "talk show" | "news")
+    }) || genres.iter().any(|g| {
+        let low = g.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "talk" | "news")
+    });
+    if !is_talk_or_news {
+        return false;
+    }
+
+    for season in seasons.iter().filter(|s| s.season_number > 0) {
+        let mut dates: Vec<chrono::NaiveDate> = season
+            .episodes
+            .iter()
+            .filter_map(|e| e.air_date.as_deref())
+            .filter_map(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+            .collect();
+        if dates.len() < 3 {
+            continue;
+        }
+        dates.sort_unstable();
+        dates.dedup();
+        if dates
+            .windows(3)
+            .any(|w| (w[2] - w[0]).num_days() <= 7)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Deletes any orphaned ghost `media_items` (rows with zero `version_targets`) that currently
 /// hold one of `ext_ids`, so matching/rematching is never blocked by stale leftovers from
 /// previously deleted libraries.
@@ -428,6 +470,15 @@ impl CatalogService {
                     language: original_language.clone(),
                     source: "tmdb".to_string(),
                 });
+            }
+            for alt in &details.alternative_titles {
+                if !alt.eq_ignore_ascii_case(&title) {
+                    raw_aliases.push(UpsertAliasInput {
+                        alias: alt.clone(),
+                        language: None,
+                        source: "tmdb".to_string(),
+                    });
+                }
             }
             let aliases = normalize_aliases(&raw_aliases);
 
@@ -819,15 +870,32 @@ impl CatalogService {
                         );
                         tvmaze_network_name =
                             clean_opt_len(mz_meta.network_name, MAX_NETWORK_NAME_CHARS);
-                        let mz_by_pair: HashMap<(i32, i32), _> = mz_eps
-                            .into_iter()
-                            .map(|e| ((e.season, e.episode), (e.air_timestamp, e.runtime_mins)))
-                            .collect();
+                        type TvMazeAirPair = (Option<chrono::DateTime<Utc>>, Option<i32>);
+                        let mut mz_by_pair: HashMap<(i32, i32), TvMazeAirPair> =
+                            HashMap::with_capacity(mz_eps.len());
+                        let mut mz_by_date: HashMap<String, Option<TvMazeAirPair>> =
+                            HashMap::with_capacity(mz_eps.len());
+                        for e in mz_eps {
+                            let val = (e.air_timestamp, e.runtime_mins);
+                            mz_by_pair.insert((e.season, e.episode), val);
+                            if let Some(ad) = e.air_date {
+                                mz_by_date
+                                    .entry(ad)
+                                    .and_modify(|slot| *slot = None)
+                                    .or_insert(Some(val));
+                            }
+                        }
                         for season in &mut seasons_input {
                             for ep in &mut season.episodes {
-                                if let Some(&(air_ts, runtime)) =
-                                    mz_by_pair.get(&(season.season_number, ep.episode_number))
-                                {
+                                let matched = mz_by_pair
+                                    .get(&(season.season_number, ep.episode_number))
+                                    .copied()
+                                    .or_else(|| {
+                                        ep.air_date
+                                            .as_deref()
+                                            .and_then(|d| mz_by_date.get(d.trim()).and_then(|v| *v))
+                                    });
+                                if let Some((air_ts, runtime)) = matched {
                                     if air_ts.is_some() {
                                         ep.air_timestamp = air_ts;
                                     }
@@ -926,6 +994,21 @@ impl CatalogService {
                     source: "tmdb".to_string(),
                 });
             }
+            for alt in &details.alternative_titles {
+                if !alt.eq_ignore_ascii_case(&title) {
+                    raw_aliases.push(UpsertAliasInput {
+                        alias: alt.clone(),
+                        language: None,
+                        source: "tmdb".to_string(),
+                    });
+                }
+            }
+            let auto_daily = existing.media_type != MediaType::Anime
+                && detect_daily_series(
+                    details.show_type.as_deref(),
+                    &genres,
+                    &seasons_input,
+                );
 
             // 4. Optional TheXEM + AniList cour enrichment for anime/Japanese series (non-fatal).
             let is_anime_like = existing.media_type == MediaType::Anime
@@ -1135,7 +1218,15 @@ impl CatalogService {
                         if is_rematch
                             || cleaned_network.is_some()
                             || tvmaze_broadcast_type.is_some()
+                            || auto_daily
                         {
+                            let detected_series_type = if existing_mt == MediaType::Anime {
+                                SeriesType::Anime
+                            } else if auto_daily {
+                                SeriesType::Daily
+                            } else {
+                                SeriesType::Standard
+                            };
                             if let Some(existing_sd) =
                                 series_details::Entity::find_by_id(id.as_i64())
                                     .one(tx)
@@ -1155,20 +1246,17 @@ impl CatalogService {
                                 sd_am.network_name = Set(next_network);
                                 sd_am.broadcast_type = Set(next_broadcast);
                                 if is_rematch {
+                                    sd_am.series_type =
+                                        Set(detected_series_type.as_str().to_string());
                                     sd_am.episode_ordering =
                                         Set(EpisodeOrdering::TmdbAired.as_str().to_string());
                                     sd_am.tmdb_episode_group_id = Set(None);
                                 }
                                 sd_am.update(tx).await?;
                             } else {
-                                let default_series_type = if existing_mt == MediaType::Anime {
-                                    SeriesType::Anime
-                                } else {
-                                    SeriesType::Standard
-                                };
                                 series_details::ActiveModel {
                                     media_item_id: Set(id.as_i64()),
-                                    series_type: Set(default_series_type.as_str().to_string()),
+                                    series_type: Set(detected_series_type.as_str().to_string()),
                                     broadcast_type: Set(tvmaze_broadcast_type),
                                     network_name: Set(cleaned_network),
                                     episode_ordering: Set(EpisodeOrdering::TmdbAired
@@ -1536,5 +1624,56 @@ mod tests {
             .aliases
             .iter()
             .any(|a| a.alias == "Original New Show" && a.source == "tmdb"));
+    }
+
+    #[test]
+    fn detect_daily_series_distinguishes_daily_talk_from_weekly_and_scripted() {
+        let mk_season = |dates: &[&str]| UpsertSeasonInput {
+            season_number: 1,
+            name: None,
+            overview: None,
+            poster_url: None,
+            air_date: None,
+            episodes: dates
+                .iter()
+                .enumerate()
+                .map(|(i, d)| UpsertEpisodeInput {
+                    episode_number: (i + 1) as i32,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: None,
+                    overview: None,
+                    air_date: Some((*d).to_string()),
+                    air_timestamp: None,
+                    runtime_mins: None,
+                })
+                .collect(),
+        };
+
+        // True daily talk show (Mon/Tue/Wed in same week) -> Daily
+        let daily_seasons = vec![mk_season(&["2026-03-16", "2026-03-17", "2026-03-18"])];
+        assert!(detect_daily_series(
+            Some("Talk Show"),
+            &["Talk".to_string()],
+            &daily_seasons
+        ));
+
+        // Weekly talk show (1 ep/week like Last Week Tonight) -> NOT Daily
+        let weekly_seasons = vec![mk_season(&["2026-03-01", "2026-03-08", "2026-03-15"])];
+        assert!(!detect_daily_series(
+            Some("Talk Show"),
+            &["Talk".to_string()],
+            &weekly_seasons
+        ));
+
+        // Scripted binge-drop (all eps on same day, not Talk/News) -> NOT Daily
+        let binge_seasons = vec![mk_season(&["2026-03-01", "2026-03-01", "2026-03-01"])];
+        assert!(!detect_daily_series(
+            Some("Scripted"),
+            &["Drama".to_string()],
+            &binge_seasons
+        ));
     }
 }

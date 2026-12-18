@@ -31,6 +31,8 @@ pub struct TvMazeShowMeta {
 pub struct TvMazeEpisodeAir {
     pub season: i32,
     pub episode: i32,
+    #[serde(default)]
+    pub air_date: Option<String>,
     pub air_timestamp: Option<DateTime<Utc>>,
     pub runtime_mins: Option<i32>,
 }
@@ -54,6 +56,7 @@ struct TvMazeShowResponse {
 struct TvMazeEpisodeResponse {
     season: Option<i32>,
     number: Option<i32>,
+    airdate: Option<String>,
     airstamp: Option<String>,
     runtime: Option<i32>,
 }
@@ -301,9 +304,17 @@ impl TvMazeClient {
                     .as_deref()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.with_timezone(&Utc));
+                let air_date = ep
+                    .airdate
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.len() == 10)
+                    .map(str::to_string)
+                    .or_else(|| air_timestamp.map(|dt| dt.format("%Y-%m-%d").to_string()));
                 out.push(TvMazeEpisodeAir {
                     season,
                     episode,
+                    air_date,
                     air_timestamp,
                     runtime_mins: ep.runtime.filter(|&r| r > 0),
                 });

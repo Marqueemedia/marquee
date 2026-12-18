@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use marquee_db::entities::{episodes, media_files, media_items, version_targets};
+use marquee_db::entities::{episodes, media_aliases, media_files, media_items, version_targets};
 use marquee_domain::hygiene::{HygieneVerdict, inspect_file_paths};
-use marquee_domain::parser::{ParsedRelease, is_video_file, parse_release_name};
+use marquee_domain::parser::{
+    ParsedRelease, is_anime_extra_filename, is_video_file, parse_release_name,
+};
 use marquee_domain::quality::resolve_quality_name;
 use marquee_domain::{EpisodeId, MediaItemId, VersionTargetId};
+use marquee_integrations::indexers::sanitize_indexer_search_query;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 
+use crate::acquisition::search::match_release_to_item_episodes;
 use crate::error::CoreError;
-use crate::media_fs::load_hygiene_policy;
+use crate::media_fs::{is_ignored_dir_name, load_hygiene_policy};
 
 use super::ImportService;
 
@@ -32,18 +36,41 @@ pub struct ManualImportCandidateView {
     pub rejections: Vec<String>,
 }
 
-fn normalize_title_key(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+fn normalize_title_keys(raw: &str) -> Vec<String> {
+    let sanitized = sanitize_indexer_search_query(raw);
+    let compact: String = sanitized
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if compact.is_empty() {
+        return Vec::new();
+    }
+    let mut keys = vec![compact.clone()];
+    let lower_words = sanitized.to_lowercase();
+    if lower_words.contains(" and ") {
+        let dropped: String = lower_words
+            .split_whitespace()
+            .filter(|&w| w != "and")
+            .flat_map(|w| w.chars().filter(|c| c.is_alphanumeric()))
+            .collect();
+        if !dropped.is_empty() && dropped != compact {
+            keys.push(dropped);
+        }
+    }
+    keys
 }
 
 fn collect_video_files(root: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
     let mut out = Vec::new();
     if root.is_file() {
         let meta = std::fs::metadata(root)?;
-        if is_video_file(root) {
+        if is_video_file(root)
+            && root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_none_or(|n| !is_anime_extra_filename(n))
+        {
             out.push((root.to_path_buf(), meta.len()));
         }
         return Ok(out);
@@ -70,10 +97,20 @@ fn collect_video_files(root: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
                 continue;
             }
             if meta.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
+                let skip_dir = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_ignored_dir_name);
+                if !skip_dir && depth < MAX_SCAN_DEPTH {
                     stack.push((path, depth + 1));
                 }
-            } else if meta.is_file() && is_video_file(&path) {
+            } else if meta.is_file()
+                && is_video_file(&path)
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_none_or(|n| !is_anime_extra_filename(n))
+            {
                 out.push((path, meta.len()));
             }
         }
@@ -152,15 +189,33 @@ impl ImportService {
             HashMap::new();
         if fixed_target.is_none() {
             let all_items = media_items::Entity::find().all(conn).await?;
+            let all_aliases = media_aliases::Entity::find().all(conn).await?;
             let all_targets = version_targets::Entity::find().all(conn).await?;
             let mut default_target_by_item: HashMap<i64, i64> = HashMap::new();
             for t in all_targets {
                 default_target_by_item.entry(t.media_item_id).or_insert(t.id);
             }
+            let mut item_by_id: HashMap<i64, (media_items::Model, Option<i64>)> =
+                HashMap::with_capacity(all_items.len());
             for item in all_items {
-                let key = normalize_title_key(&item.title);
                 let tid = default_target_by_item.get(&item.id).copied();
-                items_by_title.entry(key).or_default().push((item, tid));
+                for key in normalize_title_keys(&item.title) {
+                    items_by_title
+                        .entry(key)
+                        .or_default()
+                        .push((item.clone(), tid));
+                }
+                item_by_id.insert(item.id, (item, tid));
+            }
+            for alias in all_aliases {
+                if let Some((item, tid)) = item_by_id.get(&alias.media_item_id) {
+                    for key in normalize_title_keys(&alias.alias) {
+                        let list = items_by_title.entry(key).or_default();
+                        if !list.iter().any(|(m, _)| m.id == item.id) {
+                            list.push((item.clone(), *tid));
+                        }
+                    }
+                }
             }
         }
 
@@ -217,31 +272,38 @@ impl ImportService {
                 rejections.push("File is empty (0 bytes)".to_string());
             }
 
-            let (matched_item_id, matched_title, matched_target_id) =
+            let (matched_item_id, matched_title, matched_media_type, matched_target_id) =
                 if let Some((ref t, ref item_opt)) = fixed_target {
                     (
                         Some(MediaItemId::new(t.media_item_id)),
                         item_opt.as_ref().map(|m| m.title.clone()),
+                        item_opt.as_ref().map(|m| m.media_type.clone()),
                         Some(VersionTargetId::new(t.id)),
                     )
                 } else {
-                    let key = normalize_title_key(&parsed.title);
-                    let best = items_by_title.get(&key).and_then(|list| {
-                        list.iter()
-                            .find(|(m, _)| {
-                                parsed.year.is_none()
-                                    || m.year.is_none()
-                                    || m.year == parsed.year
+                    let best = normalize_title_keys(&parsed.title)
+                        .into_iter()
+                        .find_map(|key| {
+                            items_by_title.get(&key).and_then(|list| {
+                                list.iter()
+                                    .find(|(m, _)| {
+                                        parsed.year.is_none()
+                                            || m.year.is_none()
+                                            || m.year
+                                                .zip(parsed.year)
+                                                .is_some_and(|(my, py)| (my - py).abs() <= 1)
+                                    })
+                                    .or_else(|| list.first())
                             })
-                            .or_else(|| list.first())
-                    });
+                        });
                     match best {
                         Some((m, tid)) => (
                             Some(MediaItemId::new(m.id)),
                             Some(m.title.clone()),
+                            Some(m.media_type.clone()),
                             tid.map(VersionTargetId::new),
                         ),
-                        None => (None, None, None),
+                        None => (None, None, None, None),
                     }
                 };
 
@@ -250,6 +312,7 @@ impl ImportService {
                 let is_episodic = parsed.season.is_some()
                     || parsed.episode.is_some()
                     || !parsed.episodes.is_empty()
+                    || parsed.air_date.is_some()
                     || parsed.absolute_episode.is_some();
                 if is_episodic {
                     let eps = if let Some(cached) = episodes_cache.get(&mid.as_i64()) {
@@ -261,26 +324,9 @@ impl ImportService {
                             .await?;
                         episodes_cache.entry(mid.as_i64()).or_insert(loaded)
                     };
-                    if let Some(season_num) = parsed.season {
-                        let ep_nums: Vec<i32> = if !parsed.episodes.is_empty() {
-                            parsed.episodes.clone()
-                        } else if let Some(ep) = parsed.episode {
-                            vec![ep]
-                        } else {
-                            Vec::new()
-                        };
-                        for ep_num in ep_nums {
-                            if let Some(ep) = eps.iter().find(|e| {
-                                e.season_number == season_num && e.episode_number == ep_num
-                            }) {
-                                matched_ep_ids.push(EpisodeId::new(ep.id));
-                            }
-                        }
-                    } else if let Some(abs_ep) = parsed.absolute_episode
-                        && let Some(ep) = eps.iter().find(|e| e.absolute_number == Some(abs_ep))
-                    {
-                        matched_ep_ids.push(EpisodeId::new(ep.id));
-                    }
+                    let mtype = matched_media_type.as_deref().unwrap_or("series");
+                    let (eps_matched, _) = match_release_to_item_episodes(mtype, &parsed, eps);
+                    matched_ep_ids = eps_matched;
                 }
             } else {
                 rejections.push("Unable to match file to a local catalog item".to_string());
@@ -302,5 +348,44 @@ impl ImportService {
         }
 
         Ok(candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_title_keys_handles_ampersands_apostrophes_and_diacritics() {
+        let dnd_keys = normalize_title_keys("Dungeons & Dragons: Honor Among Thieves");
+        assert!(dnd_keys.contains(&"dungeonsanddragonshonoramongthieves".to_string()));
+        assert!(dnd_keys.contains(&"dungeonsdragonshonoramongthieves".to_string()));
+
+        assert_eq!(
+            normalize_title_keys("Dungeons.and.Dragons.Honor.Among.Thieves")[0],
+            "dungeonsanddragonshonoramongthieves"
+        );
+        assert_eq!(
+            normalize_title_keys("Ocean's Eleven"),
+            normalize_title_keys("Oceans.Eleven")
+        );
+        assert_eq!(
+            normalize_title_keys("Amélie"),
+            normalize_title_keys("Amelie")
+        );
+    }
+
+    #[test]
+    fn collect_video_files_skips_sample_dirs_and_anime_extras() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sample_dir = tmp.path().join("Sample");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        std::fs::write(sample_dir.join("Movie.Sample.mkv"), b"sample").unwrap();
+        std::fs::write(tmp.path().join("Show - NCOP1 (1080p).mkv"), b"op").unwrap();
+        std::fs::write(tmp.path().join("The.Daily.Show.2026.03.15.1080p.mkv"), b"ep").unwrap();
+
+        let files = collect_video_files(tmp.path()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].0.ends_with("The.Daily.Show.2026.03.15.1080p.mkv"));
     }
 }

@@ -25,10 +25,10 @@ use marquee_domain::{
     DownloadState, EpisodeId, IndexerId, MediaItemId, TagId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
-    AddDownloadRequest, ResolvedTorrentPayload, extract_magnet_infohash, extract_torrent_infohash,
-    resolve_torrent_payload,
+    AddDownloadRequest, ResolvedNzbPayload, ResolvedTorrentPayload, extract_magnet_infohash,
+    extract_torrent_infohash, resolve_nzb_payload_with_proxy, resolve_torrent_payload_with_proxy,
 };
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::{configured_env_proxy_url, redact_urls_in_text};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect, Set,
@@ -355,6 +355,11 @@ impl AcquisitionService {
         let allow_insecure = indexer_opt
             .as_ref()
             .is_some_and(|i| i.allow_insecure_tls);
+        let indexer_proxy_url = if indexer_opt.as_ref().is_some_and(|i| i.use_proxy) {
+            configured_env_proxy_url()
+        } else {
+            None
+        };
         let submit_res = self
             .submit_to_client(
                 &client_row,
@@ -365,6 +370,7 @@ impl AcquisitionService {
                 req.protocol,
                 req.info_hash.as_deref(),
                 allow_insecure,
+                indexer_proxy_url.as_deref(),
                 seed_ratio_limit,
                 seed_time_limit_mins,
             )
@@ -638,44 +644,76 @@ impl AcquisitionService {
         protocol: DownloadProtocol,
         info_hash_hint: Option<&str>,
         allow_insecure_tls: bool,
+        indexer_proxy_url: Option<&str>,
         seed_ratio_limit: Option<f64>,
         seed_time_limit_mins: Option<i32>,
     ) -> Result<Option<String>, CoreError> {
         let client = self.build_client_adapter(client_row)?;
-        let (final_url, torrent_bytes, extracted_hash) = if protocol == DownloadProtocol::Torrent {
-            match resolve_torrent_payload(&self.http_factory, download_url, allow_insecure_tls)
+        let (final_url, torrent_bytes, nzb_bytes, extracted_hash) =
+            if protocol == DownloadProtocol::Torrent {
+                match resolve_torrent_payload_with_proxy(
+                    &self.http_factory,
+                    download_url,
+                    allow_insecure_tls,
+                    indexer_proxy_url,
+                )
                 .await
-            {
-                Ok(ResolvedTorrentPayload::TorrentBytes(bytes)) => {
-                    let h = extract_torrent_infohash(&bytes);
-                    (download_url.to_string(), Some(bytes), h)
-                }
-                Ok(ResolvedTorrentPayload::Url(url)) => {
-                    let h = extract_magnet_infohash(&url);
-                    (url, None, h)
-                }
-                Err(err) => {
-                    let safe_err = redact_urls_in_text(&err.to_string());
-                    if is_permanent_torrent_url_error(&safe_err) {
-                        return Err(CoreError::validation(
-                            format!("Blocked download URL: {safe_err}"),
-                            Some("download_url"),
-                        ));
+                {
+                    Ok(ResolvedTorrentPayload::TorrentBytes(bytes)) => {
+                        let h = extract_torrent_infohash(&bytes);
+                        (download_url.to_string(), Some(bytes), None, h)
                     }
-                    return Err(CoreError::External(format!(
-                        "Transient failure resolving torrent payload: {safe_err}"
-                    )));
+                    Ok(ResolvedTorrentPayload::Url(url)) => {
+                        let h = extract_magnet_infohash(&url);
+                        (url, None, None, h)
+                    }
+                    Err(err) => {
+                        let safe_err = redact_urls_in_text(&err.to_string());
+                        if is_permanent_torrent_url_error(&safe_err) {
+                            return Err(CoreError::validation(
+                                format!("Blocked download URL: {safe_err}"),
+                                Some("download_url"),
+                            ));
+                        }
+                        return Err(CoreError::External(format!(
+                            "Transient failure resolving torrent payload: {safe_err}"
+                        )));
+                    }
                 }
-            }
-        } else {
-            validate_usenet_dns_target(download_url).await?;
-            (download_url.to_string(), None, None)
-        };
+            } else {
+                validate_usenet_dns_target(download_url).await?;
+                match resolve_nzb_payload_with_proxy(
+                    &self.http_factory,
+                    download_url,
+                    allow_insecure_tls,
+                    indexer_proxy_url,
+                )
+                .await
+                {
+                    Ok(ResolvedNzbPayload::NzbBytes(bytes)) => {
+                        (download_url.to_string(), None, Some(bytes), None)
+                    }
+                    Ok(ResolvedNzbPayload::Url(url)) => (url, None, None, None),
+                    Err(err) => {
+                        let safe_err = redact_urls_in_text(&err.to_string());
+                        if is_permanent_torrent_url_error(&safe_err) {
+                            return Err(CoreError::validation(
+                                format!("Blocked download URL: {safe_err}"),
+                                Some("download_url"),
+                            ));
+                        }
+                        return Err(CoreError::External(format!(
+                            "Transient failure resolving NZB payload: {safe_err}"
+                        )));
+                    }
+                }
+            };
 
         let add_res = client
             .add(&AddDownloadRequest {
                 download_url: final_url.clone(),
                 torrent_bytes,
+                nzb_bytes,
                 title: release_title.to_string(),
                 category: category.to_string(),
                 tags: client_tags.to_vec(),

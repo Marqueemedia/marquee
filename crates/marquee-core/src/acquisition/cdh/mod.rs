@@ -209,12 +209,16 @@ pub(super) fn has_active_unpack_markers(path: &Path) -> bool {
 
 pub(super) fn normalize_match_title(input: &str) -> String {
     let trimmed = input.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_lowercase();
     let stripped = lower
         .strip_suffix(".nzb")
         .or_else(|| lower.strip_suffix(".torrent"))
         .unwrap_or(&lower);
-    stripped.chars().filter(|c| c.is_alphanumeric()).collect()
+    marquee_integrations::indexers::sanitize_indexer_search_query(stripped)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub(super) fn category_matches(
@@ -572,5 +576,17 @@ mod tests {
                 "expected '{clean}' NOT to be recognized as an unpack marker"
             );
         }
+    }
+
+    #[test]
+    fn normalize_match_title_aligns_ampersands_diacritics_and_extensions() {
+        assert_eq!(
+            normalize_match_title("Dungeons & Dragons: Honor Among Thieves.2023.nzb"),
+            normalize_match_title("Dungeons.and.Dragons.Honor.Among.Thieves.2023")
+        );
+        assert_eq!(
+            normalize_match_title("Amélie.2001.1080p.torrent"),
+            normalize_match_title("Amelie.2001.1080p")
+        );
     }
 }

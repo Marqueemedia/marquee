@@ -737,6 +737,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
         .add(&AddDownloadRequest {
             download_url: "https://nzb.example/get?id=1".to_string(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "Movie.2024".to_string(),
             category: "movies".to_string(),
             tags: Vec::new(),
@@ -794,6 +795,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
         .add(&AddDownloadRequest {
             download_url: "https://nzb.example/item.nzb".to_string(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "Series.S01E01".to_string(),
             category: "tv".to_string(),
             tags: Vec::new(),
@@ -833,6 +835,7 @@ async fn download_client_transmission_deluge_rtorrent_sab_nzbget_and_blackhole()
         .add(&AddDownloadRequest {
             download_url: "http://ignored".to_string(),
             torrent_bytes: Some(b"d8:announce1:xe".to_vec()),
+            nzb_bytes: None,
             title: "My.Release".to_string(),
             category: "movies".to_string(),
             tags: Vec::new(),
@@ -995,6 +998,7 @@ async fn download_client_session_caching_and_invalidation() {
             .add(&AddDownloadRequest {
                 download_url: "https://tracker.example/test.torrent".to_string(),
                 torrent_bytes: None,
+                nzb_bytes: None,
                 title: "Test.Release".to_string(),
                 category: String::new(),
                 tags: Vec::new(),
@@ -1048,6 +1052,7 @@ async fn download_client_input_guards_and_bencode_safety() {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
                 .to_string(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "Test".to_string(),
             category: "movies;d.erase=".to_string(),
             tags: Vec::new(),
@@ -1104,6 +1109,7 @@ async fn download_client_input_guards_and_bencode_safety() {
     let bad_req = |url: &str| AddDownloadRequest {
         download_url: url.to_string(),
         torrent_bytes: None,
+        nzb_bytes: None,
         title: "Test.Release".to_string(),
         category: String::new(),
         tags: Vec::new(),
@@ -1343,6 +1349,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
         .add(&AddDownloadRequest {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "Test.Movie.2025".into(),
             category: "movies".into(),
             tags: vec!["4k".into()],
@@ -1406,6 +1413,7 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
         .add(&AddDownloadRequest {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
             torrent_bytes: None,
+            nzb_bytes: None,
             title: "Test.Movie.2025".into(),
             category: String::new(),
             tags: vec![],
@@ -1416,4 +1424,133 @@ async fn torrent_client_lifecycle_quirks_rtorrent_remove_and_best_effort_post_ad
         .await
         .expect("Deluge add should succeed even if set_torrent_options fails");
     assert_eq!(del_added.external_id.as_deref(), Some("delugehash999"));
+}
+
+#[tokio::test]
+async fn nzb_prefetch_with_proxy_sabnzbd_addfile_and_nzbget_base64_append() {
+    use base64::Engine as _;
+    use marquee_integrations::downloads::{
+        ResolvedNzbPayload, looks_like_nzb_xml, resolve_nzb_payload_with_proxy,
+    };
+
+    let nzb_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file subject=\"Test\"/></nzb>";
+    assert!(looks_like_nzb_xml(nzb_xml));
+    assert!(!looks_like_nzb_xml(b"<html><body>Login required</body></html>"));
+
+    // 1. Pre-fetch valid NZB XML directly & fall back to URL on HTML response
+    let idx_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dl/valid.nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(nzb_xml.to_vec()))
+        .mount(&idx_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/html.nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>Login</html>"))
+        .mount(&idx_srv)
+        .await;
+
+    let http = HttpClientFactory::new_default();
+    let valid_url = format!("{}/dl/valid.nzb", idx_srv.uri());
+    let resolved = resolve_nzb_payload_with_proxy(&http, &valid_url, false, None)
+        .await
+        .expect("nzb prefetch");
+    let fetched_bytes = match resolved {
+        ResolvedNzbPayload::NzbBytes(b) => b,
+        other => panic!("expected NzbBytes, got {other:?}"),
+    };
+    assert_eq!(fetched_bytes, nzb_xml);
+
+    let html_url = format!("{}/dl/html.nzb", idx_srv.uri());
+    let fallback = resolve_nzb_payload_with_proxy(&http, &html_url, false, None)
+        .await
+        .expect("html fallback");
+    assert!(matches!(fallback, ResolvedNzbPayload::Url(u) if u == html_url));
+
+    // 2. SABnzbd add with `nzb_bytes` uploads multipart via `mode=addfile`
+    let sab_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api"))
+        .and(query_param("mode", "addfile"))
+        .and(query_param("apikey", "sab-key"))
+        .and(query_param("cat", "movies"))
+        .and(body_string_contains("<nzb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": true,
+            "nzo_ids": ["SABnzbd_nzo_addfile1"]
+        })))
+        .mount(&sab_srv)
+        .await;
+
+    let sab_client = build_download_client(
+        http.clone(),
+        "sab-file",
+        "SAB",
+        ClientConnection {
+            client_type: DownloadClientType::Sabnzbd,
+            base_url: sab_srv.uri(),
+            username: None,
+            secret: Some("sab-key".into()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    let sab_added = sab_client
+        .add(&AddDownloadRequest {
+            download_url: "https://unreachable.indexer/dl/1.nzb".into(),
+            torrent_bytes: None,
+            nzb_bytes: Some(fetched_bytes.clone()),
+            title: "Dungeons & Dragons: Honor Among Thieves (2023)".into(),
+            category: "movies".into(),
+            tags: vec![],
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        })
+        .await
+        .expect("SABnzbd addfile should succeed");
+    assert_eq!(sab_added.external_id.as_deref(), Some("SABnzbd_nzo_addfile1"));
+
+    // 3. NZBGet add with `nzb_bytes` sends base64-encoded XML in JSON-RPC `append`
+    let nzbget_srv = MockServer::start().await;
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&fetched_bytes);
+    Mock::given(method("POST"))
+        .and(path("/jsonrpc"))
+        .and(body_string_contains("\"method\":\"append\""))
+        .and(body_string_contains(expected_b64))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": "1.1",
+            "result": 77
+        })))
+        .mount(&nzbget_srv)
+        .await;
+
+    let nzbget_client = build_download_client(
+        http,
+        "nzbget-b64",
+        "NZBGet",
+        ClientConnection {
+            client_type: DownloadClientType::Nzbget,
+            base_url: nzbget_srv.uri(),
+            username: Some("nzbget".into()),
+            secret: Some("pass".into()),
+            ignore_tls_errors: false,
+            completed_path: None,
+        },
+    );
+    let nzbget_added = nzbget_client
+        .add(&AddDownloadRequest {
+            download_url: "https://unreachable.indexer/dl/1.nzb".into(),
+            torrent_bytes: None,
+            nzb_bytes: Some(fetched_bytes),
+            title: "Dungeons.and.Dragons.2023".into(),
+            category: "movies".into(),
+            tags: vec![],
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        })
+        .await
+        .expect("NZBGet base64 append should succeed");
+    assert_eq!(nzbget_added.external_id.as_deref(), Some("77"));
 }

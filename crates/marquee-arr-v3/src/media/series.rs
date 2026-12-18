@@ -287,11 +287,12 @@ pub async fn add_series(
     {
         match tokio::time::timeout(
             Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
-            runtime.catalog.refresh_metadata_with_tmdb_and_quality(
+            runtime.catalog.refresh_metadata_with_settings(
                 item.id,
                 tmdb,
                 None,
                 Some(&runtime.quality),
+                Some(&runtime.settings),
             ),
         )
         .await

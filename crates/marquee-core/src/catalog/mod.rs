@@ -20,6 +20,7 @@ pub(super) const FRIBB_INSERT_CHUNK_SIZE: usize = 1000;
 pub(super) const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
+pub(crate) use refresh::detect_daily_series;
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{
     AnimeMappingQuery, AnimeMappingView, CollectionDetail, CollectionPartView, CollectionSummary,

@@ -15,6 +15,8 @@ use crate::http::{
 };
 use crate::resilience::HttpResilience;
 
+use super::IndexerCapabilities;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProwlarrSystemStatus {
@@ -53,6 +55,12 @@ struct ProwlarrCapsCategoryRaw {
 struct ProwlarrCapsRaw {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub categories: Vec<ProwlarrCapsCategoryRaw>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub search_params: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub movie_search_params: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tv_search_params: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +120,9 @@ pub struct SyncedProwlarrIndexer {
     pub minimum_seeders: i32,
     /// Prowlarr-internal tag labels preserved separately so `marquee-core` can keep user tags clean.
     pub prowlarr_remote_labels: Vec<String>,
+    /// Optional search capabilities extracted from Prowlarr's indexer metadata to pre-warm caps cache.
+    #[serde(default)]
+    pub capabilities: Option<IndexerCapabilities>,
 }
 
 #[derive(Clone)]
@@ -285,8 +296,38 @@ impl ProwlarrClient {
             };
 
             let mut cats: Vec<i32> = Vec::new();
+            let mut synced_caps: Option<IndexerCapabilities> = None;
             if let Some(ref c) = raw.capabilities {
                 flatten_caps_categories(&c.categories, 0, &mut cats);
+                let norm_params = |list: &[String]| -> Vec<String> {
+                    let mut out = Vec::new();
+                    for p in list {
+                        let s = p.trim().to_ascii_lowercase();
+                        if !s.is_empty() && !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                    out
+                };
+                let search_params = norm_params(&c.search_params);
+                let movie_search_params = norm_params(&c.movie_search_params);
+                let tv_search_params = norm_params(&c.tv_search_params);
+                if !search_params.is_empty()
+                    || !movie_search_params.is_empty()
+                    || !tv_search_params.is_empty()
+                {
+                    synced_caps = Some(IndexerCapabilities {
+                        server_title: Some(raw.name.clone()),
+                        supports_search: !search_params.is_empty(),
+                        supports_movies: !movie_search_params.is_empty(),
+                        supports_tv: !tv_search_params.is_empty(),
+                        supports_anime: cats.iter().any(|id| (5070..=5079).contains(id)),
+                        categories: Vec::new(),
+                        search_params,
+                        movie_search_params,
+                        tv_search_params,
+                    });
+                }
             }
             cats.retain(|id| (2000..3000).contains(id) || (5000..6000).contains(id));
             cats.sort_unstable();
@@ -319,6 +360,7 @@ impl ProwlarrClient {
                 priority: raw.priority.clamp(1, 50),
                 minimum_seeders: min_seeders,
                 prowlarr_remote_labels,
+                capabilities: synced_caps,
             });
         }
 
