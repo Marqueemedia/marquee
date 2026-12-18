@@ -515,7 +515,7 @@ describe('Settings — Media & Acquisition', () => {
     setActivePinia(createPinia());
   });
 
-  it('renders GeneralSettingsView with derived OIDC & Arr endpoints', async () => {
+  it('renders GeneralSettingsView with derived OIDC & Plex/Forward-Auth endpoints', async () => {
     const wrapper = mount(GeneralSettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     const diagTab = wrapper.findAll('[role="tab"]').find((b) => b.text().includes('Proxy & Auth Diagnostics'));
@@ -523,7 +523,8 @@ describe('Settings — Media & Acquisition', () => {
     await diagTab!.trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('https://marquee.example.com/auth/oidc/callback');
-    expect(wrapper.text()).toContain('https://marquee.example.com/api/v3');
+    expect(wrapper.text()).toContain('https://marquee.example.com/login');
+    expect(wrapper.text()).not.toContain('https://marquee.example.com/api/v3');
     expect(wrapper.text()).not.toContain('Automation & Scoring');
   });
 

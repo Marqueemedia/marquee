@@ -439,11 +439,15 @@ describe('LibraryView', () => {
     expect(selectBtn).toBeDefined();
     expect(wrapper.findAll('button').some((b) => b.text().trim() === 'Scan')).toBe(true);
 
-    // Enter select mode, select loaded, open Mass Edit
+    // Enter select mode, verify sticky select-mode bar, select loaded, open Mass Edit
     await selectBtn!.trigger('click');
-    const selectLoadedBtn = wrapper.findAll('button').find((b) => b.text().includes('Select Loaded'));
+    const selectBar = wrapper.find('[data-select-mode-bar]');
+    expect(selectBar.exists()).toBe(true);
+    expect(selectBar.classes()).toContain('sticky');
+    const selectLoadedBtn = selectBar.findAll('button').find((b) => b.text().includes('Select Loaded'));
     await selectLoadedBtn!.trigger('click');
-    const massEditBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Mass Edit');
+    expect(selectBar.text()).toContain('Deselect Loaded');
+    const massEditBtn = selectBar.findAll('button').find((b) => b.text().trim() === 'Mass Edit');
     await massEditBtn!.trigger('click');
     await flushPromises();
 
@@ -1437,6 +1441,11 @@ describe('LibraryView', () => {
         b.textContent?.includes('Save & Start Auto-Search'),
       ) as HTMLButtonElement;
       expect(confirmBtn).toBeDefined();
+      expect(
+        Array.from(dialog.querySelectorAll('button')).some((b) =>
+          b.textContent?.includes('Search Without Saving'),
+        ),
+      ).toBe(false);
       confirmBtn.click();
       await flushPromises();
 

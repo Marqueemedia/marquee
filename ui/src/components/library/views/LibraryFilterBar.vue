@@ -71,8 +71,6 @@ defineProps<{
   activeBulkSearch?: TrackedJob | null;
   bulkSearchNotice?: string;
   selectMode: boolean;
-  selectedCount: number;
-  loadedCount: number;
 }>();
 
 const emit = defineEmits<{
@@ -100,9 +98,6 @@ const emit = defineEmits<{
   triggerScan: [];
   openAdd: [];
   resetFilters: [];
-  selectAllLoaded: [];
-  openMassEdit: [];
-  clearSelection: [];
 }>();
 </script>
 
@@ -592,38 +587,6 @@ const emit = defineEmits<{
             <X class="h-3 w-3" />
           </button>
         </span>
-      </div>
-      <div
-        v-if="selectMode"
-        class="flex flex-wrap items-center justify-between gap-2 border border-accent/50 bg-accent-soft px-3 py-2 text-xs rounded-ui"
-      >
-        <span class="font-mono font-semibold text-accent tabular-nums">
-          {{ selectedCount }} selected
-        </span>
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            class="h-8 border border-border bg-card px-2.5 text-xs text-fg rounded-ui cursor-pointer"
-            @click="emit('selectAllLoaded')"
-          >
-            Select Loaded ({{ loadedCount }})
-          </button>
-          <button
-            type="button"
-            :disabled="selectedCount === 0"
-            class="h-8 bg-accent px-3 text-xs font-semibold text-accent-fg rounded-ui cursor-pointer disabled:opacity-50"
-            @click="emit('openMassEdit')"
-          >
-            Mass Edit
-          </button>
-          <button
-            type="button"
-            class="h-8 border border-border bg-card px-2.5 text-xs text-muted hover:text-fg rounded-ui cursor-pointer"
-            @click="emit('clearSelection')"
-          >
-            Done
-          </button>
-        </div>
       </div>
     </template>
   </CommandBar>

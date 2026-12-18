@@ -733,3 +733,136 @@ async fn bulk_search_endpoint_enqueues_target_search_job_and_validates_input() {
     assert_eq!(job.kind, marquee_core::JOB_TARGET_SEARCH);
     assert_eq!(job.payload["version_target_ids"], json!([101, 202]));
 }
+
+#[tokio::test]
+async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_search() {
+    let (dir, runtime, app, _admin, api_key) =
+        boot_admin_env("bulk_edit_profile.sqlite", ProxyConfig::default()).await;
+
+    let movies_dir = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    let lib = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            root_folders: vec![movies_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let profiles = runtime.quality.list_profiles().await.unwrap();
+    let movie_profiles: Vec<_> = profiles
+        .iter()
+        .filter(|p| p.media_type == marquee_domain::VirtualMediaType::Movie)
+        .collect();
+    assert!(
+        movie_profiles.len() >= 2,
+        "expected at least 2 seeded movie profiles"
+    );
+    let initial_profile_id = movie_profiles[0].id;
+    let next_profile_id = movie_profiles[1].id;
+
+    let item = runtime
+        .catalog
+        .upsert_movie(marquee_core::UpsertMovieInput {
+            title: "Blade Runner 2049".to_string(),
+            year: Some(2017),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(164),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let target = runtime
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Blade Runner 2049 (2017)".to_string(),
+            quality_profile_id: Some(initial_profile_id),
+            monitored: true,
+            monitor_preset: marquee_domain::MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: marquee_domain::MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Send exact JSON shape that MassEditModal.vue sends (string IDs)
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/targets/bulk-edit",
+        Some(&api_key),
+        Some(json!({
+            "target_ids": [target.summary.id.to_string()],
+            "quality_profile_id": next_profile_id.to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bulk-edit failed: {body}");
+    assert_eq!(
+        body[0]["quality_profile_id"].as_str(),
+        Some(next_profile_id.to_string().as_str())
+    );
+
+    // Re-read from DB via GET /api/v1/targets/{id}
+    let (get_status, get_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/targets/{}", target.summary.id),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(
+        get_body["summary"]["quality_profile_id"].as_str(),
+        Some(next_profile_id.to_string().as_str())
+    );
+
+    // Clear profile with explicit null
+    let (clear_status, clear_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/targets/bulk-edit",
+        Some(&api_key),
+        Some(json!({
+            "target_ids": [target.summary.id.to_string()],
+            "quality_profile_id": null,
+        })),
+    )
+    .await;
+    assert_eq!(clear_status, StatusCode::OK);
+    assert!(clear_body[0]["quality_profile_id"].is_null());
+}
