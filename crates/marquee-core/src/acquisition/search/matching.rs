@@ -6,7 +6,7 @@ use marquee_domain::parser::ParsedRelease;
 use marquee_domain::quality::{
     QualityProfile, ReleaseEvaluation, ScoreContext, is_upgrade, score_release_with_context,
 };
-use marquee_integrations::indexers::RawRelease;
+use marquee_integrations::indexers::{RawRelease, sanitize_indexer_search_query};
 
 pub(crate) fn match_release_to_item_episodes(
     media_type: &str,
@@ -478,11 +478,113 @@ pub(super) fn release_external_id_matches(item: &ItemExternalIds, rel: &RawRelea
 }
 
 pub(super) fn normalize_match_title(raw: &str) -> String {
-    raw.split(|c: char| !c.is_alphanumeric())
+    sanitize_indexer_search_query(raw)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Returns all normalized lookup keys for an item title/alias (canonical normalized form plus an
+/// `and`-omitted variant when present, so both `Dungeons.and.Dragons` and `Dungeons.Dragons` match
+/// `Dungeons & Dragons`).
+pub(super) fn normalized_title_variants(raw: &str) -> Vec<String> {
+    let norm = normalize_match_title(raw);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![norm.clone()];
+    if norm.contains(" and ") {
+        let dropped = norm
+            .split_whitespace()
+            .filter(|&w| w != "and")
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !dropped.is_empty() && dropped != norm {
+            out.push(dropped);
+        }
+    }
+    out
+}
+
+/// Validates that a non-ID-matched release's parsed title (and movie year) plausibly matches the
+/// target media item or one of its aliases. Returns `None` on match, or `Some(reason)` on mismatch.
+pub(super) fn release_title_and_year_matches_item(
+    media_type: &str,
+    item_title: &str,
+    item_year: Option<i32>,
+    aliases: &[String],
+    parsed: &ParsedRelease,
+) -> Option<String> {
+    let mut target_norms: Vec<String> = Vec::new();
+    for raw in std::iter::once(item_title).chain(aliases.iter().map(String::as_str)) {
+        for v in normalized_title_variants(raw) {
+            if !target_norms.contains(&v) {
+                target_norms.push(v);
+            }
+        }
+    }
+    if target_norms.is_empty() {
+        return None;
+    }
+
+    let rel_norm = normalize_match_title(&parsed.title);
+    if rel_norm.is_empty() {
+        return Some(format!(
+            "Release title could not be matched to '{}'",
+            item_title.trim()
+        ));
+    }
+    let rel_compact = rel_norm.replace(' ', "");
+    let rel_no_and = if rel_norm.contains(" and ") {
+        Some(
+            rel_norm
+                .split_whitespace()
+                .filter(|&w| w != "and")
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        None
+    };
+
+    let title_matched = target_norms.iter().any(|t| {
+        if rel_norm == *t || rel_compact == t.replace(' ', "") {
+            return true;
+        }
+        if let Some(ref r_no_and) = rel_no_and
+            && r_no_and == t
+        {
+            return true;
+        }
+        if let Some(y) = item_year {
+            let with_year = format!("{t} {y}");
+            if rel_norm == with_year {
+                return true;
+            }
+        }
+        false
+    });
+
+    if !title_matched {
+        return Some(format!(
+            "Release title '{}' does not match '{}'",
+            parsed.title.trim(),
+            item_title.trim()
+        ));
+    }
+
+    if media_type == "movie"
+        && let (Some(ry), Some(iy)) = (parsed.year, item_year)
+        && (ry - iy).abs() > 1
+    {
+        return Some(format!(
+            "Release year {ry} does not match expected year {iy}"
+        ));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -730,5 +832,115 @@ mod tests {
         let parsed_canon = parse_release_name("Offset.Show.S01E13.1080p.WEB-DL.mkv");
         let (matched_canon, _) = match_release_to_item_episodes("series", &parsed_canon, &eps);
         assert_eq!(matched_canon, vec![EpisodeId::new(101)]);
+    }
+
+    #[test]
+    fn normalize_match_title_aligns_ampersands_apostrophes_and_diacritics() {
+        use super::{normalize_match_title, normalized_title_variants};
+
+        assert_eq!(
+            normalize_match_title("Dungeons & Dragons: Honor Among Thieves"),
+            normalize_match_title("Dungeons.and.Dragons.Honor.Among.Thieves")
+        );
+        assert_eq!(
+            normalize_match_title("Ocean's Eleven"),
+            normalize_match_title("Oceans.Eleven")
+        );
+        assert_eq!(
+            normalize_match_title("Pokémon: Detective Pikachu"),
+            normalize_match_title("Pokemon.Detective.Pikachu")
+        );
+        assert_eq!(
+            normalize_match_title("Amélie"),
+            normalize_match_title("Amelie")
+        );
+        assert_eq!(
+            normalized_title_variants("Dungeons & Dragons: Honor Among Thieves"),
+            vec![
+                "dungeons and dragons honor among thieves".to_string(),
+                "dungeons dragons honor among thieves".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn release_title_and_year_guard_accepts_matches_and_rejects_wrong_movies() {
+        use super::release_title_and_year_matches_item;
+        use marquee_domain::parser::parse_release_name;
+
+        let aliases = vec!["Honor Among Thieves".to_string()];
+
+        // Matching scene release with `and`
+        let ok1 = parse_release_name("Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.BluRay-GRP");
+        assert!(
+            release_title_and_year_matches_item(
+                "movie",
+                "Dungeons & Dragons: Honor Among Thieves",
+                Some(2023),
+                &aliases,
+                &ok1,
+            )
+            .is_none()
+        );
+
+        // Matching scene release that dropped `&`/`and`
+        let ok2 = parse_release_name("Dungeons.Dragons.Honor.Among.Thieves.2023.2160p.WEB-DL-GRP");
+        assert!(
+            release_title_and_year_matches_item(
+                "movie",
+                "Dungeons & Dragons: Honor Among Thieves",
+                Some(2023),
+                &aliases,
+                &ok2,
+            )
+            .is_none()
+        );
+
+        // ±1 year tolerance for festival/wide release mismatch
+        let ok_year_off_one = parse_release_name("Dungeons.and.Dragons.Honor.Among.Thieves.2022.1080p.WEB-DL");
+        assert!(
+            release_title_and_year_matches_item(
+                "movie",
+                "Dungeons & Dragons: Honor Among Thieves",
+                Some(2023),
+                &aliases,
+                &ok_year_off_one,
+            )
+            .is_none()
+        );
+
+        // Alias match
+        let ok_alias = parse_release_name("Honor.Among.Thieves.2023.1080p.WEB-DL-GRP");
+        assert!(
+            release_title_and_year_matches_item(
+                "movie",
+                "Dungeons & Dragons: Honor Among Thieves",
+                Some(2023),
+                &aliases,
+                &ok_alias,
+            )
+            .is_none()
+        );
+
+        // Wrong movie (different title)
+        let bad_title = parse_release_name("Dungeons.and.Dragons.Wrath.of.the.Dragon.God.2005.1080p.BluRay");
+        assert!(
+            release_title_and_year_matches_item(
+                "movie",
+                "Dungeons & Dragons: Honor Among Thieves",
+                Some(2023),
+                &aliases,
+                &bad_title,
+            )
+            .is_some()
+        );
+
+        // Remake with same title but wrong year (Dune 1984 vs Dune 2021)
+        let bad_year = parse_release_name("Dune.1984.1080p.BluRay.x264-GRP");
+        let reason = release_title_and_year_matches_item("movie", "Dune", Some(2021), &[], &bad_year);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("1984") && r.contains("2021")),
+            "expected year mismatch rejection, got {reason:?}"
+        );
     }
 }

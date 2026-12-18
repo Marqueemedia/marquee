@@ -486,6 +486,7 @@ impl AcquisitionService {
             })
             .await?;
 
+        self.indexer_caps_cache.invalidate(&saved.id).await;
         Ok(self.indexer_model_to_view(saved, dedup_tags))
     }
 
@@ -503,7 +504,9 @@ impl AcquisitionService {
                     Ok::<_, CoreError>(())
                 })
             })
-            .await
+            .await?;
+        self.indexer_caps_cache.invalidate(&id.as_i64()).await;
+        Ok(())
     }
 
     pub async fn test_indexer(&self, id: IndexerId) -> Result<IndexerCapabilities, CoreError> {
@@ -518,6 +521,7 @@ impl AcquisitionService {
 
         match res {
             Ok(caps) => {
+                self.indexer_caps_cache.insert(row.id, caps.clone()).await;
                 self.record_indexer_outcome(row.id, true, latency_ms, None, None, false)
                     .await;
                 Ok(caps)
@@ -662,10 +666,16 @@ impl AcquisitionService {
             self.http_resilience.clone(),
             cfg,
         );
-        client.capabilities().await.map_err(|err| {
+        let caps = client.capabilities().await.map_err(|err| {
             let redacted = redact_urls_in_text(&err.to_string());
             CoreError::BadRequest(format!("Indexer capability test failed: {redacted}"))
-        })
+        })?;
+        if let Some(eid) = existing_id {
+            self.indexer_caps_cache
+                .insert(eid.as_i64(), caps.clone())
+                .await;
+        }
+        Ok(caps)
     }
 
     pub async fn reset_indexer_health(&self, id: IndexerId) -> Result<IndexerView, CoreError> {

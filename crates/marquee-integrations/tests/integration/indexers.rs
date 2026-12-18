@@ -942,3 +942,235 @@ async fn movie_search_sanitizes_punctuation_preserves_raw_override_and_falls_bac
         .expect("rss sanitized search");
     assert_eq!(rss_hits.len(), 1);
 }
+
+#[tokio::test]
+async fn caps_guided_single_id_low_yield_supplement_daily_and_anime_absolute_search() {
+    use marquee_integrations::indexers::parse_caps_xml;
+
+    // 1. `<caps>` parses `supportedParams` accurately
+    let caps = parse_caps_xml(
+        r#"<caps>
+  <searching>
+    <search available="yes" supportedParams="q" />
+    <movie-search available="yes" supportedParams="q,tmdbid" />
+    <tv-search available="yes" supportedParams="q,tvdbid,season,ep" />
+  </searching>
+</caps>"#,
+    )
+    .expect("parse caps");
+    assert_eq!(caps.search_params, vec!["q"]);
+    assert_eq!(caps.movie_search_params, vec!["q", "tmdbid"]);
+    assert_eq!(caps.tv_search_params, vec!["q", "tvdbid", "season", "ep"]);
+
+    // 2. Caps with only `tmdbid` sends ONLY `tmdbid` (not `imdbid`), and `supplement_low_yield`
+    //    merges Stage 2 title hits without duplicating Stage 1 hits.
+    let srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("tmdbid", "493529"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.WEB-DL-A</title>
+    <guid>guid-1</guid>
+    <link>https://idx.local/dl/1.nzb</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("q", "Dungeons and Dragons Honor Among Thieves 2023"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.WEB-DL-A</title>
+    <guid>guid-1</guid>
+    <link>https://idx.local/dl/1.nzb</link>
+  </item>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.2160p.BluRay-B</title>
+    <guid>guid-2</guid>
+    <link>https://idx.local/dl/2.nzb</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&srv)
+        .await;
+
+    let client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "caps-movie".to_string(),
+            name: "CapsMovie".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    )
+    .with_capabilities(Some(caps));
+
+    let merged = client
+        .search(&SearchQueryParams {
+            query: Some("Dungeons & Dragons: Honor Among Thieves".to_string()),
+            supplement_low_yield: true,
+            media_type: Some(MediaType::Movie),
+            year: Some(2023),
+            imdb_id: Some("tt2906216".to_string()),
+            tmdb_id: Some(493529),
+            ..Default::default()
+        })
+        .await
+        .expect("caps-guided low-yield search");
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].guid, "guid-1");
+    assert_eq!(merged[1].guid, "guid-2");
+
+    // 3. Daily show search uses `season=2026&ep=03/15` on `tvsearch`, falling back to
+    //    `t=search&q=The Daily Show 2026 03 15`.
+    let daily_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("tvdbid", "71256"))
+        .and(query_param("season", "2026"))
+        .and(query_param("ep", "03/15"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .mount(&daily_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .and(query_param("q", "The Daily Show"))
+        .and(query_param("season", "2026"))
+        .and(query_param("ep", "03/15"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .mount(&daily_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "The Daily Show 2026 03 15"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>The.Daily.Show.2026.03.15.1080p.WEB-DL-NTb</title>
+    <link>https://idx.local/dl/daily.nzb</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&daily_srv)
+        .await;
+
+    let daily_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "daily-idx".to_string(),
+            name: "DailyIdx".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: daily_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![5000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let daily_hits = daily_client
+        .search(&SearchQueryParams {
+            query: Some("The Daily Show".to_string()),
+            media_type: Some(MediaType::Series),
+            tvdb_id: Some(71256),
+            season: Some(31),
+            episode: Some(42),
+            air_date: Some("2026-03-15".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("daily air_date search");
+    assert_eq!(daily_hits.len(), 1);
+    assert_eq!(
+        daily_hits[0].title,
+        "The.Daily.Show.2026.03.15.1080p.WEB-DL-NTb"
+    );
+
+    // 4. Anime absolute episode fallback when `S01E05` yields 0 results.
+    let anime_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "One Piece S21E05"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .mount(&anime_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "One Piece 1080"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>[SubsPlease] One Piece - 1080 (1080p).mkv</title>
+    <link>https://idx.local/dl/op1080.torrent</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&anime_srv)
+        .await;
+
+    let search_only_caps = parse_caps_xml(
+        r#"<caps><searching><search available="yes" supportedParams="q" /><tv-search available="no" /></searching></caps>"#,
+    )
+    .expect("search-only caps");
+    let anime_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "anime-idx".to_string(),
+            name: "Nyaa".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: anime_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![5070],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    )
+    .with_capabilities(Some(search_only_caps));
+
+    let anime_hits = anime_client
+        .search(&SearchQueryParams {
+            query: Some("One Piece".to_string()),
+            media_type: Some(MediaType::Anime),
+            season: Some(21),
+            episode: Some(5),
+            absolute_episode: Some(1080),
+            ..Default::default()
+        })
+        .await
+        .expect("anime absolute fallback search");
+    assert_eq!(anime_hits.len(), 1);
+    assert_eq!(
+        anime_hits[0].title,
+        "[SubsPlease] One Piece - 1080 (1080p).mkv"
+    );
+}

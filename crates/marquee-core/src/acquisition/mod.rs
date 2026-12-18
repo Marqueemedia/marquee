@@ -38,6 +38,7 @@ use std::sync::Arc;
 use marquee_db::DbPools;
 use marquee_domain::IndexerId;
 use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::indexers::IndexerCapabilities;
 use marquee_integrations::resilience::HttpResilience;
 
 use crate::config_store::ConfigStore;
@@ -78,6 +79,7 @@ pub struct AcquisitionService {
     pub(crate) http_factory: HttpClientFactory,
     pub(crate) http_resilience: HttpResilience,
     pub(crate) grab_url_cache: moka::future::Cache<String, String>,
+    pub(crate) indexer_caps_cache: moka::future::Cache<i64, IndexerCapabilities>,
     pub(crate) data_dir: Option<PathBuf>,
 }
 
@@ -97,6 +99,10 @@ impl AcquisitionService {
             .max_capacity(10_000)
             .time_to_live(std::time::Duration::from_secs(30 * 60))
             .build();
+        let indexer_caps_cache = moka::future::Cache::builder()
+            .max_capacity(500)
+            .time_to_live(std::time::Duration::from_secs(6 * 60 * 60))
+            .build();
         Self {
             db,
             secret_key,
@@ -107,6 +113,7 @@ impl AcquisitionService {
             http_factory,
             http_resilience,
             grab_url_cache,
+            indexer_caps_cache,
             data_dir: None,
         }
     }

@@ -31,7 +31,8 @@ use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 use super::matching::{
     ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
     evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
-    normalize_candidate_size_bytes, normalize_match_title, release_external_id_matches,
+    normalize_candidate_size_bytes, normalize_match_title, normalized_title_variants,
+    release_external_id_matches,
 };
 use super::{
     RssSyncSummary, indexer_download_protocol, indexer_matches_target_tags,
@@ -208,8 +209,7 @@ impl AcquisitionService {
 
             let mut alias_map: HashMap<String, Vec<i64>> = HashMap::new();
             for item in items_by_id.values() {
-                let norm = normalize_match_title(&item.title);
-                if !norm.is_empty() {
+                for norm in normalized_title_variants(&item.title) {
                     alias_map.entry(norm).or_default().push(item.id);
                 }
             }
@@ -219,8 +219,7 @@ impl AcquisitionService {
                     .all(conn)
                     .await?
                 {
-                    let norm = normalize_match_title(&alias.alias);
-                    if !norm.is_empty() {
+                    for norm in normalized_title_variants(&alias.alias) {
                         alias_map.entry(norm).or_default().push(alias.media_item_id);
                     }
                 }

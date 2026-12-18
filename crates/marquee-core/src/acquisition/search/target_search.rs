@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use marquee_db::entities::{
     download_blocklist, download_client_tags, download_clients, episodes, indexer_tags, indexers,
-    media_external_ids, media_file_episodes, media_files, media_items, version_target_episodes,
-    version_target_tags, version_targets,
+    media_aliases, media_external_ids, media_file_episodes, media_files, media_items,
+    series_details, version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_domain::parser::{
     build_target_search_terms, parse_release_name, release_matches_target_edition,
@@ -35,6 +35,7 @@ use super::matching::{
     ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
     evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
     normalize_candidate_size_bytes, release_external_id_matches,
+    release_title_and_year_matches_item,
 };
 use super::{
     EvaluatedReleaseView, IndexerSearchTelemetry, TargetSearchResult, indexer_download_protocol,
@@ -44,6 +45,8 @@ use super::{
 struct TargetSearchContext {
     target: version_targets::Model,
     item: media_items::Model,
+    series_type: Option<String>,
+    aliases: Vec<String>,
     ext_ids: Vec<media_external_ids::Model>,
     tag_ids: Vec<TagId>,
     existing_files: Vec<media_files::Model>,
@@ -68,6 +71,7 @@ struct TargetEvalEnv<'a> {
     season: Option<i32>,
     episode: Option<i32>,
     interactive: bool,
+    is_custom_query: bool,
 }
 
 impl AcquisitionService {
@@ -118,7 +122,15 @@ impl AcquisitionService {
             }
         };
         let ruleset = self.quality.compiled_ruleset().await?;
-        let mut query_params = build_search_query_params(&ctx.item, &ctx.ext_ids, season, episode);
+        let mut query_params = build_search_query_params(
+            &ctx.item,
+            &ctx.ext_ids,
+            ctx.series_type.as_deref(),
+            &ctx.item_episodes,
+            season,
+            episode,
+            interactive,
+        );
         let custom_query = query_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -149,11 +161,14 @@ impl AcquisitionService {
         if let Some(ref q) = custom_query {
             query_params.query = Some(q.clone());
             query_params.raw_query = true;
+            query_params.supplement_low_yield = false;
             query_params.imdb_id = None;
             query_params.tmdb_id = None;
             query_params.tvdb_id = None;
             query_params.season = None;
             query_params.episode = None;
+            query_params.air_date = None;
+            query_params.absolute_episode = None;
         }
         let mut query_used = custom_query
             .clone()
@@ -199,6 +214,7 @@ impl AcquisitionService {
             season,
             episode,
             interactive,
+            is_custom_query: custom_query.is_some(),
         };
 
         let auto_cfg: AutomationSettings = self
@@ -251,6 +267,54 @@ impl AcquisitionService {
             }
         }
 
+        // Alias fallback: when primary search (and optional language/edition search) yielded zero
+        // accepted releases, try up to 2 distinct sanitized `media_aliases` (e.g. Romanized anime
+        // or alternate foreign titles) and merge unique hits.
+        if custom_query.is_none()
+            && !evaluated.iter().any(|r| r.accepted)
+            && !ctx.aliases.is_empty()
+        {
+            const MAX_ALIAS_FALLBACKS: usize = 2;
+            let primary_clean = sanitize_indexer_search_query(&ctx.item.title).to_lowercase();
+            let mut tried_aliases: HashSet<String> = HashSet::from([primary_clean]);
+            let mut alias_candidates: Vec<String> = Vec::new();
+            for alias in &ctx.aliases {
+                let clean = sanitize_indexer_search_query(alias);
+                let key = clean.to_lowercase();
+                if !clean.is_empty() && tried_aliases.insert(key) {
+                    alias_candidates.push(clean);
+                    if alias_candidates.len() >= MAX_ALIAS_FALLBACKS {
+                        break;
+                    }
+                }
+            }
+            for alias_title in alias_candidates {
+                let mut alias_params = query_params.clone();
+                alias_params.query = Some(alias_title.clone());
+                alias_params.supplement_low_yield = false;
+                alias_params.imdb_id = None;
+                alias_params.tmdb_id = None;
+                alias_params.tvdb_id = None;
+                let (extra_hits, extra_errors, _extra_telemetry) = self
+                    .query_eligible_indexers(&ctx.eligible_indexers, &alias_params)
+                    .await;
+                indexer_errors.extend(extra_errors);
+                let mut added_any = false;
+                for (idx_row, rel) in extra_hits {
+                    if seen_hits.insert((idx_row.id, rel.guid.clone())) {
+                        added_any = true;
+                        evaluated.push(self.evaluate_target_release(idx_row, rel, &eval_env).await);
+                    }
+                }
+                if added_any {
+                    query_used = alias_title;
+                }
+                if evaluated.iter().any(|r| r.accepted) {
+                    break;
+                }
+            }
+        }
+
         sort_evaluated_releases(
             &mut evaluated,
             &prefer_freeleech_map,
@@ -289,6 +353,21 @@ impl AcquisitionService {
             .ok_or_else(|| {
                 CoreError::NotFound(format!("Media item {} not found", target.media_item_id))
             })?;
+        let series_type = if item.media_type != "movie" {
+            series_details::Entity::find_by_id(item.id)
+                .one(conn)
+                .await?
+                .map(|sd| sd.series_type)
+        } else {
+            None
+        };
+        let aliases: Vec<String> = media_aliases::Entity::find()
+            .filter(media_aliases::Column::MediaItemId.eq(item.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|a| a.alias)
+            .collect();
         let ext_ids = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::MediaItemId.eq(item.id))
             .all(conn)
@@ -464,6 +543,8 @@ impl AcquisitionService {
         Ok(TargetSearchContext {
             target,
             item,
+            series_type,
+            aliases,
             ext_ids,
             tag_ids,
             existing_files,
@@ -496,7 +577,10 @@ impl AcquisitionService {
                     .await
                     .expect("indexer query semaphore should never be closed");
                 let client = match self.build_indexer_adapter(idx_row) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        let cached_caps = self.indexer_caps_cache.get(&idx_row.id).await;
+                        c.with_capabilities(cached_caps)
+                    }
                     Err(err) => {
                         let msg = redact_urls_in_text(&err.to_string());
                         self.record_indexer_outcome(
@@ -714,8 +798,20 @@ impl AcquisitionService {
         );
         reasons.extend(rp_rejections);
 
-        if release_external_id_matches(&env.item_ext_ids, &rel) == Some(false) {
+        let ext_id_match = release_external_id_matches(&env.item_ext_ids, &rel);
+        if ext_id_match == Some(false) {
             reasons.push("Release external ID does not match media item".to_string());
+        } else if ext_id_match.is_none()
+            && !env.is_custom_query
+            && let Some(mismatch_reason) = release_title_and_year_matches_item(
+                &env.ctx.item.media_type,
+                &env.ctx.item.title,
+                env.ctx.item.year,
+                &env.ctx.aliases,
+                &eval.parsed,
+            )
+        {
+            reasons.push(mismatch_reason);
         }
 
         if let Some(req_lang) = env
@@ -823,15 +919,67 @@ impl AcquisitionService {
 fn build_search_query_params(
     item: &media_items::Model,
     ext_ids: &[media_external_ids::Model],
+    series_type: Option<&str>,
+    item_episodes: &[episodes::Model],
     season: Option<i32>,
     episode: Option<i32>,
+    interactive: bool,
 ) -> SearchQueryParams {
+    let is_daily = series_type.is_some_and(|st| st.eq_ignore_ascii_case("daily"));
+    let is_anime = item.media_type.eq_ignore_ascii_case("anime")
+        || series_type.is_some_and(|st| st.eq_ignore_ascii_case("anime"));
+
+    let mut eff_season = season;
+    let mut eff_episode = episode;
+    let mut air_date: Option<String> = None;
+    let mut absolute_episode: Option<i32> = None;
+
+    if item.media_type != "movie" {
+        if let (Some(s), Some(e)) = (season, episode)
+            && let Some(ep_row) = item_episodes
+                .iter()
+                .find(|ep| ep.season_number == s && ep.episode_number == e)
+        {
+            if is_daily {
+                air_date = ep_row
+                    .air_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| d.len() == 10)
+                    .map(str::to_string);
+            }
+            if let (Some(scene_s), Some(scene_e)) =
+                (ep_row.scene_season_number, ep_row.scene_episode_number)
+            {
+                eff_season = Some(scene_s);
+                eff_episode = Some(scene_e);
+            }
+            if is_anime {
+                absolute_episode = ep_row.scene_absolute_number.or(ep_row.absolute_number);
+            }
+        } else if let (Some(s), None) = (season, episode) {
+            let scene_seasons: HashSet<i32> = item_episodes
+                .iter()
+                .filter(|ep| ep.season_number == s)
+                .filter_map(|ep| ep.scene_season_number)
+                .collect();
+            if scene_seasons.len() == 1
+                && let Some(&only_scene_s) = scene_seasons.iter().next()
+            {
+                eff_season = Some(only_scene_s);
+            }
+        }
+    }
+
     let mut query_params = SearchQueryParams {
         query: Some(item.title.clone()),
+        supplement_low_yield: interactive,
         media_type: item.media_type.parse::<MediaType>().ok(),
         year: item.year,
-        season,
-        episode,
+        season: eff_season,
+        episode: eff_episode,
+        air_date,
+        absolute_episode,
         ..Default::default()
     };
     for ext in ext_ids {
@@ -985,5 +1133,78 @@ mod tests {
             Some(DownloadProtocol::Usenet),
         );
         assert_eq!(quality_wins[0].title, "Movie.Torrent.1080p");
+    }
+
+    #[test]
+    fn build_search_query_params_handles_daily_scene_and_anime_episodes() {
+        let now = Utc::now().fixed_offset();
+        let make_item = |title: &str, media_type: &str| media_items::Model {
+            id: 1,
+            media_type: media_type.to_string(),
+            title: title.to_string(),
+            sort_title: title.to_string(),
+            year: Some(2024),
+            overview: None,
+            status: "continuing".to_string(),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            tmdb_rating: None,
+            tmdb_votes: None,
+            imdb_rating: None,
+            imdb_votes: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            last_metadata_sync_at: None,
+            metadata_refresh_failed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let ep = episodes::Model {
+            id: 10,
+            media_item_id: 1,
+            season_id: 1,
+            season_number: 1,
+            episode_number: 13,
+            absolute_number: Some(13),
+            scene_season_number: Some(2),
+            scene_episode_number: Some(1),
+            scene_absolute_number: Some(14),
+            title: None,
+            overview: None,
+            air_date: Some("2026-03-15".to_string()),
+            air_timestamp: None,
+            runtime_mins: None,
+        };
+
+        // Daily show sets `air_date`
+        let daily_q = build_search_query_params(
+            &make_item("The Daily Show", "series"),
+            &[],
+            Some("daily"),
+            std::slice::from_ref(&ep),
+            Some(1),
+            Some(13),
+            true,
+        );
+        assert_eq!(daily_q.air_date.as_deref(), Some("2026-03-15"));
+        assert!(daily_q.supplement_low_yield);
+
+        // Anime uses scene S/E and prefers `scene_absolute_number`
+        let anime_q = build_search_query_params(
+            &make_item("Offset Anime", "anime"),
+            &[],
+            Some("anime"),
+            std::slice::from_ref(&ep),
+            Some(1),
+            Some(13),
+            false,
+        );
+        assert_eq!(anime_q.season, Some(2));
+        assert_eq!(anime_q.episode, Some(1));
+        assert_eq!(anime_q.absolute_episode, Some(14));
+        assert_eq!(anime_q.air_date, None);
+        assert!(!anime_q.supplement_low_yield);
     }
 }

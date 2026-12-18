@@ -83,6 +83,15 @@ pub struct IndexerCapabilities {
     pub supports_tv: bool,
     pub supports_anime: bool,
     pub categories: Vec<IndexerCategory>,
+    /// Supported `t=search` query parameters advertised by `<caps>` (e.g. `["q"]`).
+    #[serde(default)]
+    pub search_params: Vec<String>,
+    /// Supported `t=movie` query parameters advertised by `<caps>` (e.g. `["q", "imdbid", "tmdbid"]`).
+    #[serde(default)]
+    pub movie_search_params: Vec<String>,
+    /// Supported `t=tvsearch` query parameters advertised by `<caps>` (e.g. `["q", "tvdbid", "season", "ep"]`).
+    #[serde(default)]
+    pub tv_search_params: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +100,9 @@ pub struct SearchQueryParams {
     /// When `true`, send `query` verbatim to the indexer without automatic punctuation/ampersand
     /// sanitization (used for explicit user-entered interactive query overrides).
     pub raw_query: bool,
+    /// When `true` (e.g. interactive search), supplement low-yield structured ID searches (< 5 hits)
+    /// with a sanitized title fallback and merge unique results.
+    pub supplement_low_yield: bool,
     pub media_type: Option<MediaType>,
     pub year: Option<i32>,
     pub tmdb_id: Option<i32>,
@@ -98,6 +110,10 @@ pub struct SearchQueryParams {
     pub imdb_id: Option<String>,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    /// Daily show air date (`YYYY-MM-DD`) for `SeriesType::Daily` episode searches.
+    pub air_date: Option<String>,
+    /// Absolute episode number for anime searches when `SxxExx` yields no results.
+    pub absolute_episode: Option<i32>,
     pub categories: Vec<i32>,
     pub limit: Option<usize>,
 }
@@ -172,6 +188,7 @@ pub struct HttpIndexerClient {
     http: HttpClientFactory,
     resilience: HttpResilience,
     config: IndexerConfig,
+    capabilities: Option<IndexerCapabilities>,
 }
 
 impl HttpIndexerClient {
@@ -180,7 +197,13 @@ impl HttpIndexerClient {
             http,
             resilience,
             config,
+            capabilities: None,
         }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: Option<IndexerCapabilities>) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     pub fn config(&self) -> &IndexerConfig {
@@ -195,7 +218,14 @@ impl IndexerClient for HttpIndexerClient {
     }
 
     async fn search(&self, query: &SearchQueryParams) -> Result<Vec<RawRelease>> {
-        search_indexer(&self.http, &self.resilience, &self.config, query).await
+        client::search_indexer_with_caps(
+            &self.http,
+            &self.resilience,
+            &self.config,
+            self.capabilities.as_ref(),
+            query,
+        )
+        .await
     }
 
     async fn rss(&self, categories: &[i32]) -> Result<Vec<RawRelease>> {

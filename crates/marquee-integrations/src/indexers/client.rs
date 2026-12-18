@@ -89,16 +89,67 @@ pub fn resolve_search_categories(
     }
 }
 
+fn fold_latin_diacritic(ch: char) -> Option<&'static str> {
+    match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => Some("A"),
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => Some("a"),
+        'Æ' => Some("Ae"),
+        'æ' => Some("ae"),
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some("C"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some("c"),
+        'Ð' | 'Ď' | 'Đ' => Some("D"),
+        'ð' | 'ď' | 'đ' => Some("d"),
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => Some("E"),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some("e"),
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some("G"),
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => Some("g"),
+        'Ĥ' | 'Ħ' => Some("H"),
+        'ĥ' | 'ħ' => Some("h"),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => Some("I"),
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some("i"),
+        'Ĵ' => Some("J"),
+        'ĵ' => Some("j"),
+        'Ķ' => Some("K"),
+        'ķ' => Some("k"),
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some("L"),
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => Some("l"),
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => Some("N"),
+        'ñ' | 'ń' | 'ņ' | 'ň' => Some("n"),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => Some("O"),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => Some("o"),
+        'Œ' => Some("Oe"),
+        'œ' => Some("oe"),
+        'Ŕ' | 'Ŗ' | 'Ř' => Some("R"),
+        'ŕ' | 'ŗ' | 'ř' => Some("r"),
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => Some("S"),
+        'ś' | 'ŝ' | 'ş' | 'š' => Some("s"),
+        'ß' | 'ẞ' => Some("ss"),
+        'Ţ' | 'Ť' | 'Ŧ' => Some("T"),
+        'ţ' | 'ť' | 'ŧ' => Some("t"),
+        'Þ' => Some("Th"),
+        'þ' => Some("th"),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => Some("U"),
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some("u"),
+        'Ŵ' => Some("W"),
+        'ŵ' => Some("w"),
+        'Ý' | 'Ŷ' | 'Ÿ' => Some("Y"),
+        'ý' | 'ÿ' | 'ŷ' => Some("y"),
+        'Ź' | 'Ż' | 'Ž' => Some("Z"),
+        'ź' | 'ż' | 'ž' => Some("z"),
+        _ => None,
+    }
+}
+
 /// Sanitize a media title into an indexer-friendly Newznab/Torznab text query (`q=`).
 ///
-/// Scene and P2P release names omit colons, apostrophes, and most punctuation, and normalize
-/// `&` to `and` (e.g. `Dungeons & Dragons: Honor Among Thieves` ->
-/// `Dungeons and Dragons Honor Among Thieves`). Sending raw `:`, `&`, `'`, or query-syntax
-/// operators (`-`, `(`, `)`, `*`, `"`) directly in `q=` breaks full-text matching on many
-/// Newznab/Torznab backends and dramatically reduces hit counts.
+/// Scene and P2P release names omit colons, apostrophes, and most punctuation, fold Latin
+/// diacritics to ASCII, and normalize `&` to `and` (e.g. `Dungeons & Dragons: Honor Among Thieves`
+/// -> `Dungeons and Dragons Honor Among Thieves`, `Pokémon` -> `Pokemon`). Sending raw `:`, `&`,
+/// `'`, diacritics, or query-syntax operators (`-`, `(`, `)`, `*`, `"`) directly in `q=` breaks
+/// full-text matching on many Newznab/Torznab backends and dramatically reduces hit counts.
 ///
-/// Preserves Unicode letters/digits (for CJK/Cyrillic/accented titles) and decimal dots
-/// between ASCII digits (e.g. `2.0`). If sanitization would empty a non-empty string (e.g.
+/// Preserves non-Latin Unicode scripts (CJK, Cyrillic, Greek, etc.) and decimal dots between
+/// ASCII digits (e.g. `2.0`). If sanitization would empty a non-empty string (e.g.
 /// punctuation-only titles), falls back to the trimmed original input.
 pub fn sanitize_indexer_search_query(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -110,8 +161,9 @@ pub fn sanitize_indexer_search_query(raw: &str) -> String {
     let mut out = String::with_capacity(trimmed.len() + 8);
     for (idx, &ch) in chars.iter().enumerate() {
         match ch {
-            // Strip apostrophes/single quotes without inserting spaces (`Ocean's` -> `Oceans`).
-            '\'' | '’' | '‘' | '`' | 'ʼ' => {}
+            // Strip apostrophes/single quotes and Unicode combining diacritical marks (NFD)
+            // without inserting spaces (`Ocean's` -> `Oceans`, `e\u{0301}` -> `e`).
+            '\'' | '’' | '‘' | '`' | 'ʼ' | '\u{0300}'..='\u{036F}' => {}
             // Expand ampersands to `and` (`Dungeons & Dragons` -> `Dungeons and Dragons`).
             '&' | '＆' => out.push_str(" and "),
             // Keep decimal dots strictly between ASCII digits (`2.0`, `3.33`); split `Mr. Robot`.
@@ -131,7 +183,13 @@ pub fn sanitize_indexer_search_query(raw: &str) -> String {
             | '，' | '；' | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』' => {
                 out.push(' ');
             }
-            _ => out.push(ch),
+            _ => {
+                if let Some(folded) = fold_latin_diacritic(ch) {
+                    out.push_str(folded);
+                } else {
+                    out.push(ch);
+                }
+            }
         }
     }
 
@@ -323,13 +381,16 @@ pub async fn probe_capabilities(
             supports_tv: false,
             supports_anime: false,
             categories: Vec::new(),
+            search_params: Vec::new(),
+            movie_search_params: Vec::new(),
+            tv_search_params: Vec::new(),
         });
     }
 
     parse_caps_xml(&body).map_err(anyhow::Error::from)
 }
 
-/// Execute a 3-stage search (ID primary -> title fallback -> TV `SxE` text fallback)
+/// Execute a 3-stage search (ID primary -> title fallback -> generic `t=search` fallback)
 /// within a strict 20-second deadline and per-request instance-owned rate limiting.
 pub async fn search_indexer(
     http: &HttpClientFactory,
@@ -337,9 +398,20 @@ pub async fn search_indexer(
     config: &IndexerConfig,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
+    search_indexer_with_caps(http, resilience, config, None, query).await
+}
+
+/// Execute a 3-stage search guided by optional cached `<caps>` capabilities.
+pub async fn search_indexer_with_caps(
+    http: &HttpClientFactory,
+    resilience: &HttpResilience,
+    config: &IndexerConfig,
+    caps: Option<&IndexerCapabilities>,
+    query: &SearchQueryParams,
+) -> Result<Vec<RawRelease>> {
     let deadline = tokio::time::timeout(
         INDEXER_SEARCH_TIMEOUT,
-        search_indexer_inner(http, resilience, config, query),
+        search_indexer_inner(http, resilience, config, caps, query),
     );
     match deadline.await {
         Ok(res) => res,
@@ -366,10 +438,101 @@ pub async fn fetch_rss_feed(
     search_indexer(http, resilience, config, &q).await
 }
 
+const LOW_YIELD_SUPPLEMENT_THRESHOLD: usize = 5;
+
+fn parse_daily_air_date(raw: Option<&str>) -> Option<(&str, &str, &str)> {
+    let trimmed = raw?.trim();
+    let mut parts = trimmed.split('-');
+    let y = parts.next()?;
+    let m = parts.next()?;
+    let d = parts.next()?;
+    if parts.next().is_some()
+        || y.len() != 4
+        || m.len() != 2
+        || d.len() != 2
+        || !y.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+        || !d.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn select_primary_media_id(
+    search_type: &str,
+    query: &SearchQueryParams,
+    caps: Option<&IndexerCapabilities>,
+) -> Option<(&'static str, String)> {
+    match search_type {
+        "movie" => {
+            let params = caps.map(|c| c.movie_search_params.as_slice()).unwrap_or(&[]);
+            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
+            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
+            if allow_imdb
+                && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(digits) = normalize_imdb_digits(imdb)
+            {
+                return Some(("imdbid", digits.to_string()));
+            }
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
+                return Some(("tmdbid", tmdb.to_string()));
+            }
+            None
+        }
+        "tvsearch" => {
+            let params = caps.map(|c| c.tv_search_params.as_slice()).unwrap_or(&[]);
+            let allow_tvdb = params.is_empty() || params.iter().any(|p| p == "tvdbid");
+            let allow_imdb = params.is_empty() || params.iter().any(|p| p == "imdbid");
+            let allow_tmdb = params.is_empty() || params.iter().any(|p| p == "tmdbid");
+            if allow_tvdb && let Some(tvdb) = query.tvdb_id {
+                return Some(("tvdbid", tvdb.to_string()));
+            }
+            if allow_imdb
+                && let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(digits) = normalize_imdb_digits(imdb)
+            {
+                return Some(("imdbid", digits.to_string()));
+            }
+            if allow_tmdb && let Some(tmdb) = query.tmdb_id {
+                return Some(("tmdbid", tmdb.to_string()));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn merge_unique_releases(base: &mut Vec<RawRelease>, extra: Vec<RawRelease>) {
+    let mut seen_guids: HashSet<String> = base
+        .iter()
+        .map(|r| r.guid.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen_hashes: HashSet<String> = base
+        .iter()
+        .filter_map(|r| r.info_hash.as_deref().map(|h| h.trim().to_ascii_lowercase()))
+        .collect();
+    for rel in extra {
+        let g = rel.guid.trim().to_ascii_lowercase();
+        let hash_dup = rel
+            .info_hash
+            .as_deref()
+            .is_some_and(|h| seen_hashes.contains(&h.trim().to_ascii_lowercase()));
+        if hash_dup || !seen_guids.insert(g) {
+            continue;
+        }
+        if let Some(ref h) = rel.info_hash {
+            seen_hashes.insert(h.trim().to_ascii_lowercase());
+        }
+        base.push(rel);
+    }
+}
+
 async fn search_indexer_inner(
     http: &HttpClientFactory,
     resilience: &HttpResilience,
     config: &IndexerConfig,
+    caps: Option<&IndexerCapabilities>,
     query: &SearchQueryParams,
 ) -> Result<Vec<RawRelease>> {
     if config.protocol == IndexerProtocol::TorrentRss {
@@ -410,26 +573,8 @@ async fn search_indexer_inner(
         None => "search",
     };
 
-    let has_media_id = match search_type {
-        "movie" => {
-            query
-                .imdb_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                || query.tmdb_id.is_some()
-        }
-        "tvsearch" => {
-            query.tvdb_id.is_some()
-                || query
-                    .imdb_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty())
-                || query.tmdb_id.is_some()
-        }
-        _ => false,
-    };
+    let primary_id = select_primary_media_id(search_type, query, caps);
+    let has_media_id = primary_id.is_some();
 
     let trimmed_title = query
         .query
@@ -437,44 +582,70 @@ async fn search_indexer_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut movie_needs_generic_fallback = false;
+    let daily_parts = parse_daily_air_date(query.air_date.as_deref());
+    let has_tv_scope = query.season.is_some()
+        || daily_parts.is_some()
+        || query.absolute_episode.is_some_and(|a| a > 0);
 
-    // Stage 1: Primary search (omit `q` when structured media IDs exist so strict trackers don't miss).
-    let mut items = match run_indexer_query(
-        http,
-        resilience,
-        config,
-        search_type,
-        query,
-        !has_media_id,
-        true,
-        false,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err)
-            if (has_media_id
-                || search_type == "movie"
-                || (search_type == "tvsearch" && query.season.is_some()))
-                && trimmed_title.is_some()
-                && err.is_fallback_unsupported_param() =>
+    // If cached `<caps>` explicitly advertises that `movie-search` or `tv-search` is unavailable
+    // while generic `search` IS available, skip directly to Stage 3 `t=search` to save round-trips.
+    let skip_typed_movie = search_type == "movie"
+        && trimmed_title.is_some()
+        && caps.is_some_and(|c| !c.supports_movies && c.supports_search);
+    let skip_typed_tv = search_type == "tvsearch"
+        && trimmed_title.is_some()
+        && has_tv_scope
+        && caps.is_some_and(|c| !c.supports_tv && c.supports_search);
+
+    let mut movie_needs_generic_fallback = skip_typed_movie;
+
+    // Stage 1: Primary search (omit `q` when a supported structured media ID exists).
+    let mut items = if skip_typed_movie || skip_typed_tv {
+        Vec::new()
+    } else {
+        match run_indexer_query(
+            http,
+            resilience,
+            config,
+            search_type,
+            query,
+            !has_media_id,
+            primary_id.as_ref().map(|(k, v)| (*k, v.as_str())),
+            false,
+        )
+        .await
         {
-            if search_type == "movie" && !has_media_id {
-                movie_needs_generic_fallback = true;
+            Ok(res) => res,
+            Err(err)
+                if (has_media_id
+                    || search_type == "movie"
+                    || (search_type == "tvsearch" && has_tv_scope))
+                    && trimmed_title.is_some()
+                    && err.is_fallback_unsupported_param() =>
+            {
+                if search_type == "movie" && !has_media_id {
+                    movie_needs_generic_fallback = true;
+                }
+                debug!(
+                    indexer = %config.name,
+                    error = %err,
+                    "Indexer rejected structured ID/type parameter; falling back"
+                );
+                Vec::new()
             }
-            debug!(
-                indexer = %config.name,
-                error = %err,
-                "Indexer rejected structured ID/type parameter; falling back"
-            );
-            Vec::new()
+            Err(err) => return Err(err.into()),
         }
-        Err(err) => return Err(err.into()),
     };
 
-    // Stage 2: Title fallback when structured ID query yielded 0 results.
-    if items.is_empty() && has_media_id && trimmed_title.is_some() {
+    // Stage 2: Title fallback when structured ID query yielded 0 results, OR yielded fewer than
+    // `LOW_YIELD_SUPPLEMENT_THRESHOLD` results on an interactive search (`supplement_low_yield`).
+    let should_run_stage2 = !skip_typed_movie
+        && !skip_typed_tv
+        && has_media_id
+        && trimmed_title.is_some()
+        && (items.is_empty()
+            || (query.supplement_low_yield && items.len() < LOW_YIELD_SUPPLEMENT_THRESHOLD));
+    if should_run_stage2 {
         let mut fallback_q = query.clone();
         if search_type == "movie"
             && let Some(year) = query.year
@@ -492,15 +663,20 @@ async fn search_indexer_inner(
             search_type,
             &fallback_q,
             true,
-            false,
+            None,
             false,
         )
         .await
         {
-            Ok(res) => items = res,
+            Ok(res) => {
+                if items.is_empty() {
+                    items = res;
+                } else {
+                    merge_unique_releases(&mut items, res);
+                }
+            }
             Err(err)
-                if ((search_type == "tvsearch" && query.season.is_some())
-                    || search_type == "movie")
+                if ((search_type == "tvsearch" && has_tv_scope) || search_type == "movie")
                     && err.is_fallback_unsupported_param() =>
             {
                 if search_type == "movie" {
@@ -512,37 +688,90 @@ async fn search_indexer_inner(
                     "Indexer rejected typed title fallback; continuing to generic search"
                 );
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                if items.is_empty() {
+                    return Err(err.into());
+                }
+                debug!(
+                    indexer = %config.name,
+                    error = %err,
+                    "Low-yield Stage 2 title supplement failed; returning Stage 1 ID hits"
+                );
+            }
         }
     }
 
-    // Stage 3: Generic `t=search` fallback for TV/Anime (`"{title} S01E02"` / `"{title} S01"`)
-    // and for movies when the indexer explicitly rejected `t=movie` (API error 201/202).
+    // Stage 3: Generic `t=search` fallback for TV/Anime (daily air-date, `SxxExx`/`Sxx`, and
+    // absolute anime episode fallback) and for movies when `t=movie` is unsupported.
     if items.is_empty()
         && search_type == "tvsearch"
-        && let (Some(title), Some(season)) = (trimmed_title, query.season)
+        && let Some(title) = trimmed_title
     {
-        let mut text_q = query.clone();
-        if text_q.categories.is_empty() {
-            text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+        if let Some((y, m, d)) = daily_parts {
+            let mut text_q = query.clone();
+            if text_q.categories.is_empty() {
+                text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+            }
+            text_q.query = Some(format!("{title} {y} {m} {d}"));
+            items = run_indexer_query(
+                http,
+                resilience,
+                config,
+                "search",
+                &text_q,
+                true,
+                None,
+                true,
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
+        } else if let Some(season) = query.season {
+            let mut text_q = query.clone();
+            if text_q.categories.is_empty() {
+                text_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+            }
+            text_q.query = Some(if let Some(ep) = query.episode {
+                format!("{title} S{:02}E{:02}", season.max(0), ep.max(0))
+            } else {
+                format!("{title} S{:02}", season.max(0))
+            });
+            items = run_indexer_query(
+                http,
+                resilience,
+                config,
+                "search",
+                &text_q,
+                true,
+                None,
+                true,
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
         }
-        text_q.query = Some(if let Some(ep) = query.episode {
-            format!("{title} S{:02}E{:02}", season.max(0), ep.max(0))
-        } else {
-            format!("{title} S{:02}", season.max(0))
-        });
-        items = run_indexer_query(
-            http,
-            resilience,
-            config,
-            "search",
-            &text_q,
-            true,
-            false,
-            true,
-        )
-        .await
-        .map_err(anyhow::Error::from)?;
+
+        // Anime absolute-episode fallback (`"{title} 05"` / `"{title} 1080"`) when SxE/typed
+        // queries returned 0 results.
+        if items.is_empty()
+            && let Some(abs_ep) = query.absolute_episode.filter(|&a| a > 0)
+        {
+            let mut abs_q = query.clone();
+            if abs_q.categories.is_empty() {
+                abs_q.categories = resolve_search_categories(&[], &config.categories, "tvsearch");
+            }
+            abs_q.query = Some(format!("{title} {abs_ep:02}"));
+            items = run_indexer_query(
+                http,
+                resilience,
+                config,
+                "search",
+                &abs_q,
+                true,
+                None,
+                true,
+            )
+            .await
+            .map_err(anyhow::Error::from)?;
+        }
     } else if items.is_empty()
         && search_type == "movie"
         && movie_needs_generic_fallback
@@ -565,7 +794,7 @@ async fn search_indexer_inner(
             "search",
             &text_q,
             true,
-            false,
+            None,
             true,
         )
         .await
@@ -595,7 +824,7 @@ async fn run_indexer_query(
     search_type: &str,
     query: &SearchQueryParams,
     include_text: bool,
-    include_ids: bool,
+    media_id: Option<(&str, &str)>,
     omit_season_ep: bool,
 ) -> std::result::Result<Vec<RawRelease>, IndexerError> {
     let endpoint = build_api_url_with_path(&config.base_url, config.api_path.as_deref());
@@ -621,28 +850,22 @@ async fn run_indexer_query(
         params.push(("q", effective_q));
     }
 
-    if include_ids {
-        if let Some(imdb) = query.imdb_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(digits) = normalize_imdb_digits(imdb)
-        {
-            params.push(("imdbid", digits.to_string()));
-        }
-        if let Some(tmdb) = query.tmdb_id {
-            params.push(("tmdbid", tmdb.to_string()));
-        }
-        if let Some(tvdb) = query.tvdb_id
-            && effective_t != "movie"
-        {
-            params.push(("tvdbid", tvdb.to_string()));
-        }
+    if let Some((id_key, id_val)) = media_id {
+        params.push((id_key, id_val.to_string()));
     }
 
     if !omit_season_ep {
-        if let Some(season) = query.season {
-            params.push(("season", season.to_string()));
-        }
-        if let Some(ep) = query.episode {
-            params.push(("ep", ep.to_string()));
+        if let Some((y, m, d)) = parse_daily_air_date(query.air_date.as_deref()) {
+            // Newznab/Torznab daily-show convention (same as Sonarr): `season=YYYY&ep=MM/DD`.
+            params.push(("season", y.to_string()));
+            params.push(("ep", format!("{m}/{d}")));
+        } else {
+            if let Some(season) = query.season {
+                params.push(("season", season.to_string()));
+            }
+            if let Some(ep) = query.episode {
+                params.push(("ep", ep.to_string()));
+            }
         }
     }
 
@@ -814,6 +1037,9 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
         supports_tv: false,
         supports_anime: false,
         categories: Vec::new(),
+        search_params: Vec::new(),
+        movie_search_params: Vec::new(),
+        tv_search_params: Vec::new(),
     };
     let mut seen_cats = HashSet::new();
 
@@ -848,6 +1074,19 @@ pub fn parse_caps_xml(xml: &str) -> std::result::Result<IndexerCapabilities, Ind
     Ok(caps)
 }
 
+fn parse_supported_params_attr(e: &quick_xml::events::BytesStart<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = read_xml_attr(e, "supportedParams") {
+        for part in raw.split(',') {
+            let norm = part.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
 fn apply_caps_element(
     local: &str,
     e: &quick_xml::events::BytesStart<'_>,
@@ -864,14 +1103,17 @@ fn apply_caps_element(
     } else if local.eq_ignore_ascii_case("search") {
         if read_xml_attr(e, "available").is_some_and(|v| v.trim().eq_ignore_ascii_case("yes")) {
             caps.supports_search = true;
+            caps.search_params = parse_supported_params_attr(e);
         }
     } else if local.eq_ignore_ascii_case("movie-search") {
         if read_xml_attr(e, "available").is_some_and(|v| v.trim().eq_ignore_ascii_case("yes")) {
             caps.supports_movies = true;
+            caps.movie_search_params = parse_supported_params_attr(e);
         }
     } else if local.eq_ignore_ascii_case("tv-search") {
         if read_xml_attr(e, "available").is_some_and(|v| v.trim().eq_ignore_ascii_case("yes")) {
             caps.supports_tv = true;
+            caps.tv_search_params = parse_supported_params_attr(e);
         }
     } else if local.eq_ignore_ascii_case("anime-search") {
         if read_xml_attr(e, "available").is_some_and(|v| v.trim().eq_ignore_ascii_case("yes")) {
@@ -1350,6 +1592,30 @@ mod tests {
         );
         assert_eq!(sanitize_indexer_search_query("Face/Off"), "Face Off");
         assert_eq!(sanitize_indexer_search_query("WALL·E"), "WALL E");
+        assert_eq!(
+            sanitize_indexer_search_query("Pokémon: Detective Pikachu"),
+            "Pokemon Detective Pikachu"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Amélie"),
+            "Amelie"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Ame\u{0301}lie"),
+            "Amelie"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Léon: The Professional"),
+            "Leon The Professional"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Les Misérables"),
+            "Les Miserables"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Æon Flux & Straße"),
+            "Aeon Flux and Strasse"
+        );
         assert_eq!(
             sanitize_indexer_search_query("進撃の巨人：Final"),
             "進撃の巨人 Final"
