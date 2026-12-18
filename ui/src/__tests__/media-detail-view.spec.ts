@@ -839,8 +839,17 @@ describe('MediaDetailView', () => {
 
     const { wrapper } = await mountDetail();
 
-    // Incomplete Season 1 auto-expands, showing on-disk ratio, S01E01 code, spec strip, and Missing state
+    // Season 1 starts collapsed by default, showing on-disk ratio on the header
     expect(wrapper.text()).toContain('1 / 2 on disk');
+    expect(wrapper.text()).not.toContain('S01E01');
+    const season1Toggle = wrapper
+      .findAll('button[aria-expanded]')
+      .find((b) => b.text().includes('Season 1'));
+    expect(season1Toggle?.attributes('aria-expanded')).toBe('false');
+    await season1Toggle!.trigger('click');
+    await flushPromises();
+
+    // Expanding Season 1 reveals S01E01 code, spec strip, and Missing state
     expect(wrapper.text()).toContain('S01E01');
     expect(wrapper.text()).toContain('Good News About Hell');
     expect(wrapper.text()).toContain('WEBDL-1080p');
@@ -1360,6 +1369,13 @@ describe('MediaDetailView', () => {
     auth.readOnlyMode = true;
     await flushPromises();
 
+    // Expand Season 1 to inspect episode controls
+    const season1Toggle = wrapper
+      .findAll('button[aria-expanded]')
+      .find((b) => b.text().includes('Season 1'));
+    await season1Toggle!.trigger('click');
+    await flushPromises();
+
     // Season & episode Auto Search buttons disabled due to missing queue.manage
     const seasonAutoBtn = wrapper.find('button[aria-label="Auto search Season 1"]');
     const epAutoBtn = wrapper.find('button[aria-label="Auto search S01E01"]');
@@ -1555,6 +1571,12 @@ describe('MediaDetailView', () => {
 
     // MDR-011: Missing (1) takes precedence over Upgrade Wanted
     expect(wrapper.text()).toContain('Missing (1)');
+    // Expand Season 1 to inspect episode rows
+    const season1Toggle = wrapper
+      .findAll('button[aria-expanded]')
+      .find((b) => b.text().includes('Season 1'));
+    await season1Toggle!.trigger('click');
+    await flushPromises();
     // Spec Gap #4: Scene numbering badge shown when scene_season_number differs
     expect(wrapper.text()).toContain('Scene S02E01');
     // Spec Gap #1: Delayed grab strip shown + Grab Now invokes grabDelayedNow

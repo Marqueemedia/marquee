@@ -212,12 +212,7 @@ function toggleAllSeasons(): void {
 function initExpandedSeasons(seasons: SeasonWithEpisodesResponse[]): void {
   const next: Record<number, boolean> = {};
   for (const s of seasons) {
-    if (s.season_number === 0) {
-      next[s.season_number] = false;
-    } else {
-      const owned = s.episodes.filter((e) => episodeHasFile(e)).length;
-      next[s.season_number] = s.episodes.length > 0 && owned < s.episodes.length;
-    }
+    next[s.season_number] = false;
   }
   expandedSeasons.value = next;
   initializedForItem.value = true;
