@@ -4,6 +4,9 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useLocalStorage } from '@vueuse/core';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
   EyeOff,
   Loader2,
   RefreshCw,
@@ -47,11 +50,14 @@ const enabledShelves = useLocalStorage<ShelfId[]>(
 const hideOwned = ref(false);
 const filterQuery = ref(typeof route.query.q === 'string' ? route.query.q : '');
 const customizeOpen = ref(false);
+const focusedShelf = ref<ShelfId | null>(null);
 
 const loading = ref(true);
+const loadingMore = ref(false);
 const tmdbConfigured = ref<boolean | null>(null);
 const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
 let loadSeq = 0;
+
 const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
   trending: [],
   digital: [],
@@ -60,6 +66,26 @@ const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
   upcoming: [],
   tv: [],
 });
+
+const shelfPage = ref<Record<ShelfId, number>>({
+  trending: 1,
+  digital: 1,
+  theaters: 1,
+  physical: 1,
+  upcoming: 1,
+  tv: 1,
+});
+
+const shelfHasMore = ref<Record<ShelfId, boolean>>({
+  trending: true,
+  digital: true,
+  theaters: true,
+  physical: true,
+  upcoming: true,
+  tv: true,
+});
+
+const railRefs = ref<Partial<Record<ShelfId, HTMLElement | null>>>({});
 
 const addModalOpen = ref(false);
 const addSeed = ref<{
@@ -72,6 +98,21 @@ const addSeed = ref<{
 const visibleShelves = computed(() =>
   ALL_SHELVES.filter((s) => enabledShelves.value.includes(s.id)),
 );
+
+const activeFocusedShelfDef = computed<ShelfDef | null>(() =>
+  focusedShelf.value ? visibleShelves.value.find((s) => s.id === focusedShelf.value) ?? null : null,
+);
+
+function setRailRef(id: ShelfId, el: unknown): void {
+  railRefs.value[id] = el instanceof HTMLElement ? el : null;
+}
+
+function scrollRail(id: ShelfId, direction: -1 | 1): void {
+  const el = railRefs.value[id];
+  if (!el) return;
+  const delta = Math.max(240, Math.round(el.clientWidth * 0.8));
+  el.scrollBy({ left: direction * delta, behavior: 'smooth' });
+}
 
 function filteredEntries(id: ShelfId): DiscoverEntryResponse[] {
   const q = filterQuery.value.trim().toLowerCase();
@@ -86,37 +127,72 @@ function toggleShelf(id: ShelfId): void {
   const current = enabledShelves.value;
   if (current.includes(id)) {
     enabledShelves.value = current.filter((x) => x !== id);
+    if (focusedShelf.value === id) {
+      focusedShelf.value = null;
+    }
   } else {
     enabledShelves.value = [...current, id];
     if (shelfData.value[id].length === 0) {
-      void loadShelf(id);
+      void loadShelf(id, 1);
     }
   }
 }
 
 function restoreDefaultShelves(): void {
   enabledShelves.value = ALL_SHELVES.map((s) => s.id);
+  focusedShelf.value = null;
   void loadAll();
 }
 
-async function loadShelf(id: ShelfId, seq = loadSeq): Promise<void> {
+async function loadShelf(id: ShelfId, page = 1, seq = loadSeq): Promise<void> {
   const nextErrors = { ...shelfErrors.value };
   delete nextErrors[id];
   shelfErrors.value = nextErrors;
   try {
-    const items = await getDiscoverShelves({ shelf: id, page: 1 });
+    const items = await getDiscoverShelves({ shelf: id, page });
     if (seq !== loadSeq) return;
-    shelfData.value = {
-      ...shelfData.value,
-      [id]: items,
-    };
+    if (page === 1) {
+      shelfData.value = {
+        ...shelfData.value,
+        [id]: items,
+      };
+      shelfPage.value = { ...shelfPage.value, [id]: 1 };
+      shelfHasMore.value = { ...shelfHasMore.value, [id]: items.length >= 20 };
+    } else {
+      const existing = shelfData.value[id] ?? [];
+      const seen = new Set(existing.map((e) => `${e.media_type}:${e.tmdb_id}`));
+      const unique = items.filter((e) => !seen.has(`${e.media_type}:${e.tmdb_id}`));
+      shelfData.value = {
+        ...shelfData.value,
+        [id]: [...existing, ...unique],
+      };
+      shelfPage.value = { ...shelfPage.value, [id]: page };
+      shelfHasMore.value = {
+        ...shelfHasMore.value,
+        [id]: items.length >= 20 && unique.length > 0,
+      };
+    }
   } catch (err) {
     if (seq !== loadSeq) return;
-    shelfData.value = { ...shelfData.value, [id]: [] };
+    if (page === 1) {
+      shelfData.value = { ...shelfData.value, [id]: [] };
+    }
     shelfErrors.value = {
       ...shelfErrors.value,
       [id]: errorMessage(err, 'Failed to load shelf.'),
     };
+  }
+}
+
+async function loadMoreFocused(): Promise<void> {
+  const id = focusedShelf.value;
+  if (!id || loadingMore.value || !shelfHasMore.value[id]) return;
+  loadingMore.value = true;
+  try {
+    const nextPage = (shelfPage.value[id] ?? 1) + 1;
+    await loadShelf(id, nextPage, loadSeq);
+  } finally {
+    loadingMore.value = false;
   }
 }
 
@@ -133,7 +209,7 @@ async function loadAll(): Promise<void> {
       tmdbConfigured.value = null;
     }
   }
-  await Promise.all(visibleShelves.value.map((s) => loadShelf(s.id, seq)));
+  await Promise.all(visibleShelves.value.map((s) => loadShelf(s.id, 1, seq)));
   if (seq === loadSeq) {
     loading.value = false;
   }
@@ -204,7 +280,7 @@ watch(
 </script>
 
 <template>
-  <div class="space-y-5 min-w-0">
+  <div class="space-y-4 sm:space-y-5 min-w-0">
     <CommandBar :metrics="[{ label: `${visibleShelves.length} shelves` }]">
       <template #filters>
         <div class="relative w-full sm:w-56">
@@ -270,6 +346,40 @@ watch(
       </button>
     </section>
 
+    <!-- Quick Category Pills (Overview vs Single-Shelf Full Grid) -->
+    <nav
+      v-if="visibleShelves.length > 1"
+      aria-label="Discover categories"
+      class="flex items-center gap-1.5 overflow-x-auto pb-1 -mx-1 px-1"
+    >
+      <button
+        type="button"
+        class="shrink-0 px-3 py-1.5 text-xs font-medium border rounded-chip cursor-pointer transition-colors"
+        :class="
+          focusedShelf === null
+            ? 'border-accent bg-accent text-accent-fg'
+            : 'border-border bg-card text-muted hover:border-border-strong hover:text-fg'
+        "
+        @click="focusedShelf = null"
+      >
+        All Shelves
+      </button>
+      <button
+        v-for="shelf in visibleShelves"
+        :key="`pill-${shelf.id}`"
+        type="button"
+        class="shrink-0 px-3 py-1.5 text-xs font-medium border rounded-chip cursor-pointer transition-colors"
+        :class="
+          focusedShelf === shelf.id
+            ? 'border-accent bg-accent text-accent-fg'
+            : 'border-border bg-card text-muted hover:border-border-strong hover:text-fg'
+        "
+        @click="focusedShelf = shelf.id"
+      >
+        {{ shelf.label }}
+      </button>
+    </nav>
+
     <!-- TMDB Unconfigured Callout -->
     <div
       v-if="tmdbConfigured === false"
@@ -301,20 +411,124 @@ watch(
       </button>
     </div>
 
-    <div v-else class="space-y-6">
+    <!-- Focused Single-Shelf Full Grid View -->
+    <section
+      v-else-if="activeFocusedShelfDef"
+      class="border border-border bg-card rounded-ui overflow-hidden"
+    >
+      <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-3.5 sm:px-4 py-2.5">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg cursor-pointer"
+            @click="focusedShelf = null"
+          >
+            <ArrowLeft class="h-3.5 w-3.5" />
+            <span>All Shelves</span>
+          </button>
+          <span class="text-border-strong" aria-hidden="true">/</span>
+          <span class="micro-label truncate">{{ activeFocusedShelfDef.label }}</span>
+        </div>
+        <span class="font-mono text-[11px] tabular-nums text-muted">
+          {{ filteredEntries(activeFocusedShelfDef.id).length }} titles
+        </span>
+      </header>
+
+      <div class="p-3 sm:p-4 space-y-4">
+        <div
+          v-if="shelfErrors[activeFocusedShelfDef.id]"
+          role="alert"
+          class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
+        >
+          {{ shelfErrors[activeFocusedShelfDef.id] }}
+        </div>
+        <div
+          v-else-if="filteredEntries(activeFocusedShelfDef.id).length === 0"
+          class="py-8 text-center text-xs text-muted font-mono"
+        >
+          No matching titles in this shelf.
+        </div>
+        <div v-else class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
+          <ObiPosterPlate
+            v-for="entry in filteredEntries(activeFocusedShelfDef.id)"
+            :key="`grid-${activeFocusedShelfDef.id}-${entry.tmdb_id}`"
+            :title="entry.title"
+            :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
+            :poster-url="entry.poster_url"
+            :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+            :status="entry.in_library ? 'ok' : 'accent'"
+            :versions="[
+              {
+                label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
+                status: entry.in_library ? 'ok' : 'accent',
+              },
+            ]"
+            @select="handleCardSelect(entry)"
+          />
+        </div>
+
+        <div
+          v-if="shelfHasMore[activeFocusedShelfDef.id] && !filterQuery.trim()"
+          class="flex justify-center pt-1"
+        >
+          <button
+            type="button"
+            class="btn"
+            :disabled="loadingMore"
+            @click="loadMoreFocused"
+          >
+            <Loader2 v-if="loadingMore" class="h-3.5 w-3.5 animate-spin" />
+            <span>{{ loadingMore ? 'Loading more…' : 'Load more' }}</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Overview Mode: Horizontal Carousel Rails -->
+    <div v-else class="space-y-4 sm:space-y-5">
       <section
         v-for="shelf in visibleShelves"
         :key="shelf.id"
         class="border border-border bg-card rounded-ui overflow-hidden"
       >
-        <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2">
-          <span class="micro-label">{{ shelf.label }}</span>
-          <span class="font-mono text-[11px] tabular-nums text-muted">
-            {{ filteredEntries(shelf.id).length }} titles
-          </span>
+        <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 sm:px-4 py-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="micro-label truncate">{{ shelf.label }}</span>
+            <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
+              {{ filteredEntries(shelf.id).length }}
+            </span>
+          </div>
+
+          <div class="flex items-center gap-1.5 shrink-0">
+            <div class="hidden sm:flex items-center gap-1">
+              <button
+                type="button"
+                class="flex h-6 w-6 items-center justify-center border border-border bg-card text-muted hover:border-border-strong hover:text-fg rounded-ui cursor-pointer"
+                :aria-label="`Scroll ${shelf.label} left`"
+                @click="scrollRail(shelf.id, -1)"
+              >
+                <ChevronLeft class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                class="flex h-6 w-6 items-center justify-center border border-border bg-card text-muted hover:border-border-strong hover:text-fg rounded-ui cursor-pointer"
+                :aria-label="`Scroll ${shelf.label} right`"
+                @click="scrollRail(shelf.id, 1)"
+              >
+                <ChevronRight class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <button
+              type="button"
+              class="px-2 py-0.5 font-mono text-[11px] font-medium text-accent hover:underline cursor-pointer"
+              @click="focusedShelf = shelf.id"
+            >
+              See all →
+            </button>
+          </div>
         </header>
 
-        <div class="p-4">
+        <div class="p-3 sm:p-4">
           <div
             v-if="shelfErrors[shelf.id]"
             role="alert"
@@ -328,23 +542,31 @@ watch(
           >
             No matching titles in this shelf.
           </div>
-          <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-            <ObiPosterPlate
+          <div
+            v-else
+            :ref="(el) => setRailRef(shelf.id, el)"
+            class="flex gap-2.5 sm:gap-3 overflow-x-auto snap-x snap-mandatory scroll-smooth pb-1"
+          >
+            <div
               v-for="entry in filteredEntries(shelf.id)"
               :key="`${shelf.id}-${entry.tmdb_id}`"
-              :title="entry.title"
-              :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
-              :poster-url="entry.poster_url"
-              :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-              :status="entry.in_library ? 'ok' : 'accent'"
-              :versions="[
-                {
-                  label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
-                  status: entry.in_library ? 'ok' : 'accent',
-                },
-              ]"
-              @select="handleCardSelect(entry)"
-            />
+              class="w-[116px] sm:w-[144px] md:w-[156px] lg:w-[164px] shrink-0 snap-start"
+            >
+              <ObiPosterPlate
+                :title="entry.title"
+                :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
+                :poster-url="entry.poster_url"
+                :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+                :status="entry.in_library ? 'ok' : 'accent'"
+                :versions="[
+                  {
+                    label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
+                    status: entry.in_library ? 'ok' : 'accent',
+                  },
+                ]"
+                @select="handleCardSelect(entry)"
+              />
+            </div>
           </div>
         </div>
       </section>

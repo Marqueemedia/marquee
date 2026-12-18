@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import {
   AlertTriangle,
   Check,
@@ -50,6 +51,7 @@ const emit = defineEmits<{
   updateMonitored: [key: string, monitored: boolean];
   updateMonitorPreset: [key: string, preset: MonitorPreset];
   toggleTag: [key: string, tagId: string];
+  createTag: [key: string, name: string];
   updateFolderPath: [key: string, folderPath: string];
   updateRoutingMode: [key: string, mode: RoutingMode];
   applyRule: [key: string];
@@ -70,11 +72,17 @@ function selectEditionPreset(draft: DraftVersionTarget, preset: string): void {
   emit('updateEdition', draft.key, next);
 }
 
+const newTagInputs = ref<Record<string, string>>({});
+
+function submitNewTag(draftKey: string): void {
+  const raw = (newTagInputs.value[draftKey] ?? '').trim();
+  if (!raw) return;
+  emit('createTag', draftKey, raw);
+  newTagInputs.value = { ...newTagInputs.value, [draftKey]: '' };
+}
+
 function advancedSummary(draft: DraftVersionTarget): string {
   const parts: string[] = [];
-  if (draft.tagIds.length > 0) {
-    parts.push(`${draft.tagIds.length} ${draft.tagIds.length === 1 ? 'tag' : 'tags'}`);
-  }
   if (draft.folderPathTouched || (draft.folderPath.trim() && draft.folderPath.trim() !== props.baseFolderName.trim())) {
     parts.push('Custom folder');
   }
@@ -355,6 +363,52 @@ function advancedSummary(draft: DraftVersionTarget): string {
               </option>
             </select>
           </div>
+
+          <!-- Tags (always visible, with inline tag creation) -->
+          <div class="min-w-0 space-y-1.5 sm:col-span-2">
+            <label :for="`add-tag-input-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
+              Tags (optional)
+            </label>
+            <div v-if="tags.length > 0" class="flex flex-wrap gap-1.5">
+              <button
+                v-for="tag in tags"
+                :key="String(tag.id)"
+                type="button"
+                :disabled="draft.created || submitting"
+                class="min-h-9 sm:min-h-0 px-2.5 py-1 sm:px-2 sm:py-0.5 text-xs font-mono border rounded-chip transition-colors cursor-pointer disabled:opacity-50"
+                :class="
+                  draft.tagIds.includes(String(tag.id))
+                    ? 'border-accent bg-accent text-accent-fg'
+                    : 'border-border bg-card text-fg hover:border-border-strong'
+                "
+                @click="emit('toggleTag', draft.key, String(tag.id))"
+              >
+                #{{ tag.name }}
+              </button>
+            </div>
+            <div v-if="!draft.created" class="flex items-center gap-1.5">
+              <input
+                :id="`add-tag-input-${draft.key}`"
+                v-model="newTagInputs[draft.key]"
+                data-testid="version-new-tag-input"
+                type="text"
+                :disabled="submitting"
+                placeholder="Add new tag (e.g. kids, 4k, anime)..."
+                class="h-9 sm:h-7 flex-1 min-w-0 border border-border bg-card px-2 font-mono text-base sm:text-xs text-fg rounded-ui focus:border-border-strong focus:outline-none disabled:opacity-60"
+                @keydown.enter.prevent="submitNewTag(draft.key)"
+              />
+              <button
+                type="button"
+                data-testid="version-add-tag-btn"
+                :disabled="submitting || !(newTagInputs[draft.key] ?? '').trim()"
+                class="inline-flex h-9 sm:h-7 shrink-0 items-center gap-1 border border-border bg-card px-2.5 text-xs font-medium text-fg hover:border-border-strong rounded-ui cursor-pointer disabled:opacity-50"
+                @click="submitNewTag(draft.key)"
+              >
+                <Plus class="h-3 w-3" />
+                Add
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- Strict targeting hint -->
@@ -400,33 +454,14 @@ function advancedSummary(draft: DraftVersionTarget): string {
               />
             </div>
 
-            <!-- Per-Version Tags -->
-            <div v-if="tags.length > 0" class="space-y-1.5">
-              <span class="block font-mono text-[10px] uppercase tracking-wider text-muted">Tags</span>
-              <div class="flex flex-wrap gap-1.5">
-                <button
-                  v-for="tag in tags"
-                  :key="String(tag.id)"
-                  type="button"
-                  :disabled="draft.created || submitting"
-                  class="min-h-9 sm:min-h-0 px-2.5 py-1 sm:px-2 sm:py-0.5 text-xs font-mono border rounded-chip transition-colors cursor-pointer disabled:opacity-50"
-                  :class="
-                    draft.tagIds.includes(String(tag.id))
-                      ? 'border-accent bg-accent text-accent-fg'
-                      : 'border-border bg-card text-fg hover:border-border-strong'
-                  "
-                  @click="emit('toggleTag', draft.key, String(tag.id))"
-                >
-                  #{{ tag.name }}
-                </button>
-              </div>
-            </div>
-
-            <!-- Per-Version Folder Path + Routing Mode -->
+            <!-- Per-Version Folder Override (only shown for multi-version adds) + Routing Mode -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div class="min-w-0 space-y-1">
+              <div
+                v-if="drafts.length > 1 || existingLibraryIds.includes(draft.libraryId) || draft.folderPathTouched"
+                class="min-w-0 space-y-1"
+              >
                 <label :for="`add-folder-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
-                  Version Folder Path
+                  Custom Folder Override
                 </label>
                 <input
                   :id="`add-folder-${draft.key}`"
@@ -440,7 +475,14 @@ function advancedSummary(draft: DraftVersionTarget): string {
                 />
               </div>
 
-              <div class="min-w-0 space-y-1">
+              <div
+                class="min-w-0 space-y-1"
+                :class="
+                  drafts.length > 1 || existingLibraryIds.includes(draft.libraryId) || draft.folderPathTouched
+                    ? ''
+                    : 'sm:col-span-2'
+                "
+              >
                 <label :for="`add-rmode-${draft.key}`" class="block font-mono text-[10px] uppercase tracking-wider text-muted">
                   Routing Mode
                 </label>

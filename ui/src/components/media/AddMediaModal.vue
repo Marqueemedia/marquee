@@ -11,6 +11,7 @@ import {
   type MediaType,
 } from '@/api/media';
 import { getAutomationSettings } from '@/api/settings';
+import { createTag } from '@/api/tags';
 import {
   createTarget,
   type MinimumAvailability,
@@ -302,6 +303,28 @@ function clearSelection(): void {
   }
 }
 
+async function handleCreateTag(draftKey: string, rawName: string): Promise<void> {
+  const name = rawName.trim();
+  if (!name) return;
+  const existing = tags.value.find((t) => t.name.toLowerCase() === name.toLowerCase());
+  if (existing) {
+    const draft = drafts.value.find((d) => d.key === draftKey);
+    if (draft && !draft.tagIds.includes(String(existing.id))) {
+      toggleDraftTag(draftKey, String(existing.id));
+    }
+    return;
+  }
+  try {
+    const created = await createTag({ name });
+    if (!tags.value.some((t) => String(t.id) === String(created.id))) {
+      tags.value = [...tags.value, created];
+    }
+    toggleDraftTag(draftKey, String(created.id));
+  } catch (err) {
+    errorMsg.value = err instanceof ApiClientError ? err.message : 'Failed to create tag.';
+  }
+}
+
 watch(
   () => props.open,
   async (isOpen) => {
@@ -535,6 +558,7 @@ onBeforeUnmount(() => {
             @update-monitored="updateDraftMonitored"
             @update-monitor-preset="updateDraftMonitorPreset"
             @toggle-tag="toggleDraftTag"
+            @create-tag="handleCreateTag"
             @update-folder-path="updateDraftFolderPath"
             @update-routing-mode="updateDraftRoutingMode"
             @apply-rule="applyDraftRoutingRule"

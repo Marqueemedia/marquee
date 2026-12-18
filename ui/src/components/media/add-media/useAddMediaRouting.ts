@@ -522,10 +522,7 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
     draft.label = nextLabel;
-    draft.labelTouched = nextLabel.trim().length > 0;
-    if (!draft.labelTouched) {
-      recomputeAutoLabels();
-    }
+    draft.labelTouched = true;
     recomputeAutoFolderPaths();
   }
 
