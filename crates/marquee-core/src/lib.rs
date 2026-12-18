@@ -8,6 +8,7 @@ pub mod events;
 pub mod external_auth;
 pub mod iam;
 pub mod importer;
+pub mod invites;
 pub mod jobs;
 pub mod libraries;
 pub mod media_fs;
@@ -83,6 +84,10 @@ pub use importer::{
     JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP, ManualImportCandidateView,
     OrganizeApplyBulkJobHandler,
     OrganizeApplyJobHandler, OrganizeApplyReport, OrganizePreviewItem,
+};
+pub use invites::{
+    AcceptLocalInviteInput, CreateInviteInput, InviteService, InviteStatus, PublicInvitePreview,
+    UserInviteView, user_invite_code_aad,
 };
 pub use jobs::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobEngine, JobHandler, JobScheduleView,

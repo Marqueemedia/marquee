@@ -1,6 +1,6 @@
 mod forward_auth;
 mod grants;
-mod identity;
+pub(crate) mod identity;
 mod jellyfin;
 mod oidc;
 mod plex;

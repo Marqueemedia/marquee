@@ -4,8 +4,8 @@ use std::str::FromStr;
 use chrono::{DateTime, Duration, Utc};
 use marquee_db::entities::{
     media_request_seasons, media_requests, quality_profiles, role_permissions,
-    role_request_profile_grants, role_request_quotas, roles, user_request_profile_grants,
-    user_request_quotas, user_roles, users,
+    role_request_profile_grants, role_request_quotas, roles, user_identities,
+    user_request_profile_grants, user_request_quotas, user_roles, users,
 };
 use marquee_domain::{
     EffectiveProfileGrant, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, MediaType,
@@ -43,7 +43,7 @@ pub(super) fn is_unlimited_quota(principal: &AuthPrincipal) -> bool {
         || principal.has_permission("requests.unlimited")
 }
 
-fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), CoreError> {
+pub(crate) fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), CoreError> {
     if let Some(lim) = spec.movie_limit
         && lim < 0
     {
@@ -407,6 +407,8 @@ impl RequestService {
 
     pub async fn list_user_policies(&self) -> Result<Vec<UserRequestPolicyView>, CoreError> {
         let conn = self.db.read().conn();
+        let req_settings = self.get_settings().await?;
+        let now = Utc::now();
         let all_users = users::Entity::find()
             .order_by_asc(users::Column::Username)
             .all(conn)
@@ -418,6 +420,7 @@ impl RequestService {
             .map(|r| (r.id, r.name))
             .collect();
         let all_user_roles = user_roles::Entity::find().all(conn).await?;
+        let all_identities = user_identities::Entity::find().all(conn).await?;
         let all_overrides = user_request_profile_grants::Entity::find()
             .order_by_asc(user_request_profile_grants::Column::MediaType)
             .order_by_asc(user_request_profile_grants::Column::QualityProfileId)
@@ -432,17 +435,34 @@ impl RequestService {
                 .collect();
 
         let mut roles_by_user: HashMap<String, Vec<String>> = HashMap::new();
+        let mut role_ids_by_user: HashMap<String, Vec<RoleId>> = HashMap::new();
         for link in all_user_roles {
             if let Some(name) = all_roles.get(&link.role_id) {
                 roles_by_user
-                    .entry(link.user_id)
+                    .entry(link.user_id.clone())
                     .or_default()
                     .push(name.clone());
+                role_ids_by_user
+                    .entry(link.user_id)
+                    .or_default()
+                    .push(RoleId::new(link.role_id));
             }
         }
         for list in roles_by_user.values_mut() {
             list.sort();
             list.dedup();
+        }
+        for list in role_ids_by_user.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+
+        let mut idents_by_user: HashMap<String, Vec<user_identities::Model>> = HashMap::new();
+        for ident in all_identities {
+            idents_by_user
+                .entry(ident.user_id.clone())
+                .or_default()
+                .push(ident);
         }
 
         let mut ov_by_user: HashMap<String, Vec<UserProfileGrantOverrideSpec>> = HashMap::new();
@@ -468,11 +488,26 @@ impl RequestService {
             let Ok(user_id) = u.id.parse::<UserId>() else {
                 continue;
             };
+            let user_idents = idents_by_user.remove(&u.id).unwrap_or_default();
+            let (auth_providers, plex_watchlist_connected, plex_token_stale) =
+                summarize_user_auth_providers(u.password_hash.as_deref(), &user_idents);
+            let quota_usage = match crate::auth::load_principal_conn(conn, &u).await {
+                Ok(principal) => {
+                    compute_user_quota_conn(conn, &principal, &req_settings, now).await?
+                }
+                Err(_) => empty_quota_status(&req_settings),
+            };
             let q = all_quotas.get(&u.id);
             views.push(UserRequestPolicyView {
                 user_id,
                 username: u.username,
+                email: u.email,
+                disabled: u.disabled,
+                role_ids: role_ids_by_user.remove(&u.id).unwrap_or_default(),
                 roles: roles_by_user.remove(&u.id).unwrap_or_default(),
+                auth_providers,
+                plex_watchlist_connected,
+                plex_token_stale,
                 profile_overrides: ov_by_user.remove(&u.id).unwrap_or_default(),
                 quota_override: q
                     .map(|row| QuotaOverrideSpec {
@@ -482,6 +517,7 @@ impl RequestService {
                         tv_window_days: row.tv_window_days,
                     })
                     .unwrap_or_default(),
+                quota_usage,
                 plex_auto_request_movies: q.map(|r| r.plex_auto_request_movies).unwrap_or(false),
                 plex_auto_request_tv: q.map(|r| r.plex_auto_request_tv).unwrap_or(false),
             });
@@ -491,23 +527,27 @@ impl RequestService {
 
     pub async fn get_user_policy(&self, user_id: UserId) -> Result<UserRequestPolicyView, CoreError> {
         let conn = self.db.read().conn();
+        let req_settings = self.get_settings().await?;
         let uid_str = user_id.to_string();
         let Some(user) = users::Entity::find_by_id(&uid_str).one(conn).await? else {
             return Err(CoreError::NotFound(format!("User {user_id} not found")));
         };
 
-        let role_ids: Vec<i64> = user_roles::Entity::find()
+        let mut role_ids_raw: Vec<i64> = user_roles::Entity::find()
             .filter(user_roles::Column::UserId.eq(&uid_str))
             .all(conn)
             .await?
             .into_iter()
             .map(|l| l.role_id)
             .collect();
-        let mut role_names = if role_ids.is_empty() {
+        role_ids_raw.sort_unstable();
+        role_ids_raw.dedup();
+        let role_ids: Vec<RoleId> = role_ids_raw.iter().copied().map(RoleId::new).collect();
+        let mut role_names = if role_ids_raw.is_empty() {
             Vec::new()
         } else {
             roles::Entity::find()
-                .filter(roles::Column::Id.is_in(role_ids))
+                .filter(roles::Column::Id.is_in(role_ids_raw))
                 .all(conn)
                 .await?
                 .into_iter()
@@ -515,6 +555,20 @@ impl RequestService {
                 .collect()
         };
         role_names.sort();
+
+        let idents = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(&uid_str))
+            .all(conn)
+            .await?;
+        let (auth_providers, plex_watchlist_connected, plex_token_stale) =
+            summarize_user_auth_providers(user.password_hash.as_deref(), &idents);
+
+        let quota_usage = match crate::auth::load_principal_conn(conn, &user).await {
+            Ok(principal) => {
+                compute_user_quota_conn(conn, &principal, &req_settings, Utc::now()).await?
+            }
+            Err(_) => empty_quota_status(&req_settings),
+        };
 
         let ov_rows = user_request_profile_grants::Entity::find()
             .filter(user_request_profile_grants::Column::UserId.eq(&uid_str))
@@ -544,7 +598,13 @@ impl RequestService {
         Ok(UserRequestPolicyView {
             user_id,
             username: user.username,
+            email: user.email,
+            disabled: user.disabled,
+            role_ids,
             roles: role_names,
+            auth_providers,
+            plex_watchlist_connected,
+            plex_token_stale,
             profile_overrides,
             quota_override: q
                 .as_ref()
@@ -555,6 +615,7 @@ impl RequestService {
                     tv_window_days: row.tv_window_days,
                 })
                 .unwrap_or_default(),
+            quota_usage,
             plex_auto_request_movies: q
                 .as_ref()
                 .map(|r| r.plex_auto_request_movies)
@@ -796,7 +857,7 @@ async fn validate_and_dedup_role_grants<C: ConnectionTrait>(
     Ok(out)
 }
 
-async fn validate_and_dedup_user_overrides<C: ConnectionTrait>(
+pub(crate) async fn validate_and_dedup_user_overrides<C: ConnectionTrait>(
     conn: &C,
     overrides: Vec<UserProfileGrantOverrideSpec>,
 ) -> Result<Vec<UserProfileGrantOverrideSpec>, CoreError> {
@@ -1115,4 +1176,71 @@ pub(super) async fn compute_user_quota_conn<C: ConnectionTrait>(
         tv: tv_bucket,
         tv_quota_mode: settings.tv_quota_mode,
     })
+}
+
+fn summarize_user_auth_providers(
+    password_hash: Option<&str>,
+    idents: &[user_identities::Model],
+) -> (Vec<String>, bool, bool) {
+    let mut providers = BTreeSet::new();
+    if password_hash.is_some_and(|h| !h.trim().is_empty()) {
+        providers.insert("local".to_string());
+    }
+    let mut plex_connected = false;
+    let mut plex_stale = false;
+    for ident in idents {
+        let p = ident.provider.trim().to_ascii_lowercase();
+        if !p.is_empty() {
+            providers.insert(p.clone());
+        }
+        if p == "plex" {
+            let has_token = ident
+                .access_token_enc
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let is_stale = ident
+                .metadata_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("token_stale").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            if has_token {
+                plex_connected = true;
+            }
+            if is_stale {
+                plex_stale = true;
+            }
+        }
+    }
+    (providers.into_iter().collect(), plex_connected, plex_stale)
+}
+
+fn empty_quota_status(settings: &RequestSettings) -> UserQuotaStatus {
+    UserQuotaStatus {
+        movie: QuotaBucketUsage {
+            limit: settings.movie_limit,
+            window_days: settings.movie_window_days,
+            used: 0,
+            remaining: if settings.movie_limit == 0 {
+                None
+            } else {
+                Some(settings.movie_limit)
+            },
+            unlimited: settings.movie_limit == 0,
+            resets_at: None,
+        },
+        tv: QuotaBucketUsage {
+            limit: settings.tv_limit,
+            window_days: settings.tv_window_days,
+            used: 0,
+            remaining: if settings.tv_limit == 0 {
+                None
+            } else {
+                Some(settings.tv_limit)
+            },
+            unlimited: settings.tv_limit == 0,
+            resets_at: None,
+        },
+        tv_quota_mode: settings.tv_quota_mode,
+    }
 }

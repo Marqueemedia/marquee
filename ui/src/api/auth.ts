@@ -14,6 +14,9 @@ export type OidcStartDto = Schema<'OidcStartDto'>;
 export type PlexLoginPinDto = Schema<'PlexLoginPinDto'>;
 export type PlexLoginPollDto = Schema<'PlexLoginPollDto'>;
 export type PlexPollBody = Schema<'PlexPollBody'>;
+export type PublicInviteStatusDto = Schema<'PublicInviteStatusDto'>;
+export type PublicInvitePreviewResponse = Schema<'PublicInvitePreviewResponse'>;
+export type AcceptLocalInviteBody = Schema<'AcceptLocalInviteBody'>;
 
 /** Arbitrary JSON preferences blob persisted per user (server caps it at 64 KiB). */
 export type UserPreferences = Record<string, unknown>;
@@ -75,6 +78,28 @@ export function startPlexLogin(): Promise<PlexLoginPinDto> {
 
 export function pollPlexLogin(pinId: number): Promise<PlexLoginPollDto> {
   return api.post('/api/v1/auth/plex/poll', { body: { pin_id: pinId } });
+}
+
+export function previewInvite(code: string, signal?: AbortSignal): Promise<PublicInvitePreviewResponse> {
+  return api.get('/api/v1/auth/invites/{code}', { path: { code }, signal });
+}
+
+export function acceptLocalInvite(
+  code: string,
+  body: AcceptLocalInviteBody,
+): Promise<PrincipalResponse> {
+  return api.post('/api/v1/auth/invites/{code}/accept-local', { path: { code }, body });
+}
+
+export function startPlexInvite(code: string): Promise<PlexLoginPinDto> {
+  return api.post('/api/v1/auth/invites/{code}/plex/start', { path: { code } });
+}
+
+export function pollPlexInvite(code: string, pinId: number): Promise<PlexLoginPollDto> {
+  return api.post('/api/v1/auth/invites/{code}/plex/poll', {
+    path: { code },
+    body: { pin_id: pinId },
+  });
 }
 
 /** Cookie-session only: API-key principals receive 403. */

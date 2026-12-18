@@ -5,6 +5,8 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
+import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
+import InviteAcceptView from '@/views/auth/InviteAcceptView.vue';
 import RequestsView from '@/views/activity/RequestsView.vue';
 import DashboardView from '@/views/dashboard/DashboardView.vue';
 import RequestsSettingsView from '@/views/settings/RequestsSettingsView.vue';
@@ -27,6 +29,13 @@ const mockListUserRequestPolicies = vi.fn();
 const mockPutUserRequestPolicy = vi.fn();
 const mockGetAccountRequestPreferences = vi.fn();
 const mockPutAccountRequestPreferences = vi.fn();
+const mockListInvites = vi.fn();
+const mockCreateInvite = vi.fn();
+const mockRevokeInvite = vi.fn();
+const mockPreviewInvite = vi.fn();
+const mockAcceptLocalInvite = vi.fn();
+const mockStartPlexInvite = vi.fn();
+const mockPollPlexInvite = vi.fn();
 
 const mockListWatchlist = vi.fn();
 const mockAddWatchlistItem = vi.fn();
@@ -63,7 +72,21 @@ vi.mock('@/api/requests', () => ({
   putUserRequestPolicy: (...a: unknown[]) => mockPutUserRequestPolicy(...a),
   getAccountRequestPreferences: (...a: unknown[]) => mockGetAccountRequestPreferences(...a),
   putAccountRequestPreferences: (...a: unknown[]) => mockPutAccountRequestPreferences(...a),
+  listInvites: (...a: unknown[]) => mockListInvites(...a),
+  createInvite: (...a: unknown[]) => mockCreateInvite(...a),
+  revokeInvite: (...a: unknown[]) => mockRevokeInvite(...a),
 }));
+
+vi.mock('@/api/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/auth')>();
+  return {
+    ...actual,
+    previewInvite: (...a: unknown[]) => mockPreviewInvite(...a),
+    acceptLocalInvite: (...a: unknown[]) => mockAcceptLocalInvite(...a),
+    startPlexInvite: (...a: unknown[]) => mockStartPlexInvite(...a),
+    pollPlexInvite: (...a: unknown[]) => mockPollPlexInvite(...a),
+  };
+});
 
 vi.mock('@/api/watchlist', () => ({
   listWatchlist: (...a: unknown[]) => mockListWatchlist(...a),
@@ -365,7 +388,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     expect(mockApproveRequest).toHaveBeenCalledWith('10', {});
   });
 
-  it('RequestsSettingsView loads and saves general defaults and displays role/user tabs', async () => {
+  it('RequestsSettingsView renders Users tab by default and saves Global Defaults on Defaults & Roles tab', async () => {
     setRolePermissions(['Admin'], ['system.settings', 'system.users', 'requests.manage']);
     mockGetRequestSettings.mockResolvedValue({
       enabled: true,
@@ -387,7 +410,7 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
       {
         role_id: '4',
         role_name: 'Requester',
-        is_system: true,
+        is_system: false,
         permissions: ['library.view', 'requests.create'],
         profile_grants: [{ media_type: 'movie', quality_profile_id: '1', auto_approve: false }],
         quota: { movie_limit: 3, movie_window_days: 7, tv_limit: null, tv_window_days: null },
@@ -397,13 +420,25 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
       {
         user_id: '00000000-0000-0000-0000-000000000042',
         username: 'alice',
+        email: 'alice@example.test',
+        disabled: false,
+        role_ids: ['4'],
         roles: ['Requester'],
+        auth_providers: ['plex'],
+        plex_watchlist_connected: true,
+        plex_token_stale: false,
         profile_overrides: [],
         quota_override: { movie_limit: null, movie_window_days: null, tv_limit: null, tv_window_days: null },
+        quota_usage: {
+          movie: { limit: 3, window_days: 7, used: 1, remaining: 2, unlimited: false, resets_at: null },
+          tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+          tv_quota_mode: 'season',
+        },
         plex_auto_request_movies: false,
         plex_auto_request_tv: false,
       },
     ]);
+    mockListInvites.mockResolvedValue([]);
 
     const wrapper = mount(RequestsSettingsView, {
       global: {
@@ -413,12 +448,108 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     });
     await flushPromises();
 
+    // Default tab is Users showing enriched roster + Plex Watchlist pill + live quota
+    expect(wrapper.text()).toContain('alice');
+    expect(wrapper.text()).toContain('Plex Watchlist');
+    expect(wrapper.text()).toContain('Movies: 1/3 (7d)');
+    expect(wrapper.text()).toContain('Import from Plex');
+    expect(wrapper.text()).toContain('Invites');
+
+    // Switch to Defaults & Roles tab and submit global defaults
+    const defaultsTab = wrapper.findAll('button').find((b) => b.text().includes('Defaults & Roles'));
+    expect(defaultsTab).toBeTruthy();
+    await defaultsTab!.trigger('click');
+    await flushPromises();
+
     expect(wrapper.text()).toContain('Global Request Defaults');
     await wrapper.find('form').trigger('submit');
     await flushPromises();
     expect(mockUpdateRequestSettings).toHaveBeenCalledWith(
       expect.objectContaining({ movie_limit: 5, tv_quota_mode: 'season' }),
     );
+  });
+
+  it('ProfileGrantsPicker ticks profiles, toggles auto-approve, and computes deny/grant overrides', async () => {
+    const wrapper = mount(ProfileGrantsPicker, {
+      props: {
+        mode: 'user',
+        profiles: [
+          { id: '1', name: 'HD-1080p', media_type: 'movie' } as never,
+          { id: '2', name: '4K Remux', media_type: 'movie' } as never,
+        ],
+        inheritedGrants: [{ media_type: 'movie', quality_profile_id: '1', auto_approve: false }],
+        userOverrides: [],
+        roleLabel: 'Requester',
+      },
+    });
+
+    expect(wrapper.text()).toContain('HD-1080p');
+    await wrapper.find('button').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('from Requester');
+    const checkboxes = wrapper.findAll('input[type="checkbox"]');
+    expect(checkboxes.length).toBe(2);
+
+    // Tick 4K Remux -> emits grant override
+    await checkboxes[1]!.setValue(true);
+    const emittedGrants = wrapper.emitted('update:userOverrides');
+    expect(emittedGrants?.[0]?.[0]).toEqual([
+      { media_type: 'movie', quality_profile_id: '2', effect: 'grant', auto_approve: false },
+    ]);
+
+    // Untick inherited HD-1080p -> emits deny override
+    await checkboxes[0]!.setValue(false);
+    expect(emittedGrants?.[1]?.[0]).toEqual([
+      { media_type: 'movie', quality_profile_id: '1', effect: 'deny', auto_approve: null },
+    ]);
+  });
+
+  it('InviteAcceptView previews invite, renders Plex + local options, and handles expired links', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div>Home</div>' } },
+        { path: '/login', component: { template: '<div>Login</div>' } },
+      ],
+    });
+    mockPreviewInvite.mockResolvedValueOnce({
+      valid: true,
+      status: 'active',
+      label: 'Family 4K',
+      role_name: 'Requester',
+      allow_local: true,
+      allow_plex: true,
+      expires_at: null,
+      remaining_uses: 1,
+    });
+
+    const wrapper = mount(InviteAcceptView, {
+      props: { code: 'tok123' },
+      global: { plugins: [router, i18n] },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Family 4K');
+    expect(wrapper.text()).toContain('Continue with Plex');
+    expect(wrapper.text()).toContain('Create Account');
+
+    mockPreviewInvite.mockResolvedValueOnce({
+      valid: false,
+      status: 'expired',
+      label: 'Old Link',
+      role_name: 'Requester',
+      allow_local: true,
+      allow_plex: false,
+      expires_at: '2025-01-01T00:00:00Z',
+      remaining_uses: 0,
+    });
+    const expiredWrapper = mount(InviteAcceptView, {
+      props: { code: 'oldtok' },
+      global: { plugins: [router, i18n] },
+    });
+    await flushPromises();
+    expect(expiredWrapper.text()).toContain('expired');
   });
 
   it('PlexWatchlistAccountCard displays status, triggers Sync Now, and updates auto-request toggles', async () => {

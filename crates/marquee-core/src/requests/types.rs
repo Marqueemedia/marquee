@@ -124,9 +124,16 @@ pub struct UpdateRoleRequestPolicyInput {
 pub struct UserRequestPolicyView {
     pub user_id: UserId,
     pub username: String,
+    pub email: Option<String>,
+    pub disabled: bool,
+    pub role_ids: Vec<RoleId>,
     pub roles: Vec<String>,
+    pub auth_providers: Vec<String>,
+    pub plex_watchlist_connected: bool,
+    pub plex_token_stale: bool,
     pub profile_overrides: Vec<UserProfileGrantOverrideSpec>,
     pub quota_override: QuotaOverrideSpec,
+    pub quota_usage: UserQuotaStatus,
     pub plex_auto_request_movies: bool,
     pub plex_auto_request_tv: bool,
 }

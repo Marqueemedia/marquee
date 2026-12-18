@@ -100,6 +100,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/invites/{code}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["preview_invite"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/invites/{code}/accept-local": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["accept_local_invite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/invites/{code}/plex/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["plex_invite_poll"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/invites/{code}/plex/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["plex_invite_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/jellyfin/login": {
         parameters: {
             query?: never;
@@ -1247,6 +1311,38 @@ export interface paths {
         put?: never;
         post: operations["test_indexer"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_invites"];
+        put?: never;
+        post: operations["create_invite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revoke_invite"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3688,6 +3784,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AcceptLocalInviteBody: {
+            email?: string | null;
+            password: string;
+            username: string;
+        };
         /** @enum {string} */
         ActivityEventType: "grabbed" | "imported" | "upgraded" | "failed" | "blocklisted" | "import_failed" | "relocated" | "deleted";
         /** @example 1 */
@@ -4195,6 +4296,20 @@ export interface components {
         };
         CreateBackupBody: {
             label?: string | null;
+        };
+        CreateInviteBody: {
+            allow_local?: boolean;
+            allow_plex?: boolean;
+            /** Format: int64 */
+            expires_in_hours?: number | null;
+            label?: string | null;
+            /** Format: int32 */
+            max_uses?: number | null;
+            plex_auto_request_movies?: boolean;
+            plex_auto_request_tv?: boolean;
+            profile_overrides?: components["schemas"]["UserProfileGrantOverrideSpec"][];
+            quota_override?: components["schemas"]["QuotaOverrideSpec"];
+            role_id?: components["schemas"]["RoleId"] | null;
         };
         CreateLibraryBody: {
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
@@ -4940,6 +5055,8 @@ export interface components {
             result_count: number;
             status: string;
         };
+        /** @enum {string} */
+        InviteStatusDto: "active" | "used_up" | "expired" | "revoked";
         JellyfinAuthConfigDto: {
             allow_insecure_tls?: boolean;
             auto_provision?: boolean;
@@ -6286,6 +6403,20 @@ export interface components {
             plex_callback_url: string;
             suggestions: string[];
         };
+        PublicInvitePreviewResponse: {
+            allow_local: boolean;
+            allow_plex: boolean;
+            /** Format: date-time */
+            expires_at?: string | null;
+            label?: string | null;
+            /** Format: int32 */
+            remaining_uses?: number | null;
+            role_name: string;
+            status: components["schemas"]["PublicInviteStatusDto"];
+            valid: boolean;
+        };
+        /** @enum {string} */
+        PublicInviteStatusDto: "active" | "used_up" | "expired" | "revoked";
         /** @example 1 */
         QualityDefinitionId: string;
         QualityDefinitionResponse: {
@@ -7740,6 +7871,34 @@ export interface components {
             provider: string;
             provider_subject: string;
         };
+        /** @example 1 */
+        UserInviteId: string;
+        UserInviteResponse: {
+            allow_local: boolean;
+            allow_plex: boolean;
+            code?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            created_by_user_id?: components["schemas"]["UserId"] | null;
+            created_by_username?: string | null;
+            /** Format: date-time */
+            expires_at?: string | null;
+            id: components["schemas"]["UserInviteId"];
+            label?: string | null;
+            /** Format: int32 */
+            max_uses?: number | null;
+            plex_auto_request_movies: boolean;
+            plex_auto_request_tv: boolean;
+            profile_overrides: components["schemas"]["UserProfileGrantOverrideSpec"][];
+            quota_override: components["schemas"]["QuotaOverrideSpec"];
+            /** Format: date-time */
+            revoked_at?: string | null;
+            role_id: components["schemas"]["RoleId"];
+            role_name: string;
+            status: components["schemas"]["InviteStatusDto"];
+            /** Format: int32 */
+            uses_count: number;
+        };
         UserProfileGrantOverrideSpec: {
             /** @description `None` preserves the inherited auto-approve behavior (role grant or `requests.auto_approve`). */
             auto_approve?: boolean | null;
@@ -7753,10 +7912,17 @@ export interface components {
             tv_quota_mode: components["schemas"]["TvQuotaMode"];
         };
         UserRequestPolicyResponse: {
+            auth_providers: string[];
+            disabled: boolean;
+            email?: string | null;
             plex_auto_request_movies: boolean;
             plex_auto_request_tv: boolean;
+            plex_token_stale: boolean;
+            plex_watchlist_connected: boolean;
             profile_overrides: components["schemas"]["UserProfileGrantOverrideSpec"][];
             quota_override: components["schemas"]["QuotaOverrideSpec"];
+            quota_usage: components["schemas"]["UserQuotaStatusResponse"];
+            role_ids: components["schemas"]["RoleId"][];
             roles: string[];
             user_id: components["schemas"]["UserId"];
             username: string;
@@ -8198,6 +8364,250 @@ export interface operations {
             };
             /** @description Untrusted proxy or Forward-Auth disabled */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    preview_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Shareable invite token */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Invite metadata and allowed onboarding methods */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicInvitePreviewResponse"];
+                };
+            };
+            /** @description Invite not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    accept_local_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Shareable invite token */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AcceptLocalInviteBody"];
+            };
+        };
+        responses: {
+            /** @description Account created and session cookie established */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrincipalResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Local sign-up not enabled for this invite */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invite not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invite unavailable or username taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    plex_invite_poll: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Shareable invite token */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlexPollBody"];
+            };
+        };
+        responses: {
+            /** @description Plex invite poll result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlexLoginPollDto"];
+                };
+            };
+            /** @description Invalid PIN */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description PIN unknown, expired, or missing cookie */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description PIN mismatch */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Plex account already registered or invite unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    plex_invite_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Shareable invite token */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plex PIN created for invite onboarding */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlexLoginPinDto"];
+                };
+            };
+            /** @description Plex sign-up not enabled for this invite */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invite not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invite expired, revoked, or exhausted */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10901,6 +11311,116 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IndexerCapabilities"];
+                };
+            };
+        };
+    };
+    list_invites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of shareable user invites */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserInviteResponse"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInviteBody"];
+            };
+        };
+        responses: {
+            /** @description Shareable user invite created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserInviteResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revoke_invite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Invite ID */
+                id: components["schemas"]["UserInviteId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Invite revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invite not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

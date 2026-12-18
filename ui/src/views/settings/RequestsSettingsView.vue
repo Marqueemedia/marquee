@@ -3,22 +3,30 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   AlertCircle,
+  AlertTriangle,
+  BookmarkCheck,
   CheckCircle2,
-  Film,
+  Download,
+  Link2,
   Loader2,
   Pencil,
   Save,
   Shield,
   Sliders,
-  Tv,
+  UserPlus,
   Users,
+  Zap,
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
-import type { PageTabItem } from '@/components/primitives/types';
+import BulkPlexImportModal from '@/components/settings/requests/BulkPlexImportModal.vue';
+import InvitesModal from '@/components/settings/requests/InvitesModal.vue';
+import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
+import { createUser, updateUser } from '@/api/iam';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import {
   getRequestSettings,
+  listInvites,
   listRoleRequestPolicies,
   listUserRequestPolicies,
   putRoleRequestPolicy,
@@ -31,12 +39,20 @@ import {
   type UserRequestPolicyResponse,
 } from '@/api/requests';
 import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
 
-type SettingsTabId = 'general' | 'roles' | 'users';
-type GrantAutoMode = 'inherit' | 'auto' | 'manual';
-type UserProfileMode = 'inherit' | 'grant_inherit' | 'grant_auto' | 'grant_manual' | 'deny';
+type TabKey = 'users' | 'defaults';
 
-const activeTab = ref<SettingsTabId>('general');
+const auth = useAuthStore();
+const canEditSettings = computed(
+  () => auth.hasPermission('system.settings') || auth.hasPermission('requests.manage'),
+);
+const canEditPolicies = computed(
+  () => auth.hasPermission('system.users') || auth.hasPermission('requests.manage'),
+);
+const canManageIamUsers = computed(() => auth.hasPermission('system.users') && auth.canWrite);
+
+const activeTab = ref<TabKey>('users');
 const loading = ref(true);
 const loadError = ref('');
 const feedback = ref('');
@@ -45,8 +61,10 @@ const actionError = ref('');
 const profiles = ref<QualityProfileResponse[]>([]);
 const rolePolicies = ref<RoleRequestPolicyResponse[]>([]);
 const userPolicies = ref<UserRequestPolicyResponse[]>([]);
+const activeInvitesCount = ref(0);
+const userSearch = ref('');
 
-// General form
+// Global defaults form
 const savingGeneral = ref(false);
 const generalForm = reactive({
   enabled: true,
@@ -61,48 +79,75 @@ const generalForm = reactive({
   plex_watchlist_sync_interval_secs: 1800,
 });
 
-// Role policy edit modal
-const editingRole = ref<RoleRequestPolicyResponse | null>(null);
-const savingRole = ref(false);
-const roleModalError = ref('');
-const roleDraft = reactive({
-  movieGrants: {} as Record<string, GrantAutoMode | 'none'>,
-  seriesGrants: {} as Record<string, GrantAutoMode | 'none'>,
-  animeGrants: {} as Record<string, GrantAutoMode | 'none'>,
-  movie_limit: '' as string,
-  movie_window_days: '' as string,
-  tv_limit: '' as string,
-  tv_window_days: '' as string,
-});
-
-// User override edit modal
-const userSearch = ref('');
-const editingUser = ref<UserRequestPolicyResponse | null>(null);
-const savingUser = ref(false);
-const userModalError = ref('');
-const userDraft = reactive({
-  movieOverrides: {} as Record<string, UserProfileMode>,
-  seriesOverrides: {} as Record<string, UserProfileMode>,
-  animeOverrides: {} as Record<string, UserProfileMode>,
-  movie_limit: '' as string,
-  movie_window_days: '' as string,
-  tv_limit: '' as string,
-  tv_window_days: '' as string,
+// Top-bar modals
+const plexImportOpen = ref(false);
+const invitesOpen = ref(false);
+const addUserOpen = ref(false);
+const savingAddUser = ref(false);
+const addUserError = ref('');
+const addUserDraft = reactive({
+  username: '',
+  email: '',
+  password: '',
+  roleId: '',
+  profileOverrides: [] as UserProfileGrantOverrideSpec[],
+  movie_limit: '',
+  movie_window_days: '',
+  tv_limit: '',
+  tv_window_days: '',
   plex_auto_request_movies: false,
   plex_auto_request_tv: false,
 });
 
-const movieProfiles = computed(() =>
-  profiles.value.filter((p) => p.media_type === 'movie' || p.media_type === 'any'),
-);
-const seriesProfiles = computed(() =>
-  profiles.value.filter((p) => p.media_type === 'series' || p.media_type === 'any'),
-);
-const animeProfiles = computed(() =>
-  profiles.value.filter(
-    (p) => p.media_type === 'anime' || p.media_type === 'series' || p.media_type === 'any',
-  ),
-);
+// Role policy modal
+const editingRole = ref<RoleRequestPolicyResponse | null>(null);
+const savingRole = ref(false);
+const roleModalError = ref('');
+const roleDraft = reactive({
+  grants: [] as RoleProfileGrantSpec[],
+  movie_limit: '',
+  movie_window_days: '',
+  tv_limit: '',
+  tv_window_days: '',
+});
+
+// Edit user modal
+const editingUser = ref<UserRequestPolicyResponse | null>(null);
+const savingUser = ref(false);
+const userModalError = ref('');
+const userDraft = reactive({
+  roleId: '',
+  originalRoleId: '',
+  hasMultipleRoles: false,
+  profileOverrides: [] as UserProfileGrantOverrideSpec[],
+  movie_limit: '',
+  movie_window_days: '',
+  tv_limit: '',
+  tv_window_days: '',
+  plex_auto_request_movies: false,
+  plex_auto_request_tv: false,
+});
+
+const tabs = computed(() => [
+  { id: 'users', label: 'Users', count: userPolicies.value.length || undefined },
+  { id: 'defaults', label: 'Defaults & Roles', count: rolePolicies.value.length || undefined },
+]);
+
+const profileNameMap = computed(() => {
+  const m = new Map<string, string>();
+  for (const p of profiles.value) {
+    m.set(String(p.id), p.name);
+  }
+  return m;
+});
+
+const rolePolicyById = computed(() => {
+  const m = new Map<string, RoleRequestPolicyResponse>();
+  for (const rp of rolePolicies.value) {
+    m.set(String(rp.role_id), rp);
+  }
+  return m;
+});
 
 const filteredUsers = computed(() => {
   const q = userSearch.value.trim().toLowerCase();
@@ -110,18 +155,105 @@ const filteredUsers = computed(() => {
   return userPolicies.value.filter(
     (u) =>
       u.username.toLowerCase().includes(q) ||
-      u.roles.some((r) => r.toLowerCase().includes(q)),
+      (u.email ?? '').toLowerCase().includes(q) ||
+      u.roles.some((r) => r.toLowerCase().includes(q)) ||
+      u.auth_providers.some((p) => p.toLowerCase().includes(q)),
   );
 });
 
-const tabs = computed<PageTabItem[]>(() => [
-  { id: 'general', label: 'General & Defaults' },
-  { id: 'roles', label: 'Role Policies', badge: rolePolicies.value.length || null },
-  { id: 'users', label: 'User Overrides', badge: userPolicies.value.length || null },
-]);
+const addUserSelectedRole = computed(() =>
+  rolePolicyById.value.get(addUserDraft.roleId) ?? null,
+);
 
-function profileName(id: string | number): string {
-  return profiles.value.find((p) => String(p.id) === String(id))?.name ?? `Profile #${id}`;
+const editingUserInheritedGrants = computed<RoleProfileGrantSpec[]>(() => {
+  if (!editingUser.value) return [];
+  if (userDraft.roleId && !userDraft.hasMultipleRoles) {
+    return rolePolicyById.value.get(userDraft.roleId)?.profile_grants ?? [];
+  }
+  return mergeRoleGrants(editingUser.value.role_ids.map(String));
+});
+
+const editingUserRoleLabel = computed(() => {
+  if (!editingUser.value) return 'Role';
+  if (userDraft.roleId && !userDraft.hasMultipleRoles) {
+    return rolePolicyById.value.get(userDraft.roleId)?.role_name ?? 'Role';
+  }
+  return editingUser.value.roles.join(' / ') || 'Role';
+});
+
+function mergeRoleGrants(roleIds: string[]): RoleProfileGrantSpec[] {
+  const byKey = new Map<string, RoleProfileGrantSpec>();
+  for (const rid of roleIds) {
+    const rp = rolePolicyById.value.get(rid);
+    if (!rp) continue;
+    for (const g of rp.profile_grants) {
+      const k = `${g.media_type}:${g.quality_profile_id}`;
+      const existing = byKey.get(k);
+      if (!existing || g.auto_approve === true) {
+        byKey.set(k, { ...g });
+      }
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+function summarizeEffectiveProfiles(
+  u: UserRequestPolicyResponse,
+): { unrestricted: boolean; items: { key: string; label: string; auto: boolean }[] } {
+  if (u.roles.includes('Admin')) {
+    return { unrestricted: true, items: [] };
+  }
+  const inherited = mergeRoleGrants(u.role_ids.map(String));
+  const map = new Map<string, { mediaType: string; profileId: string; auto: boolean }>();
+  for (const g of inherited) {
+    map.set(`${g.media_type}:${g.quality_profile_id}`, {
+      mediaType: g.media_type,
+      profileId: String(g.quality_profile_id),
+      auto: g.auto_approve === true,
+    });
+  }
+  for (const ov of u.profile_overrides) {
+    const k = `${ov.media_type}:${ov.quality_profile_id}`;
+    if (ov.effect === 'deny') {
+      map.delete(k);
+    } else {
+      const prev = map.get(k);
+      map.set(k, {
+        mediaType: ov.media_type,
+        profileId: String(ov.quality_profile_id),
+        auto: ov.auto_approve === null || ov.auto_approve === undefined ? (prev?.auto ?? false) : ov.auto_approve,
+      });
+    }
+  }
+  const items = Array.from(map.entries()).map(([key, v]) => {
+    const prefix = v.mediaType === 'movie' ? 'Movies' : v.mediaType === 'series' ? 'TV' : 'Anime';
+    const name = profileNameMap.value.get(v.profileId) ?? `#${v.profileId}`;
+    return { key, label: `${prefix}: ${name}`, auto: v.auto };
+  });
+  return { unrestricted: false, items };
+}
+
+function summarizeRoleGrants(grants: RoleProfileGrantSpec[]): { key: string; label: string; auto: boolean }[] {
+  return grants.map((g) => {
+    const prefix = g.media_type === 'movie' ? 'Movies' : g.media_type === 'series' ? 'TV' : 'Anime';
+    const name = profileNameMap.value.get(String(g.quality_profile_id)) ?? `#${g.quality_profile_id}`;
+    return {
+      key: `${g.media_type}:${g.quality_profile_id}`,
+      label: `${prefix}: ${name}`,
+      auto: g.auto_approve === true,
+    };
+  });
+}
+
+function formatQuotaSummary(limit: number | null | undefined, windowDays: number | null | undefined): string {
+  if (limit === null || limit === undefined) return 'Inherit';
+  if (limit === 0) return 'Unlimited';
+  return `${limit} / ${windowDays ?? 7}d`;
+}
+
+function formatLiveBucket(bucket: { limit: number; used: number; unlimited: boolean; window_days: number }): string {
+  if (bucket.unlimited) return 'Unlimited';
+  return `${bucket.used}/${bucket.limit} (${bucket.window_days}d)`;
 }
 
 function parseOptionalInt(raw: string): number | null {
@@ -131,48 +263,64 @@ function parseOptionalInt(raw: string): number | null {
   return Number.isFinite(n) ? Math.trunc(n) : null;
 }
 
-function formatQuotaSummary(
-  limit: number | null | undefined,
-  windowDays: number | null | undefined,
-  fallbackLabel = 'Inherit',
-): string {
-  if (limit == null && windowDays == null) return fallbackLabel;
-  const limStr = limit == null ? 'inherit' : limit === 0 ? 'unlimited' : String(limit);
-  const winStr = windowDays == null ? '' : ` / ${windowDays}d`;
-  return `${limStr}${winStr}`;
+function authProviderLabel(provider: string): string {
+  switch (provider.toLowerCase()) {
+    case 'plex':
+      return 'Plex';
+    case 'local':
+      return 'Local';
+    case 'jellyfin':
+      return 'Jellyfin';
+    case 'oidc':
+      return 'OIDC';
+    case 'forward_auth':
+      return 'Forward Auth';
+    default:
+      return provider;
+  }
 }
 
 async function loadAll(): Promise<void> {
   loading.value = true;
   loadError.value = '';
   try {
-    const [cfg, profs, rolesRes, usersRes] = await Promise.all([
-      getRequestSettings(),
+    const [cfgRes, profRes, rolesRes, usersRes, invitesRes] = await Promise.allSettled([
+      canEditSettings.value ? getRequestSettings() : Promise.resolve(null),
       listQualityProfiles(),
-      listRoleRequestPolicies(),
-      listUserRequestPolicies(),
+      canEditPolicies.value ? listRoleRequestPolicies() : Promise.resolve([]),
+      canEditPolicies.value ? listUserRequestPolicies() : Promise.resolve([]),
+      canEditPolicies.value ? listInvites() : Promise.resolve([]),
     ]);
-    generalForm.enabled = cfg.enabled;
-    generalForm.movie_limit = cfg.movie_limit;
-    generalForm.movie_window_days = cfg.movie_window_days;
-    generalForm.tv_limit = cfg.tv_limit;
-    generalForm.tv_window_days = cfg.tv_window_days;
-    generalForm.tv_quota_mode = cfg.tv_quota_mode;
-    generalForm.allow_requester_note = cfg.allow_requester_note;
-    generalForm.auto_search_on_approve = cfg.auto_search_on_approve;
-    generalForm.plex_watchlist_sync_enabled = cfg.plex_watchlist_sync_enabled;
-    generalForm.plex_watchlist_sync_interval_secs = cfg.plex_watchlist_sync_interval_secs;
-    profiles.value = profs;
-    rolePolicies.value = rolesRes;
-    userPolicies.value = usersRes;
-  } catch (err) {
-    loadError.value = errorMessage(err, 'Failed to load request settings.');
+
+    if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+      const cfg = cfgRes.value;
+      generalForm.enabled = cfg.enabled;
+      generalForm.movie_limit = cfg.movie_limit;
+      generalForm.movie_window_days = cfg.movie_window_days;
+      generalForm.tv_limit = cfg.tv_limit;
+      generalForm.tv_window_days = cfg.tv_window_days;
+      generalForm.tv_quota_mode = cfg.tv_quota_mode;
+      generalForm.allow_requester_note = cfg.allow_requester_note;
+      generalForm.auto_search_on_approve = cfg.auto_search_on_approve;
+      generalForm.plex_watchlist_sync_enabled = cfg.plex_watchlist_sync_enabled;
+      generalForm.plex_watchlist_sync_interval_secs = cfg.plex_watchlist_sync_interval_secs;
+    } else if (cfgRes.status === 'rejected') {
+      loadError.value = errorMessage(cfgRes.reason, 'Failed to load request settings.');
+    }
+
+    if (profRes.status === 'fulfilled') profiles.value = profRes.value;
+    if (rolesRes.status === 'fulfilled') rolePolicies.value = rolesRes.value;
+    if (usersRes.status === 'fulfilled') userPolicies.value = usersRes.value;
+    if (invitesRes.status === 'fulfilled') {
+      activeInvitesCount.value = invitesRes.value.filter((i) => i.status === 'active').length;
+    }
   } finally {
     loading.value = false;
   }
 }
 
 async function saveGeneral(): Promise<void> {
+  if (savingGeneral.value) return;
   savingGeneral.value = true;
   actionError.value = '';
   feedback.value = '';
@@ -180,9 +328,9 @@ async function saveGeneral(): Promise<void> {
     await updateRequestSettings({
       enabled: generalForm.enabled,
       movie_limit: Math.max(0, Math.trunc(Number(generalForm.movie_limit) || 0)),
-      movie_window_days: Math.max(1, Math.trunc(Number(generalForm.movie_window_days) || 7)),
+      movie_window_days: Math.max(1, Math.min(365, Math.trunc(Number(generalForm.movie_window_days) || 7))),
       tv_limit: Math.max(0, Math.trunc(Number(generalForm.tv_limit) || 0)),
-      tv_window_days: Math.max(1, Math.trunc(Number(generalForm.tv_window_days) || 7)),
+      tv_window_days: Math.max(1, Math.min(365, Math.trunc(Number(generalForm.tv_window_days) || 7))),
       tv_quota_mode: generalForm.tv_quota_mode,
       allow_requester_note: generalForm.allow_requester_note,
       auto_search_on_approve: generalForm.auto_search_on_approve,
@@ -192,40 +340,88 @@ async function saveGeneral(): Promise<void> {
         Math.trunc(Number(generalForm.plex_watchlist_sync_interval_secs) || 1800),
       ),
     });
-    feedback.value = 'Saved global request settings.';
+    feedback.value = 'Global request defaults saved.';
+    await loadAll();
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to save global request settings.');
+    actionError.value = errorMessage(err, 'Failed to save request defaults.');
   } finally {
     savingGeneral.value = false;
   }
 }
 
-function openRoleEditor(role: RoleRequestPolicyResponse): void {
-  editingRole.value = role;
-  roleModalError.value = '';
-  const mapFor = (
-    mediaType: 'movie' | 'series' | 'anime',
-    list: QualityProfileResponse[],
-  ): Record<string, GrantAutoMode | 'none'> => {
-    const map: Record<string, GrantAutoMode | 'none'> = {};
-    for (const p of list) map[String(p.id)] = 'none';
-    for (const g of role.profile_grants) {
-      if (g.media_type === mediaType) {
-        map[String(g.quality_profile_id)] =
-          g.auto_approve === true ? 'auto' : g.auto_approve === false ? 'manual' : 'inherit';
-      }
+function openAddUserModal(): void {
+  addUserError.value = '';
+  addUserDraft.username = '';
+  addUserDraft.email = '';
+  addUserDraft.password = '';
+  const reqRole =
+    rolePolicies.value.find((r) => r.role_name === 'Requester') ?? rolePolicies.value[0];
+  addUserDraft.roleId = reqRole ? String(reqRole.role_id) : '';
+  addUserDraft.profileOverrides = [];
+  addUserDraft.movie_limit = '';
+  addUserDraft.movie_window_days = '';
+  addUserDraft.tv_limit = '';
+  addUserDraft.tv_window_days = '';
+  addUserDraft.plex_auto_request_movies = false;
+  addUserDraft.plex_auto_request_tv = false;
+  addUserOpen.value = true;
+}
+
+async function saveNewUser(): Promise<void> {
+  if (savingAddUser.value) return;
+  savingAddUser.value = true;
+  addUserError.value = '';
+  feedback.value = '';
+  try {
+    const created = await createUser({
+      username: addUserDraft.username.trim(),
+      email: addUserDraft.email.trim() || null,
+      password: addUserDraft.password,
+      role_ids: addUserDraft.roleId ? [addUserDraft.roleId] : [],
+    });
+
+    const hasPolicy =
+      addUserDraft.profileOverrides.length > 0 ||
+      addUserDraft.movie_limit.trim() !== '' ||
+      addUserDraft.movie_window_days.trim() !== '' ||
+      addUserDraft.tv_limit.trim() !== '' ||
+      addUserDraft.tv_window_days.trim() !== '' ||
+      addUserDraft.plex_auto_request_movies ||
+      addUserDraft.plex_auto_request_tv;
+
+    if (hasPolicy) {
+      await putUserRequestPolicy(String(created.id), {
+        profile_overrides: addUserDraft.profileOverrides,
+        quota_override: {
+          movie_limit: parseOptionalInt(addUserDraft.movie_limit),
+          movie_window_days: parseOptionalInt(addUserDraft.movie_window_days),
+          tv_limit: parseOptionalInt(addUserDraft.tv_limit),
+          tv_window_days: parseOptionalInt(addUserDraft.tv_window_days),
+        },
+        plex_auto_request_movies: addUserDraft.plex_auto_request_movies,
+        plex_auto_request_tv: addUserDraft.plex_auto_request_tv,
+      });
     }
-    return map;
-  };
-  roleDraft.movieGrants = mapFor('movie', movieProfiles.value);
-  roleDraft.seriesGrants = mapFor('series', seriesProfiles.value);
-  roleDraft.animeGrants = mapFor('anime', animeProfiles.value);
-  roleDraft.movie_limit = role.quota.movie_limit != null ? String(role.quota.movie_limit) : '';
+
+    addUserOpen.value = false;
+    feedback.value = `Created user "${created.username}".`;
+    await loadAll();
+  } catch (err) {
+    addUserError.value = errorMessage(err, 'Failed to create user.');
+  } finally {
+    savingAddUser.value = false;
+  }
+}
+
+function openRoleEditor(rp: RoleRequestPolicyResponse): void {
+  editingRole.value = rp;
+  roleModalError.value = '';
+  roleDraft.grants = rp.profile_grants.map((g) => ({ ...g }));
+  roleDraft.movie_limit = rp.quota.movie_limit != null ? String(rp.quota.movie_limit) : '';
   roleDraft.movie_window_days =
-    role.quota.movie_window_days != null ? String(role.quota.movie_window_days) : '';
-  roleDraft.tv_limit = role.quota.tv_limit != null ? String(role.quota.tv_limit) : '';
-  roleDraft.tv_window_days =
-    role.quota.tv_window_days != null ? String(role.quota.tv_window_days) : '';
+    rp.quota.movie_window_days != null ? String(rp.quota.movie_window_days) : '';
+  roleDraft.tv_limit = rp.quota.tv_limit != null ? String(rp.quota.tv_limit) : '';
+  roleDraft.tv_window_days = rp.quota.tv_window_days != null ? String(rp.quota.tv_window_days) : '';
 }
 
 async function saveRolePolicy(): Promise<void> {
@@ -233,27 +429,9 @@ async function saveRolePolicy(): Promise<void> {
   savingRole.value = true;
   roleModalError.value = '';
   feedback.value = '';
-  const grants: RoleProfileGrantSpec[] = [];
-  const collect = (
-    mediaType: 'movie' | 'series' | 'anime',
-    map: Record<string, GrantAutoMode | 'none'>,
-  ) => {
-    for (const [pid, mode] of Object.entries(map)) {
-      if (mode === 'none') continue;
-      grants.push({
-        media_type: mediaType,
-        quality_profile_id: pid,
-        auto_approve: mode === 'auto' ? true : mode === 'manual' ? false : null,
-      });
-    }
-  };
-  collect('movie', roleDraft.movieGrants);
-  collect('series', roleDraft.seriesGrants);
-  collect('anime', roleDraft.animeGrants);
-
   try {
     await putRoleRequestPolicy(String(editingRole.value.role_id), {
-      profile_grants: grants,
+      profile_grants: roleDraft.grants,
       quota: {
         movie_limit: parseOptionalInt(roleDraft.movie_limit),
         movie_window_days: parseOptionalInt(roleDraft.movie_window_days),
@@ -275,31 +453,10 @@ async function saveRolePolicy(): Promise<void> {
 function openUserEditor(u: UserRequestPolicyResponse): void {
   editingUser.value = u;
   userModalError.value = '';
-  const mapFor = (
-    mediaType: 'movie' | 'series' | 'anime',
-    list: QualityProfileResponse[],
-  ): Record<string, UserProfileMode> => {
-    const map: Record<string, UserProfileMode> = {};
-    for (const p of list) map[String(p.id)] = 'inherit';
-    for (const ov of u.profile_overrides) {
-      if (ov.media_type === mediaType) {
-        if (ov.effect === 'deny') {
-          map[String(ov.quality_profile_id)] = 'deny';
-        } else {
-          map[String(ov.quality_profile_id)] =
-            ov.auto_approve === true
-              ? 'grant_auto'
-              : ov.auto_approve === false
-                ? 'grant_manual'
-                : 'grant_inherit';
-        }
-      }
-    }
-    return map;
-  };
-  userDraft.movieOverrides = mapFor('movie', movieProfiles.value);
-  userDraft.seriesOverrides = mapFor('series', seriesProfiles.value);
-  userDraft.animeOverrides = mapFor('anime', animeProfiles.value);
+  userDraft.hasMultipleRoles = u.role_ids.length > 1;
+  userDraft.roleId = u.role_ids[0] ? String(u.role_ids[0]) : '';
+  userDraft.originalRoleId = userDraft.roleId;
+  userDraft.profileOverrides = u.profile_overrides.map((ov) => ({ ...ov }));
   userDraft.movie_limit =
     u.quota_override.movie_limit != null ? String(u.quota_override.movie_limit) : '';
   userDraft.movie_window_days =
@@ -311,44 +468,36 @@ function openUserEditor(u: UserRequestPolicyResponse): void {
   userDraft.plex_auto_request_tv = u.plex_auto_request_tv;
 }
 
+function setUserQuotasUnlimited(): void {
+  userDraft.movie_limit = '0';
+  userDraft.tv_limit = '0';
+}
+
+function resetUserQuotasToInherit(): void {
+  userDraft.movie_limit = '';
+  userDraft.movie_window_days = '';
+  userDraft.tv_limit = '';
+  userDraft.tv_window_days = '';
+}
+
 async function saveUserPolicy(): Promise<void> {
   if (!editingUser.value || savingUser.value) return;
   savingUser.value = true;
   userModalError.value = '';
   feedback.value = '';
-
-  const overrides: UserProfileGrantOverrideSpec[] = [];
-  const collect = (
-    mediaType: 'movie' | 'series' | 'anime',
-    map: Record<string, UserProfileMode>,
-  ) => {
-    for (const [pid, mode] of Object.entries(map)) {
-      if (mode === 'inherit') continue;
-      if (mode === 'deny') {
-        overrides.push({
-          media_type: mediaType,
-          quality_profile_id: pid,
-          effect: 'deny',
-          auto_approve: null,
-        });
-      } else {
-        overrides.push({
-          media_type: mediaType,
-          quality_profile_id: pid,
-          effect: 'grant',
-          auto_approve:
-            mode === 'grant_auto' ? true : mode === 'grant_manual' ? false : null,
-        });
-      }
-    }
-  };
-  collect('movie', userDraft.movieOverrides);
-  collect('series', userDraft.seriesOverrides);
-  collect('anime', userDraft.animeOverrides);
-
   try {
-    await putUserRequestPolicy(String(editingUser.value.user_id), {
-      profile_overrides: overrides,
+    const uid = String(editingUser.value.user_id);
+    if (
+      canManageIamUsers.value &&
+      !userDraft.hasMultipleRoles &&
+      userDraft.roleId &&
+      userDraft.roleId !== userDraft.originalRoleId
+    ) {
+      await updateUser(uid, { role_ids: [userDraft.roleId] });
+    }
+
+    await putUserRequestPolicy(uid, {
+      profile_overrides: userDraft.profileOverrides,
       quota_override: {
         movie_limit: parseOptionalInt(userDraft.movie_limit),
         movie_window_days: parseOptionalInt(userDraft.movie_window_days),
@@ -360,13 +509,18 @@ async function saveUserPolicy(): Promise<void> {
     });
     const uname = editingUser.value.username;
     editingUser.value = null;
-    feedback.value = `Updated request overrides for "${uname}".`;
+    feedback.value = `Updated request access for "${uname}".`;
     await loadAll();
   } catch (err) {
-    userModalError.value = errorMessage(err, 'Failed to save user overrides.');
+    userModalError.value = errorMessage(err, 'Failed to save user request access.');
   } finally {
     savingUser.value = false;
   }
+}
+
+async function onPlexUsersImported(count: number): Promise<void> {
+  feedback.value = `Imported ${count} Plex user(s).`;
+  await loadAll();
 }
 
 onMounted(() => void loadAll());
@@ -376,15 +530,14 @@ onMounted(() => void loadAll());
   <div class="space-y-4 max-w-5xl min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <p class="text-sm text-muted">
-        Configure media request defaults, which quality profiles each role can request, rolling
-        movie &amp; TV quotas, and per-user overrides.
+        Manage requester accounts, Plex imports, shareable invite links, allowed quality profiles, and rolling quotas.
       </p>
       <RouterLink
         to="/settings/iam"
         class="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline shrink-0"
       >
         <Shield class="h-3.5 w-3.5" />
-        <span>Users &amp; RBAC Roles →</span>
+        <span>Advanced IAM &amp; RBAC →</span>
       </RouterLink>
     </div>
 
@@ -412,257 +565,470 @@ onMounted(() => void loadAll());
       <span>Loading request configuration…</span>
     </div>
 
-    <!-- Tab 1: General & Defaults -->
-    <form
-      v-else-if="activeTab === 'general'"
-      class="space-y-4 rounded-ui border border-border bg-card p-4 sm:p-5"
-      @submit.prevent="saveGeneral"
-    >
-      <div class="flex items-center gap-2 text-sm font-semibold text-fg">
-        <Sliders class="h-4 w-4 text-accent" />
-        <span>Global Request Defaults</span>
+    <!-- Tab 1: Users (First-Class Requester Roster) -->
+    <section v-else-if="activeTab === 'users'" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <input
+          v-model="userSearch"
+          type="search"
+          aria-label="Filter users"
+          placeholder="Search users, roles, or Plex…"
+          class="field w-full sm:w-64 text-base sm:text-sm"
+        />
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="canManageIamUsers"
+            type="button"
+            class="btn btn-sm"
+            @click="openAddUserModal"
+          >
+            <UserPlus class="h-3.5 w-3.5" />
+            <span>Add User</span>
+          </button>
+
+          <button
+            v-if="canManageIamUsers"
+            type="button"
+            class="btn btn-sm"
+            @click="plexImportOpen = true"
+          >
+            <Download class="h-3.5 w-3.5" />
+            <span>Import from Plex</span>
+          </button>
+
+          <button
+            v-if="canEditPolicies"
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="invitesOpen = true"
+          >
+            <Link2 class="h-3.5 w-3.5" />
+            <span>Invites</span>
+            <span
+              v-if="activeInvitesCount > 0"
+              class="rounded-chip bg-white/20 px-1.5 py-0.2 font-mono text-[10px] tabular-nums"
+            >
+              {{ activeInvitesCount }}
+            </span>
+          </button>
+        </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label class="flex items-center justify-between gap-3 rounded-ui border border-border bg-bg p-3 cursor-pointer">
-          <div>
-            <div class="text-xs font-semibold text-fg">Enable Media Requests</div>
-            <div class="text-[11px] text-muted">Allow users with requests.create to submit requests.</div>
-          </div>
-          <input v-model="generalForm.enabled" type="checkbox" class="h-4 w-4 accent-accent shrink-0" />
-        </label>
-
-        <label class="flex items-center justify-between gap-3 rounded-ui border border-border bg-bg p-3 cursor-pointer">
-          <div>
-            <div class="text-xs font-semibold text-fg">Auto-Search on Approval</div>
-            <div class="text-[11px] text-muted">Trigger an indexer search immediately when a request is approved.</div>
-          </div>
-          <input v-model="generalForm.auto_search_on_approve" type="checkbox" class="h-4 w-4 accent-accent shrink-0" />
-        </label>
-
-        <label class="flex items-center justify-between gap-3 rounded-ui border border-border bg-bg p-3 cursor-pointer">
-          <div>
-            <div class="text-xs font-semibold text-fg">Allow Requester Notes</div>
-            <div class="text-[11px] text-muted">Let requesters attach an optional note when submitting.</div>
-          </div>
-          <input v-model="generalForm.allow_requester_note" type="checkbox" class="h-4 w-4 accent-accent shrink-0" />
-        </label>
-
-        <label class="flex items-center justify-between gap-3 rounded-ui border border-border bg-bg p-3 cursor-pointer">
-          <div>
-            <div class="text-xs font-semibold text-fg">Plex Watchlist Sync</div>
-            <div class="text-[11px] text-muted">Enable background Plex Watchlist syncing for linked users.</div>
-          </div>
-          <input v-model="generalForm.plex_watchlist_sync_enabled" type="checkbox" class="h-4 w-4 accent-accent shrink-0" />
-        </label>
+      <div
+        v-if="filteredUsers.length === 0"
+        class="rounded-ui border border-dashed border-border bg-card p-8 text-center text-xs text-muted"
+      >
+        No users match your search.
       </div>
 
-      <!-- Rolling Quota Defaults -->
-      <div class="pt-2 border-t border-border space-y-3">
-        <div class="text-xs font-semibold text-fg">Default Rolling Quotas (0 = Unlimited)</div>
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div v-else class="divide-y divide-border rounded-ui border border-border bg-card">
+        <div
+          v-for="u in filteredUsers"
+          :key="String(u.user_id)"
+          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div class="min-w-0 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Users class="h-3.5 w-3.5 text-accent shrink-0" />
+              <span class="text-sm font-semibold text-fg">{{ u.username }}</span>
+              <span
+                v-if="u.disabled"
+                class="rounded-chip border border-err/40 bg-err-soft px-1.5 py-0.5 font-mono text-[10px] text-err"
+              >
+                Disabled
+              </span>
+              <span
+                v-for="r in u.roles"
+                :key="r"
+                class="rounded-chip border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent"
+              >
+                {{ r }}
+              </span>
+              <span
+                v-for="prov in u.auth_providers"
+                :key="prov"
+                class="rounded-chip border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted"
+              >
+                {{ authProviderLabel(prov) }}
+              </span>
+              <span
+                v-if="u.plex_token_stale"
+                class="inline-flex items-center gap-1 rounded-chip border border-warn/40 bg-warn-soft px-1.5 py-0.5 font-mono text-[10px] text-warn"
+              >
+                <AlertTriangle class="h-2.5 w-2.5" />
+                <span>Plex Reconnect Needed</span>
+              </span>
+              <span
+                v-else-if="u.plex_watchlist_connected"
+                class="inline-flex items-center gap-1 rounded-chip border border-ok/40 bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] text-ok"
+              >
+                <BookmarkCheck class="h-2.5 w-2.5" />
+                <span>Plex Watchlist</span>
+              </span>
+            </div>
+
+            <!-- Effective Allowed Profiles -->
+            <div class="flex flex-wrap items-center gap-1">
+              <span
+                v-if="summarizeEffectiveProfiles(u).unrestricted"
+                class="rounded-chip border border-ok/30 bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] text-ok"
+              >
+                All Quality Profiles (Auto-Approve)
+              </span>
+              <template v-else-if="summarizeEffectiveProfiles(u).items.length > 0">
+                <span
+                  v-for="p in summarizeEffectiveProfiles(u).items.slice(0, 5)"
+                  :key="p.key"
+                  class="inline-flex items-center gap-1 rounded-chip border px-1.5 py-0.5 font-mono text-[10px]"
+                  :class="p.auto ? 'border-ok/40 bg-ok-soft text-ok' : 'border-border bg-bg text-fg'"
+                >
+                  <span>{{ p.label }}</span>
+                  <Zap v-if="p.auto" class="h-2.5 w-2.5 shrink-0" />
+                </span>
+                <span
+                  v-if="summarizeEffectiveProfiles(u).items.length > 5"
+                  class="font-mono text-[10px] text-muted"
+                >
+                  +{{ summarizeEffectiveProfiles(u).items.length - 5 }} more
+                </span>
+              </template>
+              <span v-else class="font-mono text-[11px] text-muted">
+                No requestable profiles assigned
+              </span>
+            </div>
+
+            <!-- Live Quota Usage & Auto-Request -->
+            <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted">
+              <span>Movies: {{ formatLiveBucket(u.quota_usage.movie) }}</span>
+              <span>·</span>
+              <span>TV: {{ formatLiveBucket(u.quota_usage.tv) }}</span>
+              <template v-if="u.plex_auto_request_movies || u.plex_auto_request_tv">
+                <span>·</span>
+                <span class="text-accent">
+                  Auto-request:
+                  {{
+                    [u.plex_auto_request_movies ? 'Movies' : null, u.plex_auto_request_tv ? 'TV' : null]
+                      .filter(Boolean)
+                      .join(' & ')
+                  }}
+                </span>
+              </template>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-sm shrink-0 self-start sm:self-center"
+            @click="openUserEditor(u)"
+          >
+            <Pencil class="h-3 w-3" />
+            <span>Edit Access</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Defaults & Roles -->
+    <div v-else class="space-y-5">
+      <form
+        class="space-y-4 rounded-ui border border-border bg-card p-4 sm:p-5"
+        @submit.prevent="saveGeneral"
+      >
+        <div class="flex items-center gap-2 border-b border-border pb-2.5">
+          <Sliders class="h-4 w-4 text-accent" />
+          <h3 class="text-sm font-semibold text-fg">Global Request Defaults</h3>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-3 cursor-pointer">
+            <input v-model="generalForm.enabled" type="checkbox" class="mt-0.5 h-4 w-4 accent-accent shrink-0" />
+            <div>
+              <div class="text-xs font-semibold text-fg">Enable Media Requests</div>
+              <p class="text-[11px] text-muted">Allow users with request access to submit new movie &amp; TV requests.</p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-3 cursor-pointer">
+            <input v-model="generalForm.auto_search_on_approve" type="checkbox" class="mt-0.5 h-4 w-4 accent-accent shrink-0" />
+            <div>
+              <div class="text-xs font-semibold text-fg">Auto-Search on Approval</div>
+              <p class="text-[11px] text-muted">Automatically enqueue an indexer search when a request is approved.</p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-3 cursor-pointer">
+            <input v-model="generalForm.allow_requester_note" type="checkbox" class="mt-0.5 h-4 w-4 accent-accent shrink-0" />
+            <div>
+              <div class="text-xs font-semibold text-fg">Allow Requester Notes</div>
+              <p class="text-[11px] text-muted">Let requesters attach an optional note when submitting requests.</p>
+            </div>
+          </label>
+
+          <label class="flex items-start gap-2.5 rounded-ui border border-border bg-bg p-3 cursor-pointer">
+            <input v-model="generalForm.plex_watchlist_sync_enabled" type="checkbox" class="mt-0.5 h-4 w-4 accent-accent shrink-0" />
+            <div>
+              <div class="text-xs font-semibold text-fg">Background Plex Watchlist Sync</div>
+              <p class="text-[11px] text-muted">Periodically sync Plex Discover Watchlists for linked users.</p>
+            </div>
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-2 border-t border-border">
           <div class="space-y-1">
-            <label for="req-movie-limit" class="text-xs text-muted">Movie Cap</label>
+            <label for="req-movie-limit" class="text-xs font-medium text-fg">
+              Default Movie Quota <span class="text-muted">(0 = unlimited)</span>
+            </label>
             <input
               id="req-movie-limit"
               v-model.number="generalForm.movie_limit"
               type="number"
               min="0"
-              class="field text-base sm:text-sm"
+              class="field w-full text-base sm:text-sm"
             />
           </div>
           <div class="space-y-1">
-            <label for="req-movie-window" class="text-xs text-muted">Movie Window (days)</label>
+            <label for="req-movie-window" class="text-xs font-medium text-fg">Movie Rolling Window (days)</label>
             <input
               id="req-movie-window"
               v-model.number="generalForm.movie_window_days"
               type="number"
               min="1"
               max="365"
-              class="field text-base sm:text-sm"
+              class="field w-full text-base sm:text-sm"
             />
           </div>
           <div class="space-y-1">
-            <label for="req-tv-limit" class="text-xs text-muted">TV / Anime Cap</label>
+            <label for="req-tv-mode" class="text-xs font-medium text-fg">TV Quota Accounting Mode</label>
+            <select
+              id="req-tv-mode"
+              v-model="generalForm.tv_quota_mode"
+              class="field w-full text-base sm:text-sm"
+            >
+              <option value="series">1 slot per Series request</option>
+              <option value="season">1 slot per Requested Season</option>
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label for="req-tv-limit" class="text-xs font-medium text-fg">
+              Default TV Quota <span class="text-muted">(0 = unlimited)</span>
+            </label>
             <input
               id="req-tv-limit"
               v-model.number="generalForm.tv_limit"
               type="number"
               min="0"
-              class="field text-base sm:text-sm"
+              class="field w-full text-base sm:text-sm"
             />
           </div>
           <div class="space-y-1">
-            <label for="req-tv-window" class="text-xs text-muted">TV Window (days)</label>
+            <label for="req-tv-window" class="text-xs font-medium text-fg">TV Rolling Window (days)</label>
             <input
               id="req-tv-window"
               v-model.number="generalForm.tv_window_days"
               type="number"
               min="1"
               max="365"
-              class="field text-base sm:text-sm"
+              class="field w-full text-base sm:text-sm"
             />
           </div>
-        </div>
-
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div class="space-y-1">
-            <label for="req-tv-mode" class="text-xs text-muted">TV Quota Mode</label>
-            <select
-              id="req-tv-mode"
-              v-model="generalForm.tv_quota_mode"
-              class="field text-base sm:text-sm"
-            >
-              <option value="series">Per Series Request (1 show = 1 slot)</option>
-              <option value="season">Per Season Requested (1 season = 1 slot)</option>
-            </select>
-          </div>
-          <div class="space-y-1">
-            <label for="req-plex-interval" class="text-xs text-muted">Plex Watchlist Sync Interval (secs)</label>
+            <label for="req-plex-interval" class="text-xs font-medium text-fg">Plex Sync Interval (seconds)</label>
             <input
               id="req-plex-interval"
               v-model.number="generalForm.plex_watchlist_sync_interval_secs"
               type="number"
               min="300"
               max="86400"
-              class="field text-base sm:text-sm"
+              class="field w-full text-base sm:text-sm"
             />
           </div>
         </div>
-      </div>
 
-      <div class="flex justify-end pt-2">
-        <button type="submit" class="btn btn-primary" :disabled="savingGeneral">
-          <Loader2 v-if="savingGeneral" class="h-3.5 w-3.5 animate-spin" />
-          <Save v-else class="h-3.5 w-3.5" />
-          <span>Save Defaults</span>
-        </button>
-      </div>
-    </form>
+        <div class="flex justify-end pt-2 border-t border-border">
+          <button type="submit" class="btn btn-primary" :disabled="savingGeneral">
+            <Loader2 v-if="savingGeneral" class="h-3.5 w-3.5 animate-spin" />
+            <Save v-else class="h-3.5 w-3.5" />
+            <span>Save Defaults</span>
+          </button>
+        </div>
+      </form>
 
-    <!-- Tab 2: Role Policies -->
-    <section v-else-if="activeTab === 'roles'" class="space-y-3">
-      <p class="text-xs text-muted">
-        Choose which Quality Profiles each role can request (e.g., 1080p vs 4K) and whether
-        requests auto-approve. Admins always have unrestricted profile access and unlimited quotas.
-      </p>
-
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <article
-          v-for="role in rolePolicies"
-          :key="String(role.role_id)"
-          class="rounded-ui border border-border bg-card p-4 flex flex-col justify-between gap-3"
-        >
-          <div class="space-y-2.5">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <Shield class="h-4 w-4 text-accent shrink-0" />
-                <h3 class="text-sm font-semibold text-fg truncate">{{ role.role_name }}</h3>
-                <span
-                  v-if="role.is_system"
-                  class="rounded-chip bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-muted"
-                >
-                  Built-in
-                </span>
+      <!-- Role Policy Templates -->
+      <section class="space-y-2.5">
+        <div class="micro-label">ROLE TEMPLATES</div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div
+            v-for="rp in rolePolicies"
+            :key="String(rp.role_id)"
+            class="rounded-ui border border-border bg-card p-4 space-y-2.5"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="flex items-center gap-2">
+                  <h4 class="text-sm font-semibold text-fg">{{ rp.role_name }}</h4>
+                  <span
+                    v-if="rp.is_system"
+                    class="rounded-chip border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                  >
+                    System
+                  </span>
+                </div>
+                <p class="mt-0.5 text-[11px] font-mono text-muted">
+                  Movies: {{ formatQuotaSummary(rp.quota.movie_limit, rp.quota.movie_window_days) }}
+                  · TV: {{ formatQuotaSummary(rp.quota.tv_limit, rp.quota.tv_window_days) }}
+                </p>
               </div>
               <button
-                v-if="role.role_name !== 'Admin'"
                 type="button"
-                class="btn btn-sm"
-                @click="openRoleEditor(role)"
+                class="btn btn-sm shrink-0"
+                @click="openRoleEditor(rp)"
               >
                 <Pencil class="h-3 w-3" />
-                <span>Configure</span>
+                <span>Edit Policy</span>
               </button>
             </div>
 
-            <p v-if="role.role_name === 'Admin'" class="text-xs text-muted">
-              Unrestricted access to all quality profiles with automatic approval and unlimited
-              quotas.
-            </p>
-            <template v-else>
-              <div class="space-y-1">
-                <div class="micro-label">GRANTED PROFILES</div>
-                <div v-if="role.profile_grants.length === 0" class="text-xs text-muted">
-                  None — members cannot submit requests unless granted via user overrides.
-                </div>
-                <div v-else class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="g in role.profile_grants"
-                    :key="`${g.media_type}-${g.quality_profile_id}`"
-                    class="inline-flex items-center gap-1 rounded-chip border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-fg"
-                  >
-                    <span class="uppercase text-[10px] text-muted">{{ g.media_type }}:</span>
-                    <span>{{ profileName(g.quality_profile_id) }}</span>
-                    <span v-if="g.auto_approve === true" class="text-ok">· auto</span>
-                    <span v-else-if="g.auto_approve === false" class="text-warn">· review</span>
-                  </span>
-                </div>
-              </div>
-
-              <div class="flex flex-wrap items-center gap-3 pt-1 text-xs text-muted font-mono">
-                <span class="inline-flex items-center gap-1">
-                  <Film class="h-3.5 w-3.5" />
-                  Movies: {{ formatQuotaSummary(role.quota.movie_limit, role.quota.movie_window_days) }}
-                </span>
-                <span class="inline-flex items-center gap-1">
-                  <Tv class="h-3.5 w-3.5" />
-                  TV: {{ formatQuotaSummary(role.quota.tv_limit, role.quota.tv_window_days) }}
-                </span>
-              </div>
-            </template>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <!-- Tab 3: User Overrides -->
-    <section v-else class="space-y-3">
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <p class="text-xs text-muted">
-          Override profile grants (e.g., grant 4K to a specific user or deny a role default) and
-          customize rolling quotas per user.
-        </p>
-        <input
-          v-model="userSearch"
-          type="search"
-          aria-label="Filter users"
-          placeholder="Filter users…"
-          class="field w-full sm:w-56 text-base sm:text-sm"
-        />
-      </div>
-
-      <div class="divide-y divide-border rounded-ui border border-border bg-card">
-        <div
-          v-for="u in filteredUsers"
-          :key="String(u.user_id)"
-          class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-        >
-          <div class="min-w-0 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <Users class="h-3.5 w-3.5 text-accent shrink-0" />
-              <span class="text-sm font-semibold text-fg">{{ u.username }}</span>
+            <div class="flex flex-wrap gap-1 pt-2 border-t border-border">
               <span
-                v-for="r in u.roles"
-                :key="r"
-                class="rounded-chip border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                v-if="rp.role_name === 'Admin'"
+                class="rounded-chip border border-ok/30 bg-ok-soft px-1.5 py-0.5 font-mono text-[10px] text-ok"
               >
-                {{ r }}
+                All Quality Profiles (Auto-Approve)
+              </span>
+              <template v-else-if="rp.profile_grants.length > 0">
+                <span
+                  v-for="g in summarizeRoleGrants(rp.profile_grants)"
+                  :key="g.key"
+                  class="inline-flex items-center gap-1 rounded-chip border px-1.5 py-0.5 font-mono text-[10px]"
+                  :class="g.auto ? 'border-ok/40 bg-ok-soft text-ok' : 'border-border bg-bg text-fg'"
+                >
+                  <span>{{ g.label }}</span>
+                  <Zap v-if="g.auto" class="h-2.5 w-2.5 shrink-0" />
+                </span>
+              </template>
+              <span v-else class="font-mono text-[11px] text-muted">
+                No quality profiles granted
               </span>
             </div>
-            <div class="flex flex-wrap items-center gap-2 text-xs text-muted font-mono">
-              <span>Overrides: {{ u.profile_overrides.length }}</span>
-              <span>· Movies: {{ formatQuotaSummary(u.quota_override.movie_limit, u.quota_override.movie_window_days) }}</span>
-              <span>· TV: {{ formatQuotaSummary(u.quota_override.tv_limit, u.quota_override.tv_window_days) }}</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Add Local User Modal -->
+    <ArchitecturalModal
+      :open="addUserOpen"
+      title="Add Requester User"
+      size="lg"
+      :busy="savingAddUser"
+      @close="addUserOpen = false"
+    >
+      <form id="add-requester-user-form" class="space-y-4" @submit.prevent="saveNewUser">
+        <div
+          v-if="addUserError"
+          role="alert"
+          class="rounded-ui border border-err/40 bg-err-soft px-3 py-2 text-xs text-err"
+        >
+          {{ addUserError }}
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-fg">Username</label>
+            <input
+              v-model="addUserDraft.username"
+              type="text"
+              required
+              minlength="2"
+              maxlength="64"
+              class="field w-full text-base sm:text-sm"
+              placeholder="e.g. sarah"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-fg">Email <span class="text-muted font-normal">(optional)</span></label>
+            <input
+              v-model="addUserDraft.email"
+              type="email"
+              class="field w-full text-base sm:text-sm"
+              placeholder="sarah@example.com"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-fg">Password</label>
+            <input
+              v-model="addUserDraft.password"
+              type="password"
+              required
+              minlength="8"
+              autocomplete="new-password"
+              class="field w-full text-base sm:text-sm"
+              placeholder="At least 8 characters"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-fg">Role</label>
+            <select v-model="addUserDraft.roleId" class="field w-full text-base sm:text-sm">
+              <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
+                {{ r.role_name }}
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div class="space-y-1.5 pt-2 border-t border-border">
+          <label class="text-xs font-medium text-fg">Allowed Request Profiles</label>
+          <ProfileGrantsPicker
+            mode="user"
+            :profiles="profiles"
+            :inherited-grants="addUserSelectedRole?.profile_grants ?? []"
+            :user-overrides="addUserDraft.profileOverrides"
+            :role-label="addUserSelectedRole?.role_name ?? 'Role'"
+            @update:user-overrides="addUserDraft.profileOverrides = $event"
+          />
+        </div>
+
+        <div class="space-y-2 pt-2 border-t border-border">
+          <div class="micro-label">QUOTA OVERRIDE (BLANK = INHERIT, 0 = UNLIMITED)</div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div class="space-y-1">
+              <label class="text-[11px] text-muted">Movie Cap</label>
+              <input v-model="addUserDraft.movie_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11px] text-muted">Movie Days</label>
+              <input v-model="addUserDraft.movie_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11px] text-muted">TV Cap</label>
+              <input v-model="addUserDraft.tv_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11px] text-muted">TV Days</label>
+              <input v-model="addUserDraft.tv_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
             </div>
           </div>
-          <button type="button" class="btn btn-sm shrink-0 self-start sm:self-center" @click="openUserEditor(u)">
-            <Pencil class="h-3 w-3" />
-            <span>Edit Overrides</span>
+        </div>
+      </form>
+
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn" :disabled="savingAddUser" @click="addUserOpen = false">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="add-requester-user-form"
+            class="btn btn-primary"
+            :disabled="savingAddUser"
+          >
+            <Loader2 v-if="savingAddUser" class="h-3.5 w-3.5 animate-spin" />
+            <span>Create User</span>
           </button>
         </div>
-      </div>
-    </section>
+      </template>
+    </ArchitecturalModal>
 
     <!-- Role Policy Editor Modal -->
     <ArchitecturalModal
@@ -680,38 +1046,15 @@ onMounted(() => void loadAll());
           {{ roleModalError }}
         </div>
 
-        <div
-          v-for="section in [
-            { label: 'Movie Quality Profiles', list: movieProfiles, map: roleDraft.movieGrants },
-            { label: 'Series Quality Profiles', list: seriesProfiles, map: roleDraft.seriesGrants },
-            { label: 'Anime Quality Profiles', list: animeProfiles, map: roleDraft.animeGrants },
-          ]"
-          :key="section.label"
-          class="space-y-2"
-        >
-          <div class="micro-label">{{ section.label }}</div>
-          <div v-if="section.list.length === 0" class="text-xs text-muted">
-            No matching quality profiles configured yet.
-          </div>
-          <div v-else class="space-y-1.5">
-            <div
-              v-for="prof in section.list"
-              :key="String(prof.id)"
-              class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2"
-            >
-              <span class="text-xs font-medium text-fg">{{ prof.name }}</span>
-              <select
-                v-model="section.map[String(prof.id)]"
-                :aria-label="`${section.label} ${prof.name}`"
-                class="field sm:w-48 text-base sm:text-xs"
-              >
-                <option value="none">Not allowed</option>
-                <option value="manual">Allowed · Manual approval</option>
-                <option value="auto">Allowed · Auto-approve</option>
-                <option value="inherit">Allowed · Inherit permission</option>
-              </select>
-            </div>
-          </div>
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-fg">Allowed Request Profiles</label>
+          <ProfileGrantsPicker
+            mode="role"
+            :profiles="profiles"
+            :role-grants="roleDraft.grants"
+            placeholder="Tick profiles this role can request…"
+            @update:role-grants="roleDraft.grants = $event"
+          />
         </div>
 
         <div class="pt-2 border-t border-border space-y-2">
@@ -750,10 +1093,10 @@ onMounted(() => void loadAll());
       </template>
     </ArchitecturalModal>
 
-    <!-- User Override Editor Modal -->
+    <!-- Edit User Request Access Modal -->
     <ArchitecturalModal
       :open="editingUser !== null"
-      :title="`User Request Overrides · ${editingUser?.username ?? ''}`"
+      :title="`Edit Request Access · ${editingUser?.username ?? ''}`"
       size="lg"
       :busy="savingUser"
       @close="editingUser = null"
@@ -766,43 +1109,72 @@ onMounted(() => void loadAll());
           {{ userModalError }}
         </div>
 
-        <div
-          v-for="section in [
-            { label: 'Movie Profile Overrides', list: movieProfiles, map: userDraft.movieOverrides },
-            { label: 'Series Profile Overrides', list: seriesProfiles, map: userDraft.seriesOverrides },
-            { label: 'Anime Profile Overrides', list: animeProfiles, map: userDraft.animeOverrides },
-          ]"
-          :key="section.label"
-          class="space-y-2"
-        >
-          <div class="micro-label">{{ section.label }}</div>
-          <div v-if="section.list.length === 0" class="text-xs text-muted">
-            No matching quality profiles configured yet.
-          </div>
-          <div v-else class="space-y-1.5">
-            <div
-              v-for="prof in section.list"
-              :key="String(prof.id)"
-              class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2"
+        <!-- Role Selector -->
+        <div class="space-y-1.5">
+          <label class="text-xs font-medium text-fg">Role</label>
+          <select
+            v-if="canManageIamUsers && !userDraft.hasMultipleRoles"
+            v-model="userDraft.roleId"
+            class="field w-full sm:w-64 text-base sm:text-sm"
+          >
+            <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
+              {{ r.role_name }}
+            </option>
+          </select>
+          <div v-else class="flex flex-wrap items-center gap-2 text-xs text-muted">
+            <span
+              v-for="r in editingUser?.roles ?? []"
+              :key="r"
+              class="rounded-chip border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-fg"
             >
-              <span class="text-xs font-medium text-fg">{{ prof.name }}</span>
-              <select
-                v-model="section.map[String(prof.id)]"
-                :aria-label="`${section.label} ${prof.name}`"
-                class="field sm:w-52 text-base sm:text-xs"
-              >
-                <option value="inherit">Inherit from roles</option>
-                <option value="grant_manual">Grant · Manual approval</option>
-                <option value="grant_auto">Grant · Auto-approve</option>
-                <option value="grant_inherit">Grant · Inherit auto-approve</option>
-                <option value="deny">Deny</option>
-              </select>
-            </div>
+              {{ r }}
+            </span>
+            <RouterLink
+              v-if="userDraft.hasMultipleRoles"
+              to="/settings/iam"
+              class="text-accent hover:underline"
+            >
+              Manage multi-role assignments in IAM →
+            </RouterLink>
           </div>
         </div>
 
+        <!-- Allowed Profiles Multi-Select Dropdown -->
+        <div class="space-y-1.5 pt-2 border-t border-border">
+          <label class="text-xs font-medium text-fg">Allowed Request Profiles</label>
+          <ProfileGrantsPicker
+            mode="user"
+            :profiles="profiles"
+            :inherited-grants="editingUserInheritedGrants"
+            :user-overrides="userDraft.profileOverrides"
+            :role-label="editingUserRoleLabel"
+            placeholder="Tick profiles this user can request…"
+            @update:user-overrides="userDraft.profileOverrides = $event"
+          />
+        </div>
+
+        <!-- Quotas -->
         <div class="pt-2 border-t border-border space-y-2">
-          <div class="micro-label">USER QUOTA OVERRIDE (BLANK = INHERIT, 0 = UNLIMITED)</div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="micro-label">QUOTA OVERRIDE (BLANK = INHERIT, 0 = UNLIMITED)</div>
+            <div class="flex items-center gap-2 font-mono text-[11px]">
+              <button
+                type="button"
+                class="text-accent hover:underline cursor-pointer"
+                @click="setUserQuotasUnlimited"
+              >
+                Set Unlimited
+              </button>
+              <span class="text-muted">·</span>
+              <button
+                type="button"
+                class="text-muted hover:text-fg cursor-pointer"
+                @click="resetUserQuotasToInherit"
+              >
+                Inherit Role
+              </button>
+            </div>
+          </div>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div class="space-y-1">
               <label class="text-[11px] text-muted">Movie Cap</label>
@@ -823,15 +1195,19 @@ onMounted(() => void loadAll());
           </div>
         </div>
 
-        <div class="pt-2 border-t border-border grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="userDraft.plex_auto_request_movies" type="checkbox" class="h-4 w-4 accent-accent" />
-            <span>Auto-request Plex Watchlist movies</span>
-          </label>
-          <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-            <input v-model="userDraft.plex_auto_request_tv" type="checkbox" class="h-4 w-4 accent-accent" />
-            <span>Auto-request Plex Watchlist TV shows</span>
-          </label>
+        <!-- Plex Watchlist Auto-Request -->
+        <div class="pt-2 border-t border-border space-y-2">
+          <div class="micro-label">PLEX WATCHLIST AUTO-REQUEST</div>
+          <div class="flex flex-wrap gap-4">
+            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="userDraft.plex_auto_request_movies" type="checkbox" class="h-4 w-4 accent-accent" />
+              <span>Auto-request Watchlisted Movies</span>
+            </label>
+            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
+              <input v-model="userDraft.plex_auto_request_tv" type="checkbox" class="h-4 w-4 accent-accent" />
+              <span>Auto-request Watchlisted TV</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -842,10 +1218,26 @@ onMounted(() => void loadAll());
           </button>
           <button type="button" class="btn btn-primary" :disabled="savingUser" @click="saveUserPolicy">
             <Loader2 v-if="savingUser" class="h-3.5 w-3.5 animate-spin" />
-            <span>Save Overrides</span>
+            <span>Save Access</span>
           </button>
         </div>
       </template>
     </ArchitecturalModal>
+
+    <BulkPlexImportModal
+      :open="plexImportOpen"
+      :profiles="profiles"
+      :role-policies="rolePolicies"
+      @close="plexImportOpen = false"
+      @imported="onPlexUsersImported"
+    />
+
+    <InvitesModal
+      :open="invitesOpen"
+      :profiles="profiles"
+      :role-policies="rolePolicies"
+      @close="invitesOpen = false"
+      @changed="(cnt) => (activeInvitesCount = cnt)"
+    />
   </div>
 </template>

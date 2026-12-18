@@ -47,6 +47,13 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('@/views/auth/OidcCallbackView.vue'),
     meta: { public: true, noShell: true },
   },
+  {
+    path: '/invite/:code',
+    name: 'invite-accept',
+    component: () => import('@/views/auth/InviteAcceptView.vue'),
+    props: (route) => ({ code: String(route.params.code) }),
+    meta: { public: true, noShell: true },
+  },
 
   { path: '/', name: 'dashboard', component: () => import('@/views/dashboard/DashboardView.vue') },
   {

@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     middleware,
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,8 +16,9 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthMethod, AuthPrincipal, AuthProvidersSummary, MAX_PREFERENCES_JSON_BYTES, OidcStartResponse,
-    PlexLoginPinResponse, PlexLoginPollResponse, SetupRequest,
+    AcceptLocalInviteInput, AuthMethod, AuthPrincipal, AuthProvidersSummary, InviteStatus,
+    MAX_PREFERENCES_JSON_BYTES, OidcStartResponse, PlexLoginPinResponse, PlexLoginPollResponse,
+    PublicInvitePreview, SetupRequest,
 };
 use marquee_domain::UserId;
 use url::Url;
@@ -882,6 +884,232 @@ async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicInviteStatusDto {
+    Active,
+    UsedUp,
+    Expired,
+    Revoked,
+}
+
+impl From<InviteStatus> for PublicInviteStatusDto {
+    fn from(v: InviteStatus) -> Self {
+        match v {
+            InviteStatus::Active => Self::Active,
+            InviteStatus::UsedUp => Self::UsedUp,
+            InviteStatus::Expired => Self::Expired,
+            InviteStatus::Revoked => Self::Revoked,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PublicInvitePreviewResponse {
+    pub valid: bool,
+    pub status: PublicInviteStatusDto,
+    pub label: Option<String>,
+    pub role_name: String,
+    pub allow_local: bool,
+    pub allow_plex: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub remaining_uses: Option<i32>,
+}
+
+impl From<PublicInvitePreview> for PublicInvitePreviewResponse {
+    fn from(v: PublicInvitePreview) -> Self {
+        Self {
+            valid: v.valid,
+            status: v.status.into(),
+            label: v.label,
+            role_name: v.role_name,
+            allow_local: v.allow_local,
+            allow_plex: v.allow_plex,
+            expires_at: v.expires_at,
+            remaining_uses: v.remaining_uses,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct AcceptLocalInviteBody {
+    pub username: String,
+    pub email: Option<String>,
+    #[schema(value_type = String)]
+    pub password: SecretString,
+}
+
+impl fmt::Debug for AcceptLocalInviteBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptLocalInviteBody")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/invites/{code}",
+    tag = "Auth",
+    params(("code" = String, Path, description = "Shareable invite token")),
+    responses(
+        (status = 200, description = "Invite metadata and allowed onboarding methods", body = PublicInvitePreviewResponse),
+        (status = 404, description = "Invite not found", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
+)]
+async fn preview_invite(
+    State(state): State<Arc<ServerState>>,
+    Path(code): Path<String>,
+) -> Result<Json<PublicInvitePreviewResponse>, ApiError> {
+    let preview = state.runtime.invites.preview_invite(&code).await?;
+    Ok(Json(preview.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/invites/{code}/accept-local",
+    tag = "Auth",
+    params(("code" = String, Path, description = "Shareable invite token")),
+    request_body = AcceptLocalInviteBody,
+    responses(
+        (status = 201, description = "Account created and session cookie established", body = PrincipalResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 403, description = "Local sign-up not enabled for this invite", body = ErrorEnvelope),
+        (status = 404, description = "Invite not found", body = ErrorEnvelope),
+        (status = 409, description = "Invite unavailable or username taken", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
+)]
+async fn accept_local_invite(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(code): Path<String>,
+    jar: CookieJar,
+    Json(body): Json<AcceptLocalInviteBody>,
+) -> Result<(StatusCode, CookieJar, Json<PrincipalResponse>), ApiError> {
+    let (principal, raw_token) = state
+        .runtime
+        .invites
+        .accept_local_invite(
+            &code,
+            AcceptLocalInviteInput {
+                username: body.username,
+                email: body.email,
+                password: body.password.expose_secret().to_string(),
+            },
+            ctx.audit_context(),
+        )
+        .await?;
+    let lifetime_days = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .map(|a| a.settings.session_lifetime_days)
+        .unwrap_or(30);
+    let proxy = state.proxy.snapshot();
+    let jar = jar.add(build_session_cookie(
+        raw_token,
+        proxy.cookie_path(),
+        ctx.is_https,
+        lifetime_days,
+    ));
+    Ok((StatusCode::CREATED, jar, Json(principal.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/invites/{code}/plex/start",
+    tag = "Auth",
+    params(("code" = String, Path, description = "Shareable invite token")),
+    responses(
+        (status = 200, description = "Plex PIN created for invite onboarding", body = PlexLoginPinDto),
+        (status = 403, description = "Plex sign-up not enabled for this invite", body = ErrorEnvelope),
+        (status = 404, description = "Invite not found", body = ErrorEnvelope),
+        (status = 409, description = "Invite expired, revoked, or exhausted", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
+)]
+async fn plex_invite_start(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(code): Path<String>,
+    jar: CookieJar,
+) -> Result<(CookieJar, Json<PlexLoginPinDto>), ApiError> {
+    let res = state.runtime.invites.plex_invite_start(&code).await?;
+    let proxy = state.proxy.snapshot();
+    let jar = jar.add(build_plex_pin_cookie(
+        res.pin_id,
+        proxy.cookie_path(),
+        ctx.is_https,
+    ));
+    Ok((jar, Json(res.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/invites/{code}/plex/poll",
+    tag = "Auth",
+    params(("code" = String, Path, description = "Shareable invite token")),
+    request_body = PlexPollBody,
+    responses(
+        (status = 200, description = "Plex invite poll result", body = PlexLoginPollDto),
+        (status = 400, description = "Invalid PIN", body = ErrorEnvelope),
+        (status = 401, description = "PIN unknown, expired, or missing cookie", body = ErrorEnvelope),
+        (status = 403, description = "PIN mismatch", body = ErrorEnvelope),
+        (status = 409, description = "Plex account already registered or invite unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Rate limited", body = ErrorEnvelope)
+    )
+)]
+async fn plex_invite_poll(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(code): Path<String>,
+    jar: CookieJar,
+    Json(body): Json<PlexPollBody>,
+) -> Result<(CookieJar, Json<PlexLoginPollDto>), ApiError> {
+    if body.pin_id <= 0 {
+        return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
+    }
+    let expected_pin = body.pin_id.to_string();
+    let cookie_pin = jar
+        .get(PLEX_PIN_COOKIE_NAME)
+        .map(|c| c.value().to_string());
+    if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+        return Err(ApiError::Unauthorized(
+            "Missing or mismatched Plex PIN cookie".to_string(),
+        ));
+    }
+    let (res, token_opt) = state
+        .runtime
+        .invites
+        .plex_invite_poll(&code, body.pin_id, ctx.audit_context())
+        .await?;
+    let jar = if let Some(raw_token) = token_opt {
+        let lifetime_days = state
+            .runtime
+            .settings
+            .get_auth()
+            .await
+            .map(|a| a.settings.session_lifetime_days)
+            .unwrap_or(30);
+        let proxy = state.proxy.snapshot();
+        jar.add(clear_plex_pin_cookie(proxy.cookie_path(), ctx.is_https))
+            .add(build_session_cookie(
+                raw_token,
+                proxy.cookie_path(),
+                ctx.is_https,
+                lifetime_days,
+            ))
+    } else {
+        jar
+    };
+    Ok((jar, Json(res.into())))
+}
+
 pub fn router(
     rate_limiter: Arc<AuthRateLimiter>,
     audit_state: Option<Arc<ServerState>>,
@@ -896,6 +1124,10 @@ pub fn router(
         .routes(routes!(oidc_start))
         .routes(routes!(oidc_callback))
         .routes(routes!(forward_auth_login))
+        .routes(routes!(preview_invite))
+        .routes(routes!(accept_local_invite))
+        .routes(routes!(plex_invite_start))
+        .routes(routes!(plex_invite_poll))
         .route_layer(middleware::from_fn_with_state(
             (rate_limiter, audit_state),
             auth_rate_limit_middleware,

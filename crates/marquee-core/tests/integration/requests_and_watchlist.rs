@@ -1729,3 +1729,325 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
     assert_eq!(wl_final.items[0].tmdb_id, 603);
     assert_eq!(wl_final.items[0].sources, vec![WatchlistSource::Local]);
 }
+
+#[tokio::test]
+async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriched_policies() {
+    use marquee_core::{
+        AcceptLocalInviteInput, AuditContext, CreateInviteInput, InviteService, InviteStatus,
+    };
+    use marquee_db::entities::{roles, user_identities, user_invites};
+    use marquee_domain::{PermissionEffect, UserProfileGrantOverrideSpec};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime_without_ffprobe("invites_e2e.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let p_1080 = create_simple_profile(&rt, "Invite 1080p", VirtualMediaType::Movie).await;
+    let p_4k = create_simple_profile(&rt, "Invite 4K", VirtualMediaType::Movie).await;
+
+    let admin_role_id = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Admin"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let mod_role_id = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Moderator"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // Create a Moderator user (has requests.manage, NOT Admin) to test anti-escalation.
+    let mod_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "mod_alice".to_string(),
+                email: None,
+                password: Some("ModPass123!".to_string()),
+                role_ids: vec![marquee_domain::RoleId::new(mod_role_id)],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (mod_principal, _) = rt
+        .auth
+        .login_local("mod_alice", "ModPass123!", None, None)
+        .await
+        .unwrap();
+    assert_eq!(mod_principal.user_id, mod_user.id);
+
+    // Moderator MUST NOT be able to create an Admin invite.
+    let esc = rt
+        .invites
+        .create_invite(
+            &mod_principal,
+            CreateInviteInput {
+                label: Some("Sneaky Admin".to_string()),
+                role_id: Some(marquee_domain::RoleId::new(admin_role_id)),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(esc, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // Requester cannot create invites at all.
+    let req_err = rt
+        .invites
+        .create_invite(
+            &requester,
+            CreateInviteInput {
+                label: None,
+                role_id: None,
+                allow_local: true,
+                allow_plex: true,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: None,
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(req_err, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // 1. Admin creates a single-use Local + Plex invite with 4K grant + 3-movie quota.
+    let inv = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Family 4K".to_string()),
+                role_id: Some(req_role_id),
+                allow_local: true,
+                allow_plex: true,
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_4k,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(true),
+                }],
+                quota_override: QuotaOverrideSpec {
+                    movie_limit: Some(3),
+                    movie_window_days: Some(14),
+                    tv_limit: Some(0),
+                    tv_window_days: None,
+                },
+                plex_auto_request_movies: true,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(48),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let raw_code = inv.code.clone().expect("active invite returns code");
+    assert_eq!(inv.status, InviteStatus::Active);
+
+    // Code is encrypted at rest in DB (not plaintext).
+    let db_row = user_invites::Entity::find_by_id(inv.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!db_row.code_enc.as_deref().unwrap().contains(&raw_code));
+
+    // Preview returns public metadata.
+    let preview = rt.invites.preview_invite(&raw_code).await.unwrap();
+    assert!(preview.valid);
+    assert_eq!(preview.role_name, "Requester");
+    assert_eq!(preview.remaining_uses, Some(1));
+
+    // Accept locally -> user created with Requester role + 4K override + quota + session!
+    let (new_principal, session_tok) = rt
+        .invites
+        .accept_local_invite(
+            &raw_code,
+            AcceptLocalInviteInput {
+                username: "cousin_sam".to_string(),
+                email: Some("sam@example.test".to_string()),
+                password: "SamPassword123!".to_string(),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!session_tok.is_empty());
+    assert_eq!(new_principal.username, "cousin_sam");
+    assert_eq!(new_principal.roles, vec!["Requester".to_string()]);
+
+    // Enriched user policy reflects auth_providers = ["local"], overrides, and live quota.
+    let sam_policy = rt
+        .requests
+        .get_user_policy(new_principal.user_id)
+        .await
+        .unwrap();
+    assert_eq!(sam_policy.auth_providers, vec!["local".to_string()]);
+    assert_eq!(sam_policy.profile_overrides.len(), 1);
+    assert_eq!(sam_policy.profile_overrides[0].quality_profile_id, p_4k);
+    assert_eq!(sam_policy.quota_usage.movie.limit, 3);
+    assert_eq!(sam_policy.quota_usage.movie.window_days, 14);
+    assert!(sam_policy.quota_usage.tv.unlimited);
+    assert!(sam_policy.plex_auto_request_movies);
+
+    // Second redemption of single-use invite fails with 409 Conflict.
+    let second = rt
+        .invites
+        .accept_local_invite(
+            &raw_code,
+            AcceptLocalInviteInput {
+                username: "other_person".to_string(),
+                email: None,
+                password: "OtherPassword123!".to_string(),
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(second, Err(marquee_core::CoreError::Conflict(_))));
+
+    // list_invites marks it used_up and clears code from response.
+    let listed = rt.invites.list_invites().await.unwrap();
+    let used_inv = listed.iter().find(|i| i.id == inv.id).unwrap();
+    assert_eq!(used_inv.status, InviteStatus::UsedUp);
+    assert!(used_inv.code.is_none());
+
+    // 2. Plex-only invite onboarding via wiremock.
+    let plex_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 92001,
+            "code": "PLEXINV1"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/92001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 92001,
+            "code": "PLEXINV1",
+            "authToken": "plex-invite-tok-xyz"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(header("X-Plex-Token", "plex-invite-tok-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 888999,
+            "username": "plex_friend",
+            "email": "friend@plex.test"
+        })))
+        .mount(&plex_srv)
+        .await;
+
+    let invite_svc = InviteService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.auth.clone(),
+        rt.external_auth.clone(),
+        rt.settings.clone(),
+        rt.http_factory.clone(),
+    )
+    .with_plex_api_base(plex_srv.uri());
+
+    let plex_inv = invite_svc
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Plex Only".to_string()),
+                role_id: Some(req_role_id),
+                allow_local: false,
+                allow_plex: true,
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(false),
+                }],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: true,
+                max_uses: Some(2),
+                expires_in_hours: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let plex_code = plex_inv.code.unwrap();
+
+    // Local accept rejected on Plex-only invite.
+    let local_blocked = invite_svc
+        .accept_local_invite(
+            &plex_code,
+            AcceptLocalInviteInput {
+                username: "blocked".to_string(),
+                email: None,
+                password: "BlockedPassword123!".to_string(),
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(
+        local_blocked,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    let pin = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let (poll_res, plex_sess) = invite_svc
+        .plex_invite_poll(&plex_code, pin.pin_id, AuditContext::default())
+        .await
+        .unwrap();
+    assert!(poll_res.authorized);
+    assert!(plex_sess.is_some());
+    let plex_principal = poll_res.principal.unwrap();
+    assert_eq!(plex_principal.username, "plex_friend");
+
+    // Encrypted X-Plex-Token persisted on user_identities & reflected in enriched user policy!
+    let plex_policy = rt
+        .requests
+        .get_user_policy(plex_principal.user_id)
+        .await
+        .unwrap();
+    assert_eq!(plex_policy.auth_providers, vec!["plex".to_string()]);
+    assert!(plex_policy.plex_watchlist_connected);
+    assert!(!plex_policy.plex_token_stale);
+    assert!(plex_policy.plex_auto_request_tv);
+
+    let ident = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(plex_principal.user_id.to_string()))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ident.access_token_enc.is_some());
+
+    // Revoking invite clears code_enc and marks preview invalid/revoked.
+    invite_svc
+        .revoke_invite(&admin, plex_inv.id, AuditContext::default())
+        .await
+        .unwrap();
+    let revoked_preview = invite_svc.preview_invite(&plex_code).await.unwrap();
+    assert!(!revoked_preview.valid);
+    assert_eq!(revoked_preview.status, InviteStatus::Revoked);
+}

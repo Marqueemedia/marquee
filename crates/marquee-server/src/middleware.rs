@@ -505,7 +505,8 @@ pub async fn csrf_guard_middleware(
             | "/api/v1/auth/oidc/callback"
             | "/auth/forward"
             | "/api/v1/auth/forward"
-    );
+    ) || path.starts_with("/auth/invites/")
+        || path.starts_with("/api/v1/auth/invites/");
 
     if !is_cookie_only_auth_endpoint
         && (extract_api_key_header(req.headers()).is_some()

@@ -31,6 +31,9 @@ export type UserRequestPolicyResponse = Schema<'UserRequestPolicyResponse'>;
 export type UpdateUserRequestPolicyBody = Schema<'UpdateUserRequestPolicyBody'>;
 export type UserRequestPreferencesResponse = Schema<'UserRequestPreferencesResponse'>;
 export type UpdateUserRequestPreferencesBody = Schema<'UpdateUserRequestPreferencesBody'>;
+export type InviteStatusDto = Schema<'InviteStatusDto'>;
+export type UserInviteResponse = Schema<'UserInviteResponse'>;
+export type CreateInviteBody = Schema<'CreateInviteBody'>;
 
 export type ListRequestsQuery = NonNullable<QueryParams<Operation<'/api/v1/requests', 'get'>>>;
 export type RequestOptionsQuery = NonNullable<
@@ -149,4 +152,16 @@ export function putAccountRequestPreferences(
   body: UpdateUserRequestPreferencesBody,
 ): Promise<UserRequestPreferencesResponse> {
   return api.put('/api/v1/account/request-preferences', { body });
+}
+
+export function listInvites(signal?: AbortSignal): Promise<UserInviteResponse[]> {
+  return api.get('/api/v1/invites', { signal });
+}
+
+export function createInvite(body: CreateInviteBody): Promise<UserInviteResponse> {
+  return api.post('/api/v1/invites', { body });
+}
+
+export async function revokeInvite(id: string): Promise<void> {
+  await api.delete('/api/v1/invites/{id}', { path: { id } });
 }

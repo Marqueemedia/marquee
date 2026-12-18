@@ -39,6 +39,7 @@ use crate::importer::{
     ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
     OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };
+use crate::invites::InviteService;
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
 use crate::media_fs::{
@@ -121,6 +122,7 @@ pub struct AppRuntime {
     pub watchlist: WatchlistService,
     pub iam: IamService,
     pub external_auth: ExternalAuthService,
+    pub invites: InviteService,
     pub http_factory: HttpClientFactory,
     pub http_resilience: HttpResilience,
     pub jobs: JobEngine,
@@ -262,6 +264,14 @@ impl AppRuntime {
             settings.clone(),
             http_factory.clone(),
         );
+        let invites = InviteService::new(
+            db.clone(),
+            secret_key.clone(),
+            auth.clone(),
+            external_auth.clone(),
+            settings.clone(),
+            http_factory.clone(),
+        );
 
         jobs.register_handler_sync(
             JOB_RECOMPUTE_PROFILE_CUTOFFS,
@@ -329,6 +339,7 @@ impl AppRuntime {
             watchlist,
             iam,
             external_auth,
+            invites,
             http_factory,
             http_resilience,
             jobs,

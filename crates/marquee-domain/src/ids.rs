@@ -206,12 +206,13 @@ define_id!(NotificationChannelId);
 define_id!(JobId);
 define_id!(OutboxEventId);
 
-// Group H — Requests & Watchlist
+// Group H — Requests, Watchlist & Invites
 define_id!(MediaRequestId);
 define_id!(MediaRequestSeasonId);
 define_id!(WatchlistItemId);
 define_id!(RoleRequestProfileGrantId);
 define_id!(UserRequestProfileGrantId);
+define_id!(UserInviteId);
 
 /// Non-enumerable UUIDv7 identifier for users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]

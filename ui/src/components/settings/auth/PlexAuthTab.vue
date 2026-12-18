@@ -72,7 +72,7 @@ async function loadUsers(): Promise<void> {
     marqueeUsers.value = res.marquee_users;
     for (const u of res.server_users) {
       if (!grantSelection[u.external_id]) {
-        grantSelection[u.external_id] = `create:${props.form.plex.default_role || 'Viewer'}`;
+        grantSelection[u.external_id] = `create:${props.form.plex.default_role || 'Requester'}`;
       }
     }
   } catch (err) {

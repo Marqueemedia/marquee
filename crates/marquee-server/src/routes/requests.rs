@@ -12,19 +12,21 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AddWatchlistItemInput, ApproveRequestInput, CreateRequestInput, DeclineRequestInput,
-    DomainEvent, EnqueueJobRequest, GrantedProfileOption, JOB_PLEX_WATCHLIST_SYNC,
-    MediaRequestView, PageRequest, Paginated, PlexAccountLinkPollResponse, PlexAccountLinkStatus,
-    PlexLoginPinResponse, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
-    RequestSettings, RequestSummaryView, RoleRequestPolicyView, SeasonProfileStatus,
-    SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestSettingsInput,
-    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
-    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView, WatchlistItemView,
+    AddWatchlistItemInput, ApproveRequestInput, CreateInviteInput, CreateRequestInput,
+    DeclineRequestInput, DomainEvent, EnqueueJobRequest, GrantedProfileOption, InviteStatus,
+    JOB_PLEX_WATCHLIST_SYNC, MediaRequestView, PageRequest, Paginated, PlexAccountLinkPollResponse,
+    PlexAccountLinkStatus, PlexLoginPinResponse, QuotaBucketUsage, RequestFilter,
+    RequestOptionsView, RequestSeasonView, RequestSettings, RequestSummaryView,
+    RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
+    UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
+    UpdateUserRequestPreferencesInput, UserInviteView, UserQuotaStatus, UserRequestPolicyView,
+    UserRequestPreferencesView, WatchlistItemView,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
     QueueClass, QuotaOverrideSpec, RequestSource, RequestStatus, RoleId, RoleProfileGrantSpec,
-    TvQuotaMode, UserId, UserProfileGrantOverrideSpec, VersionTargetId, WatchlistSource,
+    TvQuotaMode, UserId, UserInviteId, UserProfileGrantOverrideSpec, VersionTargetId,
+    WatchlistSource,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
@@ -466,9 +468,16 @@ pub struct UpdateRoleRequestPolicyBody {
 pub struct UserRequestPolicyResponse {
     pub user_id: UserId,
     pub username: String,
+    pub email: Option<String>,
+    pub disabled: bool,
+    pub role_ids: Vec<RoleId>,
     pub roles: Vec<String>,
+    pub auth_providers: Vec<String>,
+    pub plex_watchlist_connected: bool,
+    pub plex_token_stale: bool,
     pub profile_overrides: Vec<UserProfileGrantOverrideSpec>,
     pub quota_override: QuotaOverrideSpec,
+    pub quota_usage: UserQuotaStatusResponse,
     pub plex_auto_request_movies: bool,
     pub plex_auto_request_tv: bool,
 }
@@ -478,13 +487,113 @@ impl From<UserRequestPolicyView> for UserRequestPolicyResponse {
         Self {
             user_id: v.user_id,
             username: v.username,
+            email: v.email,
+            disabled: v.disabled,
+            role_ids: v.role_ids,
             roles: v.roles,
+            auth_providers: v.auth_providers,
+            plex_watchlist_connected: v.plex_watchlist_connected,
+            plex_token_stale: v.plex_token_stale,
             profile_overrides: v.profile_overrides,
             quota_override: v.quota_override,
+            quota_usage: v.quota_usage.into(),
             plex_auto_request_movies: v.plex_auto_request_movies,
             plex_auto_request_tv: v.plex_auto_request_tv,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteStatusDto {
+    Active,
+    UsedUp,
+    Expired,
+    Revoked,
+}
+
+impl From<InviteStatus> for InviteStatusDto {
+    fn from(v: InviteStatus) -> Self {
+        match v {
+            InviteStatus::Active => Self::Active,
+            InviteStatus::UsedUp => Self::UsedUp,
+            InviteStatus::Expired => Self::Expired,
+            InviteStatus::Revoked => Self::Revoked,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserInviteResponse {
+    pub id: UserInviteId,
+    pub code: Option<String>,
+    pub label: Option<String>,
+    pub role_id: RoleId,
+    pub role_name: String,
+    pub allow_local: bool,
+    pub allow_plex: bool,
+    pub profile_overrides: Vec<UserProfileGrantOverrideSpec>,
+    pub quota_override: QuotaOverrideSpec,
+    pub plex_auto_request_movies: bool,
+    pub plex_auto_request_tv: bool,
+    pub max_uses: Option<i32>,
+    pub uses_count: i32,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub status: InviteStatusDto,
+    pub created_by_user_id: Option<UserId>,
+    pub created_by_username: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<UserInviteView> for UserInviteResponse {
+    fn from(v: UserInviteView) -> Self {
+        Self {
+            id: v.id,
+            code: v.code,
+            label: v.label,
+            role_id: v.role_id,
+            role_name: v.role_name,
+            allow_local: v.allow_local,
+            allow_plex: v.allow_plex,
+            profile_overrides: v.profile_overrides,
+            quota_override: v.quota_override,
+            plex_auto_request_movies: v.plex_auto_request_movies,
+            plex_auto_request_tv: v.plex_auto_request_tv,
+            max_uses: v.max_uses,
+            uses_count: v.uses_count,
+            expires_at: v.expires_at,
+            revoked_at: v.revoked_at,
+            status: v.status.into(),
+            created_by_user_id: v.created_by_user_id,
+            created_by_username: v.created_by_username,
+            created_at: v.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateInviteBody {
+    pub label: Option<String>,
+    pub role_id: Option<RoleId>,
+    #[serde(default = "default_true_bool")]
+    pub allow_local: bool,
+    #[serde(default = "default_true_bool")]
+    pub allow_plex: bool,
+    #[serde(default)]
+    pub profile_overrides: Vec<UserProfileGrantOverrideSpec>,
+    #[serde(default)]
+    pub quota_override: QuotaOverrideSpec,
+    #[serde(default)]
+    pub plex_auto_request_movies: bool,
+    #[serde(default)]
+    pub plex_auto_request_tv: bool,
+    pub max_uses: Option<i32>,
+    pub expires_in_hours: Option<i64>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1610,6 +1719,100 @@ async fn unlink_account_plex(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/invites",
+    tag = "Invites",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "List of shareable user invites", body = [UserInviteResponse]),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn list_invites(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<UserInviteResponse>>, ApiError> {
+    require_request_policy_access(&principal)?;
+    let invites = state.runtime.invites.list_invites().await?;
+    Ok(Json(invites.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/invites",
+    tag = "Invites",
+    request_body = CreateInviteBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Shareable user invite created", body = UserInviteResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn create_invite(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<CreateInviteBody>,
+) -> Result<(StatusCode, Json<UserInviteResponse>), ApiError> {
+    require_request_policy_access(&principal)?;
+    if body.profile_overrides.len() > MAX_POLICY_GRANTS_INPUT {
+        return Err(ApiError::validation(
+            "profile_overrides",
+            format!("profile_overrides cannot exceed {MAX_POLICY_GRANTS_INPUT} items"),
+        ));
+    }
+    let created = state
+        .runtime
+        .invites
+        .create_invite(
+            &principal,
+            CreateInviteInput {
+                label: body.label,
+                role_id: body.role_id,
+                allow_local: body.allow_local,
+                allow_plex: body.allow_plex,
+                profile_overrides: body.profile_overrides,
+                quota_override: body.quota_override,
+                plex_auto_request_movies: body.plex_auto_request_movies,
+                plex_auto_request_tv: body.plex_auto_request_tv,
+                max_uses: body.max_uses,
+                expires_in_hours: body.expires_in_hours,
+            },
+            ctx.audit_context(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(created.into())))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/invites/{id}",
+    tag = "Invites",
+    params(("id" = UserInviteId, Path, description = "Invite ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Invite revoked"),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope),
+        (status = 404, description = "Invite not found", body = ErrorEnvelope)
+    )
+)]
+async fn revoke_invite(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    require_request_policy_access(&principal)?;
+    state
+        .runtime
+        .invites
+        .revoke_invite(&principal, UserInviteId::new(id), ctx.audit_context())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_requests, create_request))
@@ -1635,4 +1838,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(get_account_plex_status, unlink_account_plex))
         .routes(routes!(start_account_plex_link))
         .routes(routes!(poll_account_plex_link))
+        .routes(routes!(list_invites, create_invite))
+        .routes(routes!(revoke_invite))
 }

@@ -579,4 +579,98 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_unlink["linked"], false);
+
+    // 15. Phase 5 Shareable Invite Links: admin create, public preview, CSRF guard, local accept, revoke
+    let (st, _, _, inv) = send(
+        &app,
+        Method::POST,
+        "/api/v1/invites",
+        &admin_hdrs,
+        Some(json!({
+            "label": "HTTP Test Invite",
+            "allow_local": true,
+            "allow_plex": false,
+            "max_uses": 1,
+            "expires_in_hours": 24
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_id = json_id(&inv["id"]);
+    let inv_code = inv["code"].as_str().expect("invite code").to_string();
+    assert_eq!(inv["status"], "active");
+    assert_eq!(inv["role_name"], ROLE_REQUESTER);
+
+    // Requester cannot list/create invites -> 403
+    let (st, _, _, _) = send(&app, Method::GET, "/api/v1/invites", &alice_hdrs, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Public preview succeeds without auth cookie
+    let (st, _, _, preview) = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/invites/{inv_code}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview["valid"], true);
+    assert_eq!(preview["allow_local"], true);
+    assert_eq!(preview["allow_plex"], false);
+
+    // Accept without CSRF header -> 403
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{inv_code}/accept-local"),
+        &[],
+        Some(json!({
+            "username": "invited_charlie",
+            "password": "CharliePassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Accept with CSRF header -> 201 + session cookie
+    let (st, charlie_cookie, _, charlie_principal) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{inv_code}/accept-local"),
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "invited_charlie",
+            "password": "CharliePassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(charlie_cookie.is_some());
+    assert_eq!(charlie_principal["username"], "invited_charlie");
+
+    // Second accept on exhausted invite -> 409 Conflict
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/auth/invites/{inv_code}/accept-local"),
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "invited_dave",
+            "password": "DavePassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Admin revokes invite -> 204
+    let (st, _, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/invites/{inv_id}"),
+        &admin_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 }

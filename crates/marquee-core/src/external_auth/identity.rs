@@ -168,7 +168,7 @@ pub(super) fn sanitize_username_base(hint: &str, provider: &str) -> String {
 
 /// Allocate a unique username inside an active write transaction using a single `IN (...)` query
 /// instead of up to 20 sequential `SELECT` round-trips.
-pub(super) async fn allocate_unique_username(
+pub(crate) async fn allocate_unique_username(
     tx: &DatabaseTransaction,
     hint: &str,
     provider: &str,
@@ -196,7 +196,7 @@ pub(super) async fn allocate_unique_username(
     Ok(format!("{base}_{short}"))
 }
 
-pub(super) fn build_identity_metadata_json(
+pub(crate) fn build_identity_metadata_json(
     username: &str,
     email: Option<&str>,
 ) -> Option<String> {

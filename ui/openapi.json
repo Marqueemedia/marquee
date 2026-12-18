@@ -393,6 +393,310 @@
         }
       }
     },
+    "/api/v1/auth/invites/{code}": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "preview_invite",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Shareable invite token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Invite metadata and allowed onboarding methods",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicInvitePreviewResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/invites/{code}/accept-local": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "accept_local_invite",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Shareable invite token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptLocalInviteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Account created and session cookie established",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Local sign-up not enabled for this invite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Invite unavailable or username taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/invites/{code}/plex/poll": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "plex_invite_poll",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Shareable invite token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlexPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Plex invite poll result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlexLoginPollDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid PIN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "PIN unknown, expired, or missing cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "PIN mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Plex account already registered or invite unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/invites/{code}/plex/start": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "operationId": "plex_invite_start",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "description": "Shareable invite token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Plex PIN created for invite onboarding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlexLoginPinDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Plex sign-up not enabled for this invite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Invite expired, revoked, or exhausted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/jellyfin/login": {
       "post": {
         "tags": [
@@ -4991,6 +5295,164 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/IndexerCapabilities"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/invites": {
+      "get": {
+        "tags": [
+          "Invites"
+        ],
+        "operationId": "list_invites",
+        "responses": {
+          "200": {
+            "description": "List of shareable user invites",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UserInviteResponse"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Invites"
+        ],
+        "operationId": "create_invite",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInviteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Shareable user invite created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserInviteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/invites/{id}": {
+      "delete": {
+        "tags": [
+          "Invites"
+        ],
+        "operationId": "revoke_invite",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Invite ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserInviteId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Invite revoked"
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Invite not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -15409,6 +15871,27 @@
   },
   "components": {
     "schemas": {
+      "AcceptLocalInviteBody": {
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
       "ActivityEventType": {
         "type": "string",
         "enum": [
@@ -17462,6 +17945,62 @@
             "type": [
               "string",
               "null"
+            ]
+          }
+        }
+      },
+      "CreateInviteBody": {
+        "type": "object",
+        "properties": {
+          "allow_local": {
+            "type": "boolean"
+          },
+          "allow_plex": {
+            "type": "boolean"
+          },
+          "expires_in_hours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_uses": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plex_auto_request_movies": {
+            "type": "boolean"
+          },
+          "plex_auto_request_tv": {
+            "type": "boolean"
+          },
+          "profile_overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserProfileGrantOverrideSpec"
+            }
+          },
+          "quota_override": {
+            "$ref": "#/components/schemas/QuotaOverrideSpec"
+          },
+          "role_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }
@@ -20434,6 +20973,15 @@
             "type": "string"
           }
         }
+      },
+      "InviteStatusDto": {
+        "type": "string",
+        "enum": [
+          "active",
+          "used_up",
+          "expired",
+          "revoked"
+        ]
       },
       "JellyfinAuthConfigDto": {
         "type": "object",
@@ -25892,6 +26440,62 @@
             }
           }
         }
+      },
+      "PublicInvitePreviewResponse": {
+        "type": "object",
+        "required": [
+          "valid",
+          "status",
+          "role_name",
+          "allow_local",
+          "allow_plex"
+        ],
+        "properties": {
+          "allow_local": {
+            "type": "boolean"
+          },
+          "allow_plex": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_uses": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PublicInviteStatusDto"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PublicInviteStatusDto": {
+        "type": "string",
+        "enum": [
+          "active",
+          "used_up",
+          "expired",
+          "revoked"
+        ]
       },
       "QualityDefinitionId": {
         "type": "string",
@@ -31751,6 +32355,119 @@
           }
         }
       },
+      "UserInviteId": {
+        "type": "string",
+        "example": "1"
+      },
+      "UserInviteResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "role_id",
+          "role_name",
+          "allow_local",
+          "allow_plex",
+          "profile_overrides",
+          "quota_override",
+          "plex_auto_request_movies",
+          "plex_auto_request_tv",
+          "uses_count",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "allow_local": {
+            "type": "boolean"
+          },
+          "allow_plex": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_by_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UserInviteId"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_uses": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plex_auto_request_movies": {
+            "type": "boolean"
+          },
+          "plex_auto_request_tv": {
+            "type": "boolean"
+          },
+          "profile_overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserProfileGrantOverrideSpec"
+            }
+          },
+          "quota_override": {
+            "$ref": "#/components/schemas/QuotaOverrideSpec"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "role_id": {
+            "$ref": "#/components/schemas/RoleId"
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InviteStatusDto"
+          },
+          "uses_count": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "UserProfileGrantOverrideSpec": {
         "type": "object",
         "required": [
@@ -31801,17 +32518,44 @@
         "required": [
           "user_id",
           "username",
+          "disabled",
+          "role_ids",
           "roles",
+          "auth_providers",
+          "plex_watchlist_connected",
+          "plex_token_stale",
           "profile_overrides",
           "quota_override",
+          "quota_usage",
           "plex_auto_request_movies",
           "plex_auto_request_tv"
         ],
         "properties": {
+          "auth_providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "plex_auto_request_movies": {
             "type": "boolean"
           },
           "plex_auto_request_tv": {
+            "type": "boolean"
+          },
+          "plex_token_stale": {
+            "type": "boolean"
+          },
+          "plex_watchlist_connected": {
             "type": "boolean"
           },
           "profile_overrides": {
@@ -31822,6 +32566,15 @@
           },
           "quota_override": {
             "$ref": "#/components/schemas/QuotaOverrideSpec"
+          },
+          "quota_usage": {
+            "$ref": "#/components/schemas/UserQuotaStatusResponse"
+          },
+          "role_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoleId"
+            }
           },
           "roles": {
             "type": "array",
