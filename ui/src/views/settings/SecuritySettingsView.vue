@@ -28,12 +28,10 @@ import {
   type AuditLogResponse,
   type SessionResponse,
 } from '@/api/security';
-import { getGeneralSettings } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 import { formatAuditEvent, type FormattedAuditEvent } from '@/lib/auditFormat';
 import { copyToClipboard } from '@/lib/clipboard';
 import { formatDateTime, formatRelative } from '@/lib/format';
-import { resolvePublicOrigin } from '@/lib/formUtils';
 import { useAuthStore } from '@/stores/auth';
 
 type AuditCategory =
@@ -150,9 +148,6 @@ const activePresetId = ref<string | null>(null);
 const creatingKey = ref(false);
 const revealedKey = ref<string | null>(null);
 const copiedKey = ref(false);
-const copiedEndpointId = ref<string | null>(null);
-const configuredPublicUrl = ref('');
-const endpointOriginMode = ref<'public' | 'local'>('public');
 
 const auditCategory = ref<AuditCategory>('');
 const auditSearch = ref('');
@@ -196,58 +191,6 @@ function closeDeleteModal(): void {
 
 const canViewAudit = computed(() => auth.hasPermission('system.audit'));
 const canViewSettings = computed(() => auth.hasPermission('system.settings'));
-
-const publicOrigin = computed(() => resolvePublicOrigin(configuredPublicUrl.value) || 'http://localhost:9898');
-const localOrigin = computed(() => resolvePublicOrigin('') || 'http://localhost:9898');
-const hasDistinctOrigins = computed(
-  () =>
-    Boolean(configuredPublicUrl.value.trim()) &&
-    publicOrigin.value.toLowerCase() !== localOrigin.value.toLowerCase(),
-);
-const activeOrigin = computed(() =>
-  hasDistinctOrigins.value && endpointOriginMode.value === 'local'
-    ? localOrigin.value
-    : publicOrigin.value,
-);
-
-const connectionEndpoints = computed(() => [
-  {
-    id: 'radarr',
-    label: 'Radarr v3 Shim (Movies)',
-    url: `${activeOrigin.value}/radarr`,
-    hint: `Seerr Base URL: /radarr (do not include /api/v3) · API root: ${activeOrigin.value}/radarr/api/v3`,
-  },
-  {
-    id: 'sonarr',
-    label: 'Sonarr v3 Shim (Series & Anime)',
-    url: `${activeOrigin.value}/sonarr`,
-    hint: `Seerr Base URL: /sonarr (do not include /api/v3) · API root: ${activeOrigin.value}/sonarr/api/v3`,
-  },
-  {
-    id: 'unified_arr',
-    label: 'Unified *arr v3 Shim (All Media)',
-    url: activeOrigin.value,
-    hint: `API root: ${activeOrigin.value}/api/v3 · All movie, series & anime libraries`,
-  },
-  {
-    id: 'native_v1',
-    label: 'Native Marquee API v1',
-    url: `${activeOrigin.value}/api/v1`,
-    hint: `OpenAPI spec: ${activeOrigin.value}/api/v1/openapi.json · Use X-Api-Key or Authorization: Bearer`,
-  },
-]);
-
-async function copyEndpointUrl(id: string, value: string): Promise<void> {
-  const ok = await copyToClipboard(value);
-  if (ok) {
-    copiedEndpointId.value = id;
-    setTimeout(() => {
-      if (copiedEndpointId.value === id) copiedEndpointId.value = null;
-    }, 2000);
-  } else {
-    error.value = 'Unable to copy automatically — please select and copy the URL manually.';
-  }
-}
 
 const availableScopes = computed(() => {
   const userPerms = auth.principal?.permissions ?? [];
@@ -451,15 +394,6 @@ watch([auditCategory, auditPageSize], () => {
 });
 onMounted(() => {
   void loadTab();
-  if (canViewSettings.value) {
-    void getGeneralSettings()
-      .then((gen) => {
-        configuredPublicUrl.value = gen.public_url ?? '';
-      })
-      .catch(() => {
-        // Non-fatal: fall back to current browser origin
-      });
-  }
 });
 </script>
 
@@ -615,69 +549,25 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- API & *arr Connection URLs -->
-      <section class="border border-border bg-card rounded-ui overflow-hidden">
-        <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
-          <div class="flex items-center gap-2">
-            <Link2 class="h-3.5 w-3.5 text-accent shrink-0" />
-            <span class="micro-label">CONNECTION URLS</span>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <div
-              v-if="hasDistinctOrigins"
-              class="inline-flex border border-border rounded-ui overflow-hidden bg-bg"
-              role="group"
-              aria-label="Connection URL base origin"
-            >
-              <button
-                type="button"
-                class="px-2.5 py-1 text-[11px] font-mono cursor-pointer transition-colors"
-                :class="endpointOriginMode === 'public' ? 'bg-obi text-fg font-semibold' : 'text-muted hover:text-fg'"
-                @click="endpointOriginMode = 'public'"
-              >
-                Public URL
-              </button>
-              <button
-                type="button"
-                class="px-2.5 py-1 text-[11px] font-mono cursor-pointer transition-colors"
-                :class="endpointOriginMode === 'local' ? 'bg-obi text-fg font-semibold' : 'text-muted hover:text-fg'"
-                @click="endpointOriginMode = 'local'"
-              >
-                Local / LAN
-              </button>
-            </div>
-            <button
-              v-if="canViewSettings"
-              type="button"
-              class="btn btn-sm"
-              @click="router?.push('/settings/integrations')"
-            >
-              <span>Per-Library Shims &amp; Templates</span>
-            </button>
-          </div>
-        </header>
-
-        <div class="divide-y divide-border">
-          <div v-for="ep in connectionEndpoints" :key="ep.id" class="p-3.5 space-y-1.5 min-w-0">
-            <div class="text-xs font-semibold text-fg">{{ ep.label }}</div>
-            <div class="flex items-center gap-2 min-w-0">
-              <code class="flex-1 min-w-0 font-mono text-xs bg-bg border border-border rounded-ui px-2.5 py-1.5 text-fg break-all">
-                {{ ep.url }}
-              </code>
-              <button
-                type="button"
-                class="btn btn-sm shrink-0"
-                @click="copyEndpointUrl(ep.id, ep.url)"
-              >
-                <Check v-if="copiedEndpointId === ep.id" class="h-3.5 w-3.5 text-ok" />
-                <Copy v-else class="h-3.5 w-3.5" />
-                <span>{{ copiedEndpointId === ep.id ? 'Copied' : 'Copy' }}</span>
-              </button>
-            </div>
-            <p class="font-mono text-[11px] text-muted break-all">{{ ep.hint }}</p>
-          </div>
+      <!-- Single-home pointer to External Apps for Connection URLs -->
+      <div
+        v-if="canViewSettings"
+        class="flex flex-wrap items-center justify-between gap-3 border border-border bg-card rounded-ui px-4 py-3 text-xs"
+      >
+        <div class="flex items-center gap-2 min-w-0 text-muted">
+          <Link2 class="h-3.5 w-3.5 text-accent shrink-0" />
+          <span>
+            Need Radarr/Sonarr v3 shims, Native API v1, or Cross-Seed connection URLs?
+          </span>
         </div>
-      </section>
+        <button
+          type="button"
+          class="btn btn-sm shrink-0"
+          @click="router?.push('/settings/integrations')"
+        >
+          <span>Open External Apps →</span>
+        </button>
+      </div>
     </section>
 
     <!-- Tab 2: Active Sessions -->

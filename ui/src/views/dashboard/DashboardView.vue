@@ -58,7 +58,9 @@ const addModalSeed = ref<{
 const dashboard = ref<DashboardResponse | null>(null);
 const queue = ref<QueueEntryResponse[]>([]);
 const missingItems = ref<WantedItemResponse[]>([]);
+const missingTotal = ref<number | null>(null);
 const cutoffItems = ref<WantedItemResponse[]>([]);
+const cutoffTotal = ref<number | null>(null);
 const recentItems = ref<BrowseTargetCardResponse[]>([]);
 const discoverItems = ref<DiscoverEntryResponse[]>([]);
 const diskSpaces = ref<DiskSpaceResponse[]>([]);
@@ -125,8 +127,14 @@ async function loadDashboardData(options: { includeDiscover?: boolean } = {}): P
 
   if (dashRes.status === 'fulfilled') dashboard.value = dashRes.value;
   if (queueRes.status === 'fulfilled') queue.value = queueRes.value;
-  if (missRes.status === 'fulfilled') missingItems.value = missRes.value.items;
-  if (cutRes.status === 'fulfilled') cutoffItems.value = cutRes.value.items;
+  if (missRes.status === 'fulfilled') {
+    missingItems.value = missRes.value.items;
+    missingTotal.value = missRes.value.total;
+  }
+  if (cutRes.status === 'fulfilled') {
+    cutoffItems.value = cutRes.value.items;
+    cutoffTotal.value = cutRes.value.total;
+  }
   if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
   if (discRes.status === 'fulfilled' && discRes.value !== null) discoverItems.value = discRes.value;
   if (diskRes.status === 'fulfilled') diskSpaces.value = diskRes.value;
@@ -451,7 +459,9 @@ useSseEvent('queue.updated', scheduleSseQueueRefresh);
           :dashboard="dashboard"
           :queue="queue"
           :missing-items="missingItems"
+          :missing-total="missingTotal"
           :cutoff-items="cutoffItems"
+          :cutoff-total="cutoffTotal"
           :libraries="shell.libraries"
           :disk-spaces="diskSpaces"
           :health-issues="shell.healthIssues"

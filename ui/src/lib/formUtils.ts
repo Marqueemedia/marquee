@@ -96,3 +96,46 @@ export function resolvePublicOrigin(publicUrl?: string | null): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return `${origin}${resolveBasePath()}`.replace(/\/+$/, '');
 }
+
+function isLocalOrLanHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.lan') || !h.includes('.')) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) {
+    return true;
+  }
+  const m = h.match(/^172\.(\d+)\./);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the local / LAN HTTP origin for internal app-to-app connections (Seerr, Bazarr, etc.).
+ * When browsing directly over HTTP on a LAN IP / localhost, uses the active browser origin.
+ * When browsing over an HTTPS reverse proxy domain, falls back to `http://marquee:9898` instead
+ * of echoing the public HTTPS domain.
+ */
+export function resolveLocalOrigin(fallback = 'http://marquee:9898'): {
+  origin: string;
+  isFallback: boolean;
+} {
+  const basePath = resolveBasePath();
+  if (typeof window !== 'undefined') {
+    const { protocol, hostname, origin } = window.location;
+    if (protocol === 'http:' && isLocalOrLanHostname(hostname)) {
+      return {
+        origin: `${origin}${basePath}`.replace(/\/+$/, ''),
+        isFallback: false,
+      };
+    }
+  }
+  return {
+    origin: `${fallback.replace(/\/+$/, '')}${basePath}`.replace(/\/+$/, ''),
+    isFallback: true,
+  };
+}

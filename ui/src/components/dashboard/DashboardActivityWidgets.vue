@@ -20,7 +20,9 @@ const props = defineProps<{
   dashboard: DashboardResponse | null;
   queue: QueueEntryResponse[];
   missingItems: WantedItemResponse[];
+  missingTotal?: number | null;
   cutoffItems: WantedItemResponse[];
+  cutoffTotal?: number | null;
   libraries: LibraryResponse[];
   diskSpaces: DiskSpaceResponse[];
   healthIssues: SystemHealthIssue[];
@@ -151,7 +153,7 @@ async function triggerSchedule(taskKey: string): Promise<void> {
         :class="triageTab === 'missing' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
         @click="triageTab = 'missing'"
       >
-        Missing ({{ (dashboard?.missing_monitored_movies ?? 0) + (dashboard?.missing_monitored_episodes ?? 0) }})
+        Missing ({{ missingTotal ?? ((dashboard?.missing_monitored_movies ?? 0) + (dashboard?.missing_monitored_episodes ?? 0)) }})
       </button>
       <button
         type="button"
@@ -159,7 +161,7 @@ async function triggerSchedule(taskKey: string): Promise<void> {
         :class="triageTab === 'upgrades' ? 'border-border-strong bg-obi text-fg font-semibold' : 'border-border bg-bg text-muted'"
         @click="triageTab = 'upgrades'"
       >
-        Upgrades ({{ dashboard?.cutoff_unmet_targets ?? 0 }})
+        Upgrades ({{ cutoffTotal ?? (dashboard?.cutoff_unmet_targets ?? 0) }})
       </button>
     </div>
 

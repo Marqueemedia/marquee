@@ -8,7 +8,6 @@ const { t } = useI18n();
 
 const props = defineProps<{
   diagnostics: ProxyDiagnosticsResponse | null;
-  effectiveOrigin: string;
   restartRequiredForSubpath: boolean;
   refreshing: boolean;
   copiedKey: string | null;
@@ -237,21 +236,6 @@ const detectedForwardAuthList = computed(() => {
                 @click="emit('copy', 'plex', diagnostics.plex_callback_url)"
               >
                 <Check v-if="copiedKey === 'plex'" class="h-3.5 w-3.5 text-ok" />
-                <Copy v-else class="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div class="px-3.5 py-2 flex items-center justify-between gap-2">
-              <div class="min-w-0 flex-1">
-                <div class="text-[11px] font-sans text-muted">{{ t('settingsNetwork.arrShimBase') }}</div>
-                <code class="text-fg break-all">{{ effectiveOrigin }}/api/v3</code>
-              </div>
-              <button
-                type="button"
-                class="btn btn-sm h-10 w-10 sm:h-8 sm:w-8 p-0 justify-center shrink-0"
-                :aria-label="t('settingsNetwork.arrShimBase')"
-                @click="emit('copy', 'arr', `${effectiveOrigin}/api/v3`)"
-              >
-                <Check v-if="copiedKey === 'arr'" class="h-3.5 w-3.5 text-ok" />
                 <Copy v-else class="h-3.5 w-3.5" />
               </button>
             </div>

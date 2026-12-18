@@ -25,7 +25,7 @@ import {
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
-import { resolvePublicOrigin } from '@/lib/formUtils';
+import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
 
 type TabId = 'arr' | 'cross_seed' | 'native_api';
 
@@ -37,7 +37,6 @@ const feedback = ref('');
 const copiedKey = ref<string | null>(null);
 
 const publicUrl = ref('');
-const originMode = ref<'public' | 'local'>('public');
 const libraries = ref<LibraryResponse[]>([]);
 const automation = ref<AutomationSettingsDto | null>(null);
 
@@ -48,16 +47,12 @@ const crossSeedForm = reactive({
   show_api_key: false,
 });
 
-const publicOrigin = computed(() => resolvePublicOrigin(publicUrl.value) || 'http://localhost:9898');
-const localOrigin = computed(() => resolvePublicOrigin('') || 'http://localhost:9898');
-const hasDistinctOrigins = computed(
-  () =>
-    Boolean(publicUrl.value.trim()) &&
-    publicOrigin.value.toLowerCase() !== localOrigin.value.toLowerCase(),
-);
-const origin = computed(() =>
-  hasDistinctOrigins.value && originMode.value === 'local' ? localOrigin.value : publicOrigin.value,
-);
+const {
+  originMode,
+  isLocalFallback,
+  hasDistinctOrigins,
+  activeOrigin: origin,
+} = useConnectionOrigin({ externalPublicUrl: publicUrl });
 
 const tabs = computed(() => [
   { id: 'arr', label: '*arr v3 Shims', count: libraries.value.length + 3 },
@@ -220,6 +215,13 @@ onMounted(() => void load());
             </RouterLink>
           </div>
         </header>
+
+        <div
+          v-if="hasDistinctOrigins && originMode === 'local' && isLocalFallback"
+          class="border-b border-border bg-bg px-4 py-2 text-[11px] font-mono text-muted"
+        >
+          Showing Docker service address (<code class="text-fg">http://marquee:9898</code>). Replace with your server's LAN IP and port if connecting from another host.
+        </div>
 
         <div class="divide-y divide-border">
           <div v-for="ep in coreArrEndpoints" :key="ep.id" class="p-4 space-y-1.5">

@@ -19,7 +19,6 @@ import {
 } from '@/api/settings';
 import { ApiClientError, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
-import { resolvePublicOrigin } from '@/lib/formUtils';
 
 const { t } = useI18n();
 
@@ -141,19 +140,6 @@ const restartRequiredForSubpath = computed(() => {
   const d = diagnostics.value;
   if (!d) return false;
   return (d.active_base_path ?? '') !== (d.mounted_base_path ?? '');
-});
-
-const effectiveOrigin = computed(() => {
-  const configured = (
-    savedGeneral.value?.public_url ||
-    diagnostics.value?.active_public_url ||
-    diagnostics.value?.effective_origin ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  if (configured) return configured;
-  return resolvePublicOrigin(null) || 'http://localhost:9898';
 });
 
 const leaveConfirmOpen = ref(false);
@@ -463,7 +449,6 @@ onMounted(() => void load(false));
       <ProxyDiagnosticsTab
         v-else
         :diagnostics="diagnostics"
-        :effective-origin="effectiveOrigin"
         :restart-required-for-subpath="restartRequiredForSubpath"
         :refreshing="refreshing"
         :copied-key="copiedKey"

@@ -1,19 +1,26 @@
 <script setup lang="ts">
-import { Check, Copy, Key, Loader2, X } from 'lucide-vue-next';
+import { Check, ChevronDown, ChevronUp, Copy, Key, Loader2, X } from 'lucide-vue-next';
 import { computed, onMounted, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import { createApiKey } from '@/api/security';
-import { getGeneralSettings } from '@/api/settings';
+import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
 import { ApiClientError } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
-import { resolvePublicOrigin } from '@/lib/formUtils';
 
 const emit = defineEmits<{
   notify: [message: string];
   error: [message: string];
 }>();
 
-const configuredPublicUrl = ref<string | null>(null);
-const origin = computed(() => resolvePublicOrigin(configuredPublicUrl.value) || 'http://marquee:9898');
+const expanded = ref(false);
+const {
+  originMode,
+  isLocalFallback,
+  hasDistinctOrigins,
+  activeOrigin: origin,
+  loadPublicUrl,
+} = useConnectionOrigin({ defaultMode: 'local' });
+
 const radarrUrl = computed(() => `${origin.value}/radarr`);
 const sonarrUrl = computed(() => `${origin.value}/sonarr`);
 const copiedKey = ref<string | null>(null);
@@ -54,23 +61,63 @@ async function generateScopedApiKey(): Promise<void> {
 }
 
 onMounted(() => {
-  void getGeneralSettings()
-    .then((gen) => {
-      configuredPublicUrl.value = gen.public_url ?? null;
-    })
-    .catch(() => undefined);
+  void loadPublicUrl();
 });
 </script>
 
 <template>
-  <div class="plate border-accent/30">
+  <div class="plate border-border">
     <div class="plate-header flex-wrap gap-2">
-      <div class="flex items-center gap-2">
+      <button
+        type="button"
+        class="flex items-center gap-2 text-left cursor-pointer min-w-0"
+        :aria-expanded="expanded"
+        @click="expanded = !expanded"
+      >
+        <ChevronUp v-if="expanded" class="h-3.5 w-3.5 text-muted shrink-0" />
+        <ChevronDown v-else class="h-3.5 w-3.5 text-muted shrink-0" />
         <span class="micro-label">EXTERNAL PROFILARR / RECYCLARR PUSH ENDPOINTS</span>
-        <span class="chip text-accent text-[10px]">*ARR V3 BRIDGE</span>
+        <span class="chip text-accent text-[10px]">OPTIONAL</span>
+      </button>
+
+      <div class="flex items-center gap-2 ml-auto">
+        <div
+          v-if="expanded && hasDistinctOrigins"
+          class="inline-flex border border-border rounded-ui overflow-hidden bg-bg"
+          role="group"
+          aria-label="Endpoint base origin"
+        >
+          <button
+            type="button"
+            class="px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors"
+            :class="originMode === 'local' ? 'bg-obi text-fg font-semibold' : 'text-muted hover:text-fg'"
+            @click="originMode = 'local'"
+          >
+            Local / LAN
+          </button>
+          <button
+            type="button"
+            class="px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors"
+            :class="originMode === 'public' ? 'bg-obi text-fg font-semibold' : 'text-muted hover:text-fg'"
+            @click="originMode = 'public'"
+          >
+            Public URL
+          </button>
+        </div>
+        <RouterLink to="/settings/integrations" class="font-mono text-[11px] text-accent hover:underline">
+          All Connection URLs →
+        </RouterLink>
       </div>
     </div>
-    <div class="plate-body space-y-4 text-xs">
+
+    <div v-if="expanded" class="plate-body space-y-4 text-xs">
+      <p
+        v-if="hasDistinctOrigins && originMode === 'local' && isLocalFallback"
+        class="font-mono text-[11px] text-muted"
+      >
+        Showing Docker service address (<code class="text-fg">http://marquee:9898</code>). Replace with your server's LAN IP and port if connecting from another host.
+      </p>
+
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div class="space-y-1.5 rounded-ui border border-border bg-bg p-3">
           <div class="flex items-center justify-between gap-2">

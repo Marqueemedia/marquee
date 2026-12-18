@@ -50,7 +50,7 @@ impl ReadModelService {
                     CAST(COALESCE(SUM(vt.total_size_bytes), 0) AS BIGINT) AS total_size_bytes, \
                     CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND mi.media_type = 'movie' AND vt.file_count = 0 THEN 1 ELSE 0 END), 0) AS BIGINT) AS missing_movies, \
                     CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND mi.media_type <> 'movie' AND vt.missing_monitored_count > 0 THEN vt.missing_monitored_count ELSE 0 END), 0) AS BIGINT) AS missing_episodes, \
-                    CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND vt.file_count > 0 AND vt.cutoff_met = FALSE THEN 1 ELSE 0 END), 0) AS BIGINT) AS cutoff_unmet \
+                    CAST(COALESCE(SUM(CASE WHEN vt.monitored = TRUE AND vt.file_count > 0 AND vt.cutoff_met = FALSE AND (mi.media_type = 'movie' OR EXISTS (SELECT 1 FROM version_target_episodes vte WHERE vte.version_target_id = vt.id AND vte.monitored = TRUE AND vte.has_file = TRUE AND vte.cutoff_met = FALSE)) THEN 1 ELSE 0 END), 0) AS BIGINT) AS cutoff_unmet \
                  FROM version_targets vt \
                  LEFT JOIN media_items mi ON mi.id = vt.media_item_id",
             ))

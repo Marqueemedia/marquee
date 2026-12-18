@@ -506,15 +506,29 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('Admin');
   });
 
-  it('renders SecuritySettingsView API keys, presets, and connection URLs', async () => {
+  it('renders SecuritySettingsView API keys, presets, and pointer to External Apps', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: '00000000-0000-0000-0000-000000000001',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: [
+        'library.view',
+        'library.manage',
+        'library.delete',
+        'queue.view',
+        'queue.manage',
+        'system.audit',
+        'system.settings',
+      ],
+      read_only_mode: false,
+    });
     const wrapper = mount(SecuritySettingsView, { global: { plugins: [i18n] } });
     await flushPromises();
     expect(wrapper.text()).toContain('Jellyseerr');
     expect(wrapper.text()).toContain('mq_live_ab');
-    expect(wrapper.text()).toContain('CONNECTION URLS');
-    expect(wrapper.text()).toContain('/radarr');
-    expect(wrapper.text()).toContain('/sonarr');
-    expect(wrapper.text()).toContain('/api/v1');
+    expect(wrapper.text()).toContain('Open External Apps');
 
     // Verify key ecosystem presets are present and select expected least-privilege scopes
     for (const label of [
@@ -588,7 +602,15 @@ describe('Settings — Integrations, Access & System', () => {
       username: 'admin',
       email: 'admin@example.com',
       roles: ['Admin'],
-      permissions: ['system.audit', 'system.settings'],
+      permissions: [
+        'library.view',
+        'library.manage',
+        'library.delete',
+        'queue.view',
+        'queue.manage',
+        'system.audit',
+        'system.settings',
+      ],
       read_only_mode: false,
     });
 

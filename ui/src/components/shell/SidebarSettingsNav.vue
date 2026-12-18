@@ -45,9 +45,9 @@ const filteredSettingsGroups = computed(() => {
       v-for="(group, idx) in filteredSettingsGroups"
       :key="group.id"
       class="space-y-0.5"
-      :class="idx > 0 ? 'mt-3' : ''"
+      :class="idx > 0 ? 'mt-3.5 pt-3.5 border-t border-rail-border' : 'pt-1'"
     >
-      <div class="rail-micro-label px-2.5 pb-0.5">
+      <div class="px-2.5 pb-1 font-mono text-[11px] font-bold uppercase tracking-wider text-rail-fg/85">
         {{ t(group.labelKey) }}
       </div>
       <button
