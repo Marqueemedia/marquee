@@ -38,11 +38,30 @@ const MAX_NOTE_CHARS: usize = 500;
 const MAX_DECLINE_REASON_CHARS: usize = 500;
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_IMDB_CHARS: usize = 32;
+const MAX_POSTER_URL_CHARS: usize = 1024;
 
 fn clean_opt_chars(raw: Option<&str>, max_chars: usize) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(max_chars).collect())
+}
+
+fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn normalize_seasons(raw: &[i32]) -> Result<Vec<i32>, CoreError> {
@@ -1259,10 +1278,7 @@ impl RequestService {
         let mut snap = MetadataSnapshot {
             title: clean_opt_chars(input_title, MAX_TITLE_CHARS),
             year: input_year,
-            poster_url: input_poster
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            poster_url: sanitize_poster_url(input_poster),
             tvdb_id: input_tvdb,
             imdb_id: clean_opt_chars(input_imdb, MAX_IMDB_CHARS),
             tmdb_seasons: Vec::new(),
@@ -1283,8 +1299,8 @@ impl RequestService {
                         if snap.year.is_none() {
                             snap.year = d.year;
                         }
-                        if snap.poster_url.is_none() {
-                            snap.poster_url = d.poster_url;
+                        if let Some(tmdb_poster) = sanitize_poster_url(d.poster_url.as_deref()) {
+                            snap.poster_url = Some(tmdb_poster);
                         }
                         if snap.imdb_id.is_none() {
                             snap.imdb_id = clean_opt_chars(d.imdb_id.as_deref(), MAX_IMDB_CHARS);
@@ -1299,8 +1315,8 @@ impl RequestService {
                         if snap.year.is_none() {
                             snap.year = d.year;
                         }
-                        if snap.poster_url.is_none() {
-                            snap.poster_url = d.poster_url;
+                        if let Some(tmdb_poster) = sanitize_poster_url(d.poster_url.as_deref()) {
+                            snap.poster_url = Some(tmdb_poster);
                         }
                         if snap.tvdb_id.is_none() {
                             snap.tvdb_id = d.tvdb_id;

@@ -1734,7 +1734,7 @@ async fn list_invites(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<UserInviteResponse>>, ApiError> {
     require_request_policy_access(&principal)?;
-    let invites = state.runtime.invites.list_invites().await?;
+    let invites = state.runtime.invites.list_invites(&principal).await?;
     Ok(Json(invites.into_iter().map(Into::into).collect()))
 }
 

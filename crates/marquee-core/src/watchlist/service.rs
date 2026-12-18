@@ -12,7 +12,7 @@ use marquee_domain::{
 };
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 
 use super::WatchlistService;
@@ -22,6 +22,26 @@ use crate::events::DomainEvent;
 
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_IMDB_CHARS: usize = 32;
+const MAX_POSTER_URL_CHARS: usize = 1024;
+const MAX_LOCAL_WATCHLIST_ITEMS: u64 = 2_000;
+
+fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 fn tmdb_provider_for(media_type: MediaType) -> ExternalIdProvider {
     match media_type {
@@ -104,12 +124,7 @@ impl WatchlistService {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(MAX_TITLE_CHARS).collect::<String>());
         let mut year = input.year;
-        let mut poster_url = input
-            .poster_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let mut poster_url = sanitize_poster_url(input.poster_url.as_deref());
         let mut tvdb_id = input.tvdb_id;
         let mut imdb_id = input
             .imdb_id
@@ -133,8 +148,8 @@ impl WatchlistService {
                         if year.is_none() {
                             year = details.year;
                         }
-                        if poster_url.is_none() {
-                            poster_url = details.poster_url;
+                        if let Some(tmdb_poster) = sanitize_poster_url(details.poster_url.as_deref()) {
+                            poster_url = Some(tmdb_poster);
                         }
                         if imdb_id.is_none() {
                             imdb_id = details.imdb_id;
@@ -151,8 +166,8 @@ impl WatchlistService {
                         if year.is_none() {
                             year = details.year;
                         }
-                        if poster_url.is_none() {
-                            poster_url = details.poster_url;
+                        if let Some(tmdb_poster) = sanitize_poster_url(details.poster_url.as_deref()) {
+                            poster_url = Some(tmdb_poster);
                         }
                         if tvdb_id.is_none() {
                             tvdb_id = details.tvdb_id;
@@ -209,6 +224,33 @@ impl WatchlistService {
                 let poster_url = poster_url.clone();
                 let imdb_id = imdb_id.clone();
                 Box::pin(async move {
+                    let already_exists = user_watchlist_items::Entity::find()
+                        .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+                        .filter(user_watchlist_items::Column::MediaType.eq(&mt_str))
+                        .filter(user_watchlist_items::Column::TmdbId.eq(input.tmdb_id))
+                        .filter(
+                            user_watchlist_items::Column::Source
+                                .eq(WatchlistSource::Local.as_str()),
+                        )
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    if !already_exists {
+                        let count = user_watchlist_items::Entity::find()
+                            .filter(user_watchlist_items::Column::UserId.eq(&uid_str))
+                            .filter(
+                                user_watchlist_items::Column::Source
+                                    .eq(WatchlistSource::Local.as_str()),
+                            )
+                            .count(tx)
+                            .await?;
+                        if count >= MAX_LOCAL_WATCHLIST_ITEMS {
+                            return Err(CoreError::BadRequest(format!(
+                                "Watchlist limit reached (maximum {MAX_LOCAL_WATCHLIST_ITEMS} local bookmarks)"
+                            )));
+                        }
+                    }
+
                     let model = user_watchlist_items::ActiveModel {
                         user_id: Set(uid_str),
                         media_type: Set(mt_str),

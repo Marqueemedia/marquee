@@ -1807,6 +1807,67 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
         .await;
     assert!(matches!(esc, Err(marquee_core::CoreError::Forbidden(_))));
 
+    // Admin creates an Admin invite: Moderator MUST NOT see its decrypted code or revoke it!
+    let admin_inv = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Admin Bootstrap".to_string()),
+                role_id: Some(marquee_domain::RoleId::new(admin_role_id)),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(admin_inv.code.is_some());
+
+    let mod_listed = rt.invites.list_invites(&mod_principal).await.unwrap();
+    let seen_by_mod = mod_listed.iter().find(|i| i.id == admin_inv.id).unwrap();
+    assert!(
+        seen_by_mod.code.is_none(),
+        "non-Admin Moderator must never receive decrypted Admin invite code"
+    );
+
+    let mod_revoke = rt
+        .invites
+        .revoke_invite(&mod_principal, admin_inv.id, AuditContext::default())
+        .await;
+    assert!(matches!(
+        mod_revoke,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Unsafe poster_url schemes (javascript:, data:) are stripped cleanly.
+    let wl_xss = rt
+        .watchlist
+        .add_local(
+            requester.user_id,
+            AddWatchlistItemInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 999_888,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Poster Sanitize Test".to_string()),
+                year: Some(2025),
+                poster_url: Some("javascript:alert(1)".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        wl_xss.poster_url.is_none(),
+        "javascript: poster_url must be stripped"
+    );
+
     // Requester cannot create invites at all.
     let req_err = rt
         .invites
@@ -1925,7 +1986,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     assert!(matches!(second, Err(marquee_core::CoreError::Conflict(_))));
 
     // list_invites marks it used_up and clears code from response.
-    let listed = rt.invites.list_invites().await.unwrap();
+    let listed = rt.invites.list_invites(&admin).await.unwrap();
     let used_inv = listed.iter().find(|i| i.id == inv.id).unwrap();
     assert_eq!(used_inv.status, InviteStatus::UsedUp);
     assert!(used_inv.code.is_none());

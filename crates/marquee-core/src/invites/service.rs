@@ -103,9 +103,34 @@ pub(super) fn compute_invite_status(
     InviteStatus::Active
 }
 
+fn actor_can_grant_role(
+    actor_is_admin: bool,
+    actor_perms: &std::collections::BTreeSet<String>,
+    role: &roles::Model,
+    role_perms: &[String],
+) -> bool {
+    if actor_is_admin {
+        return true;
+    }
+    if role.is_system {
+        return false;
+    }
+    role_perms.iter().all(|p| actor_perms.contains(p))
+}
+
 impl InviteService {
     /// Lists all invites (newest first) for admin management (`ReadDb`).
-    pub async fn list_invites(&self) -> Result<Vec<UserInviteView>, CoreError> {
+    /// Redacts decrypted `code` for any invite targeting a role with privileges the caller
+    /// cannot grant (preventing non-Admin moderators from stealing Admin invite codes).
+    pub async fn list_invites(
+        &self,
+        actor: &AuthPrincipal,
+    ) -> Result<Vec<UserInviteView>, CoreError> {
+        if !actor.has_permission("system.users") && !actor.has_permission("requests.manage") {
+            return Err(CoreError::Forbidden(
+                "Viewing invites requires 'system.users' or 'requests.manage' permission".into(),
+            ));
+        }
         let conn = self.db.read().conn();
         let rows = user_invites::Entity::find()
             .order_by_desc(user_invites::Column::CreatedAt)
@@ -117,12 +142,16 @@ impl InviteService {
             return Ok(Vec::new());
         }
 
-        let role_names: HashMap<i64, String> = roles::Entity::find()
+        let roles_by_id: HashMap<i64, roles::Model> = roles::Entity::find()
             .all(conn)
             .await?
             .into_iter()
-            .map(|r| (r.id, r.name))
+            .map(|r| (r.id, r))
             .collect();
+        let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
+        for rp in role_permissions::Entity::find().all(conn).await? {
+            perms_by_role.entry(rp.role_id).or_default().push(rp.permission);
+        }
         let creator_ids: Vec<String> = rows
             .iter()
             .filter_map(|r| r.created_by_user_id.clone())
@@ -139,11 +168,19 @@ impl InviteService {
                 .collect()
         };
 
+        let actor_is_admin = actor.roles.iter().any(|r| r == ROLE_ADMIN);
         let now = Utc::now();
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
             let status = compute_invite_status(&row, now);
-            let code = if status == InviteStatus::Active {
+            let can_reveal_code = roles_by_id.get(&row.role_id).is_some_and(|role| {
+                let rperms = perms_by_role
+                    .get(&role.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                actor_can_grant_role(actor_is_admin, &actor.permissions, role, rperms)
+            });
+            let code = if status == InviteStatus::Active && can_reveal_code {
                 row.code_enc.as_deref().and_then(|enc| {
                     let aad = user_invite_code_aad(row.id);
                     self.secret_key
@@ -171,9 +208,9 @@ impl InviteService {
                 code,
                 label: row.label,
                 role_id: RoleId::new(row.role_id),
-                role_name: role_names
+                role_name: roles_by_id
                     .get(&row.role_id)
-                    .cloned()
+                    .map(|r| r.name.clone())
                     .unwrap_or_else(|| format!("Role #{}", row.role_id)),
                 allow_local: row.allow_local,
                 allow_plex: row.allow_plex,
@@ -387,6 +424,7 @@ impl InviteService {
     }
 
     /// Revokes an invite and clears its stored encrypted code.
+    /// Non-Admin actors cannot revoke invites targeting roles with higher privileges than their own.
     pub async fn revoke_invite(
         &self,
         actor: &AuthPrincipal,
@@ -398,9 +436,12 @@ impl InviteService {
                 "Revoking invites requires 'system.users' or 'requests.manage' permission".into(),
             ));
         }
+        let actor_is_admin = actor.roles.iter().any(|r| r == ROLE_ADMIN);
+        let actor_perms = actor.permissions.clone();
         let actor_uid = actor.user_id.to_string();
         self.db
             .write_tx(|tx| {
+                let actor_perms = actor_perms.clone();
                 let actor_uid = actor_uid.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
@@ -413,6 +454,29 @@ impl InviteService {
                             invite_id.as_i64()
                         )));
                     };
+
+                    if !actor_is_admin {
+                        let target_role = roles::Entity::find_by_id(row.role_id)
+                            .one(tx)
+                            .await?;
+                        let role_perms: Vec<String> = role_permissions::Entity::find()
+                            .filter(role_permissions::Column::RoleId.eq(row.role_id))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|rp| rp.permission)
+                            .collect();
+                        let allowed = target_role.as_ref().is_some_and(|r| {
+                            actor_can_grant_role(false, &actor_perms, r, &role_perms)
+                        });
+                        if !allowed {
+                            return Err(CoreError::Forbidden(
+                                "Cannot revoke an invite for a role with higher privileges than your own"
+                                    .into(),
+                            ));
+                        }
+                    }
+
                     let now = Utc::now().fixed_offset();
                     let mut active: user_invites::ActiveModel = row.into();
                     active.revoked_at = Set(Some(now));
