@@ -122,6 +122,28 @@ async fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+async fn validate_and_resolve_dir(raw: &str, label: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("{label} must be a non-empty path without control characters");
+    }
+    let dir = Path::new(trimmed);
+    if !dir.is_absolute() {
+        bail!("{label} must be an absolute path: {trimmed}");
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("{label} must not contain parent-directory ('..') components: {trimmed}");
+    }
+    ensure_non_symlink_dir(dir, label).await?;
+    let canonical = tokio::fs::canonicalize(dir)
+        .await
+        .with_context(|| format!("Failed to canonicalize {label} {}", dir.display()))?;
+    Ok(canonical)
+}
+
 fn is_windows_reserved_stem(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or(stem);
     matches!(
@@ -185,6 +207,14 @@ pub async fn test(conn: &ClientConnection) -> Result<ClientTestResult> {
     if watch_raw.is_empty() {
         bail!("Watch folder path is required");
     }
+    if watch_raw.chars().any(char::is_control)
+        || !Path::new(watch_raw).is_absolute()
+        || Path::new(watch_raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("Watch folder must be an absolute path without '..' or control characters");
+    }
     let watch_health = inspect_dir(watch_raw).await;
     if watch_health.is_symlink {
         bail!("Watch folder must not be a symlink: {watch_raw}");
@@ -202,6 +232,14 @@ pub async fn test(conn: &ClientConnection) -> Result<ClientTestResult> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if completed_raw.chars().any(char::is_control)
+            || !Path::new(completed_raw).is_absolute()
+            || Path::new(completed_raw)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!("Completed folder must be an absolute path without '..' or control characters");
+        }
         let comp_health = inspect_dir(completed_raw).await;
         if comp_health.is_symlink {
             bail!("Completed folder must not be a symlink: {completed_raw}");
@@ -233,20 +271,11 @@ pub async fn add_download(
     conn: &ClientConnection,
     add: &AddDownloadRequest,
 ) -> Result<Option<String>> {
-    let watch_dir = Path::new(conn.base_url.trim());
-    ensure_non_symlink_dir(watch_dir, "Blackhole watch folder").await?;
-
-    let watch_canonical = tokio::fs::canonicalize(watch_dir)
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to canonicalize Blackhole watch folder {}",
-                watch_dir.display()
-            )
-        })?;
+    let watch_canonical =
+        validate_and_resolve_dir(&conn.base_url, "Blackhole watch folder").await?;
 
     let target_dir: PathBuf = if !add.category.trim().is_empty() {
-        let cat_dir = watch_dir.join(sanitize_filename_stem(add.category.trim()));
+        let cat_dir = watch_canonical.join(sanitize_filename_stem(add.category.trim()));
         match tokio::fs::symlink_metadata(&cat_dir).await {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -258,7 +287,7 @@ pub async fn add_download(
                 if meta.file_type().is_dir() {
                     let cat_canon = tokio::fs::canonicalize(&cat_dir).await?;
                     if cat_canon.starts_with(&watch_canonical) {
-                        cat_dir
+                        cat_canon
                     } else {
                         bail!(
                             "Blackhole category folder escapes watch folder: {}",
@@ -266,10 +295,10 @@ pub async fn add_download(
                         );
                     }
                 } else {
-                    watch_dir.to_path_buf()
+                    watch_canonical.clone()
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => watch_dir.to_path_buf(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => watch_canonical.clone(),
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!(
@@ -280,7 +309,7 @@ pub async fn add_download(
             }
         }
     } else {
-        watch_dir.to_path_buf()
+        watch_canonical.clone()
     };
 
     let stem = sanitize_filename_stem(&add.title);
@@ -358,6 +387,12 @@ pub async fn add_download(
     };
 
     let dest_path = target_dir.join(format!("{stem}.{ext}"));
+    if dest_path.parent() != Some(target_dir.as_path()) {
+        bail!(
+            "Blackhole destination escapes target folder: {}",
+            dest_path.display()
+        );
+    }
     if let Ok(dest_meta) = tokio::fs::symlink_metadata(&dest_path).await {
         if dest_meta.file_type().is_symlink() {
             bail!(
@@ -429,11 +464,8 @@ pub async fn fetch_queue(
         return Ok(Vec::new());
     };
 
-    let completed_dir = Path::new(completed_raw);
-    ensure_non_symlink_dir(completed_dir, "Blackhole completed folder").await?;
-    let completed_canonical = tokio::fs::canonicalize(completed_dir)
-        .await
-        .with_context(|| format!("Failed to canonicalize completed folder {completed_raw}"))?;
+    let completed_canonical =
+        validate_and_resolve_dir(completed_raw, "Blackhole completed folder").await?;
 
     let mut entries = tokio::fs::read_dir(&completed_canonical)
         .await
@@ -526,9 +558,7 @@ pub async fn remove_download(
         return Ok(());
     };
 
-    let completed_dir = Path::new(completed_raw);
-    ensure_non_symlink_dir(completed_dir, "Blackhole completed folder").await?;
-    let base = tokio::fs::canonicalize(completed_dir).await?;
+    let base = validate_and_resolve_dir(completed_raw, "Blackhole completed folder").await?;
     // Reject path traversal components or non-filename inputs before touching the filesystem.
     let mut comps = Path::new(external_id).components();
     let is_single_normal = matches!(
@@ -788,5 +818,47 @@ mod tests {
             err.to_string().contains("infohash"),
             "expected invalid magnet infohash error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_traversal_and_relative_paths_in_blackhole_dirs() {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let req = AddDownloadRequest {
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            torrent_bytes: None,
+            title: "SafeMovie".to_string(),
+            category: String::new(),
+            tags: Vec::new(),
+            paused: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+        };
+        for bad in ["relative/watch", "/tmp/../etc", "/tmp/watch\0bad"] {
+            let conn = ClientConnection {
+                client_type: DownloadClientType::TorrentBlackhole,
+                base_url: bad.to_string(),
+                username: None,
+                secret: None,
+                ignore_tls_errors: false,
+                completed_path: Some(bad.to_string()),
+            };
+            assert!(test(&conn).await.is_err(), "test must reject {bad}");
+            assert!(
+                add_download(&http, &conn, &req).await.is_err(),
+                "add_download must reject {bad}"
+            );
+            assert!(
+                fetch_queue(&conn, "1", "bh").await.is_err(),
+                "fetch_queue must reject {bad}"
+            );
+            assert!(
+                remove_download(&conn, "SafeMovie", true).await.is_err(),
+                "remove_download must reject {bad}"
+            );
+        }
     }
 }

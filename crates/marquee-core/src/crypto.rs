@@ -60,10 +60,30 @@ impl SecretKey {
             });
         }
 
+        if config_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "CONFIG_DIR must not contain parent-directory ('..') components: {}",
+                config_dir.display()
+            );
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(config_dir)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "CONFIG_DIR must not be a symbolic link: {}",
+                config_dir.display()
+            );
+        }
         std::fs::create_dir_all(config_dir)
             .with_context(|| format!("Failed to create CONFIG_DIR at {}", config_dir.display()))?;
+        let canonical_config_dir = std::fs::canonicalize(config_dir).with_context(|| {
+            format!("Failed to canonicalize CONFIG_DIR at {}", config_dir.display())
+        })?;
 
-        let key_path = config_dir.join("secret.key");
+        let key_path = canonical_config_dir.join("secret.key");
         if let Some(loaded) = read_existing_secret_file(&key_path)? {
             return Ok(Self {
                 bytes: Arc::new(loaded),
@@ -210,6 +230,36 @@ impl SecretKey {
 }
 
 fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let meta = match std::fs::symlink_metadata(key_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", key_path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "Refusing to read secret.key through a symbolic link: {}",
+            key_path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!("secret.key is not a regular file: {}", key_path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %key_path.display(),
+                mode = format!("{mode:04o}"),
+                "secret.key permissions are overly permissive; restrict to 0600"
+            );
+        }
+    }
+
     let contents = match std::fs::read_to_string(key_path) {
         Ok(c) => Zeroizing::new(c),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -217,21 +267,6 @@ fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32
             return Err(err).with_context(|| format!("Failed to read {}", key_path.display()));
         }
     };
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(key_path) {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                tracing::warn!(
-                    path = %key_path.display(),
-                    mode = format!("{mode:04o}"),
-                    "secret.key permissions are overly permissive; restrict to 0600"
-                );
-            }
-        }
-    }
 
     let bytes = decode_key_material(contents.trim())
         .with_context(|| format!("Invalid key material in {}", key_path.display()))?;
@@ -273,10 +308,24 @@ fn decode_key_material(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
 
 fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "secret.key path must not contain '..'",
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = std::fs::canonicalize(parent)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "secret.key missing filename")
+    })?;
+    let target_path = canonical_parent.join(file_name);
     let mut suffix_bytes = [0u8; 8];
     let _ = SysRng.try_fill_bytes(&mut suffix_bytes);
     let tmp_name = format!(
@@ -284,7 +333,7 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
         std::process::id(),
         u64::from_le_bytes(suffix_bytes)
     );
-    let tmp_path = parent.join(tmp_name);
+    let tmp_path = canonical_parent.join(tmp_name);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
@@ -305,7 +354,7 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
         return Err(err);
     }
 
-    let link_res = std::fs::hard_link(&tmp_path, path);
+    let link_res = std::fs::hard_link(&tmp_path, &target_path);
     let _ = std::fs::remove_file(&tmp_path);
     match link_res {
         Ok(()) => Ok(()),
@@ -316,8 +365,8 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
             ) =>
         {
             // Some network/FUSE mounts (e.g. SMB/CIFS/Unraid) disallow hard links.
-            // Fall back to atomic `O_CREAT | O_EXCL` directly on `path`.
-            let mut file = opts.open(path)?;
+            // Fall back to atomic `O_CREAT | O_EXCL` directly on `target_path`.
+            let mut file = opts.open(&target_path)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             Ok(())
@@ -361,4 +410,33 @@ pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_or_create_rejects_parent_dir_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("a").join("..").join("b");
+        assert!(SecretKey::load_or_create(None, &bad).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_rejects_symlinked_secret_key_and_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let dir_link = tmp.path().join("dir_link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        assert!(SecretKey::load_or_create(None, &dir_link).is_err());
+
+        let outside_key = tmp.path().join("outside.key");
+        std::fs::write(&outside_key, "00".repeat(32)).unwrap();
+        std::os::unix::fs::symlink(&outside_key, real_dir.join("secret.key")).unwrap();
+        assert!(SecretKey::load_or_create(None, &real_dir).is_err());
+    }
 }

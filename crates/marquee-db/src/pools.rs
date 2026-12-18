@@ -743,7 +743,17 @@ async fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
     let Some(path_only) = sqlite_path_from_url(url) else {
         return Ok(());
     };
-    if let Some(parent) = Path::new(&path_only).parent()
+    if path_only.contains('\0') {
+        bail!("SQLite database path must not contain NUL bytes");
+    }
+    let db_path = Path::new(&path_only);
+    if db_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("SQLite database path must not contain parent-directory ('..') components");
+    }
+    if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
         tokio::fs::create_dir_all(parent).await.with_context(|| {
@@ -809,6 +819,20 @@ mod tests {
             sqlite_path_from_url(&rel_url).as_deref(),
             Some("./config/marquee.sqlite")
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_sqlite_parent_dir_rejects_traversal_and_nul() {
+        for bad in [
+            "sqlite:///tmp/../etc/marquee.db?mode=rwc",
+            "sqlite:///tmp/%2e%2e/etc/marquee.db?mode=rwc",
+            "sqlite:///tmp/dir%00bad/marquee.db?mode=rwc",
+        ] {
+            assert!(
+                super::ensure_sqlite_parent_dir(bad).await.is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 
     #[tokio::test]
