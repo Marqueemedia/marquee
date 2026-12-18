@@ -62,6 +62,7 @@ impl From<CoreError> for ApiError {
             CoreError::Forbidden(msg) => Self::Forbidden(msg),
             CoreError::NotFound(_) => Self::NotFound,
             CoreError::Conflict(msg) => Self::Conflict(msg),
+            CoreError::TooManyRequests(msg) => Self::TooManyRequests(msg),
             CoreError::External(msg) => Self::ServiceUnavailable(msg),
             CoreError::Internal(e) => Self::Internal(e),
         }

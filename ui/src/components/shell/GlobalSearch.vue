@@ -114,6 +114,7 @@ const flatResults = computed<FlatResult[]>(() => [
 ]);
 
 const canManageLibrary = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canCreateRequests = computed(() => auth.canCreateRequests);
 const listboxId = `global-search-listbox-${Math.random().toString(36).slice(2, 8)}`;
 
 const activeOptionId = computed(() => {
@@ -255,7 +256,7 @@ function handleDiscoverAction(item: DiscoverSearchMatch): void {
     return;
   }
   closeDropdown();
-  if (canManageLibrary.value) {
+  if (canManageLibrary.value || canCreateRequests.value) {
     emit('addDiscover', item);
     return;
   }
@@ -555,6 +556,13 @@ watch(
               >
                 <Plus class="h-3.5 w-3.5" />
                 {{ t('search.addAction').replace(/^\+\s*/, '') }}
+              </span>
+              <span
+                v-else-if="canCreateRequests"
+                class="inline-flex items-center gap-1 bg-accent-soft px-2 py-1 font-mono text-[11px] font-semibold text-accent rounded-chip shrink-0"
+              >
+                <Plus class="h-3.5 w-3.5" />
+                Request
               </span>
             </button>
           </div>

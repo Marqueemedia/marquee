@@ -7,6 +7,7 @@ pub mod naming;
 pub mod parser;
 pub mod permissions;
 pub mod quality;
+pub mod requests;
 pub mod routing;
 
 pub use download_state::{DownloadEvent, DownloadState};
@@ -14,6 +15,12 @@ pub use enums::*;
 pub use error::{DomainError, InvalidTransitionError, ParseEnumError};
 pub use hygiene::{HygienePolicy, HygieneVerdict, default_blocked_extensions, inspect_file_paths, is_archive_extension};
 pub use ids::*;
+pub use requests::{
+    DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
+    MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,
+    RoleProfileGrantSpec, UserProfileGrantOverrideSpec, resolve_effective_profile_grants,
+    resolve_effective_quotas,
+};
 pub use routing::{
     CollisionAssessment, CompiledRoutingRuleset, EDITION_REGEX_MAX_LEN, EDITION_REGEX_SIZE_LIMIT,
     RoutingConditions, RoutingEvalContext, RoutingEvaluationResult, RoutingRuleSpec,

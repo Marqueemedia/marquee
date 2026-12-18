@@ -103,6 +103,12 @@ export const routes: RouteRecordRaw[] = [
     meta: { permissions: ['library.manage'] },
   },
   {
+    path: '/requests',
+    name: 'requests',
+    component: () => import('@/views/activity/RequestsView.vue'),
+    meta: { permissions: ['requests.create', 'requests.manage'] },
+  },
+  {
     path: '/calendar',
     name: 'calendar',
     component: () => import('@/views/calendar/CalendarView.vue'),
@@ -118,7 +124,7 @@ export const routes: RouteRecordRaw[] = [
     path: '/discover',
     name: 'discover',
     component: () => import('@/views/discover/DiscoverView.vue'),
-    meta: { permissions: ['library.view'] },
+    meta: { permissions: ['library.view', 'requests.create'] },
   },
 
   {
@@ -168,6 +174,10 @@ export const routes: RouteRecordRaw[] = [
   settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
   settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),
+  settings('requests', 'requests', () => import('@/views/settings/RequestsSettingsView.vue'), [
+    'system.settings',
+    'requests.manage',
+  ]),
   settings('iam', 'iam', () => import('@/views/settings/IamSettingsView.vue'), ['system.users']),
   settings('security', 'security', () => import('@/views/settings/SecuritySettingsView.vue'), [
     'system.settings',

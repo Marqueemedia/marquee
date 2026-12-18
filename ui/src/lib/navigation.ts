@@ -4,6 +4,7 @@ export type ActivityIconName =
   | 'queue'
   | 'wanted'
   | 'unmatched'
+  | 'requests'
   | 'calendar'
   | 'collections'
   | 'discover';
@@ -14,6 +15,10 @@ export interface ActivityNavItem {
   labelKey: string;
   icon: ActivityIconName;
   permission?: string;
+  /** Any-of permissions (alternative to single `permission`). */
+  permissions?: string[];
+  /** Hidden for non-operator Requester Mode users. */
+  operatorOnly?: boolean;
 }
 
 export interface SettingsNavItem {
@@ -50,6 +55,7 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
     labelKey: 'nav.items.wanted',
     icon: 'wanted',
     permission: 'library.view',
+    operatorOnly: true,
   },
   {
     id: 'unmatched',
@@ -57,6 +63,14 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
     labelKey: 'nav.items.unmatched',
     icon: 'unmatched',
     permission: 'library.manage',
+    operatorOnly: true,
+  },
+  {
+    id: 'requests',
+    to: '/requests',
+    labelKey: 'nav.items.requests',
+    icon: 'requests',
+    permissions: ['requests.create', 'requests.manage'],
   },
   {
     id: 'calendar',
@@ -222,6 +236,15 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         keywords: ['auth', 'oidc', 'sso', 'plex', 'jellyfin', 'emby', 'forward auth', 'authelia', 'authentik', 'session lifetime', 'login'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/auth'],
+      },
+      {
+        id: 'requests',
+        to: '/settings/requests',
+        labelKey: 'nav.settingsPages.requests.label',
+        descKey: 'nav.settingsPages.requests.desc',
+        keywords: ['requests', 'watchlist', 'quotas', 'limits', 'profiles', 'auto-approve', 'requester', 'plex'],
+        permissions: ['system.settings', 'requests.manage'],
+        actionPrefixes: ['/settings/requests'],
       },
       {
         id: 'iam',

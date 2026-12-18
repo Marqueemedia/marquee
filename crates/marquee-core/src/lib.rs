@@ -16,6 +16,7 @@ pub mod notifications;
 pub mod outbox;
 pub mod quality;
 pub mod read_models;
+pub mod requests;
 pub mod routing;
 pub mod runtime;
 pub mod scanner;
@@ -23,6 +24,7 @@ pub mod settings;
 pub mod system;
 pub mod tags;
 pub mod targets;
+pub mod watchlist;
 
 pub use marquee_db::{PageRequest, Paginated};
 pub use marquee_integrations::http::{
@@ -44,7 +46,7 @@ pub use acquisition::{
 };
 pub use auth::{
     ALL_PERMISSIONS, ApiKeySummary, AuditContext, AuthMethod, AuthPrincipal, AuthService,
-    SetupRequest,
+    ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER, SetupRequest,
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
@@ -123,6 +125,15 @@ pub use read_models::{
     SortDirection, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
     WantedPageResponse,
 };
+pub use requests::{
+    ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateRequestInput, DeclineRequestInput,
+    GrantedProfileOption, MediaRequestView, QuotaBucketUsage, RequestFilter, RequestOptionsView,
+    RequestSeasonView, RequestService, RequestSettings, RequestSummaryView, RoleRequestPolicyView,
+    SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
+    UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
+    UpdateUserRequestPreferencesInput, UserQuotaStatus, UserRequestPolicyView,
+    UserRequestPreferencesView,
+};
 pub use routing::{
     CONFIG_KEY_VERSIONS_SETTINGS, CreateRoutingRuleInput, EvaluateRoutingInput,
     EvaluateRoutingOutput, JOB_ROUTING_RECONCILE_APPLY, ReconcileApplyItem, ReconcileApplyReport,
@@ -157,3 +168,4 @@ pub use targets::{
     UpdateMediaFileInput, UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail,
     VersionTargetSummary,
 };
+pub use watchlist::{AddWatchlistItemInput, WatchlistItemView, WatchlistService};

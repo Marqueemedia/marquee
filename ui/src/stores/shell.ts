@@ -15,6 +15,7 @@ import {
   type LibraryResponse,
   type VirtualLibrarySummary,
 } from '@/api/libraries';
+import { getRequestsSummary } from '@/api/requests';
 import {
   getQueueSummary,
   getSystemHealthIssues,
@@ -119,6 +120,8 @@ export const useShellStore = defineStore('shell', () => {
     failed_count: 0,
   });
   const unmatchedCount = ref(0);
+  const pendingRequestsCount = ref(0);
+  const myPendingRequestsCount = ref(0);
   const healthIssues = ref<SystemHealthIssue[]>([]);
   const sseConnected = ref(false);
   const sseConnecting = ref(false);
@@ -227,6 +230,29 @@ export const useShellStore = defineStore('shell', () => {
     }
   }
 
+  async function refreshRequestsSummary(): Promise<void> {
+    const auth = useAuthStore();
+    if (!auth.isAuthenticated || !auth.hasAnyPermission(['requests.create', 'requests.manage'])) {
+      pendingRequestsCount.value = 0;
+      myPendingRequestsCount.value = 0;
+      return;
+    }
+    if (auth.demoPreview) {
+      pendingRequestsCount.value = 2;
+      myPendingRequestsCount.value = 1;
+      return;
+    }
+    const gen = telemetryGeneration;
+    try {
+      const summary = await getRequestsSummary();
+      if (gen !== telemetryGeneration) return;
+      pendingRequestsCount.value = summary.pending;
+      myPendingRequestsCount.value = summary.my_pending;
+    } catch {
+      // ignore transient telemetry errors
+    }
+  }
+
   async function refreshHealth(): Promise<void> {
     const auth = useAuthStore();
     if (!auth.isAuthenticated || !auth.hasPermission('system.settings')) return;
@@ -290,7 +316,7 @@ export const useShellStore = defineStore('shell', () => {
       typeof EventSource === 'undefined' ||
       !auth.isAuthenticated ||
       auth.demoPreview ||
-      !auth.hasPermission('library.view')
+      !auth.hasAnyPermission(['library.view', 'requests.create', 'requests.manage'])
     ) {
       sseConnected.value = auth.demoPreview;
       sseConnecting.value = false;
@@ -318,6 +344,7 @@ export const useShellStore = defineStore('shell', () => {
         const reconnectTasks: Array<Promise<unknown>> = [
           refreshLibraries(),
           refreshQueueAndUnmatched(),
+          refreshRequestsSummary(),
           refreshHealth(),
         ];
         if (auth.hasPermission('system.settings')) {
@@ -355,6 +382,9 @@ export const useShellStore = defineStore('shell', () => {
     const handleHealthRefresh = () => {
       void refreshHealth();
     };
+    const handleRequestsRefresh = useDebounceFn(() => {
+      void refreshRequestsSummary();
+    }, 400);
 
     // Fan every typed domain event out to view subscribers (useSseEvent).
     for (const name of SSE_EVENT_NAMES) {
@@ -373,9 +403,12 @@ export const useShellStore = defineStore('shell', () => {
       emitter.on('media.updated', handleLibraryRefresh),
       emitter.on('job.completed', handleLibraryRefresh),
       emitter.on('health.updated', handleHealthRefresh),
+      emitter.on('request.created', handleRequestsRefresh),
+      emitter.on('request.updated', handleRequestsRefresh),
       emitter.on('system.resync', () => {
         handleLibraryRefresh();
         handleHealthRefresh();
+        handleRequestsRefresh();
       }),
     ];
   }
@@ -425,7 +458,12 @@ export const useShellStore = defineStore('shell', () => {
     if (telemetryInitialized.value) return;
     telemetryInitialized.value = true;
     const gen = ++telemetryGeneration;
-    await Promise.all([refreshLibraries(), refreshQueueAndUnmatched(), refreshHealth()]);
+    await Promise.all([
+      refreshLibraries(),
+      refreshQueueAndUnmatched(),
+      refreshRequestsSummary(),
+      refreshHealth(),
+    ]);
     // Abort startup if teardownShellTelemetry() ran while initial requests were in flight.
     if (gen !== telemetryGeneration || !telemetryInitialized.value) return;
     connectSse();
@@ -447,6 +485,8 @@ export const useShellStore = defineStore('shell', () => {
     healthIssues.value = [];
     queueSummary.value = { active_count: 0, downloading_count: 0, failed_count: 0 };
     unmatchedCount.value = 0;
+    pendingRequestsCount.value = 0;
+    myPendingRequestsCount.value = 0;
     lastMainRoute.value = '/';
     settingsFilterQuery.value = '';
     pageContext.value = null;
@@ -468,6 +508,8 @@ export const useShellStore = defineStore('shell', () => {
     virtualLibraries,
     queueSummary,
     unmatchedCount,
+    pendingRequestsCount,
+    myPendingRequestsCount,
     healthIssues,
     totalHealthCount,
     highestHealthSeverity,
@@ -481,6 +523,7 @@ export const useShellStore = defineStore('shell', () => {
     recordRoute,
     refreshLibraries,
     refreshQueueAndUnmatched,
+    refreshRequestsSummary,
     refreshHealth,
     connectSse,
     disconnectSse,

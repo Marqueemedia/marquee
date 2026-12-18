@@ -1,0 +1,62 @@
+mod fulfill;
+mod policy;
+pub(crate) mod reconcile;
+mod service;
+mod types;
+
+pub use policy::CONFIG_KEY_REQUESTS_SETTINGS;
+pub use types::{
+    ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
+    MediaRequestView, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
+    RequestSettings, RequestSummaryView, RoleRequestPolicyView, SeasonProfileStatus,
+    SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestSettingsInput,
+    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
+    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
+};
+
+use marquee_db::DbPools;
+
+use crate::catalog::CatalogService;
+use crate::config_store::ConfigStore;
+use crate::events::EventBus;
+use crate::jobs::JobEngine;
+use crate::routing::RoutingService;
+use crate::settings::SettingsService;
+use crate::targets::TargetService;
+
+#[derive(Clone)]
+pub struct RequestService {
+    pub(super) db: DbPools,
+    pub(super) config_store: ConfigStore,
+    pub(super) catalog: CatalogService,
+    pub(super) targets: TargetService,
+    pub(super) routing: RoutingService,
+    pub(super) settings: SettingsService,
+    pub(super) jobs: JobEngine,
+    pub(super) events: EventBus,
+}
+
+impl RequestService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db: DbPools,
+        config_store: ConfigStore,
+        catalog: CatalogService,
+        targets: TargetService,
+        routing: RoutingService,
+        settings: SettingsService,
+        jobs: JobEngine,
+        events: EventBus,
+    ) -> Self {
+        Self {
+            db,
+            config_store,
+            catalog,
+            targets,
+            routing,
+            settings,
+            jobs,
+            events,
+        }
+    }
+}

@@ -44,9 +44,11 @@
     },
     "items": {
       "dashboard": "Dashboard",
+      "home": "Home",
       "queue": "Queue",
       "wanted": "Wanted",
       "unmatched": "Unmatched",
+      "requests": "Requests",
       "calendar": "Calendar",
       "collections": "Collections",
       "discover": "Discover",
@@ -113,6 +115,10 @@
       "auth": {
         "label": "Authentication",
         "desc": "Local login, OIDC SSO, Plex, Jellyfin, and Forward-Auth settings."
+      },
+      "requests": {
+        "label": "Requests & Quotas",
+        "desc": "Global request defaults, role profile grants, rolling quotas, and per-user overrides."
       },
       "iam": {
         "label": "Users & Roles",

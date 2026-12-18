@@ -273,6 +273,73 @@ define_str_enum!(CollisionLevel, "collision_level" {
     PathOrLabelCollision => "path_or_label_collision",
 });
 
+define_str_enum!(RequestStatus, "request_status" {
+    Pending => "pending",
+    Approved => "approved",
+    Processing => "processing",
+    PartiallyAvailable => "partially_available",
+    Available => "available",
+    Declined => "declined",
+    Cancelled => "cancelled",
+    Failed => "failed",
+});
+
+impl RequestStatus {
+    /// Returns `true` when this request counts as active (blocks duplicates and consumes quota).
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Pending
+                | Self::Approved
+                | Self::Processing
+                | Self::PartiallyAvailable
+                | Self::Available
+        )
+    }
+
+    /// Returns `true` when this request consumes a rolling-window quota slot.
+    pub const fn counts_toward_quota(self) -> bool {
+        self.is_active()
+    }
+
+    /// Returns `true` when incoming file imports should reconcile this request's availability.
+    pub const fn is_open_for_reconcile(self) -> bool {
+        matches!(
+            self,
+            Self::Approved | Self::Processing | Self::PartiallyAvailable
+        )
+    }
+}
+
+define_str_enum!(RequestSource, "request_source" {
+    Manual => "manual",
+    PlexWatchlist => "plex_watchlist",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for RequestSource {
+    fn default() -> Self {
+        Self::Manual
+    }
+}
+
+define_str_enum!(WatchlistSource, "watchlist_source" {
+    Local => "local",
+    Plex => "plex",
+});
+
+define_str_enum!(TvQuotaMode, "tv_quota_mode" {
+    Series => "series",
+    Season => "season",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for TvQuotaMode {
+    fn default() -> Self {
+        Self::Series
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +506,18 @@ mod tests {
             CollisionLevel::LibrarySibling,
             CollisionLevel::PathOrLabelCollision,
         ]);
+        assert_roundtrip(&[
+            RequestStatus::Pending,
+            RequestStatus::Approved,
+            RequestStatus::Processing,
+            RequestStatus::PartiallyAvailable,
+            RequestStatus::Available,
+            RequestStatus::Declined,
+            RequestStatus::Cancelled,
+            RequestStatus::Failed,
+        ]);
+        assert_roundtrip(&[RequestSource::Manual, RequestSource::PlexWatchlist]);
+        assert_roundtrip(&[WatchlistSource::Local, WatchlistSource::Plex]);
+        assert_roundtrip(&[TvQuotaMode::Series, TvQuotaMode::Season]);
     }
 }

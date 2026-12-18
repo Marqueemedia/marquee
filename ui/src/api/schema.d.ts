@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/api/v1/account/request-preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_account_request_preferences"];
+        put: operations["put_account_request_preferences"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/change-password": {
         parameters: {
             query?: never;
@@ -868,6 +884,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/iam/roles/request-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_role_request_policies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/roles/{id}": {
         parameters: {
             query?: never;
@@ -884,6 +916,22 @@ export interface paths {
         patch: operations["update_role"];
         trace?: never;
     };
+    "/api/v1/iam/roles/{id}/request-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_role_request_policy"];
+        put: operations["put_role_request_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/users": {
         parameters: {
             query?: never;
@@ -894,6 +942,22 @@ export interface paths {
         get: operations["list_users"];
         put?: never;
         post: operations["create_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/users/request-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_user_request_policies"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -925,6 +989,22 @@ export interface paths {
         };
         get?: never;
         put: operations["set_user_overrides"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/users/{id}/request-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_user_request_policy"];
+        put: operations["put_user_request_policy"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2500,6 +2580,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_requests"];
+        put?: never;
+        post: operations["create_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_request_options"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_my_quota"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_requests_summary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_request"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_or_cancel_request"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["approve_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["decline_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/requests/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["retry_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routing/evaluate": {
         parameters: {
             query?: never;
@@ -2996,6 +3204,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_request_settings"];
+        put: operations["update_request_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/backups": {
         parameters: {
             query?: never;
@@ -3364,6 +3588,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/watchlist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_watchlist"];
+        put?: never;
+        post: operations["add_watchlist_item"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/watchlist/{media_type}/{tmdb_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["remove_watchlist_item"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3409,6 +3665,18 @@ export interface components {
         AddRootFolderBody: {
             is_default?: boolean;
             path: string;
+        };
+        AddWatchlistItemBody: {
+            imdb_id?: string | null;
+            media_type: components["schemas"]["MediaType"];
+            poster_url?: string | null;
+            title?: string | null;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int32 */
+            year?: number | null;
         };
         /** @example 1 */
         AnimeMappingId: string;
@@ -3461,6 +3729,12 @@ export interface components {
         ApplySizePresetBody: {
             /** @description Preset name: `balanced`, `compact`, `relaxed`, or `trash`. */
             preset: string;
+        };
+        ApproveRequestBody: {
+            monitor_future_seasons?: boolean | null;
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            seasons?: number[] | null;
+            target_library_id?: components["schemas"]["LibraryId"] | null;
         };
         AssignFileEpisodesBody: {
             episode_ids: components["schemas"]["EpisodeId"][];
@@ -3874,6 +4148,24 @@ export interface components {
             scan_quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
             scan_quality_profile_mode?: components["schemas"]["ScanProfileMode"] | null;
         };
+        CreateRequestBody: {
+            all_seasons?: boolean;
+            imdb_id?: string | null;
+            media_type: components["schemas"]["MediaType"];
+            monitor_future_seasons?: boolean;
+            note?: string | null;
+            poster_url?: string | null;
+            quality_profile_id: components["schemas"]["QualityProfileId"];
+            seasons?: number[];
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+            title?: string | null;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
         CreateRoutingRuleBody: {
             apply_to_unified_arr?: boolean;
             auto_move_on_retag?: boolean;
@@ -3995,6 +4287,9 @@ export interface components {
             payload: unknown;
             topic: string;
         };
+        DeclineRequestBody: {
+            reason?: string | null;
+        };
         /** @example 1 */
         DelayProfileId: string;
         DelayProfileResponse: {
@@ -4035,8 +4330,11 @@ export interface components {
             payload: string;
         };
         DiscoverEntryResponse: components["schemas"]["TmdbDiscoverEntry"] & {
+            available_profile_ids: components["schemas"]["QualityProfileId"][];
             in_library: boolean;
+            in_watchlist: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
+            request_status?: components["schemas"]["RequestStatus"] | null;
         };
         DiscoveredPlexConnection: {
             local: boolean;
@@ -4386,6 +4684,15 @@ export interface components {
             /** @description `"link"` or `"create"` */
             mode: string;
             role?: string | null;
+        };
+        GrantedProfileOptionResponse: {
+            already_available: boolean;
+            already_requested: boolean;
+            auto_approve: boolean;
+            existing_request_status?: components["schemas"]["RequestStatus"] | null;
+            existing_target_id?: components["schemas"]["VersionTargetId"] | null;
+            name: string;
+            quality_profile_id: components["schemas"]["QualityProfileId"];
         };
         /** @enum {string} */
         HdrMatchMode: "any" | "hdr_only" | "sdr_only";
@@ -4958,6 +5265,45 @@ export interface components {
             recycle_bin_enabled: boolean;
             recycle_bin_path?: string | null;
         };
+        /** @example 1 */
+        MediaRequestId: string;
+        MediaRequestResponse: {
+            /** Format: date-time */
+            created_at: string;
+            decline_reason?: string | null;
+            failure_reason?: string | null;
+            id: components["schemas"]["MediaRequestId"];
+            imdb_id?: string | null;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            monitor_future_seasons: boolean;
+            note?: string | null;
+            poster_url?: string | null;
+            quality_profile_id: components["schemas"]["QualityProfileId"];
+            quality_profile_name: string;
+            /** Format: date-time */
+            reviewed_at?: string | null;
+            reviewed_by?: components["schemas"]["UserId"] | null;
+            reviewed_by_username?: string | null;
+            seasons: components["schemas"]["RequestSeasonResponse"][];
+            source: components["schemas"]["RequestSource"];
+            status: components["schemas"]["RequestStatus"];
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: date-time */
+            updated_at: string;
+            user_id: components["schemas"]["UserId"];
+            username: string;
+            version_target_id?: components["schemas"]["VersionTargetId"] | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        /** @example 1 */
+        MediaRequestSeasonId: string;
         /** @enum {string} */
         MediaServerEvent: "import" | "upgrade" | "rename" | "delete";
         /** @example 1 */
@@ -5396,6 +5742,51 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        Paginated_MediaRequestResponse: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                decline_reason?: string | null;
+                failure_reason?: string | null;
+                id: components["schemas"]["MediaRequestId"];
+                imdb_id?: string | null;
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
+                media_type: components["schemas"]["MediaType"];
+                monitor_future_seasons: boolean;
+                note?: string | null;
+                poster_url?: string | null;
+                quality_profile_id: components["schemas"]["QualityProfileId"];
+                quality_profile_name: string;
+                /** Format: date-time */
+                reviewed_at?: string | null;
+                reviewed_by?: components["schemas"]["UserId"] | null;
+                reviewed_by_username?: string | null;
+                seasons: components["schemas"]["RequestSeasonResponse"][];
+                source: components["schemas"]["RequestSource"];
+                status: components["schemas"]["RequestStatus"];
+                target_library_id?: components["schemas"]["LibraryId"] | null;
+                title: string;
+                /** Format: int32 */
+                tmdb_id: number;
+                /** Format: int32 */
+                tvdb_id?: number | null;
+                /** Format: date-time */
+                updated_at: string;
+                user_id: components["schemas"]["UserId"];
+                username: string;
+                version_target_id?: components["schemas"]["VersionTargetId"] | null;
+                /** Format: int32 */
+                year?: number | null;
+            }[];
+            next_cursor?: string | null;
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
         Paginated_PendingDelayedGrabResponse: {
             has_more: boolean;
             items: {
@@ -5470,6 +5861,36 @@ export interface components {
                 /** Format: date-time */
                 updated_at: string;
                 use_season_folders: boolean;
+            }[];
+            next_cursor?: string | null;
+            /** Format: int64 */
+            page: number;
+            /** Format: int64 */
+            page_size: number;
+            /** Format: int64 */
+            total: number;
+        };
+        Paginated_WatchlistItemResponse: {
+            has_more: boolean;
+            items: {
+                /** Format: date-time */
+                added_at: string;
+                available_profile_ids: components["schemas"]["QualityProfileId"][];
+                imdb_id?: string | null;
+                in_library: boolean;
+                media_item_id?: components["schemas"]["MediaItemId"] | null;
+                media_type: components["schemas"]["MediaType"];
+                poster_url?: string | null;
+                request_id?: components["schemas"]["MediaRequestId"] | null;
+                request_status?: components["schemas"]["RequestStatus"] | null;
+                sources: components["schemas"]["WatchlistSource"][];
+                title: string;
+                /** Format: int32 */
+                tmdb_id: number;
+                /** Format: int32 */
+                tvdb_id?: number | null;
+                /** Format: int32 */
+                year?: number | null;
             }[];
             next_cursor?: string | null;
             /** Format: int64 */
@@ -5883,6 +6304,35 @@ export interface components {
             unknown_warnings: boolean;
             warnings: boolean;
         };
+        QuotaBucketUsageResponse: {
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            remaining?: number | null;
+            /** Format: date-time */
+            resets_at?: string | null;
+            unlimited: boolean;
+            /** Format: int32 */
+            used: number;
+            /** Format: int32 */
+            window_days: number;
+        };
+        QuotaOverrideSpec: {
+            /**
+             * Format: int32
+             * @description `None` = inherit, `Some(0)` = unlimited, `Some(n > 0)` = explicit cap.
+             */
+            movie_limit?: number | null;
+            /** Format: int32 */
+            movie_window_days?: number | null;
+            /**
+             * Format: int32
+             * @description `None` = inherit, `Some(0)` = unlimited, `Some(n > 0)` = explicit cap.
+             */
+            tv_limit?: number | null;
+            /** Format: int32 */
+            tv_window_days?: number | null;
+        };
         ReconcileApplyBody: {
             items: components["schemas"]["ReconcileApplyItemBody"][];
         };
@@ -6038,6 +6488,69 @@ export interface components {
             search_job_id?: components["schemas"]["JobId"] | null;
             target: components["schemas"]["VersionTargetDetailResponse"];
         };
+        RequestOptionsResponse: {
+            allow_requester_note: boolean;
+            in_library: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            profiles: components["schemas"]["GrantedProfileOptionResponse"][];
+            quota: components["schemas"]["UserQuotaStatusResponse"];
+            requests_enabled: boolean;
+            seasons: components["schemas"]["SeasonRequestOptionResponse"][];
+            /** Format: int32 */
+            tmdb_id: number;
+        };
+        RequestSeasonResponse: {
+            id: components["schemas"]["MediaRequestSeasonId"];
+            /** Format: int32 */
+            season_number: number;
+            status: components["schemas"]["RequestStatus"];
+        };
+        RequestSettingsResponse: {
+            allow_requester_note: boolean;
+            auto_search_on_approve: boolean;
+            enabled: boolean;
+            /** Format: int32 */
+            movie_limit: number;
+            /** Format: int32 */
+            movie_window_days: number;
+            plex_watchlist_sync_enabled: boolean;
+            /** Format: int64 */
+            plex_watchlist_sync_interval_secs: number;
+            /** Format: int32 */
+            tv_limit: number;
+            tv_quota_mode: components["schemas"]["TvQuotaMode"];
+            /** Format: int32 */
+            tv_window_days: number;
+        };
+        /** @enum {string} */
+        RequestSource: "manual" | "plex_watchlist";
+        /** @enum {string} */
+        RequestStatus: "pending" | "approved" | "processing" | "partially_available" | "available" | "declined" | "cancelled" | "failed";
+        RequestSummaryResponse: {
+            /** Format: int64 */
+            approved: number;
+            /** Format: int64 */
+            available: number;
+            /** Format: int64 */
+            cancelled: number;
+            /** Format: int64 */
+            declined: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            my_pending: number;
+            /** Format: int64 */
+            my_total: number;
+            /** Format: int64 */
+            partially_available: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            processing: number;
+            /** Format: int64 */
+            total: number;
+        };
         RestoreBackupUploadBody: {
             content: string;
             filename: string;
@@ -6048,6 +6561,20 @@ export interface components {
         };
         /** @example 1 */
         RoleId: string;
+        RoleProfileGrantSpec: {
+            /** @description `None` defers to the user's `requests.auto_approve` RBAC permission. */
+            auto_approve?: boolean | null;
+            media_type: components["schemas"]["MediaType"];
+            quality_profile_id: components["schemas"]["QualityProfileId"];
+        };
+        RoleRequestPolicyResponse: {
+            is_system: boolean;
+            permissions: string[];
+            profile_grants: components["schemas"]["RoleProfileGrantSpec"][];
+            quota: components["schemas"]["QuotaOverrideSpec"];
+            role_id: components["schemas"]["RoleId"];
+            role_name: string;
+        };
         RoleResponse: {
             /** Format: date-time */
             created_at: string;
@@ -6339,6 +6866,22 @@ export interface components {
         };
         /** @example 1 */
         SeasonId: string;
+        SeasonProfileStatusResponse: {
+            quality_profile_id: components["schemas"]["QualityProfileId"];
+            request_id?: components["schemas"]["MediaRequestId"] | null;
+            status: components["schemas"]["SeasonRequestOptionStatusDto"];
+        };
+        SeasonRequestOptionResponse: {
+            air_date?: string | null;
+            /** Format: int32 */
+            episode_count?: number | null;
+            name?: string | null;
+            profiles: components["schemas"]["SeasonProfileStatusResponse"][];
+            /** Format: int32 */
+            season_number: number;
+        };
+        /** @enum {string} */
+        SeasonRequestOptionStatusDto: "available" | "partially_available" | "requested" | "unrequested";
         SeasonWithEpisodesResponse: {
             air_date?: string | null;
             episodes: components["schemas"]["EpisodeResponse"][];
@@ -6706,6 +7249,8 @@ export interface components {
             latency_ms: number;
             ok: boolean;
         };
+        /** @enum {string} */
+        TvQuotaMode: "series" | "season";
         TvdbTestOutcome: {
             /** Format: int64 */
             latency_ms: number;
@@ -6913,6 +7458,27 @@ export interface components {
             clear_github_token?: boolean;
             github_token?: string | null;
         };
+        UpdateRequestSettingsBody: {
+            allow_requester_note?: boolean | null;
+            auto_search_on_approve?: boolean | null;
+            enabled?: boolean | null;
+            /** Format: int32 */
+            movie_limit?: number | null;
+            /** Format: int32 */
+            movie_window_days?: number | null;
+            plex_watchlist_sync_enabled?: boolean | null;
+            /** Format: int64 */
+            plex_watchlist_sync_interval_secs?: number | null;
+            /** Format: int32 */
+            tv_limit?: number | null;
+            tv_quota_mode?: components["schemas"]["TvQuotaMode"] | null;
+            /** Format: int32 */
+            tv_window_days?: number | null;
+        };
+        UpdateRoleRequestPolicyBody: {
+            profile_grants?: components["schemas"]["RoleProfileGrantSpec"][];
+            quota?: components["schemas"]["QuotaOverrideSpec"];
+        };
         UpdateRoutingRuleBody: {
             apply_to_unified_arr?: boolean | null;
             auto_move_on_retag?: boolean | null;
@@ -6949,6 +7515,16 @@ export interface components {
             password?: string | null;
             role_ids?: components["schemas"]["RoleId"][] | null;
             username?: string | null;
+        };
+        UpdateUserRequestPolicyBody: {
+            plex_auto_request_movies?: boolean | null;
+            plex_auto_request_tv?: boolean | null;
+            profile_overrides?: components["schemas"]["UserProfileGrantOverrideSpec"][];
+            quota_override?: components["schemas"]["QuotaOverrideSpec"];
+        };
+        UpdateUserRequestPreferencesBody: {
+            plex_auto_request_movies?: boolean | null;
+            plex_auto_request_tv?: boolean | null;
         };
         UpdateVersionsSettingsBody: {
             default_label_from_library?: boolean;
@@ -7073,6 +7649,31 @@ export interface components {
             id: components["schemas"]["UserIdentityId"];
             provider: string;
             provider_subject: string;
+        };
+        UserProfileGrantOverrideSpec: {
+            /** @description `None` preserves the inherited auto-approve behavior (role grant or `requests.auto_approve`). */
+            auto_approve?: boolean | null;
+            effect: components["schemas"]["PermissionEffect"];
+            media_type: components["schemas"]["MediaType"];
+            quality_profile_id: components["schemas"]["QualityProfileId"];
+        };
+        UserQuotaStatusResponse: {
+            movie: components["schemas"]["QuotaBucketUsageResponse"];
+            tv: components["schemas"]["QuotaBucketUsageResponse"];
+            tv_quota_mode: components["schemas"]["TvQuotaMode"];
+        };
+        UserRequestPolicyResponse: {
+            plex_auto_request_movies: boolean;
+            plex_auto_request_tv: boolean;
+            profile_overrides: components["schemas"]["UserProfileGrantOverrideSpec"][];
+            quota_override: components["schemas"]["QuotaOverrideSpec"];
+            roles: string[];
+            user_id: components["schemas"]["UserId"];
+            username: string;
+        };
+        UserRequestPreferencesResponse: {
+            plex_auto_request_movies: boolean;
+            plex_auto_request_tv: boolean;
         };
         UserResponse: {
             /** Format: date-time */
@@ -7200,6 +7801,28 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        WatchlistItemResponse: {
+            /** Format: date-time */
+            added_at: string;
+            available_profile_ids: components["schemas"]["QualityProfileId"][];
+            imdb_id?: string | null;
+            in_library: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            poster_url?: string | null;
+            request_id?: components["schemas"]["MediaRequestId"] | null;
+            request_status?: components["schemas"]["RequestStatus"] | null;
+            sources: components["schemas"]["WatchlistSource"][];
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
+        /** @enum {string} */
+        WatchlistSource: "local" | "plex";
     };
     responses: never;
     parameters: never;
@@ -7209,6 +7832,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_account_request_preferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user's request & Plex Watchlist auto-request preferences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserRequestPreferencesResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_account_request_preferences: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateUserRequestPreferencesBody"];
+            };
+        };
+        responses: {
+            /** @description Updated request preferences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserRequestPreferencesResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     change_password: {
         parameters: {
             query?: never;
@@ -9146,6 +9831,35 @@ export interface operations {
             };
         };
     };
+    list_role_request_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All roles with their request profile grants and quota defaults */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleRequestPolicyResponse"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     delete_role: {
         parameters: {
             query?: never;
@@ -9194,6 +9908,101 @@ export interface operations {
             };
         };
     };
+    get_role_request_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Role ID */
+                id: components["schemas"]["RoleId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Role request policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleRequestPolicyResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Role not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_role_request_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Role ID */
+                id: components["schemas"]["RoleId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRoleRequestPolicyBody"];
+            };
+        };
+        responses: {
+            /** @description Updated role request policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleRequestPolicyResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Role not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_users: {
         parameters: {
             query?: never;
@@ -9238,6 +10047,35 @@ export interface operations {
             };
             /** @description Duplicate username or email */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_user_request_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All users with their per-user request overrides and quota settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserRequestPolicyResponse"][];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9368,6 +10206,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserResponse"];
+                };
+            };
+        };
+    };
+    get_user_request_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description User request policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserRequestPolicyResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put_user_request_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateUserRequestPolicyBody"];
+            };
+        };
+        responses: {
+            /** @description Updated user request policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserRequestPolicyResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -12856,6 +13789,449 @@ export interface operations {
             };
         };
     };
+    list_requests: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["RequestStatus"] | null;
+                media_type?: components["schemas"]["MediaType"] | null;
+                user_id?: components["schemas"]["UserId"] | null;
+                mine?: boolean;
+                tmdb_id?: number | null;
+                page?: number | null;
+                page_size?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated media requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paginated_MediaRequestResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Request created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden or profile not granted */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Already available or duplicate active request */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Rolling request quota exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_request_options: {
+        parameters: {
+            query: {
+                media_type: components["schemas"]["MediaType"];
+                tmdb_id: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Requestable quality profiles, availability, seasons, and quota for a TMDB item */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestOptionsResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_my_quota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user's live rolling-window request quota */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserQuotaStatusResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_requests_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request status counts for badges and dashboard */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestSummaryResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_or_cancel_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request cancelled or deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Only pending requests can be cancelled by requester */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    approve_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApproveRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Request approved and queued for fulfillment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Missing requests.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid request state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    decline_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclineRequestBody"];
+            };
+        };
+        responses: {
+            /** @description Request declined */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Missing requests.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid request state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    retry_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                id: components["schemas"]["MediaRequestId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Request fulfillment retried */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MediaRequestResponse"];
+                };
+            };
+            /** @description Missing requests.manage permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid request state */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     evaluate_routing: {
         parameters: {
             query?: never;
@@ -14098,6 +15474,77 @@ export interface operations {
             };
         };
     };
+    get_request_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Global requests & watchlist settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestSettingsResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_request_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequestSettingsBody"];
+            };
+        };
+        responses: {
+            /** @description Updated global requests & watchlist settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestSettingsResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     list_backups: {
         parameters: {
             query?: never;
@@ -14933,6 +16380,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WantedListResponse"];
+                };
+            };
+        };
+    };
+    list_watchlist: {
+        parameters: {
+            query?: {
+                page?: number | null;
+                page_size?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated user watchlist hydrated with library and request status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paginated_WatchlistItemResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    add_watchlist_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddWatchlistItemBody"];
+            };
+        };
+        responses: {
+            /** @description Item added to user watchlist */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchlistItemResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    remove_watchlist_item: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media type (movie, series, anime) */
+                media_type: components["schemas"]["MediaType"];
+                /** @description TMDB identifier */
+                tmdb_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local watchlist bookmark removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

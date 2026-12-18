@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
-import { ArrowRight, Loader2, Plus, RefreshCw, SlidersHorizontal, X } from 'lucide-vue-next';
+import { ArrowRight, Check, Loader2, Plus, RefreshCw, SlidersHorizontal, X } from 'lucide-vue-next';
 import DashboardActivityWidgets from '@/components/dashboard/DashboardActivityWidgets.vue';
 import DashboardCustomizeBar, {
   type ChecklistItem,
@@ -9,7 +9,9 @@ import DashboardCustomizeBar, {
 import DashboardKpiStrip from '@/components/dashboard/DashboardKpiStrip.vue';
 import DashboardMediaShelves from '@/components/dashboard/DashboardMediaShelves.vue';
 import DashboardWidgetFrame from '@/components/dashboard/DashboardWidgetFrame.vue';
+import RequesterDashboardView from '@/components/dashboard/RequesterDashboardView.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import { getQueue, listDownloadClients, listIndexers, type QueueEntryResponse } from '@/api/acquisition';
 import {
@@ -24,6 +26,12 @@ import {
 import { listMediaServers, listNotificationChannels } from '@/api/integrations';
 import { browseLibrary, scanAllLibraries, type BrowseTargetCardResponse } from '@/api/libraries';
 import type { MediaLookupResult } from '@/api/media';
+import {
+  approveRequest,
+  listRequests,
+  type MediaRequestResponse,
+} from '@/api/requests';
+import { listWatchlist, type WatchlistItemResponse } from '@/api/watchlist';
 import { getMetadataSettings } from '@/api/settings';
 import {
   getDiskSpace,
@@ -63,8 +71,29 @@ const cutoffItems = ref<WantedItemResponse[]>([]);
 const cutoffTotal = ref<number | null>(null);
 const recentItems = ref<BrowseTargetCardResponse[]>([]);
 const discoverItems = ref<DiscoverEntryResponse[]>([]);
+const watchlistItems = ref<WatchlistItemResponse[]>([]);
+const pendingRequests = ref<MediaRequestResponse[]>([]);
+const approvingRequestId = ref<string | null>(null);
 const diskSpaces = ref<DiskSpaceResponse[]>([]);
 const schedules = ref<JobScheduleResponse[]>([]);
+
+const requestModal = ref<{
+  open: boolean;
+  mediaType: 'movie' | 'series' | 'anime';
+  tmdbId: number;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  inWatchlist: boolean;
+}>({
+  open: false,
+  mediaType: 'movie',
+  tmdbId: 0,
+  title: '',
+  year: null,
+  posterUrl: null,
+  inWatchlist: false,
+});
 
 const recentFilter = ref<'all' | 'movie' | 'tv'>('all');
 const discoverShelf = ref<'trending' | 'tv'>('trending');
@@ -74,6 +103,15 @@ const canManageLibrary = computed(() => auth.hasPermission('library.manage') && 
 const canManageSystem = computed(() => auth.hasPermission('system.settings'));
 const canViewQueue = computed(() => auth.hasPermission('queue.view'));
 const canViewCalendar = computed(() => auth.hasPermission('calendar.view'));
+const canManageRequests = computed(() => auth.canManageRequests);
+const canAccessRequests = computed(() => auth.hasAnyPermission(['requests.create', 'requests.manage']));
+
+const visibleWidgets = computed(() =>
+  dashStore.enabledWidgets.filter((w) => {
+    if (w.id === 'requests' && !canAccessRequests.value) return false;
+    return true;
+  }),
+);
 
 const queueSpeedBps = computed(() =>
   queue.value.reduce((acc, e) => acc + (e.item.download_speed_bps || 0), 0),
@@ -118,9 +156,21 @@ async function loadDashboardData(options: { includeDiscover?: boolean } = {}): P
       : Promise.resolve(null),
     canManageSystem.value ? getDiskSpace() : Promise.resolve([] as DiskSpaceResponse[]),
     canManageSystem.value ? listSchedules() : Promise.resolve([] as JobScheduleResponse[]),
+    listWatchlist({ page: 1, page_size: 20 }, signal),
+    canAccessRequests.value
+      ? listRequests(
+          {
+            mine: !auth.hasPermission('requests.manage'),
+            status: auth.hasPermission('requests.manage') ? 'pending' : undefined,
+            page: 1,
+            page_size: 6,
+          },
+          signal,
+        )
+      : Promise.resolve(null),
   ] as const;
 
-  const [dashRes, queueRes, missRes, cutRes, recRes, discRes, diskRes, schedRes] =
+  const [dashRes, queueRes, missRes, cutRes, recRes, discRes, diskRes, schedRes, wlRes, reqRes] =
     await Promise.allSettled(tasks);
 
   if (signal.aborted || seq !== dashboardLoadSeq) return;
@@ -139,6 +189,8 @@ async function loadDashboardData(options: { includeDiscover?: boolean } = {}): P
   if (discRes.status === 'fulfilled' && discRes.value !== null) discoverItems.value = discRes.value;
   if (diskRes.status === 'fulfilled') diskSpaces.value = diskRes.value;
   if (schedRes.status === 'fulfilled') schedules.value = schedRes.value;
+  if (wlRes.status === 'fulfilled') watchlistItems.value = wlRes.value.items;
+  if (reqRes.status === 'fulfilled' && reqRes.value !== null) pendingRequests.value = reqRes.value.items;
 
   loading.value = false;
 }
@@ -221,28 +273,93 @@ function handleDiscoverSelect(entry: DiscoverEntryResponse): void {
     void router.push(`/media/${entry.media_item_id}`);
     return;
   }
-  if (!canManageLibrary.value) return;
   const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
-  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : null;
-  openAddTitle({
-    mediaType,
-    query: entry.title,
-    tmdbId: entry.tmdb_id,
-    selection: {
-      media_type: mediaType,
+  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
+  if (canManageLibrary.value) {
+    openAddTitle({
+      mediaType,
+      query: entry.title,
+      tmdbId: entry.tmdb_id,
+      selection: {
+        media_type: mediaType,
+        title: entry.title,
+        year,
+        overview: entry.overview ?? null,
+        poster_url: entry.poster_url ?? null,
+        tmdb_id: entry.tmdb_id,
+        tvdb_id: null,
+        imdb_id: null,
+        local_media_item_id: entry.media_item_id ?? null,
+      },
+    });
+    return;
+  }
+  if (auth.canCreateRequests) {
+    requestModal.value = {
+      open: true,
+      mediaType,
+      tmdbId: entry.tmdb_id,
       title: entry.title,
       year,
-      overview: entry.overview ?? null,
-      poster_url: entry.poster_url ?? null,
-      tmdb_id: entry.tmdb_id,
-      tvdb_id: null,
-      imdb_id: null,
-      local_media_item_id: entry.media_item_id ?? null,
-    },
-  });
+      posterUrl: entry.poster_url ?? null,
+      inWatchlist: entry.in_watchlist,
+    };
+  }
+}
+
+function handleWatchlistSelect(item: WatchlistItemResponse): void {
+  if (item.in_library && item.media_item_id) {
+    void router.push(`/media/${item.media_item_id}`);
+    return;
+  }
+  if (canManageLibrary.value) {
+    openAddTitle({
+      mediaType: item.media_type,
+      query: item.title,
+      tmdbId: item.tmdb_id,
+      selection: {
+        media_type: item.media_type,
+        title: item.title,
+        year: item.year ?? null,
+        overview: null,
+        poster_url: item.poster_url ?? null,
+        tmdb_id: item.tmdb_id,
+        tvdb_id: item.tvdb_id ?? null,
+        imdb_id: item.imdb_id ?? null,
+        local_media_item_id: item.media_item_id ?? null,
+      },
+    });
+    return;
+  }
+  if (auth.canCreateRequests) {
+    requestModal.value = {
+      open: true,
+      mediaType: item.media_type,
+      tmdbId: item.tmdb_id,
+      title: item.title,
+      year: item.year ?? null,
+      posterUrl: item.poster_url ?? null,
+      inWatchlist: true,
+    };
+  }
+}
+
+async function handleQuickApprove(req: MediaRequestResponse): Promise<void> {
+  if (!canManageRequests.value) return;
+  approvingRequestId.value = String(req.id);
+  try {
+    await approveRequest(String(req.id), {});
+    void shell.refreshRequestsSummary();
+    await loadDashboardData({ includeDiscover: false });
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to approve request.');
+  } finally {
+    approvingRequestId.value = null;
+  }
 }
 
 onMounted(() => {
+  if (auth.isRequesterMode) return;
   dashStore.hydrateFromPreferences();
   void loadDashboardData({ includeDiscover: true });
   void loadChecklist();
@@ -263,13 +380,30 @@ onBeforeUnmount(() => {
   }
 });
 
-useSseEvent('media.updated', scheduleSseDashboardRefresh);
-useSseEvent('download.imported', scheduleSseDashboardRefresh);
-useSseEvent('queue.updated', scheduleSseQueueRefresh);
+useSseEvent('media.updated', () => {
+  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+});
+useSseEvent('download.imported', () => {
+  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+});
+useSseEvent('queue.updated', () => {
+  if (!auth.isRequesterMode) scheduleSseQueueRefresh();
+});
+useSseEvent('request.created', () => {
+  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+});
+useSseEvent('request.updated', () => {
+  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+});
+useSseEvent('watchlist.updated', () => {
+  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+});
 </script>
 
 <template>
-  <div class="space-y-5 min-w-0">
+  <RequesterDashboardView v-if="auth.isRequesterMode" />
+
+  <div v-else class="space-y-5 min-w-0">
     <CommandBar
       :metrics="
         dashboard
@@ -364,14 +498,14 @@ useSseEvent('queue.updated', scheduleSseQueueRefresh);
 
     <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
       <DashboardWidgetFrame
-        v-for="(widget, idx) in dashStore.enabledWidgets"
+        v-for="(widget, idx) in visibleWidgets"
         :key="widget.id"
         :title="widget.title"
-        :title-to="widget.id === 'discover' ? '/discover' : null"
+        :title-to="widget.id === 'discover' ? '/discover' : widget.id === 'requests' ? '/requests' : null"
         :width="widget.width"
         :customize-mode="dashStore.customizeMode"
         :can-move-up="idx > 0"
-        :can-move-down="idx < dashStore.enabledWidgets.length - 1"
+        :can-move-down="idx < visibleWidgets.length - 1"
         @move-up="dashStore.moveWidget(widget.id, -1)"
         @move-down="dashStore.moveWidget(widget.id, 1)"
         @toggle-width="dashStore.toggleWidth(widget.id)"
@@ -379,7 +513,23 @@ useSseEvent('queue.updated', scheduleSseQueueRefresh);
       >
         <template #header-actions>
           <RouterLink
-            v-if="widget.id === 'upcoming' && canViewCalendar"
+            v-if="widget.id === 'requests'"
+            to="/requests"
+            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+          >
+            <span>All Requests</span>
+            <ArrowRight class="h-3 w-3" />
+          </RouterLink>
+          <RouterLink
+            v-else-if="widget.id === 'watchlist'"
+            to="/discover"
+            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+          >
+            <span>Discover</span>
+            <ArrowRight class="h-3 w-3" />
+          </RouterLink>
+          <RouterLink
+            v-else-if="widget.id === 'upcoming' && canViewCalendar"
             to="/calendar"
             class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
           >
@@ -445,13 +595,54 @@ useSseEvent('queue.updated', scheduleSseQueueRefresh);
         />
 
         <DashboardMediaShelves
-          v-else-if="widget.id === 'recent' || widget.id === 'discover'"
+          v-else-if="widget.id === 'recent' || widget.id === 'discover' || widget.id === 'watchlist'"
           :kind="widget.id"
           :recent-items="filteredRecent"
           :discover-items="discoverItems"
+          :watchlist-items="watchlistItems"
           :can-manage-library="canManageLibrary"
+          :can-create-requests="auth.canCreateRequests"
           @select-discover="handleDiscoverSelect"
+          @select-watchlist="handleWatchlistSelect"
         />
+
+        <div v-else-if="widget.id === 'requests'" class="space-y-2">
+          <div v-if="pendingRequests.length === 0" class="py-6 text-center text-xs text-muted font-mono">
+            {{ canManageRequests ? 'No pending requests awaiting approval.' : 'No recent requests.' }}
+          </div>
+          <div
+            v-for="req in pendingRequests"
+            :key="String(req.id)"
+            class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="truncate text-xs font-semibold text-fg">{{ req.title }}</div>
+              <div class="truncate font-mono text-[11px] text-muted">
+                {{ req.username }} · {{ req.quality_profile_name }}
+                <span v-if="req.seasons.length > 0">
+                  · {{ req.seasons.map((s) => `S${String(s.season_number).padStart(2, '0')}`).join(', ') }}
+                </span>
+              </div>
+            </div>
+            <button
+              v-if="canManageRequests && req.status === 'pending'"
+              type="button"
+              class="inline-flex shrink-0 items-center gap-1 rounded bg-ok px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              :disabled="approvingRequestId === String(req.id)"
+              @click="handleQuickApprove(req)"
+            >
+              <Loader2 v-if="approvingRequestId === String(req.id)" class="h-3 w-3 animate-spin" />
+              <Check v-else class="h-3 w-3" />
+              <span>Approve</span>
+            </button>
+            <span
+              v-else
+              class="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 font-mono text-[10px] uppercase text-muted"
+            >
+              {{ req.status.replace('_', ' ') }}
+            </span>
+          </div>
+        </div>
 
         <DashboardActivityWidgets
           v-else
@@ -480,6 +671,19 @@ useSseEvent('queue.updated', scheduleSseQueueRefresh);
       :initial-selection="addModalSeed.selection ?? null"
       @close="addModalOpen = false"
       @added="(id) => { addModalOpen = false; router.push(`/media/${id}`); }"
+    />
+
+    <RequestMediaModal
+      :open="requestModal.open"
+      :media-type="requestModal.mediaType"
+      :tmdb-id="requestModal.tmdbId"
+      :title="requestModal.title"
+      :year="requestModal.year"
+      :poster-url="requestModal.posterUrl"
+      :initial-in-watchlist="requestModal.inWatchlist"
+      @close="requestModal.open = false"
+      @requested="() => { void loadDashboardData({ includeDiscover: false }); }"
+      @watchlist-changed="() => { void loadDashboardData({ includeDiscover: false }); }"
     />
   </div>
 </template>

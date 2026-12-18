@@ -352,6 +352,10 @@ impl From<CoreError> for ArrError {
                 status: StatusCode::CONFLICT,
                 message: msg,
             },
+            CoreError::TooManyRequests(msg) => Self {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: msg,
+            },
             CoreError::External(msg) => Self {
                 status: StatusCode::BAD_GATEWAY,
                 message: marquee_core::redact_secrets_in_text(&msg),

@@ -8,13 +8,17 @@ use crate::PermissionEffect;
 pub const ROLE_ADMIN: &str = "Admin";
 pub const ROLE_MODERATOR: &str = "Moderator";
 pub const ROLE_USER: &str = "User";
+pub const ROLE_REQUESTER: &str = "Requester";
 pub const ROLE_VIEWER: &str = "Viewer";
 
-/// Returns `true` for the four built-in roles seeded by Marquee (`Admin`,
-/// `Moderator`, `User`, `Viewer`). Built-in roles cannot be deleted because
-/// user creation and external-provider provisioning rely on them.
+/// Returns `true` for the five built-in roles seeded by Marquee (`Admin`,
+/// `Moderator`, `User`, `Requester`, `Viewer`). Built-in roles cannot be deleted
+/// because user creation and external-provider provisioning rely on them.
 pub fn is_builtin_role(name: &str) -> bool {
-    matches!(name, ROLE_ADMIN | ROLE_MODERATOR | ROLE_USER | ROLE_VIEWER)
+    matches!(
+        name,
+        ROLE_ADMIN | ROLE_MODERATOR | ROLE_USER | ROLE_REQUESTER | ROLE_VIEWER
+    )
 }
 
 /// Case-insensitive check for built-in role names (used when preventing custom
@@ -24,10 +28,11 @@ pub fn is_builtin_role_case_insensitive(name: &str) -> bool {
     trimmed.eq_ignore_ascii_case(ROLE_ADMIN)
         || trimmed.eq_ignore_ascii_case(ROLE_MODERATOR)
         || trimmed.eq_ignore_ascii_case(ROLE_USER)
+        || trimmed.eq_ignore_ascii_case(ROLE_REQUESTER)
         || trimmed.eq_ignore_ascii_case(ROLE_VIEWER)
 }
 
-/// All 9 canonical permissions actively enforced across Marquee's API and scoped API keys.
+/// All 13 canonical permissions actively enforced across Marquee's API and scoped API keys.
 pub const ALL_PERMISSIONS: &[&str] = &[
     // Library & Calendar
     "library.view",
@@ -37,6 +42,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     // Downloads & Queue
     "queue.view",
     "queue.manage",
+    // Requests
+    "requests.create",
+    "requests.auto_approve",
+    "requests.unlimited",
+    "requests.manage",
     // System & Security
     "system.settings",
     "system.users",
@@ -167,14 +177,18 @@ mod tests {
         assert!(is_builtin_role(ROLE_ADMIN));
         assert!(is_builtin_role(ROLE_MODERATOR));
         assert!(is_builtin_role(ROLE_USER));
+        assert!(is_builtin_role(ROLE_REQUESTER));
         assert!(is_builtin_role(ROLE_VIEWER));
         assert!(!is_builtin_role("CustomRole"));
         assert!(is_builtin_role_case_insensitive("admin"));
+        assert!(is_builtin_role_case_insensitive("requester"));
         assert!(is_builtin_role_case_insensitive("  VIEWER "));
         assert!(!is_builtin_role_case_insensitive("CustomRole"));
 
-        assert_eq!(ALL_PERMISSIONS.len(), 9);
+        assert_eq!(ALL_PERMISSIONS.len(), 13);
         assert!(is_valid_permission("library.view"));
+        assert!(is_valid_permission("requests.create"));
+        assert!(is_valid_permission("requests.manage"));
         assert!(is_valid_permission("system.audit"));
         assert!(!is_valid_permission("library.admin"));
     }

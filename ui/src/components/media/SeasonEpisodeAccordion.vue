@@ -47,6 +47,7 @@ const props = withDefaults(
     canManage: boolean;
     canDelete?: boolean;
     canGrab?: boolean;
+    canRequest?: boolean;
     readOnlyMode?: boolean;
     recycleBinPath?: string | null;
     busyAction?: string | null;
@@ -56,6 +57,7 @@ const props = withDefaults(
   {
     canDelete: false,
     canGrab: false,
+    canRequest: false,
     readOnlyMode: false,
     recycleBinPath: null,
     busyAction: null,
@@ -68,6 +70,7 @@ const emit = defineEmits<{
   changed: [];
   autoSearchScope: [scope: { targetId: string; season?: number; episode?: number }];
   interactiveSearchScope: [scope: { targetId: string; season?: number; episode?: number; label: string }];
+  requestSeason: [seasonNumber: number];
 }>();
 
 const autoSearchDisabledReason = computed(() => {
@@ -457,8 +460,18 @@ async function confirmDeleteFile(): Promise<void> {
           <span
             class="px-2 py-0.5 font-mono text-xs tabular-nums border border-border bg-card text-fg rounded-chip"
           >
-            {{ seasonStats(season).owned }} / {{ seasonStats(season).total }} on disk
+            {{ seasonStats(season).owned }} / {{ seasonStats(season).total }}
+            {{ canManage ? 'on disk' : 'available' }}
           </span>
+
+          <button
+            v-if="canRequest && !canManage && seasonStats(season).owned < seasonStats(season).total"
+            type="button"
+            class="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-white hover:opacity-90 transition-opacity cursor-pointer"
+            @click.stop="emit('requestSeason', season.season_number)"
+          >
+            Request Season
+          </button>
 
           <button
             v-if="canManage && activeTarget"

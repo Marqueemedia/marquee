@@ -25,6 +25,9 @@ pub enum CoreError {
     Conflict(String),
 
     #[error("{0}")]
+    TooManyRequests(String),
+
+    #[error("{0}")]
     External(String),
 
     #[error("internal error")]

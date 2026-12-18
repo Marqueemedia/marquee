@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use marquee_domain::permissions::{
-    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER,
+    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER,
 };
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, CompiledRuleset, FormatCondition, SimpleProfileConfig,
@@ -39,7 +39,7 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
     },
     BuiltInRoleSpec {
         name: ROLE_MODERATOR,
-        description: "Manage library, delete media, control download queue, and view audit logs without changing system settings or users.",
+        description: "Manage library, delete media, control download queue, triage requests, and view audit logs without changing system settings or users.",
         is_system: false,
         permissions: &[
             "library.view",
@@ -48,14 +48,31 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
             "queue.view",
             "queue.manage",
             "calendar.view",
+            "requests.create",
+            "requests.auto_approve",
+            "requests.unlimited",
+            "requests.manage",
             "system.audit",
         ],
     },
     BuiltInRoleSpec {
         name: ROLE_USER,
-        description: "Standard user able to browse, add, and manage library items and view queue and calendar.",
+        description: "Standard user able to browse, add, and manage library items, submit auto-approved requests, and view queue and calendar.",
         is_system: false,
-        permissions: &["library.view", "library.manage", "queue.view", "calendar.view"],
+        permissions: &[
+            "library.view",
+            "library.manage",
+            "queue.view",
+            "calendar.view",
+            "requests.create",
+            "requests.auto_approve",
+        ],
+    },
+    BuiltInRoleSpec {
+        name: ROLE_REQUESTER,
+        description: "Browse libraries and Hero media pages, manage a personal watchlist, and submit quality-profile-gated media requests.",
+        is_system: false,
+        permissions: &["library.view", "calendar.view", "requests.create"],
     },
     BuiltInRoleSpec {
         name: ROLE_VIEWER,

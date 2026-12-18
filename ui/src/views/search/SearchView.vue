@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { Film, Loader2, Plus, Search, Tv, User, X } from 'lucide-vue-next';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import type { ObiVersionChip } from '@/components/primitives/types';
@@ -42,8 +43,17 @@ let searchSeq = 0;
 
 const addOpen = ref(false);
 const addTarget = ref<{ mediaType: 'movie' | 'series' | 'anime'; tmdbId: number | null; title: string } | null>(null);
+const requestOpen = ref(false);
+const requestTarget = ref<{
+  mediaType: 'movie' | 'series' | 'anime';
+  tmdbId: number;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+} | null>(null);
 
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canRequest = computed(() => auth.canCreateRequests);
 
 const filteredLibraryHits = computed(() => {
   if (activeTab.value === 'movies') {
@@ -225,6 +235,18 @@ function openAdd(hit: MediaLookupResult): void {
   addOpen.value = true;
 }
 
+function openRequest(hit: MediaLookupResult): void {
+  if (!hit.tmdb_id) return;
+  requestTarget.value = {
+    mediaType: hit.media_type,
+    tmdbId: hit.tmdb_id,
+    title: hit.title,
+    year: hit.year ?? null,
+    posterUrl: hit.poster_url ?? null,
+  };
+  requestOpen.value = true;
+}
+
 function handleAdded(mediaItemId: string): void {
   void router.push(`/media/${mediaItemId}`);
 }
@@ -384,6 +406,15 @@ watch(
                   <Plus class="h-3 w-3" />
                   Add
                 </button>
+                <button
+                  v-else-if="canRequest && hit.tmdb_id"
+                  type="button"
+                  class="inline-flex h-10 sm:h-8 shrink-0 items-center gap-1 bg-accent px-3 sm:px-2.5 text-xs sm:text-[11px] font-semibold text-accent-fg rounded-ui cursor-pointer"
+                  @click="openRequest(hit)"
+                >
+                  <Plus class="h-3 w-3" />
+                  Request
+                </button>
               </div>
               <p v-if="hit.overview" class="line-clamp-2 text-xs text-muted">
                 {{ hit.overview }}
@@ -475,6 +506,17 @@ watch(
       :initial-tmdb-id="addTarget?.tmdbId ?? null"
       @close="addOpen = false"
       @added="handleAdded"
+    />
+
+    <RequestMediaModal
+      v-if="requestTarget"
+      :open="requestOpen"
+      :media-type="requestTarget.mediaType"
+      :tmdb-id="requestTarget.tmdbId"
+      :title="requestTarget.title"
+      :year="requestTarget.year"
+      :poster-url="requestTarget.posterUrl"
+      @close="requestOpen = false"
     />
   </div>
 </template>

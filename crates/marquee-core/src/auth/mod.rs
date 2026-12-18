@@ -26,7 +26,7 @@ use marquee_domain::permissions::{
     PermissionOverride, RolePolicy, compute_effective_permissions,
 };
 pub use marquee_domain::permissions::{
-    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_USER, ROLE_VIEWER,
+    ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER,
 };
 use marquee_domain::{ApiKeyId, PermissionEffect, UserId};
 

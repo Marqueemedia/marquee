@@ -1,7 +1,9 @@
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use marquee_domain::{JobId, LibraryId, MediaItemId, TrackedDownloadId};
+use marquee_domain::{
+    JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus, TrackedDownloadId, UserId,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -45,6 +47,18 @@ pub enum DomainEvent {
         reason: String,
     },
     HealthUpdated,
+    RequestCreated {
+        request_id: MediaRequestId,
+        user_id: UserId,
+    },
+    RequestUpdated {
+        request_id: MediaRequestId,
+        user_id: UserId,
+        status: RequestStatus,
+    },
+    WatchlistUpdated {
+        user_id: UserId,
+    },
 }
 
 impl DomainEvent {
@@ -59,6 +73,9 @@ impl DomainEvent {
             Self::DownloadImported { .. } => "download.imported",
             Self::DownloadFailed { .. } => "download.failed",
             Self::HealthUpdated => "health.updated",
+            Self::RequestCreated { .. } => "request.created",
+            Self::RequestUpdated { .. } => "request.updated",
+            Self::WatchlistUpdated { .. } => "watchlist.updated",
         }
     }
 }

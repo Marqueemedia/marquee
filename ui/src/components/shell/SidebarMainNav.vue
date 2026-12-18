@@ -10,6 +10,7 @@ import {
   Film,
   Headphones,
   Home,
+  Inbox,
   Layers,
   LayoutGrid,
   Music,
@@ -37,7 +38,17 @@ const auth = useAuthStore();
 const shell = useShellStore();
 
 const visibleActivityItems = computed(() =>
-  ACTIVITY_NAV_ITEMS.filter((item) => !item.permission || auth.hasPermission(item.permission)),
+  ACTIVITY_NAV_ITEMS.filter((item) => {
+    if (item.operatorOnly && auth.isRequesterMode) return false;
+    if (item.permissions && item.permissions.length > 0) {
+      return auth.hasAnyPermission(item.permissions);
+    }
+    return !item.permission || auth.hasPermission(item.permission);
+  }),
+);
+
+const requestsBadgeCount = computed(() =>
+  auth.hasPermission('requests.manage') ? shell.pendingRequestsCount : shell.myPendingRequestsCount,
 );
 
 function libraryIcon(mediaType: string) {
@@ -67,6 +78,8 @@ function activityIcon(icon: ActivityIconName) {
       return Clock;
     case 'unmatched':
       return FileQuestion;
+    case 'requests':
+      return Inbox;
     case 'calendar':
       return Calendar;
     case 'collections':
@@ -94,7 +107,9 @@ function activityIcon(icon: ActivityIconName) {
     @click="emit('goTo', '/')"
   >
     <Home class="h-4 w-4 shrink-0" />
-    <span v-if="!isCollapsed" class="flex-1 truncate">{{ t('nav.items.dashboard') }}</span>
+    <span v-if="!isCollapsed" class="flex-1 truncate">{{
+      auth.isRequesterMode ? t('nav.items.home') : t('nav.items.dashboard')
+    }}</span>
   </button>
 
   <!-- Full-Page Search -->
@@ -211,6 +226,10 @@ function activityIcon(icon: ActivityIconName) {
         v-else-if="item.id === 'unmatched' && shell.unmatchedCount > 0"
         class="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-warn"
       />
+      <span
+        v-else-if="item.id === 'requests' && requestsBadgeCount > 0"
+        class="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-accent"
+      />
     </template>
 
     <!-- Expanded labels & live telemetry badges -->
@@ -238,6 +257,13 @@ function activityIcon(icon: ActivityIconName) {
         class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none bg-warn-soft text-warn"
       >
         {{ shell.unmatchedCount }}
+      </span>
+
+      <span
+        v-else-if="item.id === 'requests' && requestsBadgeCount > 0"
+        class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none bg-accent-soft text-accent"
+      >
+        {{ requestsBadgeCount }}
       </span>
     </template>
   </button>

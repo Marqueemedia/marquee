@@ -201,7 +201,7 @@ describe('Dashboard & Activity views', () => {
 
     const dashStore = useDashboardStore();
     dashStore.applyPreset('complete');
-    expect(dashStore.enabledWidgets.length).toBe(10);
+    expect(dashStore.enabledWidgets.length).toBe(12);
   });
 
   it('renders QueueView with live download progress and client telemetry', async () => {

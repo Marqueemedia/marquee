@@ -10,6 +10,8 @@ pub struct Model {
     pub provider: String,
     pub provider_subject: String,
     pub metadata_json: Option<String>,
+    pub access_token_enc: Option<String>,
+    pub token_updated_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

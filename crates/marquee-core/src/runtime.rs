@@ -52,9 +52,11 @@ use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
 };
 use crate::read_models::ReadModelService;
+use crate::requests::RequestService;
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
+use crate::watchlist::WatchlistService;
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
     ScannerService,
@@ -113,6 +115,8 @@ pub struct AppRuntime {
     pub settings: SettingsService,
     pub system: SystemService,
     pub read_models: ReadModelService,
+    pub requests: RequestService,
+    pub watchlist: WatchlistService,
     pub iam: IamService,
     pub external_auth: ExternalAuthService,
     pub http_factory: HttpClientFactory,
@@ -229,6 +233,17 @@ impl AppRuntime {
         );
         let read_models =
             ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+        let requests = RequestService::new(
+            db.clone(),
+            config_store.clone(),
+            catalog.clone(),
+            targets.clone(),
+            routing.clone(),
+            settings.clone(),
+            jobs.clone(),
+            events.clone(),
+        );
+        let watchlist = WatchlistService::new(db.clone(), settings.clone(), events.clone());
         let iam = IamService::new(db.clone(), auth.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
@@ -295,6 +310,8 @@ impl AppRuntime {
             settings,
             system,
             read_models,
+            requests,
+            watchlist,
             iam,
             external_auth,
             http_factory,

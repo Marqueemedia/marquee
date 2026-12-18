@@ -13,6 +13,7 @@ import {
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import type { DiscoverSearchMatch } from '@/api/search';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
@@ -36,10 +37,19 @@ const mobileDrawerPanelRef = ref<HTMLElement | null>(null);
 const mobileDrawerActive = computed(() => shell.mobileDrawerOpen);
 const globalAddOpen = ref(false);
 const globalAddTarget = ref<DiscoverSearchMatch | null>(null);
+const globalRequestOpen = ref(false);
+const globalRequestTarget = ref<DiscoverSearchMatch | null>(null);
 
 function openGlobalAdd(item: DiscoverSearchMatch): void {
-  globalAddTarget.value = item;
-  globalAddOpen.value = true;
+  if (auth.hasPermission('library.manage') && auth.canWrite) {
+    globalAddTarget.value = item;
+    globalAddOpen.value = true;
+    return;
+  }
+  if (auth.canCreateRequests) {
+    globalRequestTarget.value = item;
+    globalRequestOpen.value = true;
+  }
 }
 
 function handleGlobalAdded(mediaItemId: string): void {
@@ -329,6 +339,17 @@ async function handleSignOut(): Promise<void> {
       :initial-tmdb-id="globalAddTarget?.tmdb_id ?? null"
       @close="globalAddOpen = false"
       @added="handleGlobalAdded"
+    />
+
+    <RequestMediaModal
+      v-if="globalRequestTarget"
+      :open="globalRequestOpen"
+      :media-type="globalRequestTarget.media_type"
+      :tmdb-id="globalRequestTarget.tmdb_id"
+      :title="globalRequestTarget.title"
+      :year="globalRequestTarget.year ?? null"
+      :poster-url="globalRequestTarget.poster_url ?? null"
+      @close="globalRequestOpen = false"
     />
   </div>
 </template>

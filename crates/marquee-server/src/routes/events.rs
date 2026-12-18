@@ -45,19 +45,29 @@ impl Drop for SseUserGuard {
 
 fn event_allowed_for_principal(
     event: &DomainEvent,
+    principal_user_id: UserId,
+    can_view_library: bool,
     can_view_system: bool,
     can_view_queue: bool,
+    can_manage_requests: bool,
 ) -> bool {
     match event {
         DomainEvent::JobStarted { kind, .. }
         | DomainEvent::JobProgress { kind, .. }
         | DomainEvent::JobCompleted { kind, .. }
-        | DomainEvent::JobFailed { kind, .. } => is_library_job_kind(kind) || can_view_system,
+        | DomainEvent::JobFailed { kind, .. } => {
+            (can_view_library && is_library_job_kind(kind)) || can_view_system
+        }
         DomainEvent::HealthUpdated => can_view_system,
         DomainEvent::QueueUpdated
         | DomainEvent::DownloadImported { .. }
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
-        DomainEvent::MediaUpdated { .. } => true,
+        DomainEvent::MediaUpdated { .. } => can_view_library,
+        DomainEvent::RequestCreated { user_id, .. }
+        | DomainEvent::RequestUpdated { user_id, .. } => {
+            *user_id == principal_user_id || can_manage_requests
+        }
+        DomainEvent::WatchlistUpdated { user_id } => *user_id == principal_user_id,
     }
 }
 
@@ -85,7 +95,13 @@ pub async fn sse_events(
     AuthUser(principal): AuthUser,
     Query(q): Query<SseEventsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    principal.require_permission("library.view")?;
+    let can_view_library = principal.has_permission("library.view");
+    let can_create_requests = principal.has_permission("requests.create");
+    let can_manage_requests = principal.has_permission("requests.manage");
+    if !can_view_library && !can_create_requests && !can_manage_requests {
+        principal.require_permission("library.view")?;
+    }
+    let principal_user_id = principal.user_id;
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
     let allowed_names: Option<HashSet<String>> = q.events.and_then(|raw| {
@@ -137,8 +153,11 @@ pub async fn sse_events(
                         Ok(event)
                             if event_allowed_for_principal(
                                 &event,
+                                principal_user_id,
+                                can_view_library,
                                 can_view_system,
                                 can_view_queue,
+                                can_manage_requests,
                             ) =>
                         {
                             let name = event.event_name();

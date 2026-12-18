@@ -21,7 +21,8 @@ use marquee_core::{
 };
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, LibraryId, MediaItemId, MediaType,
-    PersonId, QualityProfileId, TagId, VersionTargetId, VirtualLibraryId, VirtualMediaType,
+    PersonId, QualityProfileId, RequestStatus, TagId, VersionTargetId, VirtualLibraryId,
+    VirtualMediaType,
 };
 use marquee_integrations::TmdbDiscoverEntry;
 
@@ -597,6 +598,9 @@ pub struct DiscoverEntryResponse {
     pub entry: TmdbDiscoverEntry,
     pub in_library: bool,
     pub media_item_id: Option<MediaItemId>,
+    pub in_watchlist: bool,
+    pub request_status: Option<RequestStatus>,
+    pub available_profile_ids: Vec<QualityProfileId>,
 }
 
 impl From<DiscoverEntryView> for DiscoverEntryResponse {
@@ -605,6 +609,9 @@ impl From<DiscoverEntryView> for DiscoverEntryResponse {
             entry: v.entry,
             in_library: v.in_library,
             media_item_id: v.media_item_id,
+            in_watchlist: v.in_watchlist,
+            request_status: v.request_status,
+            available_profile_ids: v.available_profile_ids,
         }
     }
 }
@@ -1104,10 +1111,16 @@ async fn get_discover_shelf(
     AuthUser(principal): AuthUser,
     Query(params): Query<DiscoverQueryParams>,
 ) -> Result<Json<Vec<DiscoverEntryResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        principal.require_permission("library.view")?;
+    }
     let shelf = params.shelf.as_deref().unwrap_or("trending");
     let page = params.page.unwrap_or(1);
-    let entries = state.runtime.read_models.discover_shelf(shelf, page).await?;
+    let entries = state
+        .runtime
+        .read_models
+        .discover_shelf_for_user(Some(principal.user_id), shelf, page)
+        .await?;
     Ok(Json(entries.into_iter().map(Into::into).collect()))
 }
 

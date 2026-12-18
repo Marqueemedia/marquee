@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, LibraryId, MediaItemId, MediaType,
-    PersonId, QualityProfileId, TagId, VersionTargetId, VirtualLibraryId, VirtualMediaType,
+    PersonId, QualityProfileId, RequestStatus, TagId, VersionTargetId, VirtualLibraryId,
+    VirtualMediaType,
 };
 use marquee_integrations::metadata::TmdbDiscoverEntry;
 use serde::{Deserialize, Serialize};
@@ -280,6 +281,12 @@ pub struct DiscoverEntryView {
     pub entry: TmdbDiscoverEntry,
     pub in_library: bool,
     pub media_item_id: Option<MediaItemId>,
+    #[serde(default)]
+    pub in_watchlist: bool,
+    #[serde(default)]
+    pub request_status: Option<RequestStatus>,
+    #[serde(default)]
+    pub available_profile_ids: Vec<QualityProfileId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

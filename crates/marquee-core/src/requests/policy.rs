@@ -1,0 +1,1087 @@
+use std::collections::{BTreeSet, HashMap};
+use std::str::FromStr;
+
+use chrono::{DateTime, Duration, Utc};
+use marquee_db::entities::{
+    media_request_seasons, media_requests, quality_profiles, role_permissions,
+    role_request_profile_grants, role_request_quotas, roles, user_request_profile_grants,
+    user_request_quotas, user_roles, users,
+};
+use marquee_domain::{
+    EffectiveProfileGrant, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, MediaType,
+    PermissionEffect, QualityProfileId, QuotaOverrideSpec, RequestStatus, RoleId,
+    RoleProfileGrantSpec, TvQuotaMode, UserId, UserProfileGrantOverrideSpec,
+    resolve_effective_profile_grants, resolve_effective_quotas,
+};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+};
+
+use super::RequestService;
+use super::types::{
+    QuotaBucketUsage, RequestSettings, RoleRequestPolicyView, UpdateRequestSettingsInput,
+    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
+    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
+};
+use crate::auth::{AuthPrincipal, ROLE_ADMIN};
+use crate::error::CoreError;
+
+pub const CONFIG_KEY_REQUESTS_SETTINGS: &str = "requests.settings";
+
+const MIN_PLEX_SYNC_INTERVAL_SECS: i64 = 300;
+const MAX_PLEX_SYNC_INTERVAL_SECS: i64 = 86_400;
+
+pub(super) fn is_unrestricted_manager(principal: &AuthPrincipal) -> bool {
+    principal.roles.iter().any(|r| r == ROLE_ADMIN)
+        || (principal.has_permission("requests.manage")
+            && principal.has_permission("library.manage"))
+}
+
+pub(super) fn is_unlimited_quota(principal: &AuthPrincipal) -> bool {
+    principal.roles.iter().any(|r| r == ROLE_ADMIN)
+        || principal.has_permission("requests.unlimited")
+}
+
+fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), CoreError> {
+    if let Some(lim) = spec.movie_limit
+        && lim < 0
+    {
+        return Err(CoreError::validation(
+            "movie_limit must be >= 0 (0 means unlimited)",
+            Some("movie_limit"),
+        ));
+    }
+    if let Some(days) = spec.movie_window_days
+        && !(MIN_QUOTA_WINDOW_DAYS..=MAX_QUOTA_WINDOW_DAYS).contains(&days)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "movie_window_days must be between {MIN_QUOTA_WINDOW_DAYS} and {MAX_QUOTA_WINDOW_DAYS}"
+            ),
+            Some("movie_window_days"),
+        ));
+    }
+    if let Some(lim) = spec.tv_limit
+        && lim < 0
+    {
+        return Err(CoreError::validation(
+            "tv_limit must be >= 0 (0 means unlimited)",
+            Some("tv_limit"),
+        ));
+    }
+    if let Some(days) = spec.tv_window_days
+        && !(MIN_QUOTA_WINDOW_DAYS..=MAX_QUOTA_WINDOW_DAYS).contains(&days)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "tv_window_days must be between {MIN_QUOTA_WINDOW_DAYS} and {MAX_QUOTA_WINDOW_DAYS}"
+            ),
+            Some("tv_window_days"),
+        ));
+    }
+    Ok(())
+}
+
+impl RequestService {
+    pub async fn get_settings(&self) -> Result<RequestSettings, CoreError> {
+        Ok(self
+            .config_store
+            .get_json::<RequestSettings>(CONFIG_KEY_REQUESTS_SETTINGS)
+            .await?
+            .map(|(_, cfg)| cfg)
+            .unwrap_or_default())
+    }
+
+    pub async fn update_settings(
+        &self,
+        input: UpdateRequestSettingsInput,
+    ) -> Result<RequestSettings, CoreError> {
+        let mut current = self.get_settings().await?;
+        if let Some(v) = input.enabled {
+            current.enabled = v;
+        }
+        if let Some(v) = input.movie_limit {
+            if v < 0 {
+                return Err(CoreError::validation(
+                    "movie_limit must be >= 0 (0 means unlimited)",
+                    Some("movie_limit"),
+                ));
+            }
+            current.movie_limit = v;
+        }
+        if let Some(v) = input.movie_window_days {
+            if !(MIN_QUOTA_WINDOW_DAYS..=MAX_QUOTA_WINDOW_DAYS).contains(&v) {
+                return Err(CoreError::validation(
+                    format!(
+                        "movie_window_days must be between {MIN_QUOTA_WINDOW_DAYS} and {MAX_QUOTA_WINDOW_DAYS}"
+                    ),
+                    Some("movie_window_days"),
+                ));
+            }
+            current.movie_window_days = v;
+        }
+        if let Some(v) = input.tv_limit {
+            if v < 0 {
+                return Err(CoreError::validation(
+                    "tv_limit must be >= 0 (0 means unlimited)",
+                    Some("tv_limit"),
+                ));
+            }
+            current.tv_limit = v;
+        }
+        if let Some(v) = input.tv_window_days {
+            if !(MIN_QUOTA_WINDOW_DAYS..=MAX_QUOTA_WINDOW_DAYS).contains(&v) {
+                return Err(CoreError::validation(
+                    format!(
+                        "tv_window_days must be between {MIN_QUOTA_WINDOW_DAYS} and {MAX_QUOTA_WINDOW_DAYS}"
+                    ),
+                    Some("tv_window_days"),
+                ));
+            }
+            current.tv_window_days = v;
+        }
+        if let Some(v) = input.tv_quota_mode {
+            current.tv_quota_mode = v;
+        }
+        if let Some(v) = input.allow_requester_note {
+            current.allow_requester_note = v;
+        }
+        if let Some(v) = input.auto_search_on_approve {
+            current.auto_search_on_approve = v;
+        }
+        if let Some(v) = input.plex_watchlist_sync_enabled {
+            current.plex_watchlist_sync_enabled = v;
+        }
+        if let Some(v) = input.plex_watchlist_sync_interval_secs {
+            if !(MIN_PLEX_SYNC_INTERVAL_SECS..=MAX_PLEX_SYNC_INTERVAL_SECS).contains(&v) {
+                return Err(CoreError::validation(
+                    format!(
+                        "plex_watchlist_sync_interval_secs must be between {MIN_PLEX_SYNC_INTERVAL_SECS} and {MAX_PLEX_SYNC_INTERVAL_SECS}"
+                    ),
+                    Some("plex_watchlist_sync_interval_secs"),
+                ));
+            }
+            current.plex_watchlist_sync_interval_secs = v;
+        }
+
+        self.config_store
+            .set_json(CONFIG_KEY_REQUESTS_SETTINGS, &current, 1)
+            .await?;
+        Ok(current)
+    }
+
+    /// Lists all roles together with their request profile grants and quota defaults (`ReadDb`).
+    pub async fn list_role_policies(&self) -> Result<Vec<RoleRequestPolicyView>, CoreError> {
+        let conn = self.db.read().conn();
+        let all_roles = roles::Entity::find()
+            .order_by_asc(roles::Column::Id)
+            .all(conn)
+            .await?;
+        let all_perms = role_permissions::Entity::find().all(conn).await?;
+        let all_grants = role_request_profile_grants::Entity::find()
+            .order_by_asc(role_request_profile_grants::Column::MediaType)
+            .order_by_asc(role_request_profile_grants::Column::QualityProfileId)
+            .all(conn)
+            .await?;
+        let all_quotas = role_request_quotas::Entity::find().all(conn).await?;
+
+        let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
+        for p in all_perms {
+            perms_by_role.entry(p.role_id).or_default().push(p.permission);
+        }
+        for perms in perms_by_role.values_mut() {
+            perms.sort();
+        }
+
+        let mut grants_by_role: HashMap<i64, Vec<RoleProfileGrantSpec>> = HashMap::new();
+        for g in all_grants {
+            if let Ok(mt) = MediaType::from_str(&g.media_type) {
+                grants_by_role
+                    .entry(g.role_id)
+                    .or_default()
+                    .push(RoleProfileGrantSpec {
+                        media_type: mt,
+                        quality_profile_id: QualityProfileId::new(g.quality_profile_id),
+                        auto_approve: g.auto_approve,
+                    });
+            }
+        }
+
+        let quotas_by_role: HashMap<i64, QuotaOverrideSpec> = all_quotas
+            .into_iter()
+            .map(|q| {
+                (
+                    q.role_id,
+                    QuotaOverrideSpec {
+                        movie_limit: q.movie_limit,
+                        movie_window_days: q.movie_window_days,
+                        tv_limit: q.tv_limit,
+                        tv_window_days: q.tv_window_days,
+                    },
+                )
+            })
+            .collect();
+
+        Ok(all_roles
+            .into_iter()
+            .map(|r| RoleRequestPolicyView {
+                role_id: RoleId::new(r.id),
+                role_name: r.name,
+                is_system: r.is_system,
+                permissions: perms_by_role.remove(&r.id).unwrap_or_default(),
+                profile_grants: grants_by_role.remove(&r.id).unwrap_or_default(),
+                quota: quotas_by_role.get(&r.id).copied().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub async fn get_role_policy(&self, role_id: RoleId) -> Result<RoleRequestPolicyView, CoreError> {
+        let conn = self.db.read().conn();
+        let Some(role) = roles::Entity::find_by_id(role_id.as_i64()).one(conn).await? else {
+            return Err(CoreError::NotFound(format!(
+                "Role {} not found",
+                role_id.as_i64()
+            )));
+        };
+        let mut permissions: Vec<String> = role_permissions::Entity::find()
+            .filter(role_permissions::Column::RoleId.eq(role.id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|p| p.permission)
+            .collect();
+        permissions.sort();
+
+        let grants = role_request_profile_grants::Entity::find()
+            .filter(role_request_profile_grants::Column::RoleId.eq(role.id))
+            .order_by_asc(role_request_profile_grants::Column::MediaType)
+            .order_by_asc(role_request_profile_grants::Column::QualityProfileId)
+            .all(conn)
+            .await?;
+        let mut profile_grants = Vec::with_capacity(grants.len());
+        for g in grants {
+            if let Ok(mt) = MediaType::from_str(&g.media_type) {
+                profile_grants.push(RoleProfileGrantSpec {
+                    media_type: mt,
+                    quality_profile_id: QualityProfileId::new(g.quality_profile_id),
+                    auto_approve: g.auto_approve,
+                });
+            }
+        }
+
+        let quota = role_request_quotas::Entity::find_by_id(role.id)
+            .one(conn)
+            .await?
+            .map(|q| QuotaOverrideSpec {
+                movie_limit: q.movie_limit,
+                movie_window_days: q.movie_window_days,
+                tv_limit: q.tv_limit,
+                tv_window_days: q.tv_window_days,
+            })
+            .unwrap_or_default();
+
+        Ok(RoleRequestPolicyView {
+            role_id: RoleId::new(role.id),
+            role_name: role.name,
+            is_system: role.is_system,
+            permissions,
+            profile_grants,
+            quota,
+        })
+    }
+
+    pub async fn put_role_policy(
+        &self,
+        role_id: RoleId,
+        input: UpdateRoleRequestPolicyInput,
+    ) -> Result<RoleRequestPolicyView, CoreError> {
+        validate_quota_override(&input.quota)?;
+        let now = Utc::now().fixed_offset();
+
+        self.db
+            .write_tx(|tx| {
+                let grants = input.profile_grants.clone();
+                let quota = input.quota;
+                Box::pin(async move {
+                    if roles::Entity::find_by_id(role_id.as_i64())
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Role {} not found",
+                            role_id.as_i64()
+                        )));
+                    }
+
+                    // Validate referenced quality profiles exist and match media_type.
+                    let dedup_grants = validate_and_dedup_role_grants(tx, grants).await?;
+
+                    role_request_profile_grants::Entity::delete_many()
+                        .filter(role_request_profile_grants::Column::RoleId.eq(role_id.as_i64()))
+                        .exec(tx)
+                        .await?;
+
+                    for g in dedup_grants {
+                        role_request_profile_grants::ActiveModel {
+                            role_id: Set(role_id.as_i64()),
+                            media_type: Set(g.media_type.as_str().to_string()),
+                            quality_profile_id: Set(g.quality_profile_id.as_i64()),
+                            auto_approve: Set(g.auto_approve),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    if quota == QuotaOverrideSpec::default() {
+                        role_request_quotas::Entity::delete_by_id(role_id.as_i64())
+                            .exec(tx)
+                            .await?;
+                    } else {
+                        let model = role_request_quotas::ActiveModel {
+                            role_id: Set(role_id.as_i64()),
+                            movie_limit: Set(quota.movie_limit),
+                            movie_window_days: Set(quota.movie_window_days),
+                            tv_limit: Set(quota.tv_limit),
+                            tv_window_days: Set(quota.tv_window_days),
+                            updated_at: Set(now),
+                        };
+                        role_request_quotas::Entity::insert(model)
+                            .on_conflict(
+                                OnConflict::column(role_request_quotas::Column::RoleId)
+                                    .update_columns([
+                                        role_request_quotas::Column::MovieLimit,
+                                        role_request_quotas::Column::MovieWindowDays,
+                                        role_request_quotas::Column::TvLimit,
+                                        role_request_quotas::Column::TvWindowDays,
+                                        role_request_quotas::Column::UpdatedAt,
+                                    ])
+                                    .to_owned(),
+                            )
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        self.get_role_policy(role_id).await
+    }
+
+    pub async fn list_user_policies(&self) -> Result<Vec<UserRequestPolicyView>, CoreError> {
+        let conn = self.db.read().conn();
+        let all_users = users::Entity::find()
+            .order_by_asc(users::Column::Username)
+            .all(conn)
+            .await?;
+        let all_roles: HashMap<i64, String> = roles::Entity::find()
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.name))
+            .collect();
+        let all_user_roles = user_roles::Entity::find().all(conn).await?;
+        let all_overrides = user_request_profile_grants::Entity::find()
+            .order_by_asc(user_request_profile_grants::Column::MediaType)
+            .order_by_asc(user_request_profile_grants::Column::QualityProfileId)
+            .all(conn)
+            .await?;
+        let all_quotas: HashMap<String, user_request_quotas::Model> =
+            user_request_quotas::Entity::find()
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|q| (q.user_id.clone(), q))
+                .collect();
+
+        let mut roles_by_user: HashMap<String, Vec<String>> = HashMap::new();
+        for link in all_user_roles {
+            if let Some(name) = all_roles.get(&link.role_id) {
+                roles_by_user
+                    .entry(link.user_id)
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+        for list in roles_by_user.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+
+        let mut ov_by_user: HashMap<String, Vec<UserProfileGrantOverrideSpec>> = HashMap::new();
+        for ov in all_overrides {
+            if let (Ok(mt), Ok(effect)) = (
+                MediaType::from_str(&ov.media_type),
+                PermissionEffect::from_str(&ov.effect),
+            ) {
+                ov_by_user
+                    .entry(ov.user_id)
+                    .or_default()
+                    .push(UserProfileGrantOverrideSpec {
+                        media_type: mt,
+                        quality_profile_id: QualityProfileId::new(ov.quality_profile_id),
+                        effect,
+                        auto_approve: ov.auto_approve,
+                    });
+            }
+        }
+
+        let mut views = Vec::with_capacity(all_users.len());
+        for u in all_users {
+            let Ok(user_id) = u.id.parse::<UserId>() else {
+                continue;
+            };
+            let q = all_quotas.get(&u.id);
+            views.push(UserRequestPolicyView {
+                user_id,
+                username: u.username,
+                roles: roles_by_user.remove(&u.id).unwrap_or_default(),
+                profile_overrides: ov_by_user.remove(&u.id).unwrap_or_default(),
+                quota_override: q
+                    .map(|row| QuotaOverrideSpec {
+                        movie_limit: row.movie_limit,
+                        movie_window_days: row.movie_window_days,
+                        tv_limit: row.tv_limit,
+                        tv_window_days: row.tv_window_days,
+                    })
+                    .unwrap_or_default(),
+                plex_auto_request_movies: q.map(|r| r.plex_auto_request_movies).unwrap_or(false),
+                plex_auto_request_tv: q.map(|r| r.plex_auto_request_tv).unwrap_or(false),
+            });
+        }
+        Ok(views)
+    }
+
+    pub async fn get_user_policy(&self, user_id: UserId) -> Result<UserRequestPolicyView, CoreError> {
+        let conn = self.db.read().conn();
+        let uid_str = user_id.to_string();
+        let Some(user) = users::Entity::find_by_id(&uid_str).one(conn).await? else {
+            return Err(CoreError::NotFound(format!("User {user_id} not found")));
+        };
+
+        let role_ids: Vec<i64> = user_roles::Entity::find()
+            .filter(user_roles::Column::UserId.eq(&uid_str))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|l| l.role_id)
+            .collect();
+        let mut role_names = if role_ids.is_empty() {
+            Vec::new()
+        } else {
+            roles::Entity::find()
+                .filter(roles::Column::Id.is_in(role_ids))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|r| r.name)
+                .collect()
+        };
+        role_names.sort();
+
+        let ov_rows = user_request_profile_grants::Entity::find()
+            .filter(user_request_profile_grants::Column::UserId.eq(&uid_str))
+            .order_by_asc(user_request_profile_grants::Column::MediaType)
+            .order_by_asc(user_request_profile_grants::Column::QualityProfileId)
+            .all(conn)
+            .await?;
+        let mut profile_overrides = Vec::with_capacity(ov_rows.len());
+        for ov in ov_rows {
+            if let (Ok(mt), Ok(effect)) = (
+                MediaType::from_str(&ov.media_type),
+                PermissionEffect::from_str(&ov.effect),
+            ) {
+                profile_overrides.push(UserProfileGrantOverrideSpec {
+                    media_type: mt,
+                    quality_profile_id: QualityProfileId::new(ov.quality_profile_id),
+                    effect,
+                    auto_approve: ov.auto_approve,
+                });
+            }
+        }
+
+        let q = user_request_quotas::Entity::find_by_id(&uid_str)
+            .one(conn)
+            .await?;
+
+        Ok(UserRequestPolicyView {
+            user_id,
+            username: user.username,
+            roles: role_names,
+            profile_overrides,
+            quota_override: q
+                .as_ref()
+                .map(|row| QuotaOverrideSpec {
+                    movie_limit: row.movie_limit,
+                    movie_window_days: row.movie_window_days,
+                    tv_limit: row.tv_limit,
+                    tv_window_days: row.tv_window_days,
+                })
+                .unwrap_or_default(),
+            plex_auto_request_movies: q
+                .as_ref()
+                .map(|r| r.plex_auto_request_movies)
+                .unwrap_or(false),
+            plex_auto_request_tv: q.as_ref().map(|r| r.plex_auto_request_tv).unwrap_or(false),
+        })
+    }
+
+    pub async fn put_user_policy(
+        &self,
+        user_id: UserId,
+        input: UpdateUserRequestPolicyInput,
+    ) -> Result<UserRequestPolicyView, CoreError> {
+        validate_quota_override(&input.quota_override)?;
+        let now = Utc::now().fixed_offset();
+        let uid_str = user_id.to_string();
+
+        self.db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let overrides = input.profile_overrides.clone();
+                let quota = input.quota_override;
+                let plex_movies = input.plex_auto_request_movies;
+                let plex_tv = input.plex_auto_request_tv;
+                Box::pin(async move {
+                    if users::Entity::find_by_id(&uid_str).one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound(format!("User {user_id} not found")));
+                    }
+
+                    let dedup_overrides = validate_and_dedup_user_overrides(tx, overrides).await?;
+
+                    user_request_profile_grants::Entity::delete_many()
+                        .filter(user_request_profile_grants::Column::UserId.eq(&uid_str))
+                        .exec(tx)
+                        .await?;
+
+                    for ov in dedup_overrides {
+                        user_request_profile_grants::ActiveModel {
+                            user_id: Set(uid_str.clone()),
+                            media_type: Set(ov.media_type.as_str().to_string()),
+                            quality_profile_id: Set(ov.quality_profile_id.as_i64()),
+                            effect: Set(ov.effect.as_str().to_string()),
+                            auto_approve: Set(ov.auto_approve),
+                            created_at: Set(now),
+                            updated_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+
+                    let existing_q = user_request_quotas::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?;
+                    let final_plex_movies = plex_movies
+                        .unwrap_or_else(|| existing_q.as_ref().is_some_and(|e| e.plex_auto_request_movies));
+                    let final_plex_tv = plex_tv
+                        .unwrap_or_else(|| existing_q.as_ref().is_some_and(|e| e.plex_auto_request_tv));
+
+                    if quota == QuotaOverrideSpec::default()
+                        && !final_plex_movies
+                        && !final_plex_tv
+                    {
+                        user_request_quotas::Entity::delete_by_id(&uid_str)
+                            .exec(tx)
+                            .await?;
+                    } else {
+                        let model = user_request_quotas::ActiveModel {
+                            user_id: Set(uid_str),
+                            movie_limit: Set(quota.movie_limit),
+                            movie_window_days: Set(quota.movie_window_days),
+                            tv_limit: Set(quota.tv_limit),
+                            tv_window_days: Set(quota.tv_window_days),
+                            plex_auto_request_movies: Set(final_plex_movies),
+                            plex_auto_request_tv: Set(final_plex_tv),
+                            updated_at: Set(now),
+                        };
+                        user_request_quotas::Entity::insert(model)
+                            .on_conflict(
+                                OnConflict::column(user_request_quotas::Column::UserId)
+                                    .update_columns([
+                                        user_request_quotas::Column::MovieLimit,
+                                        user_request_quotas::Column::MovieWindowDays,
+                                        user_request_quotas::Column::TvLimit,
+                                        user_request_quotas::Column::TvWindowDays,
+                                        user_request_quotas::Column::PlexAutoRequestMovies,
+                                        user_request_quotas::Column::PlexAutoRequestTv,
+                                        user_request_quotas::Column::UpdatedAt,
+                                    ])
+                                    .to_owned(),
+                            )
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
+
+        self.get_user_policy(user_id).await
+    }
+
+    pub async fn get_user_preferences(
+        &self,
+        user_id: UserId,
+    ) -> Result<UserRequestPreferencesView, CoreError> {
+        let q = user_request_quotas::Entity::find_by_id(user_id.to_string())
+            .one(self.db.read().conn())
+            .await?;
+        Ok(UserRequestPreferencesView {
+            plex_auto_request_movies: q.as_ref().is_some_and(|r| r.plex_auto_request_movies),
+            plex_auto_request_tv: q.as_ref().is_some_and(|r| r.plex_auto_request_tv),
+        })
+    }
+
+    pub async fn put_user_preferences(
+        &self,
+        user_id: UserId,
+        input: UpdateUserRequestPreferencesInput,
+    ) -> Result<UserRequestPreferencesView, CoreError> {
+        let now = Utc::now().fixed_offset();
+        let uid_str = user_id.to_string();
+        let updated = self
+            .db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let input = input.clone();
+                Box::pin(async move {
+                    if users::Entity::find_by_id(&uid_str).one(tx).await?.is_none() {
+                        return Err(CoreError::NotFound(format!("User {user_id} not found")));
+                    }
+                    let existing = user_request_quotas::Entity::find_by_id(&uid_str)
+                        .one(tx)
+                        .await?;
+                    let plex_movies = input.plex_auto_request_movies.unwrap_or_else(|| {
+                        existing
+                            .as_ref()
+                            .is_some_and(|e| e.plex_auto_request_movies)
+                    });
+                    let plex_tv = input
+                        .plex_auto_request_tv
+                        .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.plex_auto_request_tv));
+
+                    let model = user_request_quotas::ActiveModel {
+                        user_id: Set(uid_str),
+                        movie_limit: Set(existing.as_ref().and_then(|e| e.movie_limit)),
+                        movie_window_days: Set(existing.as_ref().and_then(|e| e.movie_window_days)),
+                        tv_limit: Set(existing.as_ref().and_then(|e| e.tv_limit)),
+                        tv_window_days: Set(existing.as_ref().and_then(|e| e.tv_window_days)),
+                        plex_auto_request_movies: Set(plex_movies),
+                        plex_auto_request_tv: Set(plex_tv),
+                        updated_at: Set(now),
+                    };
+                    user_request_quotas::Entity::insert(model)
+                        .on_conflict(
+                            OnConflict::column(user_request_quotas::Column::UserId)
+                                .update_columns([
+                                    user_request_quotas::Column::PlexAutoRequestMovies,
+                                    user_request_quotas::Column::PlexAutoRequestTv,
+                                    user_request_quotas::Column::UpdatedAt,
+                                ])
+                                .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
+                    Ok::<_, CoreError>(UserRequestPreferencesView {
+                        plex_auto_request_movies: plex_movies,
+                        plex_auto_request_tv: plex_tv,
+                    })
+                })
+            })
+            .await?;
+        Ok(updated)
+    }
+
+    /// Computes effective rolling-window quota usage for `principal` (`ReadDb` only).
+    pub async fn get_user_quota(
+        &self,
+        principal: &AuthPrincipal,
+    ) -> Result<UserQuotaStatus, CoreError> {
+        let settings = self.get_settings().await?;
+        compute_user_quota_conn(self.db.read().conn(), principal, &settings, Utc::now()).await
+    }
+}
+
+async fn validate_and_dedup_role_grants<C: ConnectionTrait>(
+    conn: &C,
+    grants: Vec<RoleProfileGrantSpec>,
+) -> Result<Vec<RoleProfileGrantSpec>, CoreError> {
+    if grants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let profile_ids: Vec<i64> = grants
+        .iter()
+        .map(|g| g.quality_profile_id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let profiles: HashMap<i64, quality_profiles::Model> = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Id.is_in(profile_ids))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for g in grants {
+        let Some(prof) = profiles.get(&g.quality_profile_id.as_i64()) else {
+            return Err(CoreError::validation(
+                format!(
+                    "Quality profile {} does not exist",
+                    g.quality_profile_id.as_i64()
+                ),
+                Some("profile_grants"),
+            ));
+        };
+        if !profile_matches_media_type(&prof.media_type, g.media_type) {
+            return Err(CoreError::validation(
+                format!(
+                    "Quality profile '{}' ({}) is incompatible with media_type '{}'",
+                    prof.name,
+                    prof.media_type,
+                    g.media_type.as_str()
+                ),
+                Some("profile_grants"),
+            ));
+        }
+        let key = (g.media_type, g.quality_profile_id);
+        if let Some(idx) = seen.get(&key).copied() {
+            out[idx] = g;
+        } else {
+            seen.insert(key, out.len());
+            out.push(g);
+        }
+    }
+    Ok(out)
+}
+
+async fn validate_and_dedup_user_overrides<C: ConnectionTrait>(
+    conn: &C,
+    overrides: Vec<UserProfileGrantOverrideSpec>,
+) -> Result<Vec<UserProfileGrantOverrideSpec>, CoreError> {
+    if overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+    let profile_ids: Vec<i64> = overrides
+        .iter()
+        .map(|g| g.quality_profile_id.as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let profiles: HashMap<i64, quality_profiles::Model> = quality_profiles::Entity::find()
+        .filter(quality_profiles::Column::Id.is_in(profile_ids))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for ov in overrides {
+        let Some(prof) = profiles.get(&ov.quality_profile_id.as_i64()) else {
+            return Err(CoreError::validation(
+                format!(
+                    "Quality profile {} does not exist",
+                    ov.quality_profile_id.as_i64()
+                ),
+                Some("profile_overrides"),
+            ));
+        };
+        if !profile_matches_media_type(&prof.media_type, ov.media_type) {
+            return Err(CoreError::validation(
+                format!(
+                    "Quality profile '{}' ({}) is incompatible with media_type '{}'",
+                    prof.name,
+                    prof.media_type,
+                    ov.media_type.as_str()
+                ),
+                Some("profile_overrides"),
+            ));
+        }
+        let key = (ov.media_type, ov.quality_profile_id);
+        if let Some(idx) = seen.get(&key).copied() {
+            out[idx] = ov;
+        } else {
+            seen.insert(key, out.len());
+            out.push(ov);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn profile_matches_media_type(profile_media_type: &str, requested: MediaType) -> bool {
+    if profile_media_type == "any" {
+        return true;
+    }
+    match requested {
+        MediaType::Movie => profile_media_type == "movie",
+        MediaType::Series => profile_media_type == "series",
+        MediaType::Anime => profile_media_type == "anime" || profile_media_type == "series",
+    }
+}
+
+/// Resolves the principal's effective requestable quality profiles for `media_type` using `conn`
+/// (works on both `ReadDb` and inside `write_tx`).
+pub(super) async fn resolve_principal_profile_grants_conn<C: ConnectionTrait>(
+    conn: &C,
+    principal: &AuthPrincipal,
+    media_type: MediaType,
+) -> Result<(Vec<EffectiveProfileGrant>, HashMap<i64, String>), CoreError> {
+    let candidate_profiles = quality_profiles::Entity::find()
+        .order_by_asc(quality_profiles::Column::Id)
+        .all(conn)
+        .await?;
+
+    let mut matching_ids = Vec::new();
+    let mut names_by_id = HashMap::new();
+    for p in candidate_profiles {
+        if profile_matches_media_type(&p.media_type, media_type) {
+            matching_ids.push(QualityProfileId::new(p.id));
+            names_by_id.insert(p.id, p.name);
+        }
+    }
+
+    let unrestricted = is_unrestricted_manager(principal);
+    let has_global_auto = principal.has_permission("requests.auto_approve");
+
+    if unrestricted {
+        let grants = resolve_effective_profile_grants(
+            media_type,
+            true,
+            true,
+            &matching_ids,
+            &[],
+            &[],
+        );
+        return Ok((grants, names_by_id));
+    }
+
+    let uid_str = principal.user_id.to_string();
+    let role_ids: Vec<i64> = user_roles::Entity::find()
+        .filter(user_roles::Column::UserId.eq(&uid_str))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|l| l.role_id)
+        .collect();
+
+    let role_grants: Vec<RoleProfileGrantSpec> = if role_ids.is_empty() {
+        Vec::new()
+    } else {
+        role_request_profile_grants::Entity::find()
+            .filter(role_request_profile_grants::Column::RoleId.is_in(role_ids))
+            .filter(role_request_profile_grants::Column::MediaType.eq(media_type.as_str()))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter_map(|g| {
+                Some(RoleProfileGrantSpec {
+                    media_type: MediaType::from_str(&g.media_type).ok()?,
+                    quality_profile_id: QualityProfileId::new(g.quality_profile_id),
+                    auto_approve: g.auto_approve,
+                })
+            })
+            .collect()
+    };
+
+    let user_overrides: Vec<UserProfileGrantOverrideSpec> =
+        user_request_profile_grants::Entity::find()
+            .filter(user_request_profile_grants::Column::UserId.eq(&uid_str))
+            .filter(user_request_profile_grants::Column::MediaType.eq(media_type.as_str()))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter_map(|ov| {
+                Some(UserProfileGrantOverrideSpec {
+                    media_type: MediaType::from_str(&ov.media_type).ok()?,
+                    quality_profile_id: QualityProfileId::new(ov.quality_profile_id),
+                    effect: PermissionEffect::from_str(&ov.effect).ok()?,
+                    auto_approve: ov.auto_approve,
+                })
+            })
+            .collect();
+
+    let grants = resolve_effective_profile_grants(
+        media_type,
+        false,
+        has_global_auto,
+        &matching_ids,
+        &role_grants,
+        &user_overrides,
+    );
+    Ok((grants, names_by_id))
+}
+
+/// Computes the 3-tier rolling-window quota limits and current window usage for `principal`.
+pub(super) async fn compute_user_quota_conn<C: ConnectionTrait>(
+    conn: &C,
+    principal: &AuthPrincipal,
+    settings: &RequestSettings,
+    now: DateTime<Utc>,
+) -> Result<UserQuotaStatus, CoreError> {
+    let uid_str = principal.user_id.to_string();
+    let unlimited_bypass = is_unlimited_quota(principal);
+
+    let role_ids: Vec<i64> = user_roles::Entity::find()
+        .filter(user_roles::Column::UserId.eq(&uid_str))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|l| l.role_id)
+        .collect();
+
+    let role_quotas: Vec<QuotaOverrideSpec> = if role_ids.is_empty() || unlimited_bypass {
+        Vec::new()
+    } else {
+        role_request_quotas::Entity::find()
+            .filter(role_request_quotas::Column::RoleId.is_in(role_ids))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|q| QuotaOverrideSpec {
+                movie_limit: q.movie_limit,
+                movie_window_days: q.movie_window_days,
+                tv_limit: q.tv_limit,
+                tv_window_days: q.tv_window_days,
+            })
+            .collect()
+    };
+
+    let user_override = if unlimited_bypass {
+        None
+    } else {
+        user_request_quotas::Entity::find_by_id(&uid_str)
+            .one(conn)
+            .await?
+            .map(|q| QuotaOverrideSpec {
+                movie_limit: q.movie_limit,
+                movie_window_days: q.movie_window_days,
+                tv_limit: q.tv_limit,
+                tv_window_days: q.tv_window_days,
+            })
+    };
+
+    let effective = resolve_effective_quotas(
+        unlimited_bypass,
+        settings.quota_defaults(),
+        &role_quotas,
+        user_override,
+    );
+
+    let movie_since = (now - Duration::days(i64::from(effective.movie.window_days))).fixed_offset();
+    let tv_since = (now - Duration::days(i64::from(effective.tv.window_days))).fixed_offset();
+    let earliest_since = movie_since.min(tv_since);
+
+    let recent_requests = media_requests::Entity::find()
+        .filter(media_requests::Column::UserId.eq(&uid_str))
+        .filter(media_requests::Column::CreatedAt.gte(earliest_since))
+        .order_by_asc(media_requests::Column::CreatedAt)
+        .all(conn)
+        .await?;
+
+    let mut movie_used: i32 = 0;
+    let mut movie_oldest: Option<DateTime<Utc>> = None;
+    let mut tv_reqs_in_window: Vec<(i64, DateTime<Utc>)> = Vec::new();
+
+    for req in recent_requests {
+        let Ok(status) = RequestStatus::from_str(&req.status) else {
+            continue;
+        };
+        if !status.counts_toward_quota() {
+            continue;
+        }
+        let Ok(mt) = MediaType::from_str(&req.media_type) else {
+            continue;
+        };
+        let created_utc = req.created_at.with_timezone(&Utc);
+        match mt {
+            MediaType::Movie => {
+                if req.created_at >= movie_since {
+                    movie_used = movie_used.saturating_add(1);
+                    if movie_oldest.is_none() {
+                        movie_oldest = Some(created_utc);
+                    }
+                }
+            }
+            MediaType::Series | MediaType::Anime => {
+                if req.created_at >= tv_since {
+                    tv_reqs_in_window.push((req.id, created_utc));
+                }
+            }
+        }
+    }
+
+    let tv_oldest = tv_reqs_in_window.first().map(|(_, ts)| *ts);
+    let tv_used: i32 = if tv_reqs_in_window.is_empty() {
+        0
+    } else {
+        match settings.tv_quota_mode {
+            TvQuotaMode::Series => i32::try_from(tv_reqs_in_window.len()).unwrap_or(i32::MAX),
+            TvQuotaMode::Season => {
+                let ids: Vec<i64> = tv_reqs_in_window.iter().map(|(id, _)| *id).collect();
+                let season_rows = media_request_seasons::Entity::find()
+                    .filter(media_request_seasons::Column::RequestId.is_in(ids))
+                    .all(conn)
+                    .await?;
+                let mut counts: HashMap<i64, i32> = HashMap::new();
+                for s in season_rows {
+                    *counts.entry(s.request_id).or_insert(0) += 1;
+                }
+                tv_reqs_in_window.iter().fold(0i32, |acc, (id, _)| {
+                    acc.saturating_add(counts.get(id).copied().unwrap_or(1).max(1))
+                })
+            }
+        }
+    };
+
+    let movie_bucket = QuotaBucketUsage {
+        limit: effective.movie.limit,
+        window_days: effective.movie.window_days,
+        used: movie_used,
+        remaining: if effective.movie.unlimited {
+            None
+        } else {
+            Some((effective.movie.limit - movie_used).max(0))
+        },
+        unlimited: effective.movie.unlimited,
+        resets_at: if !effective.movie.unlimited {
+            movie_oldest.map(|ts| ts + Duration::days(i64::from(effective.movie.window_days)))
+        } else {
+            None
+        },
+    };
+
+    let tv_bucket = QuotaBucketUsage {
+        limit: effective.tv.limit,
+        window_days: effective.tv.window_days,
+        used: tv_used,
+        remaining: if effective.tv.unlimited {
+            None
+        } else {
+            Some((effective.tv.limit - tv_used).max(0))
+        },
+        unlimited: effective.tv.unlimited,
+        resets_at: if !effective.tv.unlimited {
+            tv_oldest.map(|ts| ts + Duration::days(i64::from(effective.tv.window_days)))
+        } else {
+            None
+        },
+    };
+
+    Ok(UserQuotaStatus {
+        movie: movie_bucket,
+        tv: tv_bucket,
+        tv_quota_mode: settings.tv_quota_mode,
+    })
+}

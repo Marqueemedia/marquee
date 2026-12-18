@@ -760,6 +760,10 @@ impl NotificationService {
             NotificationEvent::Delete => row.on_delete,
             NotificationEvent::DownloadFailed => row.on_download_failed,
             NotificationEvent::HealthIssue => row.on_health_issue,
+            NotificationEvent::RequestPending
+            | NotificationEvent::RequestApproved
+            | NotificationEvent::RequestDeclined => row.on_grab || row.on_import,
+            NotificationEvent::RequestAvailable => row.on_import,
             NotificationEvent::Test => true,
         }
     }
@@ -927,6 +931,10 @@ impl NotificationOutboxHandler {
                 NotificationEvent::DownloadFailed
             }
             "health_issue" | "on_health_issue" => NotificationEvent::HealthIssue,
+            "request_pending" => NotificationEvent::RequestPending,
+            "request_approved" => NotificationEvent::RequestApproved,
+            "request_declined" => NotificationEvent::RequestDeclined,
+            "request_available" => NotificationEvent::RequestAvailable,
             "test" => NotificationEvent::Test,
             _ => NotificationEvent::Import,
         }

@@ -91,7 +91,9 @@ impl Modify for SecurityAddon {
         (name = "Collections", description = "Movie collections"),
         (name = "Wanted", description = "Missing and cutoff-unmet queues"),
         (name = "Calendar", description = "Upcoming episodes, releases, and iCalendar feed"),
-        (name = "Discover", description = "TMDB discovery shelves"),
+        (name = "Discover", description = "TMDB discovery shelves and personalized watchlist shelf"),
+        (name = "Requests", description = "Media request workflows, quotas, and approvals"),
+        (name = "Watchlist", description = "Per-user media watchlist bookmarks"),
         (name = "Quality", description = "Quality definitions, profiles, custom/release/delay profiles, and sync sources"),
         (name = "Indexers", description = "Torznab/Newznab indexers and search"),
         (name = "Downloads", description = "Download clients, queue, grabs, delayed releases, history, and blocklist"),
@@ -258,6 +260,7 @@ fn v1_openapi_router(
         .merge(routes::iam::router())
         .merge(routes::security::router())
         .merge(routes::tags::router())
+        .merge(routes::requests::router())
         .merge(routes::routing::router())
         .merge(routes::libraries::router())
         .merge(routes::media::router())

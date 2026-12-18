@@ -5,6 +5,8 @@ import { useLocalStorage } from '@vueuse/core';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bookmark,
+  BookmarkCheck,
   ChevronLeft,
   ChevronRight,
   EyeOff,
@@ -14,15 +16,18 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
+import { addWatchlistItem, removeWatchlistItem } from '@/api/watchlist';
+import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 
-type ShelfId = 'trending' | 'digital' | 'theaters' | 'physical' | 'upcoming' | 'tv';
+type ShelfId = 'watchlist' | 'trending' | 'digital' | 'theaters' | 'physical' | 'upcoming' | 'tv';
 
 interface ShelfDef {
   id: ShelfId;
@@ -30,6 +35,7 @@ interface ShelfDef {
 }
 
 const ALL_SHELVES: ShelfDef[] = [
+  { id: 'watchlist', label: 'Your Watchlist' },
   { id: 'trending', label: 'Trending' },
   { id: 'digital', label: 'Digital / Streaming' },
   { id: 'theaters', label: 'In Theaters' },
@@ -42,6 +48,7 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canCreateRequests = computed(() => auth.canCreateRequests);
 
 const enabledShelves = useLocalStorage<ShelfId[]>(
   'marquee.discover.shelves.v1',
@@ -59,6 +66,7 @@ const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
 let loadSeq = 0;
 
 const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
+  watchlist: [],
   trending: [],
   digital: [],
   theaters: [],
@@ -68,6 +76,7 @@ const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
 });
 
 const shelfPage = ref<Record<ShelfId, number>>({
+  watchlist: 1,
   trending: 1,
   digital: 1,
   theaters: 1,
@@ -77,6 +86,7 @@ const shelfPage = ref<Record<ShelfId, number>>({
 });
 
 const shelfHasMore = ref<Record<ShelfId, boolean>>({
+  watchlist: true,
   trending: true,
   digital: true,
   theaters: true,
@@ -95,8 +105,33 @@ const addSeed = ref<{
   selection?: MediaLookupResult;
 }>({});
 
+const requestModal = ref<{
+  open: boolean;
+  mediaType: 'movie' | 'series' | 'anime';
+  tmdbId: number;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  inWatchlist: boolean;
+}>({
+  open: false,
+  mediaType: 'movie',
+  tmdbId: 0,
+  title: '',
+  year: null,
+  posterUrl: null,
+  inWatchlist: false,
+});
+
 const visibleShelves = computed(() =>
-  ALL_SHELVES.filter((s) => enabledShelves.value.includes(s.id)),
+  ALL_SHELVES.filter((s) => {
+    if (!enabledShelves.value.includes(s.id)) return false;
+    // Auto-hide Your Watchlist in overview mode when empty so it stays clutter-free.
+    if (s.id === 'watchlist' && focusedShelf.value !== 'watchlist' && shelfData.value.watchlist.length === 0) {
+      return false;
+    }
+    return true;
+  }),
 );
 
 const activeFocusedShelfDef = computed<ShelfDef | null>(() =>
@@ -209,7 +244,8 @@ async function loadAll(): Promise<void> {
       tmdbConfigured.value = null;
     }
   }
-  await Promise.all(visibleShelves.value.map((s) => loadShelf(s.id, 1, seq)));
+  const toLoad = ALL_SHELVES.filter((s) => enabledShelves.value.includes(s.id));
+  await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
   if (seq === loadSeq) {
     loading.value = false;
   }
@@ -242,27 +278,99 @@ function handleCardSelect(entry: DiscoverEntryResponse): void {
     void router.push(`/media/${entry.media_item_id}`);
     return;
   }
-  if (!canManage.value) return;
   const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
-  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : null;
-  addSeed.value = {
-    mediaType,
-    query: entry.title,
-    tmdbId: entry.tmdb_id,
-    selection: {
-      media_type: mediaType,
+  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
+  if (canManage.value) {
+    addSeed.value = {
+      mediaType,
+      query: entry.title,
+      tmdbId: entry.tmdb_id,
+      selection: {
+        media_type: mediaType,
+        title: entry.title,
+        year,
+        overview: entry.overview ?? null,
+        poster_url: entry.poster_url ?? null,
+        tmdb_id: entry.tmdb_id,
+        tvdb_id: null,
+        imdb_id: null,
+        local_media_item_id: entry.media_item_id ?? null,
+      },
+    };
+    addModalOpen.value = true;
+    return;
+  }
+  if (canCreateRequests.value) {
+    requestModal.value = {
+      open: true,
+      mediaType,
+      tmdbId: entry.tmdb_id,
       title: entry.title,
       year,
-      overview: entry.overview ?? null,
-      poster_url: entry.poster_url ?? null,
-      tmdb_id: entry.tmdb_id,
-      tvdb_id: null,
-      imdb_id: null,
-      local_media_item_id: entry.media_item_id ?? null,
-    },
-  };
-  addModalOpen.value = true;
+      posterUrl: entry.poster_url ?? null,
+      inWatchlist: entry.in_watchlist,
+    };
+  }
 }
+
+function cardActionLabel(entry: DiscoverEntryResponse): string {
+  if (entry.in_library) return 'In Library';
+  if (entry.request_status) return entry.request_status.replace('_', ' ');
+  if (canManage.value) return '+ Add';
+  if (canCreateRequests.value) return '+ Request';
+  return 'TMDB';
+}
+
+function cardStatusTone(entry: DiscoverEntryResponse): 'ok' | 'warn' | 'accent' {
+  if (entry.in_library) return 'ok';
+  if (entry.request_status) return 'warn';
+  return 'accent';
+}
+
+async function toggleBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<void> {
+  ev.stopPropagation();
+  const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
+  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
+  const nextVal = !entry.in_watchlist;
+  try {
+    if (nextVal) {
+      await addWatchlistItem({
+        media_type: mediaType,
+        tmdb_id: entry.tmdb_id,
+        title: entry.title,
+        year,
+        poster_url: entry.poster_url ?? null,
+      });
+    } else {
+      await removeWatchlistItem(mediaType, entry.tmdb_id);
+    }
+    // Sync bookmark flag across all loaded shelves & refresh watchlist shelf.
+    for (const id of Object.keys(shelfData.value) as ShelfId[]) {
+      for (const item of shelfData.value[id]) {
+        if (item.media_type === entry.media_type && item.tmdb_id === entry.tmdb_id) {
+          item.in_watchlist = nextVal;
+        }
+      }
+    }
+    if (enabledShelves.value.includes('watchlist')) {
+      void loadShelf('watchlist', 1, loadSeq);
+    }
+  } catch {
+    // ignore transient bookmark errors
+  }
+}
+
+useSseEvent('watchlist.updated', () => {
+  if (enabledShelves.value.includes('watchlist')) {
+    void loadShelf('watchlist', 1, loadSeq);
+  }
+});
+useSseEvent('request.created', () => {
+  void loadAll();
+});
+useSseEvent('request.updated', () => {
+  void loadAll();
+});
 
 onMounted(async () => {
   await loadAll();
@@ -449,22 +557,40 @@ watch(
           No matching titles in this shelf.
         </div>
         <div v-else class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
-          <ObiPosterPlate
+          <div
             v-for="entry in filteredEntries(activeFocusedShelfDef.id)"
             :key="`grid-${activeFocusedShelfDef.id}-${entry.tmdb_id}`"
-            :title="entry.title"
-            :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
-            :poster-url="entry.poster_url"
-            :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-            :status="entry.in_library ? 'ok' : 'accent'"
-            :versions="[
-              {
-                label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
-                status: entry.in_library ? 'ok' : 'accent',
-              },
-            ]"
-            @select="handleCardSelect(entry)"
-          />
+            class="relative"
+          >
+            <button
+              type="button"
+              :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
+              class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
+              :class="
+                entry.in_watchlist
+                  ? 'border-accent bg-accent text-white'
+                  : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
+              "
+              @click="toggleBookmark(entry, $event)"
+            >
+              <BookmarkCheck v-if="entry.in_watchlist" class="h-3.5 w-3.5" />
+              <Bookmark v-else class="h-3.5 w-3.5" />
+            </button>
+            <ObiPosterPlate
+              :title="entry.title"
+              :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
+              :poster-url="entry.poster_url"
+              :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+              :status="cardStatusTone(entry)"
+              :versions="[
+                {
+                  label: cardActionLabel(entry),
+                  status: cardStatusTone(entry),
+                },
+              ]"
+              @select="handleCardSelect(entry)"
+            />
+          </div>
         </div>
 
         <div
@@ -550,18 +676,32 @@ watch(
             <div
               v-for="entry in filteredEntries(shelf.id)"
               :key="`${shelf.id}-${entry.tmdb_id}`"
-              class="w-[116px] sm:w-[144px] md:w-[156px] lg:w-[164px] shrink-0 snap-start"
+              class="relative w-[116px] sm:w-[144px] md:w-[156px] lg:w-[164px] shrink-0 snap-start"
             >
+              <button
+                type="button"
+                :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
+                class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
+                :class="
+                  entry.in_watchlist
+                    ? 'border-accent bg-accent text-white'
+                    : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
+                "
+                @click="toggleBookmark(entry, $event)"
+              >
+                <BookmarkCheck v-if="entry.in_watchlist" class="h-3.5 w-3.5" />
+                <Bookmark v-else class="h-3.5 w-3.5" />
+              </button>
               <ObiPosterPlate
                 :title="entry.title"
-                :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : null"
+                :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
                 :poster-url="entry.poster_url"
                 :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-                :status="entry.in_library ? 'ok' : 'accent'"
+                :status="cardStatusTone(entry)"
                 :versions="[
                   {
-                    label: entry.in_library ? 'In Library' : canManage ? '+ Add' : 'TMDB',
-                    status: entry.in_library ? 'ok' : 'accent',
+                    label: cardActionLabel(entry),
+                    status: cardStatusTone(entry),
                   },
                 ]"
                 @select="handleCardSelect(entry)"
@@ -580,6 +720,19 @@ watch(
       :initial-selection="addSeed.selection ?? null"
       @close="addModalOpen = false"
       @added="() => { addModalOpen = false; void loadAll(); }"
+    />
+
+    <RequestMediaModal
+      :open="requestModal.open"
+      :media-type="requestModal.mediaType"
+      :tmdb-id="requestModal.tmdbId"
+      :title="requestModal.title"
+      :year="requestModal.year"
+      :poster-url="requestModal.posterUrl"
+      :initial-in-watchlist="requestModal.inWatchlist"
+      @close="requestModal.open = false"
+      @requested="() => { void loadAll(); }"
+      @watchlist-changed="() => { if (enabledShelves.includes('watchlist')) void loadShelf('watchlist', 1, loadSeq); }"
     />
   </div>
 </template>

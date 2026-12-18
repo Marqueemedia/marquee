@@ -3,9 +3,12 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   ArrowLeft,
+  Bookmark,
+  BookmarkCheck,
   DownloadCloud,
   Film,
   FolderSync,
+  Inbox,
   Layers,
   Link2,
   Loader2,
@@ -33,6 +36,11 @@ const props = withDefaults(
     readOnlyMode?: boolean;
     busyAction?: string | null;
     targetCount?: number;
+    showWatchlist?: boolean;
+    inWatchlist?: boolean;
+    watchlistBusy?: boolean;
+    canRequest?: boolean;
+    requestLabel?: string | null;
   }>(),
   {
     libraryId: null,
@@ -41,6 +49,11 @@ const props = withDefaults(
     readOnlyMode: false,
     busyAction: null,
     targetCount: 1,
+    showWatchlist: false,
+    inWatchlist: false,
+    watchlistBusy: false,
+    canRequest: false,
+    requestLabel: null,
   },
 );
 
@@ -51,6 +64,8 @@ const emit = defineEmits<{
   organize: [];
   edit: [];
   delete: [];
+  request: [];
+  toggleWatchlist: [];
 }>();
 
 const menuOpen = ref(false);
@@ -236,8 +251,41 @@ function triggerMenuAction(action: () => void): void {
           </span>
         </div>
 
-        <!-- Title-Level Utility Actions (library.manage gated) -->
-        <div v-if="canManage" class="flex items-center gap-1.5 shrink-0">
+        <!-- Title-Level Utility Actions (Watchlist + Request + library.manage gated) -->
+        <div
+          v-if="showWatchlist || canRequest || canManage"
+          class="flex flex-wrap items-center gap-1.5 shrink-0"
+        >
+          <button
+            v-if="showWatchlist"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium backdrop-blur-xs transition-colors cursor-pointer disabled:opacity-40"
+            :class="
+              inWatchlist
+                ? 'border-accent/60 bg-accent-soft text-accent'
+                : 'border-border/70 bg-bg/60 text-fg hover:bg-bg/85'
+            "
+            :disabled="watchlistBusy"
+            :aria-pressed="inWatchlist"
+            @click="emit('toggleWatchlist')"
+          >
+            <Loader2 v-if="watchlistBusy" class="h-3.5 w-3.5 animate-spin" />
+            <BookmarkCheck v-else-if="inWatchlist" class="h-3.5 w-3.5" />
+            <Bookmark v-else class="h-3.5 w-3.5" />
+            <span class="hidden sm:inline">{{ inWatchlist ? 'Watchlisted' : 'Watchlist' }}</span>
+          </button>
+
+          <button
+            v-if="canRequest"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-medium text-white hover:opacity-90 transition-opacity cursor-pointer"
+            @click="emit('request')"
+          >
+            <Inbox class="h-3.5 w-3.5" />
+            <span>{{ requestLabel || (media.media_type === 'movie' ? 'Request Version' : 'Request Seasons') }}</span>
+          </button>
+
+          <template v-if="canManage">
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 bg-bg/60 px-2.5 text-xs font-medium text-fg backdrop-blur-xs hover:bg-bg/85 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -342,6 +390,7 @@ function triggerMenuAction(action: () => void): void {
               </template>
             </div>
           </div>
+          </template>
         </div>
       </div>
 

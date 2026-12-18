@@ -13,6 +13,7 @@ mod m20261223_000010_target_preferred_language;
 mod m20261224_000011_media_ratings;
 mod m20261225_000012_api_key_expiration;
 mod m20261226_000013_scan_custom_label;
+mod m20261227_000014_requests_and_watchlist;
 mod sqlite_rebuild;
 
 pub struct Migrator;
@@ -34,6 +35,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224_000011_media_ratings::Migration),
             Box::new(m20261225_000012_api_key_expiration::Migration),
             Box::new(m20261226_000013_scan_custom_label::Migration),
+            Box::new(m20261227_000014_requests_and_watchlist::Migration),
         ]
     }
 }

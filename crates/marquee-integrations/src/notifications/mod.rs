@@ -22,6 +22,10 @@ pub enum NotificationEvent {
     Delete,
     DownloadFailed,
     HealthIssue,
+    RequestPending,
+    RequestApproved,
+    RequestDeclined,
+    RequestAvailable,
     Test,
 }
 
@@ -35,20 +39,28 @@ impl NotificationEvent {
             Self::Delete => "delete",
             Self::DownloadFailed => "download_failed",
             Self::HealthIssue => "health_issue",
+            Self::RequestPending => "request_pending",
+            Self::RequestApproved => "request_approved",
+            Self::RequestDeclined => "request_declined",
+            Self::RequestAvailable => "request_available",
             Self::Test => "test",
         }
     }
 
     pub fn discord_color(&self) -> u32 {
         match self {
-            Self::Grab => 0x3B82F6,           // Blue
-            Self::Import => 0x10B981,         // Emerald
-            Self::Upgrade => 0x8B5CF6,        // Violet
-            Self::Rename => 0x06B6D4,         // Cyan
-            Self::Delete => 0x64748B,         // Slate
-            Self::DownloadFailed => 0xF97316, // Orange
-            Self::HealthIssue => 0xEF4444,    // Red
-            Self::Test => 0xF59E0B,           // Amber
+            Self::Grab => 0x3B82F6,            // Blue
+            Self::Import => 0x10B981,          // Emerald
+            Self::Upgrade => 0x8B5CF6,         // Violet
+            Self::Rename => 0x06B6D4,          // Cyan
+            Self::Delete => 0x64748B,          // Slate
+            Self::DownloadFailed => 0xF97316,  // Orange
+            Self::HealthIssue => 0xEF4444,     // Red
+            Self::RequestPending => 0xF59E0B,  // Amber
+            Self::RequestApproved => 0x3B82F6, // Blue
+            Self::RequestDeclined => 0xEF4444, // Red
+            Self::RequestAvailable => 0x10B981,// Emerald
+            Self::Test => 0xF59E0B,            // Amber
         }
     }
 }

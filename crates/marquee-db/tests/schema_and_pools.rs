@@ -76,6 +76,13 @@ const EXPECTED_TABLES: &[&str] = &[
     "jobs",
     "outbox_events",
     "http_metadata_cache",
+    "media_requests",
+    "media_request_seasons",
+    "role_request_profile_grants",
+    "user_request_profile_grants",
+    "role_request_quotas",
+    "user_request_quotas",
+    "user_watchlist_items",
 ];
 
 async fn open_sqlite_temp() -> (TempDir, DbPools) {
@@ -89,7 +96,7 @@ async fn open_sqlite_temp() -> (TempDir, DbPools) {
 }
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 67);
+    assert_eq!(EXPECTED_TABLES.len(), 74);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -122,7 +129,7 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
     marquee_db::seed::seed_defaults(pools)
         .await
         .expect("re-running seed_defaults must be idempotent");
-    assert_eq!(roles::Entity::find().count(pools.read().conn()).await.unwrap(), 4);
+    assert_eq!(roles::Entity::find().count(pools.read().conn()).await.unwrap(), 5);
 
     // 3. CHECK constraint rejects invalid enum values.
     let now = Utc::now().to_rfc3339();
@@ -503,6 +510,7 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
     );
 
     assert_wave4_check_constraints_parity(pools).await;
+    assert_requests_and_watchlist_constraints_parity(pools).await;
 
     // Clean up test rows so repeated runs against a persistent PostgreSQL database remain idempotent.
     pools
@@ -2695,5 +2703,287 @@ async fn migration_000007_sqlite_check_parity_and_down_up_roundtrip() {
         post_up_bad.is_err(),
         "000007 CHECK constraint must reject negative attempts after re-applying migration"
     );
+}
+
+async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
+    use marquee_db::entities::{
+        media_request_seasons, media_requests, quality_profiles, role_request_profile_grants,
+        role_request_quotas, user_identities, user_request_profile_grants, user_request_quotas,
+        user_watchlist_items, users,
+    };
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let backend = pools.read().conn().get_database_backend();
+    let now = Utc::now().fixed_offset();
+    let now_str = Utc::now().to_rfc3339();
+    let test_uid = uuid::Uuid::new_v4().to_string();
+
+    // Seed a temporary user + quality profile + role lookup for FK-backed constraint checks.
+    let (profile_id, role_id) = pools
+        .write_tx(|tx| {
+            let uid = test_uid.clone();
+            Box::pin(async move {
+                users::ActiveModel {
+                    id: Set(uid),
+                    username: Set(format!("req_parity_{}", uuid::Uuid::new_v4().simple())),
+                    email: Set(None),
+                    password_hash: Set(Some("hash".to_string())),
+                    disabled: Set(false),
+                    preferences_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                let qp = quality_profiles::ActiveModel {
+                    name: Set(format!("Req Parity QP {}", uuid::Uuid::new_v4().simple())),
+                    media_type: Set("movie".to_string()),
+                    mode: Set("advanced".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("bluray_1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    source: Set("user".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let role = roles::Entity::find()
+                    .filter(roles::Column::Name.eq("Requester"))
+                    .one(tx)
+                    .await?
+                    .expect("Requester built-in role seeded");
+                Ok::<_, sea_orm::DbErr>((qp.id, role.id))
+            })
+        })
+        .await
+        .expect("insert parity fixtures");
+
+    // 1. media_requests CHECK constraints (invalid status, invalid source, invalid media_type, tmdb_id <= 0).
+    for (label, sql) in [
+        (
+            "invalid media_requests.status",
+            format!(
+                "INSERT INTO media_requests (user_id, media_type, tmdb_id, title, quality_profile_id, status, source, monitor_future_seasons, created_at, updated_at) \
+                 VALUES ('{test_uid}', 'movie', 603, 'Matrix', {profile_id}, 'bogus', 'manual', false, '{now_str}', '{now_str}')"
+            ),
+        ),
+        (
+            "invalid media_requests.source",
+            format!(
+                "INSERT INTO media_requests (user_id, media_type, tmdb_id, title, quality_profile_id, status, source, monitor_future_seasons, created_at, updated_at) \
+                 VALUES ('{test_uid}', 'movie', 603, 'Matrix', {profile_id}, 'pending', 'invalid_src', false, '{now_str}', '{now_str}')"
+            ),
+        ),
+        (
+            "non-positive media_requests.tmdb_id",
+            format!(
+                "INSERT INTO media_requests (user_id, media_type, tmdb_id, title, quality_profile_id, status, source, monitor_future_seasons, created_at, updated_at) \
+                 VALUES ('{test_uid}', 'movie', 0, 'Matrix', {profile_id}, 'pending', 'manual', false, '{now_str}', '{now_str}')"
+            ),
+        ),
+        (
+            "invalid user_request_profile_grants.effect",
+            format!(
+                "INSERT INTO user_request_profile_grants (user_id, media_type, quality_profile_id, effect, created_at, updated_at) \
+                 VALUES ('{test_uid}', 'movie', {profile_id}, 'allow', '{now_str}', '{now_str}')"
+            ),
+        ),
+        (
+            "invalid user_watchlist_items.source",
+            format!(
+                "INSERT INTO user_watchlist_items (user_id, media_type, tmdb_id, title, source, added_at) \
+                 VALUES ('{test_uid}', 'movie', 603, 'Matrix', 'trakt', '{now_str}')"
+            ),
+        ),
+        (
+            "negative role_request_quotas.movie_limit",
+            format!(
+                "INSERT INTO role_request_quotas (role_id, movie_limit, updated_at) \
+                 VALUES ({role_id}, -1, '{now_str}')"
+            ),
+        ),
+        (
+            "zero user_request_quotas.tv_window_days",
+            format!(
+                "INSERT INTO user_request_quotas (user_id, tv_window_days, updated_at) \
+                 VALUES ('{test_uid}', 0, '{now_str}')"
+            ),
+        ),
+    ] {
+        let res = pools
+            .write_tx(|tx| {
+                let s = sql.clone();
+                Box::pin(async move { tx.execute_raw(Statement::from_string(backend, s)).await })
+            })
+            .await;
+        assert!(
+            res.is_err(),
+            "CHECK constraint must reject {label} on {:?}",
+            pools.engine()
+        );
+    }
+
+    // 2. Valid inserts + unique constraints + ON DELETE CASCADE + user_identities.access_token_enc.
+    let req_id = pools
+        .write_tx(|tx| {
+            let uid = test_uid.clone();
+            Box::pin(async move {
+                let req = media_requests::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    media_type: Set("series".to_string()),
+                    tmdb_id: Set(1396),
+                    title: Set("Breaking Bad".to_string()),
+                    quality_profile_id: Set(profile_id),
+                    status: Set("pending".to_string()),
+                    source: Set("manual".to_string()),
+                    monitor_future_seasons: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_request_seasons::ActiveModel {
+                    request_id: Set(req.id),
+                    season_number: Set(1),
+                    status: Set("pending".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                role_request_profile_grants::ActiveModel {
+                    role_id: Set(role_id),
+                    media_type: Set("movie".to_string()),
+                    quality_profile_id: Set(profile_id),
+                    auto_approve: Set(Some(false)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_request_profile_grants::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    media_type: Set("movie".to_string()),
+                    quality_profile_id: Set(profile_id),
+                    effect: Set("grant".to_string()),
+                    auto_approve: Set(Some(true)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                role_request_quotas::ActiveModel {
+                    role_id: Set(role_id),
+                    movie_limit: Set(Some(5)),
+                    movie_window_days: Set(Some(7)),
+                    tv_limit: Set(Some(2)),
+                    tv_window_days: Set(Some(7)),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                user_request_quotas::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    movie_limit: Set(Some(0)),
+                    movie_window_days: Set(None),
+                    tv_limit: Set(None),
+                    tv_window_days: Set(None),
+                    plex_auto_request_movies: Set(false),
+                    plex_auto_request_tv: Set(false),
+                    updated_at: Set(now),
+                }
+                .insert(tx)
+                .await?;
+                user_watchlist_items::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(603),
+                    title: Set("The Matrix".to_string()),
+                    source: Set("local".to_string()),
+                    added_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_identities::ActiveModel {
+                    user_id: Set(uid),
+                    provider: Set("plex".to_string()),
+                    provider_subject: Set(format!("plex-sub-{}", uuid::Uuid::new_v4().simple())),
+                    metadata_json: Set(None),
+                    access_token_enc: Set(Some("enc:v1:test".to_string())),
+                    token_updated_at: Set(Some(now)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(req.id)
+            })
+        })
+        .await
+        .expect("insert valid requests & watchlist rows");
+
+    // Duplicate (request_id, season_number) must fail unique index.
+    let dup_season = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_request_seasons::ActiveModel {
+                    request_id: Set(req_id),
+                    season_number: Set(1),
+                    status: Set("pending".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(
+        dup_season.is_err(),
+        "unique index must reject duplicate (request_id, season_number)"
+    );
+
+    // Negative season_number must fail CHECK constraint.
+    let neg_season = pools
+        .write_tx(|tx| {
+            let s = format!(
+                "INSERT INTO media_request_seasons (request_id, season_number, status, created_at, updated_at) VALUES ({req_id}, -1, 'pending', '{now_str}', '{now_str}')"
+            );
+            Box::pin(async move { tx.execute_raw(Statement::from_string(backend, s)).await })
+        })
+        .await;
+    assert!(
+        neg_season.is_err(),
+        "CHECK constraint must reject negative season_number"
+    );
+
+    // Clean up parity fixtures (deleting user cascades requests, seasons, overrides, quotas, watchlist, identities).
+    pools
+        .write_tx(|tx| {
+            let uid = test_uid.clone();
+            Box::pin(async move {
+                role_request_profile_grants::Entity::delete_many()
+                    .filter(role_request_profile_grants::Column::QualityProfileId.eq(profile_id))
+                    .exec(tx)
+                    .await?;
+                role_request_quotas::Entity::delete_by_id(role_id).exec(tx).await?;
+                users::Entity::delete_by_id(uid).exec(tx).await?;
+                quality_profiles::Entity::delete_by_id(profile_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("cleanup requests parity fixtures");
 }
 

@@ -39,6 +39,10 @@ const DEMO_PRINCIPAL: PrincipalResponse = {
     'system.settings',
     'system.users',
     'system.audit',
+    'requests.create',
+    'requests.auto_approve',
+    'requests.unlimited',
+    'requests.manage',
   ],
   read_only_mode: false,
   recycle_bin_path: null,
@@ -80,6 +84,22 @@ export const useAuthStore = defineStore('auth', () => {
   const isAuthenticated = computed(() => principal.value !== null);
   /** True when mutations are possible (not in Read-Only Safe Mode). */
   const canWrite = computed(() => !readOnlyMode.value);
+  const canCreateRequests = computed(
+    () => (hasPermission('requests.create') || hasPermission('requests.manage')) && canWrite.value,
+  );
+  const canManageRequests = computed(() => hasPermission('requests.manage') && canWrite.value);
+  const isOperator = computed(() =>
+    hasAnyPermission([
+      'library.manage',
+      'queue.view',
+      'queue.manage',
+      'system.settings',
+      'system.users',
+      'system.audit',
+      'requests.manage',
+    ]),
+  );
+  const isRequesterMode = computed(() => hasPermission('requests.create') && !isOperator.value);
   const username = computed(() => principal.value?.username ?? '');
   const initials = computed(() => {
     const name = principal.value?.username?.trim() || 'MQ';
@@ -262,6 +282,10 @@ export const useAuthStore = defineStore('auth', () => {
     recycleBinPath,
     providers,
     canWrite,
+    canCreateRequests,
+    canManageRequests,
+    isOperator,
+    isRequesterMode,
     isAuthenticated,
     username,
     initials,

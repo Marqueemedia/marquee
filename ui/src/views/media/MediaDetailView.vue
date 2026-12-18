@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, toRef } from 'vue';
+import { computed, ref, toRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   AlertCircle,
@@ -17,6 +17,7 @@ import MediaMetadataRail from '@/components/media/MediaMetadataRail.vue';
 import MoveTargetModal from '@/components/media/MoveTargetModal.vue';
 import OrganizeRenameDrawer from '@/components/media/OrganizeRenameDrawer.vue';
 import OwnedFilesLedger from '@/components/media/OwnedFilesLedger.vue';
+import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import SeasonEpisodeAccordion from '@/components/media/SeasonEpisodeAccordion.vue';
 import VersionTargetStrip from '@/components/media/VersionTargetStrip.vue';
 import DeleteMediaModal from '@/components/media/detail/DeleteMediaModal.vue';
@@ -26,15 +27,23 @@ import MediaManualImportModal from '@/components/media/detail/MediaManualImportM
 import type { MediaItemDetailResponse } from '@/api/media';
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import type { VersionTargetDetailResponse } from '@/api/targets';
+import { addWatchlistItem, listWatchlist, removeWatchlistItem } from '@/api/watchlist';
 import { useMediaActions } from '@/composables/useMediaActions';
 import { useMediaDetail } from '@/composables/useMediaDetail';
+import { useAuthStore } from '@/stores/auth';
 
 const props = defineProps<{
   id: string;
 }>();
 
 const router = useRouter();
+const auth = useAuthStore();
 const idRef = toRef(props, 'id');
+
+const requestModalOpen = ref(false);
+const requestPreselectedSeason = ref<number | null>(null);
+const inWatchlist = ref(false);
+const watchlistBusy = ref(false);
 
 // Drawers & Modals
 const releasePickerOpen = ref(false);
@@ -275,6 +284,75 @@ function handleReleaseGrabbed(): void {
   void loadItemHistory(1, false);
   void loadItemQueue();
 }
+
+const mediaTmdbId = computed<number | null>(() => {
+  if (!media.value) return null;
+  const provider = media.value.media_type === 'movie' ? 'tmdb_movie' : 'tmdb_tv';
+  const raw = media.value.external_ids.find((e) => e.provider === provider)?.external_id;
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+});
+
+const canRequestHere = computed(
+  () => auth.canCreateRequests && mediaTmdbId.value !== null,
+);
+
+const availableVersionLabels = computed(() => {
+  const labels: string[] = [];
+  for (const t of targets.value) {
+    if (t.summary.file_count > 0 || t.summary.available_episode_count > 0) {
+      labels.push(t.summary.best_resolution || t.summary.label);
+    }
+  }
+  return [...new Set(labels)];
+});
+
+watch(
+  () => [media.value?.id, mediaTmdbId.value] as const,
+  async ([, tmdbId]) => {
+    inWatchlist.value = false;
+    if (!media.value || !tmdbId) return;
+    try {
+      const wl = await listWatchlist({ page: 1, page_size: 200 });
+      inWatchlist.value = wl.items.some(
+        (item) => item.media_type === media.value?.media_type && item.tmdb_id === tmdbId,
+      );
+    } catch {
+      inWatchlist.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+async function handleToggleWatchlist(): Promise<void> {
+  if (!media.value || !mediaTmdbId.value || watchlistBusy.value) return;
+  watchlistBusy.value = true;
+  try {
+    if (inWatchlist.value) {
+      await removeWatchlistItem(media.value.media_type, mediaTmdbId.value);
+      inWatchlist.value = false;
+    } else {
+      await addWatchlistItem({
+        media_type: media.value.media_type,
+        tmdb_id: mediaTmdbId.value,
+        title: media.value.title,
+        year: media.value.year ?? null,
+        poster_url: media.value.poster_url ?? null,
+      });
+      inWatchlist.value = true;
+    }
+  } catch {
+    // ignore transient errors
+  } finally {
+    watchlistBusy.value = false;
+  }
+}
+
+function openRequestModal(seasonNumber: number | null = null): void {
+  if (!canRequestHere.value) return;
+  requestPreselectedSeason.value = seasonNumber;
+  requestModalOpen.value = true;
+}
 </script>
 
 <template>
@@ -421,17 +499,25 @@ function handleReleaseGrabbed(): void {
         :read-only-mode="effectiveReadOnly"
         :busy-action="busyAction"
         :target-count="targets.length"
+        :show-watchlist="mediaTmdbId !== null"
+        :in-watchlist="inWatchlist"
+        :watchlist-busy="watchlistBusy"
+        :can-request="canRequestHere && !canManage"
         @rescan="handleRescan()"
         @refresh-metadata="handleRefreshMetadata()"
         @fix-match="canManage && (fixMatchOpen = true)"
         @organize="openOrganize()"
         @edit="editDrawerOpen = true"
         @delete="requestDeleteMedia()"
+        @request="openRequestModal(null)"
+        @toggle-watchlist="handleToggleWatchlist()"
       />
 
       <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <div class="xl:col-span-8 space-y-5 min-w-0">
+          <!-- Operator Version Management & Owned Files Ledger (hidden for Requesters/Viewers) -->
           <VersionTargetStrip
+            v-if="canManage"
             :media-item-id="String(media.id)"
             :media-type="media.media_type"
             :media-title="media.title"
@@ -486,6 +572,38 @@ function handleReleaseGrabbed(): void {
             </template>
           </VersionTargetStrip>
 
+          <!-- Clean Requester / Viewer Availability Summary Card (no disk paths or file ledgers) -->
+          <section
+            v-else
+            data-requester-availability
+            class="rounded-ui border border-border bg-card p-4 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div class="space-y-1">
+              <div class="micro-label">SERVER AVAILABILITY</div>
+              <div v-if="availableVersionLabels.length > 0" class="flex flex-wrap items-center gap-1.5">
+                <span
+                  v-for="ver in availableVersionLabels"
+                  :key="ver"
+                  class="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 font-mono text-xs font-medium text-ok"
+                >
+                  <CheckCircle2 class="h-3.5 w-3.5" />
+                  Available · {{ ver }}
+                </span>
+              </div>
+              <p v-else class="text-xs text-muted">
+                Tracked in library — not yet downloaded.
+              </p>
+            </div>
+            <button
+              v-if="canRequestHere"
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="openRequestModal(null)"
+            >
+              {{ media.media_type === 'movie' ? 'Request Another Version' : 'Request Seasons' }}
+            </button>
+          </section>
+
           <SeasonEpisodeAccordion
             v-if="media.media_type !== 'movie'"
             ref="seasonAccordionRef"
@@ -496,6 +614,7 @@ function handleReleaseGrabbed(): void {
             :can-manage="canManage"
             :can-delete="canDelete"
             :can-grab="canGrab"
+            :can-request="canRequestHere"
             :read-only-mode="effectiveReadOnly"
             :recycle-bin-path="effectiveRecycleBinPath"
             :busy-action="busyAction"
@@ -504,6 +623,7 @@ function handleReleaseGrabbed(): void {
             @changed="loadAll()"
             @auto-search-scope="(scope) => handleAutoSearch(scope)"
             @interactive-search-scope="(scope) => openInteractiveSearch(scope)"
+            @request-season="(sn) => openRequestModal(sn)"
           />
 
           <MediaCreditsStrip
@@ -533,6 +653,7 @@ function handleReleaseGrabbed(): void {
       </div>
 
       <InteractiveReleasePickerModal
+        v-if="canManage || canGrab"
         :open="releasePickerOpen"
         :target-id="releasePickerScope.targetId"
         :title="media.title"
@@ -548,6 +669,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <OrganizeRenameDrawer
+        v-if="canManage"
         :open="organizeOpen"
         :targets="organizeTargets"
         :media-item-id="String(media.id)"
@@ -558,6 +680,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <MoveTargetModal
+        v-if="canManage"
         :open="moveModalOpen"
         :media-title="media.title"
         :media-type="media.media_type"
@@ -572,6 +695,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <EditMediaDrawer
+        v-if="canManage"
         :open="editDrawerOpen"
         :media="media"
         @close="editDrawerOpen = false"
@@ -579,6 +703,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <FixMatchModal
+        v-if="canManage"
         :open="fixMatchOpen"
         :media="media"
         :can-manage="canManage"
@@ -587,6 +712,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <DeleteMediaModal
+        v-if="canDelete"
         v-model:delete-media-open="deleteMediaOpen"
         v-model:remove-target-id="removeTargetId"
         :media="media"
@@ -602,6 +728,7 @@ function handleReleaseGrabbed(): void {
       />
 
       <MediaManualImportModal
+        v-if="canManage"
         :open="manualImportOpen"
         :target-id="manualImportTargetId"
         :media-title="media.title"
@@ -611,6 +738,21 @@ function handleReleaseGrabbed(): void {
         :read-only-mode="effectiveReadOnly"
         @close="manualImportOpen = false"
         @imported="handleManualImported"
+      />
+
+      <RequestMediaModal
+        v-if="canRequestHere && mediaTmdbId !== null"
+        :open="requestModalOpen"
+        :media-type="media.media_type"
+        :tmdb-id="mediaTmdbId"
+        :title="media.title"
+        :year="media.year ?? null"
+        :poster-url="media.poster_url ?? null"
+        :initial-in-watchlist="inWatchlist"
+        :preselected-season="requestPreselectedSeason"
+        @close="requestModalOpen = false"
+        @requested="() => { banner = { tone: 'ok', text: `Request submitted for '${media?.title}'.` }; }"
+        @watchlist-changed="(v) => { inWatchlist = v; }"
       />
 
       <ConfirmModal

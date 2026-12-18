@@ -9,6 +9,7 @@ pub mod libraries;
 pub mod media;
 pub mod media_management;
 pub mod quality;
+pub mod requests;
 pub mod routing;
 pub mod security;
 pub mod settings;

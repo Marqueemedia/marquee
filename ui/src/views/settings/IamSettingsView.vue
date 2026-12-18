@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import {
   CheckCircle2,
   Copy,
   Eye,
   EyeOff,
+  Inbox,
   Pencil,
   Plus,
   Shield,
@@ -33,7 +35,7 @@ interface PermMeta {
   key: string;
   label: string;
   description: string;
-  group: 'Library' | 'Queue & Downloads' | 'System & Security';
+  group: 'Library' | 'Queue & Downloads' | 'Requests' | 'System & Security';
 }
 
 const PERMISSION_META: PermMeta[] = [
@@ -43,12 +45,16 @@ const PERMISSION_META: PermMeta[] = [
   { key: 'calendar.view', label: 'View Calendar', description: 'View upcoming release & air-date schedules.', group: 'Library' },
   { key: 'queue.view', label: 'View Queue', description: 'Inspect active downloads, history, and blocklist.', group: 'Queue & Downloads' },
   { key: 'queue.manage', label: 'Manage Queue', description: 'Grab releases, cancel/retry downloads, manual import.', group: 'Queue & Downloads' },
+  { key: 'requests.create', label: 'Create Requests', description: 'Submit media requests using granted quality profiles.', group: 'Requests' },
+  { key: 'requests.auto_approve', label: 'Auto-Approve Requests', description: 'Automatically approve requests when profile grants inherit approval.', group: 'Requests' },
+  { key: 'requests.unlimited', label: 'Unlimited Quota', description: 'Bypass rolling movie and TV request limits.', group: 'Requests' },
+  { key: 'requests.manage', label: 'Manage Requests', description: 'Review, approve, decline, and configure request policies.', group: 'Requests' },
   { key: 'system.settings', label: 'System Settings', description: 'Modify instance, quality, indexer, and integration settings.', group: 'System & Security' },
   { key: 'system.users', label: 'Manage Users & Roles', description: 'Create/edit users, roles, and external auth grants.', group: 'System & Security' },
   { key: 'system.audit', label: 'Audit & Logs', description: 'Inspect security audit trails and system logs.', group: 'System & Security' },
 ];
 
-const PERM_GROUPS = ['Library', 'Queue & Downloads', 'System & Security'] as const;
+const PERM_GROUPS = ['Library', 'Queue & Downloads', 'Requests', 'System & Security'] as const;
 
 const activeTab = ref<'users' | 'roles'>('users');
 const loading = ref(true);
@@ -295,9 +301,18 @@ onMounted(() => void loadAll());
 
 <template>
   <div class="space-y-4 max-w-5xl min-w-0">
-    <p class="text-sm text-muted">
-      Manage user accounts, role assignments, per-user permission overrides, and custom RBAC roles. Last-Admin lockout protection is enforced server-side.
-    </p>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <p class="text-sm text-muted">
+        Manage user accounts, role assignments, per-user permission overrides, and custom RBAC roles. Last-Admin lockout protection is enforced server-side.
+      </p>
+      <RouterLink
+        to="/settings/requests"
+        class="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline shrink-0"
+      >
+        <Inbox class="h-3.5 w-3.5" />
+        <span>Configure Request Profiles &amp; Quotas →</span>
+      </RouterLink>
+    </div>
 
     <PageTabs v-model="activeTab" :tabs="tabs" aria-label="IAM sections" />
 

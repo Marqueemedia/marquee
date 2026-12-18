@@ -4,6 +4,8 @@ import { usePreferencesStore } from './preferences';
 
 export type DashboardWidgetId =
   | 'kpi'
+  | 'watchlist'
+  | 'requests'
   | 'discover'
   | 'recent'
   | 'overnight'
@@ -27,6 +29,8 @@ const STORAGE_KEY = 'marquee.dashboard.v1';
 
 const WIDGET_TITLES: Record<DashboardWidgetId, string> = {
   kpi: 'Library Summary',
+  watchlist: 'Your Watchlist',
+  requests: 'Pending Requests',
   discover: 'Discover',
   recent: 'Recently Added',
   overnight: 'Overnight Activity',
@@ -40,6 +44,8 @@ const WIDGET_TITLES: Record<DashboardWidgetId, string> = {
 
 const ALL_WIDGET_IDS: DashboardWidgetId[] = [
   'kpi',
+  'watchlist',
+  'requests',
   'discover',
   'recent',
   'overnight',
@@ -65,19 +71,23 @@ function makePreset(preset: DashboardPresetId): DashboardWidgetConfig[] {
         mk('kpi', 'full', true),
         mk('queue', 'half', true),
         mk('triage', 'half', true),
+        mk('requests', 'half', true),
         mk('overnight', 'half', true),
         mk('services', 'half', true),
         mk('activity', 'half', true),
         mk('storage', 'half', true),
         mk('upcoming', 'half', false),
         mk('recent', 'full', false),
+        mk('watchlist', 'full', false),
         mk('discover', 'full', false),
       ];
     case 'discover':
       return [
         mk('kpi', 'full', true),
+        mk('watchlist', 'full', true),
         mk('discover', 'full', true),
         mk('recent', 'full', true),
+        mk('requests', 'half', true),
         mk('upcoming', 'half', true),
         mk('queue', 'half', true),
         mk('triage', 'half', true),
@@ -89,8 +99,10 @@ function makePreset(preset: DashboardPresetId): DashboardWidgetConfig[] {
     case 'complete':
       return [
         mk('kpi', 'full', true),
+        mk('watchlist', 'full', true),
         mk('discover', 'full', true),
         mk('recent', 'full', true),
+        mk('requests', 'half', true),
         mk('overnight', 'half', true),
         mk('upcoming', 'half', true),
         mk('triage', 'half', true),
@@ -103,7 +115,9 @@ function makePreset(preset: DashboardPresetId): DashboardWidgetConfig[] {
     default:
       return [
         mk('kpi', 'full', true),
+        mk('watchlist', 'full', true),
         mk('recent', 'full', true),
+        mk('requests', 'half', true),
         mk('overnight', 'half', true),
         mk('upcoming', 'half', true),
         mk('triage', 'half', true),

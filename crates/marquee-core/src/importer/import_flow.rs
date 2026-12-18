@@ -286,8 +286,8 @@ impl ImportService {
             ruleset,
         };
 
-        let (saved_row, history_id) = match self.commit_import_tx(commit_input).await {
-            Ok(pair) => pair,
+        let (saved_row, history_id, reconciled_requests) = match self.commit_import_tx(commit_input).await {
+            Ok(tuple) => tuple,
             Err(err) => {
                 rollback_disk_transfer(
                     req.source_path.clone(),
@@ -323,6 +323,13 @@ impl ImportService {
             req.tracked_download_id,
             is_upgrade,
         );
+        for (request_id, user_id, status) in reconciled_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
 
         let media_file = model_to_media_file_view(
             saved_row,
@@ -416,7 +423,14 @@ impl ImportService {
     async fn commit_import_tx(
         &self,
         input: ImportCommitInput,
-    ) -> Result<(media_files::Model, ActivityHistoryId), CoreError> {
+    ) -> Result<
+        (
+            media_files::Model,
+            ActivityHistoryId,
+            Vec<(marquee_domain::MediaRequestId, marquee_domain::UserId, marquee_domain::RequestStatus)>,
+        ),
+        CoreError,
+    > {
         let now = Utc::now().fixed_offset();
         self.db
             .write_tx(|tx| {
@@ -641,7 +655,18 @@ impl ImportService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>((saved, ActivityHistoryId::new(history_row.id)))
+                    let reconciled_requests =
+                        crate::requests::reconcile::reconcile_requests_for_target_tx(
+                            tx,
+                            VersionTargetId::new(input.target_id),
+                        )
+                        .await?;
+
+                    Ok::<_, CoreError>((
+                        saved,
+                        ActivityHistoryId::new(history_row.id),
+                        reconciled_requests,
+                    ))
                 })
             })
             .await

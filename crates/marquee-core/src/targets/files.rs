@@ -61,7 +61,7 @@ impl TargetService {
         let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
 
-        let (file_model, media_item_id) = self
+        let (file_model, media_item_id, reconciled_requests) = self
             .db
             .write_tx(|tx| {
                 let input = input.clone();
@@ -191,7 +191,18 @@ impl TargetService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>((saved, MediaItemId::new(target.media_item_id)))
+                    let reconciled_requests =
+                        crate::requests::reconcile::reconcile_requests_for_target_tx(
+                            tx,
+                            VersionTargetId::new(target.id),
+                        )
+                        .await?;
+
+                    Ok::<_, CoreError>((
+                        saved,
+                        MediaItemId::new(target.media_item_id),
+                        reconciled_requests,
+                    ))
                 })
             })
             .await?;
@@ -200,6 +211,13 @@ impl TargetService {
             media_item_id,
             reason: "target.file_upserted".to_string(),
         });
+        for (request_id, user_id, status) in reconciled_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
 
         Ok(model_to_media_file_view(
             file_model,

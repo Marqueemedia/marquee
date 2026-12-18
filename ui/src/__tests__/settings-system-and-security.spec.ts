@@ -500,7 +500,9 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('renders IamSettingsView users and roles', async () => {
-    const wrapper = mount(IamSettingsView, { global: { plugins: [i18n] } });
+    const wrapper = mount(IamSettingsView, {
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('admin');
     expect(wrapper.text()).toContain('Admin');

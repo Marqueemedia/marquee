@@ -33,6 +33,14 @@ export interface SseEventMap {
     reason: string;
   };
   'health.updated': { type: 'health_updated' };
+  'request.created': { type: 'request_created'; request_id: string; user_id: string };
+  'request.updated': {
+    type: 'request_updated';
+    request_id: string;
+    user_id: string;
+    status: string;
+  };
+  'watchlist.updated': { type: 'watchlist_updated'; user_id: string };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
   'system.resync': { missed: number };
 }
@@ -49,6 +57,9 @@ export const SSE_EVENT_NAMES: SseEventName[] = [
   'download.imported',
   'download.failed',
   'health.updated',
+  'request.created',
+  'request.updated',
+  'watchlist.updated',
   'system.resync',
 ];
 

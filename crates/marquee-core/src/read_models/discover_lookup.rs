@@ -1,8 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
-use marquee_db::entities::{media_aliases, media_external_ids, media_items};
-use marquee_domain::{ExternalIdProvider, MediaItemId, MediaType};
+use marquee_db::entities::{
+    media_aliases, media_external_ids, media_items, media_requests, user_watchlist_items,
+    version_targets,
+};
+use marquee_domain::{
+    ExternalIdProvider, MediaItemId, MediaType, QualityProfileId, RequestStatus, UserId,
+};
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::metadata::TmdbDiscoverEntry;
 use sea_orm::sea_query::{Expr, Func, LikeExpr, Query};
@@ -24,7 +29,19 @@ const ALLOWED_DISCOVER_SHELVES: &[&str] = &[
     "physical",
     "upcoming",
     "tv",
+    "watchlist",
 ];
+
+fn request_status_rank(status: RequestStatus) -> u8 {
+    match status {
+        RequestStatus::Available => 5,
+        RequestStatus::PartiallyAvailable => 4,
+        RequestStatus::Processing => 3,
+        RequestStatus::Approved => 2,
+        RequestStatus::Pending => 1,
+        RequestStatus::Failed | RequestStatus::Declined | RequestStatus::Cancelled => 0,
+    }
+}
 
 impl ReadModelService {
     pub async fn discover_shelf(
@@ -32,31 +49,80 @@ impl ReadModelService {
         shelf: &str,
         page: u32,
     ) -> Result<Vec<DiscoverEntryView>, CoreError> {
+        self.discover_shelf_for_user(None, shelf, page).await
+    }
+
+    pub async fn discover_shelf_for_user(
+        &self,
+        user_id: Option<UserId>,
+        shelf: &str,
+        page: u32,
+    ) -> Result<Vec<DiscoverEntryView>, CoreError> {
         let shelf = shelf.trim().to_ascii_lowercase();
         if !ALLOWED_DISCOVER_SHELVES.contains(&shelf.as_str()) {
             return Err(CoreError::validation(
-                "Invalid discover shelf name (expected one of: trending, digital, theaters, physical, upcoming, tv)",
+                "Invalid discover shelf name (expected one of: trending, digital, theaters, physical, upcoming, tv, watchlist)",
                 Some("shelf"),
             ));
         }
 
         let page = page.clamp(1, MAX_DISCOVER_PAGE);
-        let meta = self.settings.get_metadata().await?;
-        let base_suffix = if meta.settings.tmdb_base_url.trim().is_empty() {
-            String::new()
-        } else {
-            let trimmed = meta.settings.tmdb_base_url.trim();
-            let capped: String = trimmed.chars().take(64).collect();
-            format!(":{capped}")
-        };
-        let cache_key = format!(
-            "tmdb:discover:{shelf}:p{page}:{}:{}:{}{base_suffix}",
-            meta.settings.language, meta.settings.region, meta.settings.include_adult
-        );
 
-        // Keep GET /discover/shelves strictly read-only on the DB (no write_tx during GET);
-        // cache TMDB discover shelves in the bounded instance-owned in-memory moka cache.
-        let entries: Vec<TmdbDiscoverEntry> =
+        // User-scoped "watchlist" shelf is served directly from ReadDb, never through the
+        // shared TMDB discover_cache.
+        let entries: Vec<TmdbDiscoverEntry> = if shelf == "watchlist" {
+            let Some(uid) = user_id else {
+                return Ok(Vec::new());
+            };
+            let page_size: usize = 20;
+            let offset = (page as usize).saturating_sub(1).saturating_mul(page_size);
+            let rows = user_watchlist_items::Entity::find()
+                .filter(user_watchlist_items::Column::UserId.eq(uid.to_string()))
+                .order_by_desc(user_watchlist_items::Column::AddedAt)
+                .order_by_desc(user_watchlist_items::Column::Id)
+                .all(self.db.read().conn())
+                .await?;
+            // Deduplicate (media_type, tmdb_id) across local + plex rows preserving added_at order.
+            let mut seen: HashSet<(String, i32)> = HashSet::new();
+            let mut deduped = Vec::new();
+            for row in rows {
+                let discover_mt = if row.media_type == "movie" {
+                    "movies".to_string()
+                } else {
+                    "tv".to_string()
+                };
+                if seen.insert((discover_mt.clone(), row.tmdb_id)) {
+                    deduped.push(TmdbDiscoverEntry {
+                        tmdb_id: row.tmdb_id,
+                        media_type: discover_mt,
+                        title: row.title,
+                        year: row.year,
+                        release_date: None,
+                        overview: None,
+                        poster_url: row.poster_url,
+                        backdrop_url: None,
+                        vote_average: None,
+                        popularity: 0.0,
+                    });
+                }
+            }
+            deduped.into_iter().skip(offset).take(page_size).collect()
+        } else {
+            let meta = self.settings.get_metadata().await?;
+            let base_suffix = if meta.settings.tmdb_base_url.trim().is_empty() {
+                String::new()
+            } else {
+                let trimmed = meta.settings.tmdb_base_url.trim();
+                let capped: String = trimmed.chars().take(64).collect();
+                format!(":{capped}")
+            };
+            let cache_key = format!(
+                "tmdb:discover:{shelf}:p{page}:{}:{}:{}{base_suffix}",
+                meta.settings.language, meta.settings.region, meta.settings.include_adult
+            );
+
+            // Keep GET /discover/shelves strictly read-only on the DB (no write_tx during GET);
+            // cache TMDB discover shelves in the bounded instance-owned in-memory moka cache.
             if let Some(cached) = self.discover_cache.get(&cache_key).await {
                 cached
             } else {
@@ -69,22 +135,113 @@ impl ReadModelService {
                     .insert(cache_key, fetched.clone())
                     .await;
                 fetched
-            };
+            }
+        };
 
-        // Cross-reference against local catalog external IDs
-        let tmdb_ids: Vec<String> = entries.iter().map(|e| e.tmdb_id.to_string()).collect();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.db.read().conn();
+
+        // Cross-reference against local catalog external IDs & available targets.
+        let tmdb_ids_str: Vec<String> = entries
+            .iter()
+            .map(|e| e.tmdb_id.to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let tmdb_ids_i32: Vec<i32> = entries
+            .iter()
+            .map(|e| e.tmdb_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
         let mut local_map: HashMap<(String, String), i64> = HashMap::new();
-        if !tmdb_ids.is_empty() {
-            let ext_rows = media_external_ids::Entity::find()
-                .filter(media_external_ids::Column::Provider.is_in([
-                    ExternalIdProvider::TmdbMovie.as_str(),
-                    ExternalIdProvider::TmdbTv.as_str(),
-                ]))
-                .filter(media_external_ids::Column::ExternalId.is_in(tmdb_ids))
-                .all(self.db.read().conn())
+        let mut matched_item_ids: Vec<i64> = Vec::new();
+        let ext_rows = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::Provider.is_in([
+                ExternalIdProvider::TmdbMovie.as_str(),
+                ExternalIdProvider::TmdbTv.as_str(),
+            ]))
+            .filter(media_external_ids::Column::ExternalId.is_in(tmdb_ids_str))
+            .all(conn)
+            .await?;
+        for r in ext_rows {
+            local_map.insert((r.provider, r.external_id), r.media_item_id);
+            matched_item_ids.push(r.media_item_id);
+        }
+        matched_item_ids.sort_unstable();
+        matched_item_ids.dedup();
+
+        let mut available_profiles_by_item: HashMap<i64, BTreeSet<i64>> = HashMap::new();
+        if !matched_item_ids.is_empty() {
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.is_in(matched_item_ids))
+                .all(conn)
                 .await?;
-            for r in ext_rows {
-                local_map.insert((r.provider, r.external_id), r.media_item_id);
+            for vt in targets {
+                if (vt.file_count > 0 || vt.available_episode_count > 0)
+                    && let Some(pid) = vt.quality_profile_id
+                {
+                    available_profiles_by_item
+                        .entry(vt.media_item_id)
+                        .or_default()
+                        .insert(pid);
+                }
+            }
+        }
+
+        // Cross-reference per-user watchlist membership and active request status.
+        let mut watchlist_set: HashSet<(String, i32)> = HashSet::new();
+        let mut request_status_map: HashMap<(String, i32), RequestStatus> = HashMap::new();
+        if let Some(uid) = user_id {
+            if shelf == "watchlist" {
+                for e in &entries {
+                    watchlist_set.insert((e.media_type.clone(), e.tmdb_id));
+                }
+            } else {
+                let wl_rows = user_watchlist_items::Entity::find()
+                    .filter(user_watchlist_items::Column::UserId.eq(uid.to_string()))
+                    .filter(user_watchlist_items::Column::TmdbId.is_in(tmdb_ids_i32.clone()))
+                    .all(conn)
+                    .await?;
+                for row in wl_rows {
+                    let discover_mt = if row.media_type == "movie" {
+                        "movies".to_string()
+                    } else {
+                        "tv".to_string()
+                    };
+                    watchlist_set.insert((discover_mt, row.tmdb_id));
+                }
+            }
+
+            let req_rows = media_requests::Entity::find()
+                .filter(media_requests::Column::UserId.eq(uid.to_string()))
+                .filter(media_requests::Column::TmdbId.is_in(tmdb_ids_i32))
+                .all(conn)
+                .await?;
+            for req in req_rows {
+                let Ok(status) = RequestStatus::from_str(&req.status) else {
+                    continue;
+                };
+                if !status.is_active() {
+                    continue;
+                }
+                let discover_mt = if req.media_type == "movie" {
+                    "movies".to_string()
+                } else {
+                    "tv".to_string()
+                };
+                let key = (discover_mt, req.tmdb_id);
+                let replace = match request_status_map.get(&key) {
+                    None => true,
+                    Some(&existing) => request_status_rank(status) > request_status_rank(existing),
+                };
+                if replace {
+                    request_status_map.insert(key, status);
+                }
             }
         }
 
@@ -98,12 +255,22 @@ impl ReadModelService {
                 };
                 let mid = local_map
                     .get(&(provider.to_string(), entry.tmdb_id.to_string()))
-                    .copied()
-                    .map(MediaItemId::new);
+                    .copied();
+                let available_profile_ids = mid
+                    .and_then(|id| available_profiles_by_item.get(&id))
+                    .map(|set| set.iter().copied().map(QualityProfileId::new).collect())
+                    .unwrap_or_default();
+                let in_watchlist = watchlist_set.contains(&(entry.media_type.clone(), entry.tmdb_id));
+                let request_status = request_status_map
+                    .get(&(entry.media_type.clone(), entry.tmdb_id))
+                    .copied();
                 DiscoverEntryView {
                     entry,
                     in_library: mid.is_some(),
-                    media_item_id: mid,
+                    media_item_id: mid.map(MediaItemId::new),
+                    in_watchlist,
+                    request_status,
+                    available_profile_ids,
                 }
             })
             .collect())

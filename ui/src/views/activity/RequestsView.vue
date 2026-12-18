@@ -1,0 +1,625 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Film,
+  Inbox,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Tv,
+  X,
+  XCircle,
+} from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
+import CommandBar from '@/components/primitives/CommandBar.vue';
+import PageTabs from '@/components/primitives/PageTabs.vue';
+import type { PageTabItem } from '@/components/primitives/types';
+import {
+  approveRequest,
+  cancelOrDeleteRequest,
+  declineRequest,
+  getMyRequestQuota,
+  getRequestsSummary,
+  listRequests,
+  retryRequest,
+  type MediaRequestResponse,
+  type RequestStatus,
+  type RequestSummaryResponse,
+  type UserQuotaStatusResponse,
+} from '@/api/requests';
+import { useSseEvent } from '@/composables/useSseEvent';
+import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+import { useShellStore } from '@/stores/shell';
+
+type RequestTabId = 'pending' | 'all' | 'mine';
+
+const auth = useAuthStore();
+const shell = useShellStore();
+
+const canManage = computed(() => auth.canManageRequests);
+const activeTab = ref<RequestTabId>(auth.hasPermission('requests.manage') ? 'pending' : 'mine');
+const statusFilter = ref<string>('');
+const mediaTypeFilter = ref<string>('');
+
+const loading = ref(true);
+const loadError = ref('');
+const actionError = ref('');
+const items = ref<MediaRequestResponse[]>([]);
+const total = ref(0);
+const page = ref(1);
+const hasMore = ref(false);
+const summary = ref<RequestSummaryResponse | null>(null);
+const quota = ref<UserQuotaStatusResponse | null>(null);
+const busyId = ref<string | null>(null);
+
+// Decline modal state
+const declineTarget = ref<MediaRequestResponse | null>(null);
+const declineReason = ref('');
+const declining = ref(false);
+
+// Delete/Cancel confirm state
+const deleteTarget = ref<MediaRequestResponse | null>(null);
+const deleting = ref(false);
+
+const tabs = computed<PageTabItem[]>(() => {
+  if (!auth.hasPermission('requests.manage')) {
+    return [
+      {
+        id: 'mine',
+        label: 'My Requests',
+        badge: summary.value?.my_total ?? null,
+      },
+    ];
+  }
+  return [
+    {
+      id: 'pending',
+      label: 'Pending Approval',
+      badge: summary.value?.pending || null,
+      tone: (summary.value?.pending ?? 0) > 0 ? 'warn' : 'muted',
+    },
+    {
+      id: 'all',
+      label: 'All Requests',
+      badge: summary.value?.total ?? null,
+    },
+    {
+      id: 'mine',
+      label: 'My Requests',
+      badge: summary.value?.my_total ?? null,
+    },
+  ];
+});
+
+async function loadData(resetPage = false): Promise<void> {
+  if (resetPage) page.value = 1;
+  loading.value = true;
+  loadError.value = '';
+  try {
+    const queryStatus: RequestStatus | undefined =
+      activeTab.value === 'pending'
+        ? 'pending'
+        : ((statusFilter.value || undefined) as RequestStatus | undefined);
+    const [listRes, sumRes, quotaRes] = await Promise.all([
+      listRequests({
+        mine: activeTab.value === 'mine' || !auth.hasPermission('requests.manage'),
+        status: queryStatus,
+        media_type: (mediaTypeFilter.value || undefined) as 'movie' | 'series' | 'anime' | undefined,
+        page: page.value,
+        page_size: 25,
+      }),
+      getRequestsSummary().catch(() => null),
+      getMyRequestQuota().catch(() => null),
+    ]);
+    items.value = listRes.items;
+    total.value = listRes.total;
+    hasMore.value = listRes.has_more;
+    if (sumRes) summary.value = sumRes;
+    if (quotaRes) quota.value = quotaRes;
+  } catch (err) {
+    loadError.value = errorMessage(err, 'Failed to load requests.');
+  } finally {
+    loading.value = false;
+  }
+}
+
+watch([activeTab, statusFilter, mediaTypeFilter], () => {
+  void loadData(true);
+});
+
+onMounted(() => {
+  void loadData(true);
+});
+
+useSseEvent('request.created', () => {
+  void loadData(false);
+});
+useSseEvent('request.updated', () => {
+  void loadData(false);
+});
+
+async function handleApprove(req: MediaRequestResponse): Promise<void> {
+  busyId.value = String(req.id);
+  actionError.value = '';
+  try {
+    await approveRequest(String(req.id), {});
+    void shell.refreshRequestsSummary();
+    await loadData(false);
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to approve request.');
+  } finally {
+    busyId.value = null;
+  }
+}
+
+function openDecline(req: MediaRequestResponse): void {
+  declineTarget.value = req;
+  declineReason.value = '';
+}
+
+async function confirmDecline(): Promise<void> {
+  if (!declineTarget.value || declining.value) return;
+  declining.value = true;
+  actionError.value = '';
+  try {
+    await declineRequest(String(declineTarget.value.id), {
+      reason: declineReason.value.trim() || null,
+    });
+    declineTarget.value = null;
+    void shell.refreshRequestsSummary();
+    await loadData(false);
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to decline request.');
+  } finally {
+    declining.value = false;
+  }
+}
+
+async function handleRetry(req: MediaRequestResponse): Promise<void> {
+  busyId.value = String(req.id);
+  actionError.value = '';
+  try {
+    await retryRequest(String(req.id));
+    void shell.refreshRequestsSummary();
+    await loadData(false);
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to retry request.');
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function confirmDeleteOrCancel(): Promise<void> {
+  if (!deleteTarget.value || deleting.value) return;
+  deleting.value = true;
+  actionError.value = '';
+  try {
+    await cancelOrDeleteRequest(String(deleteTarget.value.id));
+    deleteTarget.value = null;
+    void shell.refreshRequestsSummary();
+    await loadData(false);
+  } catch (err) {
+    actionError.value = errorMessage(err, 'Failed to update request.');
+  } finally {
+    deleting.value = false;
+  }
+}
+
+function statusPillClass(status: RequestStatus): string {
+  switch (status) {
+    case 'available':
+      return 'bg-ok-soft text-ok';
+    case 'partially_available':
+    case 'processing':
+    case 'approved':
+      return 'bg-accent-soft text-accent';
+    case 'pending':
+      return 'bg-warn-soft text-warn';
+    case 'declined':
+    case 'failed':
+      return 'bg-err-soft text-err';
+    case 'cancelled':
+    default:
+      return 'bg-surface-2 text-fg-muted';
+  }
+}
+
+function statusLabel(status: RequestStatus): string {
+  switch (status) {
+    case 'pending':
+      return 'Pending';
+    case 'approved':
+      return 'Approved';
+    case 'processing':
+      return 'Processing';
+    case 'partially_available':
+      return 'Partial';
+    case 'available':
+      return 'Available';
+    case 'declined':
+      return 'Declined';
+    case 'cancelled':
+      return 'Cancelled';
+    case 'failed':
+      return 'Failed';
+  }
+}
+
+function formatDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+</script>
+
+<template>
+  <div class="space-y-4">
+    <CommandBar>
+      <template #left>
+        <PageTabs
+          v-model="activeTab"
+          :tabs="tabs"
+          aria-label="Request views"
+        />
+      </template>
+
+      <template #right>
+        <div class="flex flex-wrap items-center gap-2">
+          <select
+            v-if="activeTab !== 'pending'"
+            v-model="statusFilter"
+            aria-label="Filter by status"
+            class="rounded-md border border-hair bg-surface-2 px-2.5 py-1.5 text-base sm:text-sm text-fg focus:border-accent focus:outline-none"
+          >
+            <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="processing">Processing</option>
+            <option value="partially_available">Partially Available</option>
+            <option value="available">Available</option>
+            <option value="declined">Declined</option>
+            <option value="cancelled">Cancelled</option>
+            <option value="failed">Failed</option>
+          </select>
+
+          <select
+            v-model="mediaTypeFilter"
+            aria-label="Filter by media type"
+            class="rounded-md border border-hair bg-surface-2 px-2.5 py-1.5 text-base sm:text-sm text-fg focus:border-accent focus:outline-none"
+          >
+            <option value="">All types</option>
+            <option value="movie">Movies</option>
+            <option value="series">Series</option>
+            <option value="anime">Anime</option>
+          </select>
+
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-md border border-hair bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer"
+            :disabled="loading"
+            @click="loadData(false)"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+            <span class="hidden sm:inline">Refresh</span>
+          </button>
+        </div>
+      </template>
+    </CommandBar>
+
+    <!-- Quota summary strip -->
+    <div
+      v-if="quota"
+      class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 rounded-lg border border-hair bg-surface p-3"
+    >
+      <div class="flex items-center justify-between gap-3 rounded-md bg-surface-2/60 px-3 py-2">
+        <div class="flex items-center gap-2 text-xs font-medium text-fg">
+          <Film class="h-4 w-4 text-accent shrink-0" />
+          <span>Movie Quota</span>
+        </div>
+        <span class="font-mono text-xs text-fg">
+          <template v-if="quota.movie.unlimited">Unlimited</template>
+          <template v-else>
+            {{ quota.movie.remaining ?? 0 }} / {{ quota.movie.limit }} left
+            <span class="text-fg-muted">({{ quota.movie.window_days }}d)</span>
+          </template>
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3 rounded-md bg-surface-2/60 px-3 py-2">
+        <div class="flex items-center gap-2 text-xs font-medium text-fg">
+          <Tv class="h-4 w-4 text-accent shrink-0" />
+          <span>TV Quota</span>
+        </div>
+        <span class="font-mono text-xs text-fg">
+          <template v-if="quota.tv.unlimited">Unlimited</template>
+          <template v-else>
+            {{ quota.tv.remaining ?? 0 }} / {{ quota.tv.limit }}
+            {{ quota.tv_quota_mode === 'season' ? 'seasons' : 'series' }} left
+            <span class="text-fg-muted">({{ quota.tv.window_days }}d)</span>
+          </template>
+        </span>
+      </div>
+    </div>
+
+    <div
+      v-if="actionError || loadError"
+      class="flex items-start gap-2 rounded-lg border border-err/40 bg-err-soft px-3.5 py-2.5 text-xs text-err"
+    >
+      <AlertCircle class="h-4 w-4 shrink-0 mt-0.5" />
+      <span>{{ actionError || loadError }}</span>
+    </div>
+
+    <!-- Loading -->
+    <div v-if="loading && items.length === 0" class="flex items-center justify-center py-16 text-fg-muted gap-2 text-sm">
+      <Loader2 class="h-4 w-4 animate-spin" />
+      <span>Loading requests…</span>
+    </div>
+
+    <!-- Empty state -->
+    <div
+      v-else-if="items.length === 0"
+      class="flex flex-col items-center justify-center rounded-xl border border-hair bg-surface py-14 px-4 text-center"
+    >
+      <Inbox class="h-9 w-9 text-fg-muted/60 mb-3" />
+      <h3 class="text-sm font-semibold text-fg">
+        {{ activeTab === 'pending' ? 'No pending requests' : 'No requests yet' }}
+      </h3>
+      <p class="mt-1 max-w-sm text-xs text-fg-muted">
+        {{
+          activeTab === 'pending'
+            ? 'All user requests have been reviewed.'
+            : 'Browse Discover or Search to request movies and shows.'
+        }}
+      </p>
+      <RouterLink
+        v-if="activeTab !== 'pending'"
+        to="/discover"
+        class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:opacity-90"
+      >
+        Browse Discover
+      </RouterLink>
+    </div>
+
+    <!-- Request cards -->
+    <div v-else class="space-y-2.5">
+      <article
+        v-for="req in items"
+        :key="String(req.id)"
+        class="flex flex-col gap-3 rounded-xl border border-hair bg-surface p-3.5 sm:flex-row sm:items-start sm:justify-between"
+      >
+        <div class="flex items-start gap-3 min-w-0 flex-1">
+          <!-- Poster -->
+          <component
+            :is="req.media_item_id ? RouterLink : 'div'"
+            :to="req.media_item_id ? `/media/${req.media_item_id}` : undefined"
+            class="h-20 w-14 shrink-0 overflow-hidden rounded border border-hair bg-surface-2 flex items-center justify-center"
+          >
+            <img
+              v-if="req.poster_url"
+              :src="req.poster_url"
+              :alt="req.title"
+              class="h-full w-full object-cover"
+            />
+            <Film v-else-if="req.media_type === 'movie'" class="h-5 w-5 text-fg-muted" />
+            <Sparkles v-else-if="req.media_type === 'anime'" class="h-5 w-5 text-fg-muted" />
+            <Tv v-else class="h-5 w-5 text-fg-muted" />
+          </component>
+
+          <!-- Details -->
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <RouterLink
+                v-if="req.media_item_id"
+                :to="`/media/${req.media_item_id}`"
+                class="text-sm font-semibold text-fg hover:text-accent transition-colors"
+              >
+                {{ req.title }}
+              </RouterLink>
+              <span v-else class="text-sm font-semibold text-fg">{{ req.title }}</span>
+              <span v-if="req.year" class="font-mono text-xs text-fg-muted">{{ req.year }}</span>
+              <span
+                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide"
+                :class="statusPillClass(req.status)"
+              >
+                <CheckCircle2 v-if="req.status === 'available'" class="h-3 w-3" />
+                <Clock v-else-if="req.status === 'pending'" class="h-3 w-3" />
+                <XCircle v-else-if="req.status === 'declined' || req.status === 'failed'" class="h-3 w-3" />
+                {{ statusLabel(req.status) }}
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+              <span class="rounded border border-hair bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-fg">
+                {{ req.quality_profile_name }}
+              </span>
+              <span class="uppercase font-mono text-[10px]">{{ req.media_type }}</span>
+              <span>· Requested by <strong class="font-medium text-fg">{{ req.username }}</strong></span>
+              <span>· {{ formatDate(req.created_at) }}</span>
+            </div>
+
+            <!-- Season chips -->
+            <div v-if="req.seasons.length > 0" class="flex flex-wrap items-center gap-1">
+              <span
+                v-for="s in req.seasons"
+                :key="String(s.id)"
+                class="rounded px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                :class="statusPillClass(s.status)"
+              >
+                {{ s.season_number === 0 ? 'Specials' : `S${String(s.season_number).padStart(2, '0')}` }}
+              </span>
+              <span
+                v-if="req.monitor_future_seasons"
+                class="rounded border border-hair bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-fg-muted"
+              >
+                + Future
+              </span>
+            </div>
+
+            <p v-if="req.note" class="text-xs text-fg-muted italic">
+              “{{ req.note }}”
+            </p>
+            <p v-if="req.decline_reason" class="text-xs text-err">
+              Declined: {{ req.decline_reason }}
+            </p>
+            <p v-if="req.failure_reason" class="text-xs text-err">
+              Fulfillment error: {{ req.failure_reason }}
+            </p>
+          </div>
+        </div>
+
+        <!-- Actions (always visible, mobile friendly) -->
+        <div class="flex flex-wrap items-center gap-2 shrink-0 sm:justify-end">
+          <template v-if="canManage && req.status === 'pending'">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md bg-ok px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              :disabled="busyId === String(req.id)"
+              @click="handleApprove(req)"
+            >
+              <Loader2 v-if="busyId === String(req.id)" class="h-3.5 w-3.5 animate-spin" />
+              <Check v-else class="h-3.5 w-3.5" />
+              <span>Approve</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md border border-err/40 bg-err-soft px-3 py-1.5 text-xs font-medium text-err hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              :disabled="busyId === String(req.id)"
+              @click="openDecline(req)"
+            >
+              <X class="h-3.5 w-3.5" />
+              <span>Decline</span>
+            </button>
+          </template>
+
+          <template v-if="canManage && req.status === 'failed'">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              :disabled="busyId === String(req.id)"
+              @click="handleRetry(req)"
+            >
+              <Loader2 v-if="busyId === String(req.id)" class="h-3.5 w-3.5 animate-spin" />
+              <RotateCcw v-else class="h-3.5 w-3.5" />
+              <span>Retry</span>
+            </button>
+          </template>
+
+          <button
+            v-if="!canManage && req.status === 'pending' && auth.canWrite"
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border border-hair bg-surface-2 px-3 py-1.5 text-xs font-medium text-fg-muted hover:text-err hover:border-err/40 cursor-pointer"
+            @click="deleteTarget = req"
+          >
+            <X class="h-3.5 w-3.5" />
+            <span>Cancel</span>
+          </button>
+
+          <button
+            v-if="canManage"
+            type="button"
+            aria-label="Delete request"
+            class="inline-flex items-center gap-1 rounded-md border border-hair bg-surface px-2.5 py-1.5 text-xs text-fg-muted hover:text-err hover:border-err/40 cursor-pointer"
+            @click="deleteTarget = req"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+            <span class="sm:hidden">Delete</span>
+          </button>
+        </div>
+      </article>
+
+      <!-- Pagination -->
+      <div
+        v-if="page > 1 || hasMore"
+        class="flex items-center justify-between pt-2 text-xs text-fg-muted"
+      >
+        <span>Showing page {{ page }} ({{ total }} total)</span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="rounded border border-hair bg-surface px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
+            :disabled="page <= 1"
+            @click="page -= 1; loadData(false)"
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            class="rounded border border-hair bg-surface px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
+            :disabled="!hasMore"
+            @click="page += 1; loadData(false)"
+          >
+            Next
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Decline Reason Modal -->
+    <ArchitecturalModal
+      :open="declineTarget !== null"
+      title="Decline Request"
+      :subtitle="declineTarget?.title ?? null"
+      size="sm"
+      :busy="declining"
+      @close="declineTarget = null"
+    >
+      <div class="space-y-2">
+        <label for="decline-reason-input" class="text-xs font-medium text-fg">
+          Reason <span class="font-normal text-fg-muted">(optional, shown to requester)</span>
+        </label>
+        <textarea
+          id="decline-reason-input"
+          v-model="declineReason"
+          rows="3"
+          maxlength="500"
+          placeholder="e.g., Not yet released on digital, or already available in another library…"
+          class="w-full rounded-md border border-hair bg-surface-2 px-3 py-2 text-base sm:text-sm text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+        />
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="rounded-md border border-hair bg-surface px-3 py-1.5 text-sm text-fg hover:bg-surface-2 cursor-pointer"
+            :disabled="declining"
+            @click="declineTarget = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-md bg-err px-3.5 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            :disabled="declining"
+            @click="confirmDecline"
+          >
+            <Loader2 v-if="declining" class="h-4 w-4 animate-spin" />
+            <span>Decline Request</span>
+          </button>
+        </div>
+      </template>
+    </ArchitecturalModal>
+
+    <!-- Cancel / Delete Confirm Modal -->
+    <ConfirmModal
+      :open="deleteTarget !== null"
+      :title="canManage ? 'Delete Request' : 'Cancel Request'"
+      :message="
+        canManage
+          ? `Delete request for '${deleteTarget?.title ?? ''}'? Existing library files will not be touched.`
+          : `Cancel your pending request for '${deleteTarget?.title ?? ''}'? Your request quota slot will be restored immediately.`
+      "
+      :confirm-label="canManage ? 'Delete' : 'Cancel Request'"
+      tone="danger"
+      :busy="deleting"
+      @cancel="deleteTarget = null"
+      @confirm="confirmDeleteOrCancel"
+    />
+  </div>
+</template>

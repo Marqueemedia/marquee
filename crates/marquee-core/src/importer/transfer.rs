@@ -93,6 +93,7 @@ fn append_rollback_warning(err: CoreError, rollback_failures: &[String]) -> Core
         CoreError::Forbidden(msg) => CoreError::Forbidden(format!("{msg}{note}")),
         CoreError::BadRequest(msg) => CoreError::BadRequest(format!("{msg}{note}")),
         CoreError::Unauthorized(msg) => CoreError::Unauthorized(format!("{msg}{note}")),
+        CoreError::TooManyRequests(msg) => CoreError::TooManyRequests(format!("{msg}{note}")),
         CoreError::External(msg) => CoreError::External(format!("{msg}{note}")),
         CoreError::Internal(inner) => CoreError::Internal(anyhow::anyhow!("{inner}{note}")),
     }
