@@ -15,7 +15,8 @@ use crate::resilience::HttpResilience;
 
 pub use client::{
     build_api_url_with_path, fetch_rss_feed, normalize_torznab_flag, parse_caps_xml,
-    parse_rss_xml, probe_capabilities, resolve_search_categories, search_indexer,
+    parse_rss_xml, probe_capabilities, resolve_search_categories, sanitize_indexer_search_query,
+    search_indexer,
 };
 pub use prowlarr::{
     ProwlarrClient, ProwlarrSnapshot, ProwlarrSystemStatus, ProwlarrTag,
@@ -87,6 +88,9 @@ pub struct IndexerCapabilities {
 #[derive(Debug, Clone, Default)]
 pub struct SearchQueryParams {
     pub query: Option<String>,
+    /// When `true`, send `query` verbatim to the indexer without automatic punctuation/ampersand
+    /// sanitization (used for explicit user-entered interactive query overrides).
+    pub raw_query: bool,
     pub media_type: Option<MediaType>,
     pub year: Option<i32>,
     pub tmdb_id: Option<i32>,

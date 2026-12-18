@@ -746,3 +746,199 @@ async fn indexer_explicit_proxy_routing_and_ssrf_guard() {
         Some(IndexerError::SsrfBlocked(_))
     ));
 }
+
+#[tokio::test]
+async fn movie_search_sanitizes_punctuation_preserves_raw_override_and_falls_back_from_201() {
+    let srv = MockServer::start().await;
+
+    // Stage 1 ID search returns empty RSS so Stage 2 title fallback runs.
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("imdbid", "2906216"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<rss><channel></channel></rss>"))
+        .mount(&srv)
+        .await;
+
+    // Stage 2 MUST receive sanitized `Dungeons and Dragons Honor Among Thieves 2023` (no `&` or `:`).
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("q", "Dungeons and Dragons Honor Among Thieves 2023"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.BluRay.x264-GRP</title>
+    <link>https://idx.local/dl/dnd.nzb</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&srv)
+        .await;
+
+    // Explicit `raw_query: true` preserves exact punctuation verbatim.
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .and(query_param("q", "Dungeons & Dragons: Honor Among Thieves"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Raw.Override.Hit.2023.1080p</title>
+    <link>https://idx.local/dl/raw.nzb</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&srv)
+        .await;
+
+    let client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "dnd-sanitize".to_string(),
+            name: "SanitizeIdx".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000, 5000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+
+    let hits = client
+        .search(&SearchQueryParams {
+            query: Some("Dungeons & Dragons: Honor Among Thieves".to_string()),
+            media_type: Some(MediaType::Movie),
+            year: Some(2023),
+            imdb_id: Some("tt2906216".to_string()),
+            tmdb_id: Some(493529),
+            ..Default::default()
+        })
+        .await
+        .expect("sanitized movie fallback should succeed");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].title,
+        "Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.BluRay.x264-GRP"
+    );
+
+    let raw_hits = client
+        .search(&SearchQueryParams {
+            query: Some("Dungeons & Dragons: Honor Among Thieves".to_string()),
+            raw_query: true,
+            media_type: Some(MediaType::Movie),
+            ..Default::default()
+        })
+        .await
+        .expect("raw override should forward query verbatim");
+    assert_eq!(raw_hits.len(), 1);
+    assert_eq!(raw_hits[0].title, "Raw.Override.Hit.2023.1080p");
+
+    // Movie indexer rejecting `t=movie` with API error 201 falls back to `t=search` with movie cats.
+    let movie_201_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<error code="201" description="Unsupported function" />"#),
+        )
+        .mount(&movie_201_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .and(query_param("q", "Dungeons and Dragons Honor Among Thieves 2023"))
+        .and(query_param("cat", "2000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.2160p.WEB-DL</title>
+    <link>https://idx.local/dl/dnd4k.torrent</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&movie_201_srv)
+        .await;
+
+    let movie_201_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "movie-201".to_string(),
+            name: "Movie201".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: movie_201_srv.uri(),
+            api_path: None,
+            api_key: None,
+            categories: vec![2000, 5000],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let generic_hits = movie_201_client
+        .search(&SearchQueryParams {
+            query: Some("Dungeons & Dragons: Honor Among Thieves".to_string()),
+            media_type: Some(MediaType::Movie),
+            year: Some(2023),
+            imdb_id: Some("tt2906216".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("movie 201 should fall back to t=search");
+    assert_eq!(generic_hits.len(), 1);
+    assert_eq!(
+        generic_hits[0].title,
+        "Dungeons.and.Dragons.Honor.Among.Thieves.2023.2160p.WEB-DL"
+    );
+
+    // TorrentRSS matches sanitized scene titles against punctuated titles.
+    let rss_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss><channel>
+  <item>
+    <title>Dungeons.and.Dragons.Honor.Among.Thieves.2023.1080p.WEB-DL</title>
+    <link>https://idx.local/dl/dnd.torrent</link>
+  </item>
+</channel></rss>"#,
+        ))
+        .mount(&rss_srv)
+        .await;
+    let rss_client = HttpIndexerClient::new(
+        HttpClientFactory::new_default(),
+        HttpResilience::new(),
+        IndexerConfig {
+            id: "rss-dnd".to_string(),
+            name: "RssDnd".to_string(),
+            protocol: IndexerProtocol::TorrentRss,
+            base_url: format!("{}/feed.xml", rss_srv.uri()),
+            api_path: None,
+            api_key: None,
+            categories: vec![],
+            rate_limit_per_min: None,
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            proxy_url: None,
+        },
+    );
+    let rss_hits = rss_client
+        .search(&SearchQueryParams {
+            query: Some("Dungeons & Dragons: Honor Among Thieves".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("rss sanitized search");
+    assert_eq!(rss_hits.len(), 1);
+}

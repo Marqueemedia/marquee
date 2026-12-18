@@ -25,7 +25,8 @@ pub use indexers::{
     SearchQueryParams, SyncedProwlarrDownloadClient, SyncedProwlarrIndexer,
     build_api_url_with_path, build_client_url, fetch_rss_feed, indexer_matches_tags,
     is_masked_secret, is_prowlarr_proxy_url, normalize_torznab_flag, parse_caps_xml,
-    parse_rss_xml, probe_capabilities, resolve_search_categories, search_indexer,
+    parse_rss_xml, probe_capabilities, resolve_search_categories, sanitize_indexer_search_query,
+    search_indexer,
 };
 pub use media_servers::{
     HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,

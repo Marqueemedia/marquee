@@ -89,6 +89,60 @@ pub fn resolve_search_categories(
     }
 }
 
+/// Sanitize a media title into an indexer-friendly Newznab/Torznab text query (`q=`).
+///
+/// Scene and P2P release names omit colons, apostrophes, and most punctuation, and normalize
+/// `&` to `and` (e.g. `Dungeons & Dragons: Honor Among Thieves` ->
+/// `Dungeons and Dragons Honor Among Thieves`). Sending raw `:`, `&`, `'`, or query-syntax
+/// operators (`-`, `(`, `)`, `*`, `"`) directly in `q=` breaks full-text matching on many
+/// Newznab/Torznab backends and dramatically reduces hit counts.
+///
+/// Preserves Unicode letters/digits (for CJK/Cyrillic/accented titles) and decimal dots
+/// between ASCII digits (e.g. `2.0`). If sanitization would empty a non-empty string (e.g.
+/// punctuation-only titles), falls back to the trimmed original input.
+pub fn sanitize_indexer_search_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            // Strip apostrophes/single quotes without inserting spaces (`Ocean's` -> `Oceans`).
+            '\'' | '’' | '‘' | '`' | 'ʼ' => {}
+            // Expand ampersands to `and` (`Dungeons & Dragons` -> `Dungeons and Dragons`).
+            '&' | '＆' => out.push_str(" and "),
+            // Keep decimal dots strictly between ASCII digits (`2.0`, `3.33`); split `Mr. Robot`.
+            '.' => {
+                let prev_digit = idx > 0 && chars[idx - 1].is_ascii_digit();
+                let next_digit = idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit();
+                if prev_digit && next_digit {
+                    out.push('.');
+                } else {
+                    out.push(' ');
+                }
+            }
+            // Replace search-breaking punctuation, dashes, brackets, and query operators with space.
+            ':' | '：' | '-' | '–' | '—' | '−' | '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}'
+            | '<' | '>' | ',' | ';' | '!' | '?' | '"' | '“' | '”' | '*' | '+' | '=' | '~' | '^'
+            | '|' | '@' | '#' | '$' | '%' | '_' | '·' | '•' | '…' | '¡' | '¿' | '！' | '？'
+            | '，' | '；' | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』' => {
+                out.push(' ');
+            }
+            _ => out.push(ch),
+        }
+    }
+
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        trimmed.to_string()
+    } else {
+        collapsed
+    }
+}
+
 /// Normalize Torznab/Newznab freeleech & indexer flags to canonical TRaSH / Marquee tokens.
 pub fn normalize_torznab_flag(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -332,8 +386,17 @@ async fn search_indexer_inner(
         .map_err(anyhow::Error::from)?;
         let mut items = parse_rss_xml(&body, config.protocol).map_err(anyhow::Error::from)?;
         if let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let needle = q.to_ascii_lowercase();
-            items.retain(|r| r.title.to_ascii_lowercase().contains(&needle));
+            if query.raw_query {
+                let needle = q.to_ascii_lowercase();
+                items.retain(|r| r.title.to_ascii_lowercase().contains(&needle));
+            } else {
+                let needle = sanitize_indexer_search_query(q).to_ascii_lowercase();
+                items.retain(|r| {
+                    sanitize_indexer_search_query(&r.title)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                });
+            }
         }
         if let Some(limit) = query.limit {
             items.truncate(limit);
@@ -374,6 +437,8 @@ async fn search_indexer_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut movie_needs_generic_fallback = false;
+
     // Stage 1: Primary search (omit `q` when structured media IDs exist so strict trackers don't miss).
     let mut items = match run_indexer_query(
         http,
@@ -389,14 +454,19 @@ async fn search_indexer_inner(
     {
         Ok(res) => res,
         Err(err)
-            if (has_media_id || (search_type == "tvsearch" && query.season.is_some()))
+            if (has_media_id
+                || search_type == "movie"
+                || (search_type == "tvsearch" && query.season.is_some()))
                 && trimmed_title.is_some()
                 && err.is_fallback_unsupported_param() =>
         {
+            if search_type == "movie" && !has_media_id {
+                movie_needs_generic_fallback = true;
+            }
             debug!(
                 indexer = %config.name,
                 error = %err,
-                "Indexer rejected structured ID/tvsearch parameter; falling back"
+                "Indexer rejected structured ID/type parameter; falling back"
             );
             Vec::new()
         }
@@ -429,21 +499,25 @@ async fn search_indexer_inner(
         {
             Ok(res) => items = res,
             Err(err)
-                if search_type == "tvsearch"
-                    && query.season.is_some()
+                if ((search_type == "tvsearch" && query.season.is_some())
+                    || search_type == "movie")
                     && err.is_fallback_unsupported_param() =>
             {
+                if search_type == "movie" {
+                    movie_needs_generic_fallback = true;
+                }
                 debug!(
                     indexer = %config.name,
                     error = %err,
-                    "Indexer rejected tvsearch fallback; continuing to generic search"
+                    "Indexer rejected typed title fallback; continuing to generic search"
                 );
             }
             Err(err) => return Err(err.into()),
         }
     }
 
-    // Stage 3: Generic `t=search` fallback for TV/Anime (`"{title} S01E02"` / `"{title} S01"`).
+    // Stage 3: Generic `t=search` fallback for TV/Anime (`"{title} S01E02"` / `"{title} S01"`)
+    // and for movies when the indexer explicitly rejected `t=movie` (API error 201/202).
     if items.is_empty()
         && search_type == "tvsearch"
         && let (Some(title), Some(season)) = (trimmed_title, query.season)
@@ -457,6 +531,33 @@ async fn search_indexer_inner(
         } else {
             format!("{title} S{:02}", season.max(0))
         });
+        items = run_indexer_query(
+            http,
+            resilience,
+            config,
+            "search",
+            &text_q,
+            true,
+            false,
+            true,
+        )
+        .await
+        .map_err(anyhow::Error::from)?;
+    } else if items.is_empty()
+        && search_type == "movie"
+        && movie_needs_generic_fallback
+        && let Some(title) = trimmed_title
+    {
+        let mut text_q = query.clone();
+        if text_q.categories.is_empty() {
+            text_q.categories = resolve_search_categories(&[], &config.categories, "movie");
+        }
+        if let Some(year) = query.year {
+            let year_str = year.to_string();
+            if !title.contains(&year_str) {
+                text_q.query = Some(format!("{title} {year_str}"));
+            }
+        }
         items = run_indexer_query(
             http,
             resilience,
@@ -512,7 +613,12 @@ async fn run_indexer_query(
     if include_text
         && let Some(q) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        params.push(("q", q.to_string()));
+        let effective_q = if query.raw_query {
+            q.to_string()
+        } else {
+            sanitize_indexer_search_query(q)
+        };
+        params.push(("q", effective_q));
     }
 
     if include_ids {
@@ -1201,6 +1307,55 @@ mod tests {
         assert_eq!(normalize_imdb_digits("tt0000000"), None);
         assert_eq!(normalize_imdb_digits("tt12345/evil"), None);
         assert_eq!(normalize_imdb_digits("tt1234567890123"), None);
+    }
+
+    #[test]
+    fn sanitize_indexer_search_query_normalizes_ampersands_and_punctuation() {
+        assert_eq!(
+            sanitize_indexer_search_query("Dungeons & Dragons: Honor Among Thieves"),
+            "Dungeons and Dragons Honor Among Thieves"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Dungeons & Dragons: Honor Among Thieves 2023"),
+            "Dungeons and Dragons Honor Among Thieves 2023"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Spider-Man: Across the Spider-Verse"),
+            "Spider Man Across the Spider Verse"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Mission: Impossible - Dead Reckoning"),
+            "Mission Impossible Dead Reckoning"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Ocean's Eleven"),
+            "Oceans Eleven"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("3:10 to Yuma"),
+            "3 10 to Yuma"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Evangelion: 2.0 You Can (Not) Advance"),
+            "Evangelion 2.0 You Can Not Advance"
+        );
+        assert_eq!(sanitize_indexer_search_query("Mr. Robot"), "Mr Robot");
+        assert_eq!(
+            sanitize_indexer_search_query("(500) Days of Summer"),
+            "500 Days of Summer"
+        );
+        assert_eq!(
+            sanitize_indexer_search_query("Who Framed Roger Rabbit?"),
+            "Who Framed Roger Rabbit"
+        );
+        assert_eq!(sanitize_indexer_search_query("Face/Off"), "Face Off");
+        assert_eq!(sanitize_indexer_search_query("WALL·E"), "WALL E");
+        assert_eq!(
+            sanitize_indexer_search_query("進撃の巨人：Final"),
+            "進撃の巨人 Final"
+        );
+        assert_eq!(sanitize_indexer_search_query("!!!"), "!!!");
+        assert_eq!(sanitize_indexer_search_query("   "), "");
     }
 
     #[test]

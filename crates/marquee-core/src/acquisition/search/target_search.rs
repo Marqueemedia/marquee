@@ -21,7 +21,9 @@ use marquee_domain::{
     DownloadProtocol, FreeleechMode, IndexerId, MediaType, QualityProfileId, TagId, VersionTargetId,
 };
 use marquee_integrations::http::{redact_url_secrets, redact_urls_in_text};
-use marquee_integrations::indexers::{IndexerClient, RawRelease, SearchQueryParams};
+use marquee_integrations::indexers::{
+    IndexerClient, RawRelease, SearchQueryParams, sanitize_indexer_search_query,
+};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
 use crate::acquisition::grab::select_download_client_by_tags;
@@ -146,6 +148,7 @@ impl AcquisitionService {
         });
         if let Some(ref q) = custom_query {
             query_params.query = Some(q.clone());
+            query_params.raw_query = true;
             query_params.imdb_id = None;
             query_params.tmdb_id = None;
             query_params.tvdb_id = None;
@@ -244,7 +247,7 @@ impl AcquisitionService {
                 }
             }
             if added_any {
-                query_used = text_q.clone();
+                query_used = sanitize_indexer_search_query(text_q);
             }
         }
 
