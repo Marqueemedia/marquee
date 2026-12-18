@@ -168,6 +168,37 @@ impl RequestService {
         self.config_store
             .set_json(CONFIG_KEY_REQUESTS_SETTINGS, &current, 1)
             .await?;
+
+        // Keep the scheduled `plex_watchlist_sync` job aligned with the global setting.
+        if input.plex_watchlist_sync_enabled.is_some()
+            || input.plex_watchlist_sync_interval_secs.is_some()
+        {
+            let enabled = current.plex_watchlist_sync_enabled;
+            let interval_secs = current
+                .plex_watchlist_sync_interval_secs
+                .clamp(MIN_PLEX_SYNC_INTERVAL_SECS, MAX_PLEX_SYNC_INTERVAL_SECS)
+                as i32;
+            let _ = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        if let Some(row) = marquee_db::entities::job_schedules::Entity::find_by_id(
+                            crate::watchlist::JOB_PLEX_WATCHLIST_SYNC,
+                        )
+                        .one(tx)
+                        .await?
+                        {
+                            let mut active: marquee_db::entities::job_schedules::ActiveModel =
+                                row.into();
+                            active.enabled = Set(enabled);
+                            active.interval_secs = Set(interval_secs);
+                            active.update(tx).await?;
+                        }
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await;
+        }
         Ok(current)
     }
 
@@ -833,7 +864,7 @@ pub(super) fn profile_matches_media_type(profile_media_type: &str, requested: Me
 
 /// Resolves the principal's effective requestable quality profiles for `media_type` using `conn`
 /// (works on both `ReadDb` and inside `write_tx`).
-pub(super) async fn resolve_principal_profile_grants_conn<C: ConnectionTrait>(
+pub(crate) async fn resolve_principal_profile_grants_conn<C: ConnectionTrait>(
     conn: &C,
     principal: &AuthPrincipal,
     media_type: MediaType,

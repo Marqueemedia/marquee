@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {
+  AlertTriangle,
   ArrowRight,
   Bookmark,
   BookmarkCheck,
@@ -11,6 +12,7 @@ import {
   Film,
   Inbox,
   Loader2,
+  RefreshCw,
   Tv,
   XCircle,
 } from 'lucide-vue-next';
@@ -29,8 +31,11 @@ import {
 } from '@/api/requests';
 import {
   addWatchlistItem,
+  getAccountPlexStatus,
   listWatchlist,
   removeWatchlistItem,
+  syncPlexWatchlist,
+  type PlexAccountLinkStatusResponse,
   type WatchlistItemResponse,
 } from '@/api/watchlist';
 import { browseCardTone } from '@/api/search';
@@ -45,6 +50,8 @@ const quota = ref<UserQuotaStatusResponse | null>(null);
 const summary = ref<RequestSummaryResponse | null>(null);
 const myRequests = ref<MediaRequestResponse[]>([]);
 const watchlist = ref<WatchlistItemResponse[]>([]);
+const plexStatus = ref<PlexAccountLinkStatusResponse | null>(null);
+const syncingPlex = ref(false);
 const discoverItems = ref<DiscoverEntryResponse[]>([]);
 const recentItems = ref<BrowseTargetCardResponse[]>([]);
 const discoverShelf = ref<'trending' | 'tv'>('trending');
@@ -71,7 +78,7 @@ const canRequest = computed(() => auth.canCreateRequests);
 
 async function loadHome(): Promise<void> {
   loading.value = true;
-  const [qRes, sumRes, reqRes, wlRes, discRes, recRes] = await Promise.allSettled([
+  const [qRes, sumRes, reqRes, wlRes, discRes, recRes, plexRes] = await Promise.allSettled([
     getMyRequestQuota(),
     getRequestsSummary(),
     listRequests({ mine: true, page: 1, page_size: 6 }),
@@ -80,6 +87,7 @@ async function loadHome(): Promise<void> {
     auth.hasPermission('library.view')
       ? browseLibrary({ page: 1, page_size: 12, sort_by: 'added', sort_dir: 'desc' })
       : Promise.resolve({ items: [] as BrowseTargetCardResponse[], total: 0, page: 1, page_size: 12, has_more: false }),
+    getAccountPlexStatus(),
   ]);
 
   if (qRes.status === 'fulfilled') quota.value = qRes.value;
@@ -88,7 +96,20 @@ async function loadHome(): Promise<void> {
   if (wlRes.status === 'fulfilled') watchlist.value = wlRes.value.items;
   if (discRes.status === 'fulfilled') discoverItems.value = discRes.value;
   if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
+  if (plexRes.status === 'fulfilled') plexStatus.value = plexRes.value;
   loading.value = false;
+}
+
+async function handleSyncPlex(): Promise<void> {
+  if (syncingPlex.value) return;
+  syncingPlex.value = true;
+  try {
+    await syncPlexWatchlist();
+  } catch {
+    // ignore transient sync queue errors
+  } finally {
+    syncingPlex.value = false;
+  }
 }
 
 async function switchDiscover(shelf: 'trending' | 'tv'): Promise<void> {
@@ -270,13 +291,33 @@ useSseEvent('watchlist.updated', () => void loadHome());
             <span class="micro-label">YOUR WATCHLIST</span>
             <span class="font-mono text-[11px] text-muted tabular-nums">{{ watchlist.length }}</span>
           </div>
-          <RouterLink
-            to="/discover"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
-          >
-            <span>Browse Discover</span>
-            <ArrowRight class="h-3 w-3" />
-          </RouterLink>
+          <div class="flex items-center gap-2 shrink-0">
+            <RouterLink
+              v-if="plexStatus?.token_stale"
+              to="/account/profile"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              <span>Reconnect Plex</span>
+            </RouterLink>
+            <button
+              v-else-if="plexStatus?.has_token"
+              type="button"
+              class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer"
+              :disabled="syncingPlex"
+              @click="handleSyncPlex"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlex }" />
+              <span>{{ syncingPlex ? 'Syncing…' : 'Sync Plex' }}</span>
+            </button>
+            <RouterLink
+              to="/discover"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+            >
+              <span>Browse Discover</span>
+              <ArrowRight class="h-3 w-3" />
+            </RouterLink>
+          </div>
         </header>
         <div class="p-3 sm:p-4">
           <div v-if="watchlist.length === 0" class="py-6 text-center text-xs text-muted">

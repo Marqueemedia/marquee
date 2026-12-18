@@ -29,8 +29,10 @@ pub use indexers::{
     search_indexer,
 };
 pub use media_servers::{
-    HttpMediaServerClient, MediaServerClient, MediaServerEvent, MediaServerTestResult, PathMapping,
-    PlexDiscoveryStore, RemoteLibraryInfo, apply_path_mappings,
+    DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, MediaServerClient, MediaServerEvent,
+    MediaServerTestResult, PathMapping, PlexDiscoveryStore, PlexWatchlistClient,
+    PlexWatchlistEntry, PlexWatchlistError, PlexWatchlistGuids, RemoteLibraryInfo,
+    apply_path_mappings, parse_plex_guid_strings,
 };
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{

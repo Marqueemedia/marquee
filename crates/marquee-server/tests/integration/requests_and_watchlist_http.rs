@@ -13,7 +13,7 @@ fn json_id(val: &serde_json::Value) -> i64 {
 
 #[tokio::test]
 async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
-    let (dir, _rt, app) = boot_test_env("requests_http.sqlite").await;
+    let (dir, rt, app) = boot_test_env("requests_http.sqlite").await;
 
     // 1. Setup Admin
     let (status, admin_cookie, _, _) = send(
@@ -60,7 +60,7 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
     );
 
     // 3. Create Requester (alice) and Viewer (bob) users
-    let (st, _, _, _) = send(
+    let (st, _, _, alice_created) = send(
         &app,
         Method::POST,
         "/api/v1/iam/users",
@@ -73,6 +73,7 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+    let alice_id = alice_created["id"].as_str().expect("alice id").to_string();
 
     let (st, _, _, _) = send(
         &app,
@@ -459,4 +460,123 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // 14. Phase 4 Plex Account status & manual watchlist sync
+    let (st, _, _, plex_status) = send(
+        &app,
+        Method::GET,
+        "/api/v1/account/plex",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plex_status["linked"], false);
+    assert_eq!(plex_status["has_token"], false);
+
+    // Watchlist sync fails with 400 when user has no linked Plex token, and enforces CSRF.
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/watchlist/sync",
+        &[("Cookie", alice_cookie.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/watchlist/sync",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Seed an encrypted Plex identity token for Alice and verify POST /api/v1/watchlist/sync -> 202 Accepted.
+    let now = chrono::Utc::now().fixed_offset();
+    let alice_uid_str = alice_id.clone();
+    let secret_key = rt.secret_key.clone();
+    rt.db
+        .write_tx(|tx| {
+            let alice_uid_str = alice_uid_str.clone();
+            let secret_key = secret_key.clone();
+            Box::pin(async move {
+                use marquee_db::entities::user_identities;
+                use marquee_db::migration::sea_orm::{ActiveModelTrait, DbErr, Set};
+                let inserted = user_identities::ActiveModel {
+                    user_id: Set(alice_uid_str),
+                    provider: Set("plex".to_string()),
+                    provider_subject: Set("plex-http-999".to_string()),
+                    metadata_json: Set(Some(r#"{"username":"alice_plex"}"#.to_string())),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let aad = marquee_core::plex_identity_token_aad(inserted.id);
+                let enc = secret_key
+                    .encrypt_with_aad("fake-plex-token", aad.as_bytes())
+                    .unwrap();
+                let mut active: user_identities::ActiveModel = inserted.into();
+                active.access_token_enc = Set(Some(enc));
+                active.token_updated_at = Set(Some(now));
+                active.update(tx).await?;
+                Ok::<_, DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let (st, _, _, plex_linked) = send(
+        &app,
+        Method::GET,
+        "/api/v1/account/plex",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plex_linked["linked"], true);
+    assert_eq!(plex_linked["has_token"], true);
+    assert_eq!(plex_linked["plex_username"], "alice_plex");
+
+    let (st, _, _, queued) = send(
+        &app,
+        Method::POST,
+        "/api/v1/watchlist/sync",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(queued["kind"], marquee_core::JOB_PLEX_WATCHLIST_SYNC);
+    assert!(json_id(&queued["job_id"]) > 0);
+
+    // DELETE /api/v1/account/plex unlinks Alice's Plex account -> 204 No Content.
+    let (st, _, _, _) = send(
+        &app,
+        Method::DELETE,
+        "/api/v1/account/plex",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _, _, after_unlink) = send(
+        &app,
+        Method::GET,
+        "/api/v1/account/plex",
+        &alice_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_unlink["linked"], false);
 }

@@ -5,9 +5,10 @@ mod jellyfin;
 mod oidc;
 mod plex;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::JwkSet;
 use moka::future::Cache;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -19,11 +20,12 @@ use marquee_db::{DbPools, entities::settings as settings_entity};
 use marquee_integrations::http::HttpClientFactory;
 
 use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
+use crate::crypto::SecretKey;
 use crate::error::{CoreError, is_unique_violation};
 use crate::settings::SettingsService;
 
 use self::oidc::PendingOidcState;
-use self::plex::PendingPlexLoginPin;
+use self::plex::{PendingPlexLinkPin, PendingPlexLoginPin};
 
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
 const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
@@ -125,6 +127,30 @@ pub struct PlexLoginPollResponse {
     pub principal: Option<AuthPrincipal>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexAccountLinkStatus {
+    pub linked: bool,
+    pub has_token: bool,
+    pub token_stale: bool,
+    pub plex_username: Option<String>,
+    pub plex_email: Option<String>,
+    pub token_updated_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub can_remove_identity: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexAccountLinkPollResponse {
+    pub authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<PlexAccountLinkStatus>,
+}
+
+/// Canonical AEAD associated data for encrypting/decrypting `user_identities.access_token_enc`.
+pub fn plex_identity_token_aad(identity_id: i64) -> String {
+    format!("user_identities:{identity_id}:access_token")
+}
+
 pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -132,12 +158,14 @@ pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
 #[derive(Clone)]
 pub struct ExternalAuthService {
     db: DbPools,
+    secret_key: Arc<SecretKey>,
     auth: AuthService,
     settings: SettingsService,
     http: HttpClientFactory,
     oidc_states: Cache<String, PendingOidcState>,
     jwks_cache: Cache<String, JwkSet>,
     plex_pins: Cache<i64, PendingPlexLoginPin>,
+    plex_link_pins: Cache<i64, PendingPlexLinkPin>,
     instance_client_id_cache: Cache<(), String>,
     plex_api_base: String,
 }
@@ -145,12 +173,14 @@ pub struct ExternalAuthService {
 impl ExternalAuthService {
     pub fn new(
         db: DbPools,
+        secret_key: Arc<SecretKey>,
         auth: AuthService,
         settings: SettingsService,
         http: HttpClientFactory,
     ) -> Self {
         Self {
             db,
+            secret_key,
             auth,
             settings,
             http,
@@ -163,6 +193,10 @@ impl ExternalAuthService {
                 .time_to_live(Duration::from_secs(900))
                 .build(),
             plex_pins: Cache::builder()
+                .max_capacity(500)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            plex_link_pins: Cache::builder()
                 .max_capacity(500)
                 .time_to_live(Duration::from_secs(600))
                 .build(),
@@ -182,7 +216,7 @@ impl ExternalAuthService {
 
     /// Returns a stable, DB-persisted client/device identifier for this Marquee instance
     /// (used for Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId`).
-    pub(super) async fn instance_client_id(&self) -> Result<String, CoreError> {
+    pub(crate) async fn instance_client_id(&self) -> Result<String, CoreError> {
         if let Some(cached) = self.instance_client_id_cache.get(&()).await {
             return Ok(cached);
         }

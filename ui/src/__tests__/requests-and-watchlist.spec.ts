@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '@/i18n';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
+import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
 import RequestsView from '@/views/activity/RequestsView.vue';
 import DashboardView from '@/views/dashboard/DashboardView.vue';
 import RequestsSettingsView from '@/views/settings/RequestsSettingsView.vue';
@@ -24,10 +25,17 @@ const mockListRoleRequestPolicies = vi.fn();
 const mockPutRoleRequestPolicy = vi.fn();
 const mockListUserRequestPolicies = vi.fn();
 const mockPutUserRequestPolicy = vi.fn();
+const mockGetAccountRequestPreferences = vi.fn();
+const mockPutAccountRequestPreferences = vi.fn();
 
 const mockListWatchlist = vi.fn();
 const mockAddWatchlistItem = vi.fn();
 const mockRemoveWatchlistItem = vi.fn();
+const mockSyncPlexWatchlist = vi.fn();
+const mockGetAccountPlexStatus = vi.fn();
+const mockStartAccountPlexLink = vi.fn();
+const mockPollAccountPlexLink = vi.fn();
+const mockUnlinkAccountPlex = vi.fn();
 
 const mockGetDashboard = vi.fn();
 const mockGetDiscoverShelves = vi.fn();
@@ -53,12 +61,19 @@ vi.mock('@/api/requests', () => ({
   putRoleRequestPolicy: (...a: unknown[]) => mockPutRoleRequestPolicy(...a),
   listUserRequestPolicies: (...a: unknown[]) => mockListUserRequestPolicies(...a),
   putUserRequestPolicy: (...a: unknown[]) => mockPutUserRequestPolicy(...a),
+  getAccountRequestPreferences: (...a: unknown[]) => mockGetAccountRequestPreferences(...a),
+  putAccountRequestPreferences: (...a: unknown[]) => mockPutAccountRequestPreferences(...a),
 }));
 
 vi.mock('@/api/watchlist', () => ({
   listWatchlist: (...a: unknown[]) => mockListWatchlist(...a),
   addWatchlistItem: (...a: unknown[]) => mockAddWatchlistItem(...a),
   removeWatchlistItem: (...a: unknown[]) => mockRemoveWatchlistItem(...a),
+  syncPlexWatchlist: (...a: unknown[]) => mockSyncPlexWatchlist(...a),
+  getAccountPlexStatus: (...a: unknown[]) => mockGetAccountPlexStatus(...a),
+  startAccountPlexLink: (...a: unknown[]) => mockStartAccountPlexLink(...a),
+  pollAccountPlexLink: (...a: unknown[]) => mockPollAccountPlexLink(...a),
+  unlinkAccountPlex: (...a: unknown[]) => mockUnlinkAccountPlex(...a),
 }));
 
 vi.mock('@/api/dashboard', () => ({
@@ -404,5 +419,100 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     expect(mockUpdateRequestSettings).toHaveBeenCalledWith(
       expect.objectContaining({ movie_limit: 5, tv_quota_mode: 'season' }),
     );
+  });
+
+  it('PlexWatchlistAccountCard displays status, triggers Sync Now, and updates auto-request toggles', async () => {
+    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
+    mockGetAccountPlexStatus.mockResolvedValue({
+      linked: true,
+      has_token: true,
+      token_stale: false,
+      plex_username: 'alice_plex',
+      plex_email: 'alice@plex.example',
+      token_updated_at: '2026-12-18T12:00:00Z',
+      last_synced_at: '2026-12-18T13:00:00Z',
+      can_remove_identity: true,
+    });
+    mockGetAccountRequestPreferences.mockResolvedValue({
+      plex_auto_request_movies: false,
+      plex_auto_request_tv: false,
+    });
+    mockPutAccountRequestPreferences.mockResolvedValue({
+      plex_auto_request_movies: true,
+      plex_auto_request_tv: false,
+    });
+    mockGetMyRequestQuota.mockResolvedValue({
+      movie: { limit: 5, window_days: 7, used: 1, remaining: 4, unlimited: false, resets_at: null },
+      tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+      tv_quota_mode: 'series',
+    });
+    mockSyncPlexWatchlist.mockResolvedValue({
+      job_id: '77',
+      kind: 'plex_watchlist_sync',
+      state: 'queued',
+      deduplicated: false,
+    });
+
+    const wrapper = mount(PlexWatchlistAccountCard, {
+      global: {
+        plugins: [i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('alice_plex');
+    expect(wrapper.text()).toContain('Connected');
+    expect(wrapper.text()).toContain('4 / 5 left');
+
+    const syncBtn = wrapper.findAll('button').find((b) => b.text().includes('Sync Now'));
+    expect(syncBtn).toBeTruthy();
+    await syncBtn!.trigger('click');
+    await flushPromises();
+    expect(mockSyncPlexWatchlist).toHaveBeenCalledTimes(1);
+
+    const checkboxes = wrapper.findAll('input[type="checkbox"]');
+    expect(checkboxes.length).toBe(2);
+    await checkboxes[0]!.setValue(true);
+    await flushPromises();
+    expect(mockPutAccountRequestPreferences).toHaveBeenCalledWith({
+      plex_auto_request_movies: true,
+      plex_auto_request_tv: false,
+    });
+  });
+
+  it('PlexWatchlistAccountCard surfaces Reconnect Required warning when token is stale', async () => {
+    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
+    mockGetAccountPlexStatus.mockResolvedValue({
+      linked: true,
+      has_token: true,
+      token_stale: true,
+      plex_username: 'alice_plex',
+      plex_email: null,
+      token_updated_at: null,
+      last_synced_at: null,
+      can_remove_identity: false,
+    });
+    mockGetAccountRequestPreferences.mockResolvedValue({
+      plex_auto_request_movies: false,
+      plex_auto_request_tv: false,
+    });
+    mockGetMyRequestQuota.mockResolvedValue({
+      movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+      tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+      tv_quota_mode: 'series',
+    });
+
+    const wrapper = mount(PlexWatchlistAccountCard, {
+      global: {
+        plugins: [i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Reconnect Required');
+    expect(wrapper.text()).toContain('Reconnect Plex');
+    expect(wrapper.text()).toContain('Disconnect');
   });
 });

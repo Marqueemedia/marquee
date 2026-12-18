@@ -56,7 +56,9 @@ use crate::requests::RequestService;
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
-use crate::watchlist::WatchlistService;
+use crate::watchlist::{
+    JOB_PLEX_WATCHLIST_SYNC, PlexWatchlistSyncJobHandler, WatchlistService,
+};
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
     ScannerService,
@@ -243,10 +245,19 @@ impl AppRuntime {
             jobs.clone(),
             events.clone(),
         );
-        let watchlist = WatchlistService::new(db.clone(), settings.clone(), events.clone());
+        let watchlist = WatchlistService::new(
+            db.clone(),
+            secret_key.clone(),
+            settings.clone(),
+            requests.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            events.clone(),
+        );
         let iam = IamService::new(db.clone(), auth.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
+            secret_key.clone(),
             auth.clone(),
             settings.clone(),
             http_factory.clone(),
@@ -289,6 +300,10 @@ impl AppRuntime {
         jobs.register_handler_sync(
             JOB_ROUTING_RECONCILE_APPLY,
             Arc::new(RoutingReconcileApplyJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_PLEX_WATCHLIST_SYNC,
+            Arc::new(PlexWatchlistSyncJobHandler),
         );
 
         Self {

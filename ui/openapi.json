@@ -10,6 +10,181 @@
     "version": "2.0.0-beta.1"
   },
   "paths": {
+    "/api/v1/account/plex": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_plex_status",
+        "responses": {
+          "200": {
+            "description": "Current user's Plex account and watchlist link status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlexAccountLinkStatusResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "unlink_account_plex",
+        "responses": {
+          "204": {
+            "description": "Plex account unlinked / watchlist token cleared"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/plex/poll": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "poll_account_plex_link",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlexLinkPollBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Plex account link poll result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlexAccountLinkPollResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid PIN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "PIN unknown or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "PIN belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Plex account already linked to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/plex/start": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "start_account_plex_link",
+        "responses": {
+          "200": {
+            "description": "Plex PIN created for account linking",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlexLinkPinResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Plex API error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/account/request-preferences": {
       "get": {
         "tags": [
@@ -15125,6 +15300,57 @@
         ]
       }
     },
+    "/api/v1/watchlist/sync": {
+      "post": {
+        "tags": [
+          "Watchlist"
+        ],
+        "operationId": "trigger_watchlist_sync",
+        "responses": {
+          "202": {
+            "description": "Plex Watchlist sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Plex account not linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/watchlist/{media_type}/{tmdb_id}": {
       "delete": {
         "tags": [
@@ -25052,6 +25278,76 @@
           }
         }
       },
+      "PlexAccountLinkPollResponseDto": {
+        "type": "object",
+        "required": [
+          "authorized"
+        ],
+        "properties": {
+          "authorized": {
+            "type": "boolean"
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlexAccountLinkStatusResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PlexAccountLinkStatusResponse": {
+        "type": "object",
+        "required": [
+          "linked",
+          "has_token",
+          "token_stale",
+          "can_remove_identity"
+        ],
+        "properties": {
+          "can_remove_identity": {
+            "type": "boolean"
+          },
+          "has_token": {
+            "type": "boolean"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "linked": {
+            "type": "boolean"
+          },
+          "plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_stale": {
+            "type": "boolean"
+          },
+          "token_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "PlexAuthConfigDto": {
         "type": "object",
         "properties": {
@@ -25134,6 +25430,38 @@
             }
           }
         ]
+      },
+      "PlexLinkPinResponse": {
+        "type": "object",
+        "required": [
+          "pin_id",
+          "code",
+          "auth_url"
+        ],
+        "properties": {
+          "auth_url": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "pin_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PlexLinkPollBody": {
+        "type": "object",
+        "required": [
+          "pin_id"
+        ],
+        "properties": {
+          "pin_id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "PlexLoginPinDto": {
         "type": "object",

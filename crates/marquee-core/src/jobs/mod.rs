@@ -45,6 +45,7 @@ pub const DEDUP_AUDIT_LOG_PRUNING: &str = "audit_log_pruning";
 pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
 pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
+pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 
 /// Canonical `dedup_key` for scheduled tasks shared across the scheduler ticker, manual schedule
 /// trigger endpoint, `/api/v1/*` routes, and Arr v3 commands so duplicate jobs cannot run concurrently.
@@ -66,6 +67,7 @@ pub fn canonical_schedule_dedup_key(task_key: &str) -> String {
         "housekeeping_pruning" => DEDUP_HOUSEKEEPING_PRUNING.to_string(),
         "profile_sync" => DEDUP_PROFILE_SYNC.to_string(),
         "metadata_refresh" => DEDUP_METADATA_REFRESH.to_string(),
+        "plex_watchlist_sync" => DEDUP_PLEX_WATCHLIST_SYNC.to_string(),
         other => format!("schedule:{other}"),
     }
 }

@@ -22,7 +22,13 @@ import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
-import { addWatchlistItem, removeWatchlistItem } from '@/api/watchlist';
+import {
+  addWatchlistItem,
+  getAccountPlexStatus,
+  removeWatchlistItem,
+  syncPlexWatchlist,
+  type PlexAccountLinkStatusResponse,
+} from '@/api/watchlist';
 import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
@@ -62,6 +68,8 @@ const focusedShelf = ref<ShelfId | null>(null);
 const loading = ref(true);
 const loadingMore = ref(false);
 const tmdbConfigured = ref<boolean | null>(null);
+const plexStatus = ref<PlexAccountLinkStatusResponse | null>(null);
+const syncingPlex = ref(false);
 const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
 let loadSeq = 0;
 
@@ -360,10 +368,35 @@ async function toggleBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<
   }
 }
 
+async function loadPlexStatus(): Promise<void> {
+  try {
+    plexStatus.value = await getAccountPlexStatus();
+  } catch {
+    plexStatus.value = null;
+  }
+}
+
+async function handleSyncPlexWatchlist(): Promise<void> {
+  if (syncingPlex.value) return;
+  syncingPlex.value = true;
+  try {
+    await syncPlexWatchlist();
+    await loadShelf('watchlist', 1, loadSeq);
+  } catch (err) {
+    shelfErrors.value = {
+      ...shelfErrors.value,
+      watchlist: errorMessage(err, 'Failed to trigger Plex Watchlist sync.'),
+    };
+  } finally {
+    syncingPlex.value = false;
+  }
+}
+
 useSseEvent('watchlist.updated', () => {
   if (enabledShelves.value.includes('watchlist')) {
     void loadShelf('watchlist', 1, loadSeq);
   }
+  void loadPlexStatus();
 });
 useSseEvent('request.created', () => {
   void loadAll();
@@ -373,7 +406,7 @@ useSseEvent('request.updated', () => {
 });
 
 onMounted(async () => {
-  await loadAll();
+  await Promise.all([loadAll(), loadPlexStatus()]);
   applyDeepLink();
 });
 
@@ -537,9 +570,29 @@ watch(
           <span class="text-border-strong" aria-hidden="true">/</span>
           <span class="micro-label truncate">{{ activeFocusedShelfDef.label }}</span>
         </div>
-        <span class="font-mono text-[11px] tabular-nums text-muted">
-          {{ filteredEntries(activeFocusedShelfDef.id).length }} titles
-        </span>
+        <div class="flex items-center gap-2 shrink-0">
+          <RouterLink
+            v-if="activeFocusedShelfDef.id === 'watchlist' && plexStatus?.token_stale"
+            to="/account/profile"
+            class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline"
+          >
+            <AlertTriangle class="h-3 w-3" />
+            <span>Reconnect Plex</span>
+          </RouterLink>
+          <button
+            v-else-if="activeFocusedShelfDef.id === 'watchlist' && plexStatus?.has_token"
+            type="button"
+            class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer"
+            :disabled="syncingPlex"
+            @click="handleSyncPlexWatchlist"
+          >
+            <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlex }" />
+            <span>{{ syncingPlex ? 'Syncing…' : 'Sync Plex' }}</span>
+          </button>
+          <span class="font-mono text-[11px] tabular-nums text-muted">
+            {{ filteredEntries(activeFocusedShelfDef.id).length }} titles
+          </span>
+        </div>
       </header>
 
       <div class="p-3 sm:p-4 space-y-4">
@@ -626,6 +679,24 @@ watch(
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
+            <RouterLink
+              v-if="shelf.id === 'watchlist' && plexStatus?.token_stale"
+              to="/account/profile"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline mr-1"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              <span>Reconnect Plex</span>
+            </RouterLink>
+            <button
+              v-else-if="shelf.id === 'watchlist' && plexStatus?.has_token"
+              type="button"
+              class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer mr-1"
+              :disabled="syncingPlex"
+              @click="handleSyncPlexWatchlist"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlex }" />
+              <span>{{ syncingPlex ? 'Syncing…' : 'Sync Plex' }}</span>
+            </button>
             <div class="hidden sm:flex items-center gap-1">
               <button
                 type="button"

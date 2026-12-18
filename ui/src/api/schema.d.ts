@@ -4,6 +4,54 @@
  */
 
 export interface paths {
+    "/api/v1/account/plex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_account_plex_status"];
+        put?: never;
+        post?: never;
+        delete: operations["unlink_account_plex"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/plex/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["poll_account_plex_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/plex/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_account_plex_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/account/request-preferences": {
         parameters: {
             query?: never;
@@ -3604,6 +3652,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/watchlist/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_watchlist_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/watchlist/{media_type}/{tmdb_id}": {
         parameters: {
             query?: never;
@@ -6074,6 +6138,22 @@ export interface components {
             /** Format: int32 */
             tmdb_id: number;
         };
+        PlexAccountLinkPollResponseDto: {
+            authorized: boolean;
+            status?: components["schemas"]["PlexAccountLinkStatusResponse"] | null;
+        };
+        PlexAccountLinkStatusResponse: {
+            can_remove_identity: boolean;
+            has_token: boolean;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            linked: boolean;
+            plex_email?: string | null;
+            plex_username?: string | null;
+            token_stale: boolean;
+            /** Format: date-time */
+            token_updated_at?: string | null;
+        };
         PlexAuthConfigDto: {
             allowed_machine_ids?: string[];
             auto_provision?: boolean;
@@ -6093,6 +6173,16 @@ export interface components {
             servers: components["schemas"]["DiscoveredPlexServer"][];
             /** @enum {string} */
             status: "authenticated";
+        };
+        PlexLinkPinResponse: {
+            auth_url: string;
+            code: string;
+            /** Format: int64 */
+            pin_id: number;
+        };
+        PlexLinkPollBody: {
+            /** Format: int64 */
+            pin_id: number;
         };
         PlexLoginPinDto: {
             auth_url: string;
@@ -7832,6 +7922,133 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_account_plex_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user's Plex account and watchlist link status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlexAccountLinkStatusResponse"];
+                };
+            };
+        };
+    };
+    unlink_account_plex: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plex account unlinked / watchlist token cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    poll_account_plex_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlexLinkPollBody"];
+            };
+        };
+        responses: {
+            /** @description Plex account link poll result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlexAccountLinkPollResponseDto"];
+                };
+            };
+            /** @description Invalid PIN */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description PIN unknown or expired */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description PIN belongs to another user */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Plex account already linked to another user */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    start_account_plex_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plex PIN created for account linking */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlexLinkPinResponse"];
+                };
+            };
+            /** @description Plex API error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get_account_request_preferences: {
         parameters: {
             query?: never;
@@ -16439,6 +16656,44 @@ export interface operations {
                 };
             };
             /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    trigger_watchlist_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Plex Watchlist sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+            /** @description Plex account not linked */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -5,6 +5,7 @@ import { CheckCircle2, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
+import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -208,6 +209,11 @@ onMounted(() => {
         </div>
       </div>
     </section>
+
+    <PlexWatchlistAccountCard
+      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
+      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
+    />
 
     <ChangePasswordCard
       @updated="onPasswordUpdated"

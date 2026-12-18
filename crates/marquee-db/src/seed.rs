@@ -99,6 +99,7 @@ const DEFAULT_SCHEDULES: &[(&str, i32)] = &[
     ("metadata_refresh", 43_200),
     ("library_rescan", 86_400),
     ("collection_sync", 86_400),
+    ("plex_watchlist_sync", 1800),
 ];
 
 /// Fixed 64-bit PostgreSQL transaction-scoped advisory lock key for seeding (`"MRQSEED1"`).

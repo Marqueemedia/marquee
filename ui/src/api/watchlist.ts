@@ -1,5 +1,6 @@
 /**
- * Per-user media watchlist bookmarks (local + future Plex sync).
+ * Per-user media watchlist bookmarks (local + Plex Discover Watchlist sync)
+ * and self-service Plex account linking for watchlist sync.
  */
 import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
@@ -8,6 +9,10 @@ export type WatchlistItemResponse = Schema<'WatchlistItemResponse'>;
 export type PaginatedWatchlistItemResponse = Schema<'Paginated_WatchlistItemResponse'>;
 export type AddWatchlistItemBody = Schema<'AddWatchlistItemBody'>;
 export type MediaType = Schema<'MediaType'>;
+export type AsyncJobAcceptedResponse = Schema<'AsyncJobAcceptedResponse'>;
+export type PlexAccountLinkStatusResponse = Schema<'PlexAccountLinkStatusResponse'>;
+export type PlexLinkPinResponse = Schema<'PlexLinkPinResponse'>;
+export type PlexAccountLinkPollResponseDto = Schema<'PlexAccountLinkPollResponseDto'>;
 
 export type ListWatchlistQuery = NonNullable<QueryParams<Operation<'/api/v1/watchlist', 'get'>>>;
 
@@ -26,4 +31,26 @@ export async function removeWatchlistItem(mediaType: MediaType, tmdbId: number):
   await api.delete('/api/v1/watchlist/{media_type}/{tmdb_id}', {
     path: { media_type: mediaType, tmdb_id: tmdbId },
   });
+}
+
+export function syncPlexWatchlist(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/watchlist/sync');
+}
+
+export function getAccountPlexStatus(
+  signal?: AbortSignal,
+): Promise<PlexAccountLinkStatusResponse> {
+  return api.get('/api/v1/account/plex', { signal });
+}
+
+export function startAccountPlexLink(): Promise<PlexLinkPinResponse> {
+  return api.post('/api/v1/account/plex/start');
+}
+
+export function pollAccountPlexLink(pinId: number): Promise<PlexAccountLinkPollResponseDto> {
+  return api.post('/api/v1/account/plex/poll', { body: { pin_id: pinId } });
+}
+
+export async function unlinkAccountPlex(): Promise<void> {
+  await api.delete('/api/v1/account/plex');
 }

@@ -116,6 +116,10 @@ const TASK_META: Record<string, { label: string; description: string }> = {
     label: 'Collection Sync',
     description: 'Refresh TMDB movie collections and monitored sequels.',
   },
+  plex_watchlist_sync: {
+    label: 'Plex Watchlist Sync',
+    description: 'Sync Plex Discover Watchlists for linked users and process auto-requests.',
+  },
 };
 
 function taskLabel(taskKey: string): string {

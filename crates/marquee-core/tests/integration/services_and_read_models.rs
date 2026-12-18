@@ -1598,6 +1598,7 @@ async fn external_auth_audit_hardening_and_role_sync() {
 
     let ext_auth = marquee_core::ExternalAuthService::new(
         runtime.db.clone(),
+        runtime.secret_key.clone(),
         runtime.auth.clone(),
         runtime.settings.clone(),
         runtime.http_factory.clone(),

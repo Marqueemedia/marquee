@@ -67,8 +67,8 @@ pub use events::{DomainEvent, EventBus};
 pub use external_auth::{
     AuthProvidersSummary, ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView,
     ExternalServerUserView, GrantExternalUserInput, JellyfinConnectionTestResult,
-    MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexLoginPinResponse,
-    PlexLoginPollResponse,
+    MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
+    PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
@@ -168,4 +168,7 @@ pub use targets::{
     UpdateMediaFileInput, UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail,
     VersionTargetSummary,
 };
-pub use watchlist::{AddWatchlistItemInput, WatchlistItemView, WatchlistService};
+pub use watchlist::{
+    AddWatchlistItemInput, JOB_PLEX_WATCHLIST_SYNC, PlexWatchlistSyncBatchResult,
+    PlexWatchlistSyncJobHandler, PlexWatchlistSyncUserResult, WatchlistItemView, WatchlistService,
+};

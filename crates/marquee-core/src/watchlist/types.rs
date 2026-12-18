@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    MediaItemId, MediaRequestId, MediaType, QualityProfileId, RequestStatus, WatchlistSource,
+    MediaItemId, MediaRequestId, MediaType, QualityProfileId, RequestStatus, UserId,
+    WatchlistSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,4 +37,28 @@ pub struct WatchlistItemView {
     pub available_profile_ids: Vec<QualityProfileId>,
     pub request_status: Option<RequestStatus>,
     pub request_id: Option<MediaRequestId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlexWatchlistSyncUserResult {
+    pub user_id: UserId,
+    pub synced_items: usize,
+    pub pruned_items: u64,
+    pub skipped_unmatched: usize,
+    pub auto_requested: usize,
+    pub token_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlexWatchlistSyncBatchResult {
+    pub users_processed: usize,
+    pub users_succeeded: usize,
+    pub users_token_stale: usize,
+    pub users_failed: usize,
+    pub total_synced_items: usize,
+    pub total_pruned_items: u64,
+    pub total_auto_requested: usize,
+    pub skipped_disabled: bool,
 }

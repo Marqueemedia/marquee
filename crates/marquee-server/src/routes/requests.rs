@@ -13,22 +13,24 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
     AddWatchlistItemInput, ApproveRequestInput, CreateRequestInput, DeclineRequestInput,
-    GrantedProfileOption, MediaRequestView, PageRequest, Paginated, QuotaBucketUsage,
-    RequestFilter, RequestOptionsView, RequestSeasonView, RequestSettings, RequestSummaryView,
-    RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
-    UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
-    UpdateUserRequestPreferencesInput, UserQuotaStatus, UserRequestPolicyView,
-    UserRequestPreferencesView, WatchlistItemView,
+    DomainEvent, EnqueueJobRequest, GrantedProfileOption, JOB_PLEX_WATCHLIST_SYNC,
+    MediaRequestView, PageRequest, Paginated, PlexAccountLinkPollResponse, PlexAccountLinkStatus,
+    PlexLoginPinResponse, QuotaBucketUsage, RequestFilter, RequestOptionsView, RequestSeasonView,
+    RequestSettings, RequestSummaryView, RoleRequestPolicyView, SeasonProfileStatus,
+    SeasonRequestOption, SeasonRequestOptionStatus, UpdateRequestSettingsInput,
+    UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
+    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView, WatchlistItemView,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
-    QuotaOverrideSpec, RequestSource, RequestStatus, RoleId, RoleProfileGrantSpec, TvQuotaMode,
-    UserId, UserProfileGrantOverrideSpec, VersionTargetId, WatchlistSource,
+    QueueClass, QuotaOverrideSpec, RequestSource, RequestStatus, RoleId, RoleProfileGrantSpec,
+    TvQuotaMode, UserId, UserProfileGrantOverrideSpec, VersionTargetId, WatchlistSource,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
 use crate::proxy::RequestContext;
+use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 const MAX_SEASONS_INPUT: usize = 200;
 const MAX_POLICY_GRANTS_INPUT: usize = 200;
@@ -514,6 +516,70 @@ impl From<UserRequestPreferencesView> for UserRequestPreferencesResponse {
 pub struct UpdateUserRequestPreferencesBody {
     pub plex_auto_request_movies: Option<bool>,
     pub plex_auto_request_tv: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlexAccountLinkStatusResponse {
+    pub linked: bool,
+    pub has_token: bool,
+    pub token_stale: bool,
+    pub plex_username: Option<String>,
+    pub plex_email: Option<String>,
+    pub token_updated_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub can_remove_identity: bool,
+}
+
+impl From<PlexAccountLinkStatus> for PlexAccountLinkStatusResponse {
+    fn from(v: PlexAccountLinkStatus) -> Self {
+        Self {
+            linked: v.linked,
+            has_token: v.has_token,
+            token_stale: v.token_stale,
+            plex_username: v.plex_username,
+            plex_email: v.plex_email,
+            token_updated_at: v.token_updated_at,
+            last_synced_at: v.last_synced_at,
+            can_remove_identity: v.can_remove_identity,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlexLinkPinResponse {
+    pub pin_id: i64,
+    pub code: String,
+    pub auth_url: String,
+}
+
+impl From<PlexLoginPinResponse> for PlexLinkPinResponse {
+    fn from(v: PlexLoginPinResponse) -> Self {
+        Self {
+            pin_id: v.pin_id,
+            code: v.code,
+            auth_url: v.auth_url,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PlexLinkPollBody {
+    pub pin_id: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlexAccountLinkPollResponseDto {
+    pub authorized: bool,
+    pub status: Option<PlexAccountLinkStatusResponse>,
+}
+
+impl From<PlexAccountLinkPollResponse> for PlexAccountLinkPollResponseDto {
+    fn from(v: PlexAccountLinkPollResponse) -> Self {
+        Self {
+            authorized: v.authorized,
+            status: v.status.map(Into::into),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -1073,6 +1139,48 @@ async fn remove_watchlist_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/watchlist/sync",
+    tag = "Watchlist",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 202, description = "Plex Watchlist sync job queued", body = AsyncJobAcceptedResponse),
+        (status = 400, description = "Plex account not linked", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden", body = ErrorEnvelope)
+    )
+)]
+async fn trigger_watchlist_sync(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    require_watchlist_access(&principal)?;
+    let link = state
+        .runtime
+        .external_auth
+        .get_user_plex_link_status(principal.user_id)
+        .await?;
+    if !link.has_token {
+        return Err(ApiError::BadRequest(
+            "Link your Plex account in Profile before syncing your Plex Watchlist.".to_string(),
+        ));
+    }
+    let queued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_PLEX_WATCHLIST_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(format!("plex_watchlist_sync:user:{}", principal.user_id)),
+            priority: 5,
+            payload: json!({ "user_id": principal.user_id.to_string() }),
+            max_attempts: 1,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(queued.into())))
+}
+
 // ---------------------------------------------------------------------------
 // Request Settings, Role/User Policies & Account Preferences
 // ---------------------------------------------------------------------------
@@ -1398,6 +1506,110 @@ async fn put_account_request_preferences(
     Ok(Json(prefs.into()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/account/plex",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Current user's Plex account and watchlist link status", body = PlexAccountLinkStatusResponse)
+    )
+)]
+async fn get_account_plex_status(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<PlexAccountLinkStatusResponse>, ApiError> {
+    let status = state
+        .runtime
+        .external_auth
+        .get_user_plex_link_status(principal.user_id)
+        .await?;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/plex/start",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Plex PIN created for account linking", body = PlexLinkPinResponse),
+        (status = 502, description = "Plex API error", body = ErrorEnvelope)
+    )
+)]
+async fn start_account_plex_link(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<PlexLinkPinResponse>, ApiError> {
+    let pin = state
+        .runtime
+        .external_auth
+        .plex_link_start(principal.user_id)
+        .await?;
+    Ok(Json(pin.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/plex/poll",
+    tag = "Account",
+    request_body = PlexLinkPollBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Plex account link poll result", body = PlexAccountLinkPollResponseDto),
+        (status = 400, description = "Invalid PIN", body = ErrorEnvelope),
+        (status = 401, description = "PIN unknown or expired", body = ErrorEnvelope),
+        (status = 403, description = "PIN belongs to another user", body = ErrorEnvelope),
+        (status = 409, description = "Plex account already linked to another user", body = ErrorEnvelope)
+    )
+)]
+async fn poll_account_plex_link(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<PlexLinkPollBody>,
+) -> Result<Json<PlexAccountLinkPollResponseDto>, ApiError> {
+    if body.pin_id <= 0 {
+        return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
+    }
+    let res = state
+        .runtime
+        .external_auth
+        .plex_link_poll(principal.user_id, body.pin_id, ctx.audit_context())
+        .await?;
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/account/plex",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 204, description = "Plex account unlinked / watchlist token cleared")
+    )
+)]
+async fn unlink_account_plex(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    let changed = state
+        .runtime
+        .external_auth
+        .unlink_plex_account(principal.user_id, ctx.audit_context())
+        .await?;
+    if changed {
+        state
+            .runtime
+            .events
+            .publish(DomainEvent::WatchlistUpdated {
+                user_id: principal.user_id,
+            });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_requests, create_request))
@@ -1410,6 +1622,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(retry_request))
         .routes(routes!(list_watchlist, add_watchlist_item))
         .routes(routes!(remove_watchlist_item))
+        .routes(routes!(trigger_watchlist_sync))
         .routes(routes!(get_request_settings, update_request_settings))
         .routes(routes!(list_role_request_policies))
         .routes(routes!(get_role_request_policy, put_role_request_policy))
@@ -1419,4 +1632,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             get_account_request_preferences,
             put_account_request_preferences
         ))
+        .routes(routes!(get_account_plex_status, unlink_account_plex))
+        .routes(routes!(start_account_plex_link))
+        .routes(routes!(poll_account_plex_link))
 }

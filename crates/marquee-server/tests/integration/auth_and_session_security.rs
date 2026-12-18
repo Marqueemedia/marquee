@@ -85,6 +85,7 @@ async fn external_auth_and_session_security() {
 
     let ext_auth = ExternalAuthService::new(
         runtime.db.clone(),
+        runtime.secret_key.clone(),
         runtime.auth.clone(),
         runtime.settings.clone(),
         runtime.http_factory.clone(),

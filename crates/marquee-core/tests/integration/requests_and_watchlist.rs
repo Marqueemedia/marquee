@@ -1333,3 +1333,399 @@ async fn watchlist_local_crud_dedup_with_plex_and_library_request_hydration() {
     assert_eq!(after_rm.total, 1);
     assert_eq!(after_rm.items[0].sources, vec![WatchlistSource::Plex]);
 }
+
+#[tokio::test]
+async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stale_recovery() {
+    use marquee_core::{
+        AuditContext, ExternalAuthService, UpdateUserRequestPreferencesInput, WatchlistService,
+    };
+    use marquee_db::entities::user_identities;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (dir, rt) = test_runtime_without_ffprobe("plex_watchlist_sync.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let p_1080 = create_simple_profile(&rt, "Movie 1080p", VirtualMediaType::Movie).await;
+    let movie_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movie_root).unwrap();
+    create_test_library(
+        &rt,
+        "Movies",
+        MediaType::Movie,
+        Some(p_1080),
+        vec![movie_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // Grant Requester manual-approval access to p_1080 so auto-requested movies start pending.
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_1080,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Mock plex.tv PIN + /api/v2/user for account linking.
+    let plex_auth_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 91001,
+            "code": "LINKCODE1"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/91001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 91001,
+            "code": "LINKCODE1",
+            "authToken": "plex-secret-token-abc"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(header("X-Plex-Token", "plex-secret-token-abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 424242,
+            "username": "alice_plex",
+            "email": "alice@plex.example"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+
+    let ext_auth = ExternalAuthService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.auth.clone(),
+        rt.settings.clone(),
+        rt.http_factory.clone(),
+    )
+    .with_plex_api_base(plex_auth_srv.uri());
+
+    // Initially unlinked.
+    let initial = ext_auth
+        .get_user_plex_link_status(requester.user_id)
+        .await
+        .unwrap();
+    assert!(!initial.linked);
+    assert!(!initial.has_token);
+
+    // Start link PIN as requester; admin must NOT be able to poll requester's PIN.
+    let pin = ext_auth.plex_link_start(requester.user_id).await.unwrap();
+    assert_eq!(pin.pin_id, 91001);
+    let hijack = ext_auth
+        .plex_link_poll(admin.user_id, pin.pin_id, AuditContext::default())
+        .await;
+    assert!(matches!(hijack, Err(marquee_core::CoreError::Forbidden(_))));
+
+    // Requester completes link -> encrypted token persisted with per-row AAD.
+    let linked = ext_auth
+        .plex_link_poll(requester.user_id, pin.pin_id, AuditContext::default())
+        .await
+        .unwrap();
+    assert!(linked.authorized);
+    let status = linked.status.unwrap();
+    assert!(status.linked);
+    assert!(status.has_token);
+    assert!(!status.token_stale);
+    assert_eq!(status.plex_username.as_deref(), Some("alice_plex"));
+    assert!(status.can_remove_identity);
+
+    let ident_row = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(requester.user_id.to_string()))
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("plex identity row must exist");
+    let enc = ident_row
+        .access_token_enc
+        .as_deref()
+        .expect("encrypted token must be stored");
+    assert!(
+        !enc.contains("plex-secret-token-abc"),
+        "stored token must be encrypted, never plaintext"
+    );
+    let decrypted = rt
+        .secret_key
+        .decrypt_with_aad(
+            enc,
+            marquee_core::plex_identity_token_aad(ident_row.id).as_bytes(),
+        )
+        .expect("per-row AAD decryption must succeed");
+    assert_eq!(
+        secrecy::ExposeSecret::expose_secret(&decrypted),
+        "plex-secret-token-abc"
+    );
+
+    // 2. Add a local bookmark to verify Plex sync merges and never deletes local rows.
+    rt.watchlist
+        .add_local(
+            requester.user_id,
+            AddWatchlistItemInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: Some("tt0133093".to_string()),
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Enable auto-request for movies for requester.
+    rt.requests
+        .put_user_preferences(
+            requester.user_id,
+            UpdateUserRequestPreferencesInput {
+                plex_auto_request_movies: Some(true),
+                plex_auto_request_tv: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Enable global plex_watchlist_sync_enabled and verify job_schedules updated too.
+    rt.requests
+        .update_settings(UpdateRequestSettingsInput {
+            plex_watchlist_sync_enabled: Some(true),
+            plex_watchlist_sync_interval_secs: Some(900),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sched = marquee_db::entities::job_schedules::Entity::find_by_id(
+        marquee_core::JOB_PLEX_WATCHLIST_SYNC,
+    )
+    .one(rt.db.read().conn())
+    .await
+    .unwrap()
+    .expect("plex_watchlist_sync schedule seeded");
+    assert!(sched.enabled);
+    assert_eq!(sched.interval_secs, 900);
+
+    // 3. Mock discover.provider.plex.tv: 2 movies (1 with inline Guid, 1 needing /library/metadata/{rk}).
+    let plex_discover = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/library/sections/watchlist/all"))
+        .and(header("X-Plex-Token", "plex-secret-token-abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "size": 2,
+                "totalSize": 2,
+                "Metadata": [
+                    {
+                        "ratingKey": "rk_matrix",
+                        "type": "movie",
+                        "title": "The Matrix",
+                        "year": 1999,
+                        "watchlistedAt": 1_700_000_100,
+                        "Guid": [{ "id": "tmdb://603" }, { "id": "imdb://tt0133093" }]
+                    },
+                    {
+                        "ratingKey": "rk_dune",
+                        "type": "movie",
+                        "title": "Dune",
+                        "year": 2021,
+                        "watchlistedAt": 1_700_000_200
+                    }
+                ]
+            }
+        })))
+        .mount(&plex_discover)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/library/metadata/rk_dune"))
+        .and(header("X-Plex-Token", "plex-secret-token-abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "Metadata": [{
+                    "ratingKey": "rk_dune",
+                    "Guid": [{ "id": "tmdb://438631" }, { "id": "imdb://tt1160419" }]
+                }]
+            }
+        })))
+        .mount(&plex_discover)
+        .await;
+
+    let watchlist_svc = WatchlistService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.settings.clone(),
+        rt.requests.clone(),
+        rt.http_factory.clone(),
+        rt.http_resilience.clone(),
+        rt.events.clone(),
+    )
+    .with_plex_discover_base_url(plex_discover.uri());
+
+    let batch = watchlist_svc
+        .sync_all_plex_watchlists(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!batch.skipped_disabled);
+    assert_eq!(batch.users_processed, 1);
+    assert_eq!(batch.users_succeeded, 1);
+    assert_eq!(batch.total_synced_items, 2);
+    assert_eq!(batch.total_auto_requested, 2);
+
+    // Watchlist shows Matrix with [Local, Plex] and Dune with [Plex].
+    let wl_page = watchlist_svc
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(wl_page.total, 2);
+    let matrix = wl_page.items.iter().find(|i| i.tmdb_id == 603).unwrap();
+    assert_eq!(
+        matrix.sources,
+        vec![WatchlistSource::Local, WatchlistSource::Plex]
+    );
+    let dune = wl_page.items.iter().find(|i| i.tmdb_id == 438631).unwrap();
+    assert_eq!(dune.sources, vec![WatchlistSource::Plex]);
+
+    // Auto-created requests have source = PlexWatchlist.
+    let reqs = rt
+        .requests
+        .list_requests(&requester, RequestFilter::default(), PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(reqs.total, 2);
+    assert!(reqs.items.iter().all(|r| r.source == RequestSource::PlexWatchlist));
+
+    // Decline Dune; subsequent sync must NOT re-request a previously declined item.
+    let dune_req = reqs.items.iter().find(|r| r.tmdb_id == 438631).unwrap();
+    rt.requests
+        .decline_request(
+            &admin,
+            dune_req.id,
+            DeclineRequestInput {
+                reason: Some("Already have on disc".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. Second sync where Matrix is removed from Plex -> Plex row pruned, Local bookmark stays!
+    let plex_discover_v2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/library/sections/watchlist/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "size": 1,
+                "totalSize": 1,
+                "Metadata": [{
+                    "ratingKey": "rk_dune",
+                    "type": "movie",
+                    "title": "Dune",
+                    "year": 2021,
+                    "watchlistedAt": 1_700_000_200,
+                    "Guid": [{ "id": "tmdb://438631" }]
+                }]
+            }
+        })))
+        .mount(&plex_discover_v2)
+        .await;
+
+    let watchlist_v2 = WatchlistService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.settings.clone(),
+        rt.requests.clone(),
+        rt.http_factory.clone(),
+        rt.http_resilience.clone(),
+        rt.events.clone(),
+    )
+    .with_plex_discover_base_url(plex_discover_v2.uri());
+
+    let res2 = watchlist_v2
+        .sync_plex_watchlist_for_user(requester.user_id)
+        .await
+        .unwrap();
+    assert_eq!(res2.pruned_items, 1);
+    assert_eq!(
+        res2.auto_requested, 0,
+        "previously declined Plex Watchlist item must not be auto-requested again"
+    );
+
+    let wl_after_prune = watchlist_v2
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(wl_after_prune.total, 2);
+    let matrix_local_only = wl_after_prune
+        .items
+        .iter()
+        .find(|i| i.tmdb_id == 603)
+        .unwrap();
+    assert_eq!(matrix_local_only.sources, vec![WatchlistSource::Local]);
+
+    // 5. HTTP 401 from Plex sets token_stale without failing batch sync.
+    let plex_401 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/library/sections/watchlist/all"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&plex_401)
+        .await;
+
+    let watchlist_401 = WatchlistService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.settings.clone(),
+        rt.requests.clone(),
+        rt.http_factory.clone(),
+        rt.http_resilience.clone(),
+        rt.events.clone(),
+    )
+    .with_plex_discover_base_url(plex_401.uri());
+
+    let batch_401 = watchlist_401
+        .sync_all_plex_watchlists(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(batch_401.users_token_stale, 1);
+    assert_eq!(batch_401.users_failed, 0);
+
+    let stale_status = ext_auth
+        .get_user_plex_link_status(requester.user_id)
+        .await
+        .unwrap();
+    assert!(stale_status.token_stale);
+
+    // 6. Unlinking removes Plex identity (user has local password) and Plex watchlist rows, keeping Local.
+    assert!(
+        ext_auth
+            .unlink_plex_account(requester.user_id, AuditContext::default())
+            .await
+            .unwrap()
+    );
+    let after_unlink = ext_auth
+        .get_user_plex_link_status(requester.user_id)
+        .await
+        .unwrap();
+    assert!(!after_unlink.linked);
+    assert!(!after_unlink.has_token);
+
+    let wl_final = watchlist_v2
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(wl_final.total, 1);
+    assert_eq!(wl_final.items[0].tmdb_id, 603);
+    assert_eq!(wl_final.items[0].sources, vec![WatchlistSource::Local]);
+}

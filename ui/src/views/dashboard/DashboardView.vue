@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
-import { ArrowRight, Check, Loader2, Plus, RefreshCw, SlidersHorizontal, X } from 'lucide-vue-next';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  Loader2,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-vue-next';
 import DashboardActivityWidgets from '@/components/dashboard/DashboardActivityWidgets.vue';
 import DashboardCustomizeBar, {
   type ChecklistItem,
@@ -31,7 +40,13 @@ import {
   listRequests,
   type MediaRequestResponse,
 } from '@/api/requests';
-import { listWatchlist, type WatchlistItemResponse } from '@/api/watchlist';
+import {
+  getAccountPlexStatus,
+  listWatchlist,
+  syncPlexWatchlist,
+  type PlexAccountLinkStatusResponse,
+  type WatchlistItemResponse,
+} from '@/api/watchlist';
 import { getMetadataSettings } from '@/api/settings';
 import {
   getDiskSpace,
@@ -72,6 +87,8 @@ const cutoffTotal = ref<number | null>(null);
 const recentItems = ref<BrowseTargetCardResponse[]>([]);
 const discoverItems = ref<DiscoverEntryResponse[]>([]);
 const watchlistItems = ref<WatchlistItemResponse[]>([]);
+const plexStatus = ref<PlexAccountLinkStatusResponse | null>(null);
+const syncingPlexWatchlist = ref(false);
 const pendingRequests = ref<MediaRequestResponse[]>([]);
 const approvingRequestId = ref<string | null>(null);
 const diskSpaces = ref<DiskSpaceResponse[]>([]);
@@ -358,11 +375,32 @@ async function handleQuickApprove(req: MediaRequestResponse): Promise<void> {
   }
 }
 
+async function loadPlexStatus(): Promise<void> {
+  try {
+    plexStatus.value = await getAccountPlexStatus();
+  } catch {
+    plexStatus.value = null;
+  }
+}
+
+async function handleSyncPlexWatchlist(): Promise<void> {
+  if (syncingPlexWatchlist.value) return;
+  syncingPlexWatchlist.value = true;
+  try {
+    await syncPlexWatchlist();
+  } catch {
+    // ignore transient sync queue errors
+  } finally {
+    syncingPlexWatchlist.value = false;
+  }
+}
+
 onMounted(() => {
   if (auth.isRequesterMode) return;
   dashStore.hydrateFromPreferences();
   void loadDashboardData({ includeDiscover: true });
   void loadChecklist();
+  void loadPlexStatus();
 });
 
 onBeforeUnmount(() => {
@@ -396,7 +434,10 @@ useSseEvent('request.updated', () => {
   if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
 });
 useSseEvent('watchlist.updated', () => {
-  if (!auth.isRequesterMode) scheduleSseDashboardRefresh();
+  if (!auth.isRequesterMode) {
+    scheduleSseDashboardRefresh();
+    void loadPlexStatus();
+  }
 });
 </script>
 
@@ -520,14 +561,36 @@ useSseEvent('watchlist.updated', () => {
             <span>All Requests</span>
             <ArrowRight class="h-3 w-3" />
           </RouterLink>
-          <RouterLink
+          <div
             v-else-if="widget.id === 'watchlist'"
-            to="/discover"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+            class="flex items-center gap-2 shrink-0"
           >
-            <span>Discover</span>
-            <ArrowRight class="h-3 w-3" />
-          </RouterLink>
+            <RouterLink
+              v-if="plexStatus?.token_stale"
+              to="/account/profile"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              <span>Reconnect Plex</span>
+            </RouterLink>
+            <button
+              v-else-if="plexStatus?.has_token"
+              type="button"
+              class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer"
+              :disabled="syncingPlexWatchlist"
+              @click="handleSyncPlexWatchlist"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlexWatchlist }" />
+              <span>{{ syncingPlexWatchlist ? 'Syncing…' : 'Sync Plex' }}</span>
+            </button>
+            <RouterLink
+              to="/discover"
+              class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:underline"
+            >
+              <span>Discover</span>
+              <ArrowRight class="h-3 w-3" />
+            </RouterLink>
+          </div>
           <RouterLink
             v-else-if="widget.id === 'upcoming' && canViewCalendar"
             to="/calendar"

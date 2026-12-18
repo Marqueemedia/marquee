@@ -186,7 +186,7 @@ async fn vertical_slice_auth_csrf_tags_libraries_and_jobs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(scheds.as_array().unwrap().len(), 16);
+    assert_eq!(scheds.as_array().unwrap().len(), 17);
 
     let (status, _, sched_job) = send(
         &app,

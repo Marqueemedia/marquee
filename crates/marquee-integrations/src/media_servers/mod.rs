@@ -1,5 +1,6 @@
 pub mod client;
 pub mod plex_discovery;
+pub mod plex_watchlist;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -12,6 +13,10 @@ use marquee_domain::MediaServerType;
 use crate::http::HttpClientFactory;
 
 pub use plex_discovery::PlexDiscoveryStore;
+pub use plex_watchlist::{
+    DEFAULT_PLEX_DISCOVER_BASE_URL, PlexWatchlistClient, PlexWatchlistEntry, PlexWatchlistError,
+    PlexWatchlistGuids, parse_plex_guid_strings,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
