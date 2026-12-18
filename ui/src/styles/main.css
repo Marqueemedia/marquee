@@ -37,6 +37,7 @@
 }
 
 :root {
+  color-scheme: dark;
   --radius: 4px;
   --radius-chip: 4px;
   --bg: #09090B;
@@ -487,6 +488,14 @@
 }
 
 @layer base {
+  :root[data-mode="dark"] {
+    color-scheme: dark;
+  }
+
+  :root[data-mode="light"] {
+    color-scheme: light;
+  }
+
   html,
   body {
     background-color: var(--bg);
@@ -517,6 +526,12 @@
   textarea,
   select {
     caret-color: var(--accent);
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--card);
+    color: var(--fg);
   }
 
   a {
@@ -976,6 +991,78 @@
   );
 }
 
+/* Shared subtle motion transitions (150ms, reduced-motion safe) */
+.toast-enter-active,
+.toast-leave-active {
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+.toast-enter-from {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
+}
+.toast-leave-to {
+  opacity: 0;
+  transform: translateX(12px) scale(0.98);
+}
+.toast-move {
+  transition: transform 160ms ease;
+}
+
+.popover-enter-active,
+.popover-leave-active {
+  transition: opacity 130ms ease, transform 130ms ease;
+}
+.popover-enter-from,
+.popover-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+}
+
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 150ms ease;
+}
+.modal-enter-active [data-modal-panel],
+.modal-leave-active [data-modal-panel] {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+.modal-enter-from [data-modal-panel],
+.modal-leave-to [data-modal-panel] {
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+}
+
+.drawer-right-enter-active,
+.drawer-right-leave-active,
+.drawer-left-enter-active,
+.drawer-left-leave-active {
+  transition: opacity 160ms ease;
+}
+.drawer-right-enter-active [data-drawer-panel],
+.drawer-right-leave-active [data-drawer-panel],
+.drawer-left-enter-active [data-drawer-panel],
+.drawer-left-leave-active [data-drawer-panel] {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.drawer-right-enter-from,
+.drawer-right-leave-to,
+.drawer-left-enter-from,
+.drawer-left-leave-to {
+  opacity: 0;
+}
+.drawer-right-enter-from [data-drawer-panel],
+.drawer-right-leave-to [data-drawer-panel] {
+  transform: translateX(100%);
+}
+.drawer-left-enter-from [data-drawer-panel],
+.drawer-left-leave-to [data-drawer-panel] {
+  transform: translateX(-100%);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .skeleton {
@@ -989,7 +1076,24 @@
   .field-textarea,
   .progress-fill,
   .toggle,
-  .toggle::after {
+  .toggle::after,
+  .toast-enter-active,
+  .toast-leave-active,
+  .toast-move,
+  .popover-enter-active,
+  .popover-leave-active,
+  .modal-enter-active,
+  .modal-leave-active,
+  .modal-enter-active [data-modal-panel],
+  .modal-leave-active [data-modal-panel],
+  .drawer-right-enter-active,
+  .drawer-right-leave-active,
+  .drawer-right-enter-active [data-drawer-panel],
+  .drawer-right-leave-active [data-drawer-panel],
+  .drawer-left-enter-active,
+  .drawer-left-leave-active,
+  .drawer-left-enter-active [data-drawer-panel],
+  .drawer-left-leave-active [data-drawer-panel] {
     transition: none;
   }
 }

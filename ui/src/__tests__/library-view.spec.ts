@@ -1592,4 +1592,112 @@ describe('LibraryView', () => {
     expect(ratingsBlock.text()).toContain('12.4K');
     hero.unmount();
   });
+
+  it('displays content rating badges on library cards and filters by content rating', async () => {
+    mockMatchMedia(1280);
+    browseMock.mockResolvedValue({
+      items: [
+        {
+          version_target_id: '100',
+          media_item_id: '10',
+          library_id: '1',
+          media_type: 'movie',
+          title: 'Arrival',
+          sort_title: 'arrival',
+          year: 2016,
+          content_rating: 'PG-13',
+          imdb_rating: 7.9,
+          imdb_votes: 750_000,
+          tmdb_rating: 7.6,
+          tmdb_votes: 18_000,
+          status: 'released',
+          poster_url: null,
+          label: 'Default',
+          monitored: true,
+          quality_profile_id: '1',
+          file_count: 1,
+          total_size_bytes: 5_000_000_000,
+          monitored_episode_count: 0,
+          available_episode_count: 0,
+          missing_monitored_count: 0,
+          best_resolution: '1080p',
+          best_hdr: null,
+          cutoff_met: true,
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      total_size_bytes: 5_000_000_000,
+      missing_count: 0,
+      page: 1,
+      page_size: 120,
+      has_more: false,
+      facets: {
+        media_types: [{ value: 'movie', count: 1 }],
+        resolutions: [{ value: '1080p', count: 1 }],
+        hdr_formats: [],
+        content_ratings: [
+          { value: 'PG-13', count: 1 },
+          { value: 'R', count: 2 },
+        ],
+        statuses: [{ value: 'released', count: 1 }],
+        labels: [{ value: 'Default', count: 1 }],
+        monitored_count: 1,
+        unmonitored_count: 0,
+      },
+      scrubber: [],
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/library/:libraryId', component: LibraryView },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/library/1');
+    await router.isReady();
+
+    const wrapper = mount(LibraryView, {
+      props: { libraryId: '1', virtualLibraryId: null },
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    // Poster card displays the content rating badge, but hides the score badge unless sorted by rating
+    const ratingBadge = wrapper.find('[data-obi-content-rating]');
+    expect(ratingBadge.exists()).toBe(true);
+    expect(ratingBadge.text()).toBe('PG-13');
+    expect(wrapper.find('[data-obi-score]').exists()).toBe(false);
+
+    // Switching sort to Rating reveals the compact score badge
+    const sortSelect = wrapper.find('select[aria-label="Sort by"]');
+    await sortSelect.setValue('rating');
+    await flushPromises();
+    const scoreBadge = wrapper.find('[data-obi-score]');
+    expect(scoreBadge.exists()).toBe(true);
+    expect(scoreBadge.text()).toBe('★ 7.9');
+    expect(scoreBadge.attributes('title')).toContain('IMDb 7.9/10');
+
+    // Open secondary filters and select PG-13
+    const filtersBtn = wrapper.findAll('button').find((b) => b.text().includes('Filters'));
+    expect(filtersBtn).toBeDefined();
+    await filtersBtn!.trigger('click');
+    await flushPromises();
+
+    const ratingSelect = wrapper.find('select[aria-label="Filter by content rating"]');
+    expect(ratingSelect.exists()).toBe(true);
+    expect(ratingSelect.text()).toContain('PG-13 (1)');
+    expect(ratingSelect.text()).toContain('R (2)');
+
+    await ratingSelect.setValue('PG-13');
+    await flushPromises();
+
+    expect(browseMock.mock.calls.at(-1)?.[0]).toMatchObject({
+      library_id: 1,
+      content_rating: 'PG-13',
+    });
+    expect(router.currentRoute.value.query.rating).toBe('PG-13');
+    wrapper.unmount();
+  });
 });

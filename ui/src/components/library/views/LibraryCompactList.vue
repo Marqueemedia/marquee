@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { formatBytes } from '@/lib/format';
-import { cardStatusLabel, cardTone } from '@/lib/libraryCard';
+import { cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
 defineProps<{
   items: BrowseTargetCardResponse[];
   selectMode: boolean;
   selectedIds: Set<string>;
+  showScore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -54,8 +55,22 @@ const emit = defineEmits<{
         <span v-if="card.year" class="shrink-0 font-mono text-[11px] text-muted tabular-nums">
           {{ card.year }}
         </span>
+        <span
+          v-if="card.content_rating"
+          class="shrink-0 border border-border bg-bg px-1 py-0.5 font-mono text-[10px] leading-none text-muted rounded-chip"
+        >
+          {{ card.content_rating }}
+        </span>
       </div>
       <div class="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+        <span
+          v-if="showScore && cardScore(card)"
+          data-card-score
+          :title="cardScore(card)!.title"
+          class="px-1.5 py-0.5 border border-warn/40 bg-warn-soft text-warn font-semibold rounded-chip text-[10px]"
+        >
+          {{ cardScore(card)!.label }}
+        </span>
         <span
           v-if="card.best_resolution"
           class="hidden sm:inline px-1.5 py-0.5 border border-border bg-bg text-fg rounded-chip text-[10px]"

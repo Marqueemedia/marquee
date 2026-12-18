@@ -147,10 +147,15 @@ export const useShellStore = defineStore('shell', () => {
     return null;
   });
 
-  function healthForPrefix(prefixes: string[]): { count: number; tone: 'err' | 'warn' } | null {
-    const matched = healthIssues.value.filter(
+  function healthIssuesForPrefix(prefixes: string[]): SystemHealthIssue[] {
+    if (prefixes.length === 0) return [];
+    return healthIssues.value.filter(
       (issue) => issue.action_url && prefixes.some((p) => issue.action_url?.startsWith(p)),
     );
+  }
+
+  function healthForPrefix(prefixes: string[]): { count: number; tone: 'err' | 'warn' } | null {
+    const matched = healthIssuesForPrefix(prefixes);
     if (matched.length === 0) return null;
     const hasErr = matched.some((m) => m.severity === 'error');
     return { count: matched.length, tone: hasErr ? 'err' : 'warn' };
@@ -183,6 +188,7 @@ export const useShellStore = defineStore('shell', () => {
       lastMainRoute.value = path;
     }
     mobileDrawerOpen.value = false;
+    mobileSearchOpen.value = false;
   }
 
   async function refreshLibraries(): Promise<void> {
@@ -516,6 +522,7 @@ export const useShellStore = defineStore('shell', () => {
     sseConnected,
     sseConnecting,
     telemetryInitialized,
+    healthIssuesForPrefix,
     healthForPrefix,
     toggleCollapsed,
     setMobileDrawer,

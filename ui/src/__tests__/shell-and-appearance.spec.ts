@@ -7,7 +7,9 @@ import GlobalSearch from '@/components/shell/GlobalSearch.vue';
 import { i18n } from '@/i18n';
 import { routes } from '@/router';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 import AppearanceSettings from '@/views/account/AppearanceSettings.vue';
 
 function buildTestRouter() {
@@ -205,5 +207,109 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await lightBtn!.trigger('keydown', { key: 'ArrowLeft' });
     expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
     expect(lightBtn!.attributes('tabindex')).toBe('-1');
+  });
+
+  it('AppShell surfaces global toasts and TopbarJobsMenu for tracked background jobs', async () => {
+    const router = buildTestRouter();
+    await router.push('/');
+    await router.isReady();
+    seedAdminAuth();
+
+    const jobs = useJobsStore();
+    const toasts = useToastStore();
+
+    const wrapper = mount(AppShell, {
+      global: {
+        plugins: [i18n, router],
+        stubs: { teleport: true },
+      },
+      slots: {
+        default: '<div>Workspace</div>',
+      },
+    });
+
+    // Hidden when no jobs exist
+    expect(wrapper.find('[data-topbar-jobs]').exists()).toBe(false);
+
+    // Track a running job -> topbar pill appears and opens popover
+    jobs.track('42', 'library_scan_all');
+    await flushPromises();
+    const trigger = wrapper.find('[data-topbar-jobs-trigger]');
+    expect(trigger.exists()).toBe(true);
+    expect(trigger.text()).toContain('1 job running');
+
+    await trigger.trigger('click');
+    await flushPromises();
+    const popover = wrapper.find('[data-topbar-jobs-popover]');
+    expect(popover.exists()).toBe(true);
+    expect(popover.text()).toContain('Scan All Libraries');
+
+    // Global toast renders and can be dismissed
+    toasts.success('Metadata refreshed', 'Dune: Part Two');
+    await flushPromises();
+    const toastEl = wrapper.find('[data-toast-item]');
+    expect(toastEl.exists()).toBe(true);
+    expect(toastEl.text()).toContain('Metadata refreshed');
+    expect(toastEl.text()).toContain('Dune: Part Two');
+
+    await toastEl.find('button[aria-label="Dismiss notification"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-toast-item]').exists()).toBe(false);
+  });
+
+  it('GlobalSearch command palette jumps to settings via > prefix and AppShell toggles mobile search + renders MobileBottomNav + Settings health dots', async () => {
+    const router = buildTestRouter();
+    await router.push('/');
+    await router.isReady();
+    const { shell } = seedAdminAuth();
+    shell.telemetryInitialized = true;
+    shell.healthIssues = [
+      {
+        id: 'tmdb_missing',
+        source: 'metadata',
+        severity: 'warning',
+        message: 'TMDB API key not configured',
+        action_url: '/settings/metadata',
+      },
+    ];
+
+    const searchWrapper = mount(GlobalSearch, {
+      global: {
+        plugins: [i18n, router],
+      },
+    });
+    const input = searchWrapper.find('input[type="search"]');
+    await input.trigger('focus');
+    // Empty query surfaces quick actions immediately
+    expect(searchWrapper.text()).toContain('QUICK ACTIONS');
+
+    await input.setValue('> qbittorrent');
+    await flushPromises();
+    expect(searchWrapper.text()).toContain('Download Clients');
+    await input.trigger('keydown', { key: 'Enter' });
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/settings/downloads');
+    });
+
+    // Mount AppShell on settings route to verify mobile search toggle, bottom nav, and settings health dots
+    const shellWrapper = mount(AppShell, {
+      global: {
+        plugins: [i18n, router],
+        stubs: { teleport: true },
+      },
+      slots: {
+        default: '<div>Settings</div>',
+      },
+    });
+
+    expect(shellWrapper.find('[data-mobile-bottom-nav]').exists()).toBe(true);
+    expect(shellWrapper.find('[data-mobile-search-bar]').exists()).toBe(false);
+    await shellWrapper.find('[data-mobile-search-trigger]').trigger('click');
+    await flushPromises();
+    expect(shellWrapper.find('[data-mobile-search-bar]').exists()).toBe(true);
+
+    // Settings sidebar renders warning badge for Metadata and healthy dots for clean operational pages
+    expect(shellWrapper.find('[data-settings-health-badge]').exists()).toBe(true);
+    expect(shellWrapper.find('[data-settings-healthy-dot]').exists()).toBe(true);
   });
 });

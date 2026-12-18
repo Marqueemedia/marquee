@@ -13,6 +13,7 @@ import {
 import type { RoutingSuggestionResponse } from '@/api/routing';
 import { updateTarget, type VersionTargetDetailResponse } from '@/api/targets';
 import { ApiClientError } from '@/lib/api';
+import { useToastStore } from '@/stores/toasts';
 
 export interface MediaBanner {
   tone: 'ok' | 'warn' | 'err';
@@ -40,6 +41,7 @@ export interface UseMediaActionsOptions {
 }
 
 export function useMediaActions(opts: UseMediaActionsOptions) {
+  const toasts = useToastStore();
   const busyAction = ref<string | null>(null);
   const banner = ref<MediaBanner | null>(null);
   const pendingSuggestion = ref<{ targetId: string; suggestion: RoutingSuggestionResponse } | null>(null);
@@ -184,12 +186,15 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
         tone: 'ok',
         text: `Disk rescan queued (job #${res.job_id}).`,
       };
+      toasts.info('Disk rescan queued', `Job #${res.job_id}`);
     } catch (err) {
       if (opts.id.value !== itemId) return;
+      const msg = err instanceof ApiClientError ? err.message : 'Failed to queue rescan.';
       banner.value = {
         tone: 'err',
-        text: err instanceof ApiClientError ? err.message : 'Failed to queue rescan.',
+        text: msg,
       };
+      toasts.error('Rescan failed', msg);
     } finally {
       if (opts.id.value === itemId) busyAction.value = null;
     }
@@ -205,13 +210,16 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
       if (opts.id.value !== itemId) return;
       opts.media.value = updated;
       banner.value = { tone: 'ok', text: `Metadata refreshed from TMDB for "${updated.title}".` };
+      toasts.success('Metadata refreshed', updated.title);
       await opts.loadAll();
     } catch (err) {
       if (opts.id.value !== itemId) return;
+      const msg = err instanceof ApiClientError ? err.message : 'Failed to refresh metadata.';
       banner.value = {
         tone: 'err',
-        text: err instanceof ApiClientError ? err.message : 'Failed to refresh metadata.',
+        text: msg,
       };
+      toasts.error('Metadata refresh failed', msg);
     } finally {
       if (opts.id.value === itemId) busyAction.value = null;
     }

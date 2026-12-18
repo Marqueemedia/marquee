@@ -7,7 +7,10 @@ import {
   PageTabs,
   SignalChainCard,
   SlideOverInspector,
+  UiSelect,
+  UiTooltip,
 } from '@/components/primitives';
+import { TooltipProvider } from 'reka-ui';
 import { i18n } from '@/i18n';
 
 describe('Phase 0 Architectural Primitives', () => {
@@ -198,5 +201,31 @@ describe('Phase 0 Architectural Primitives', () => {
 
     wrapper.unmount();
     trigger.remove();
+  });
+
+  it('UiSelect renders reka-ui trigger with empty-string option label and UiTooltip wraps trigger cleanly', () => {
+    const selectWrapper = mount(UiSelect, {
+      props: {
+        modelValue: '',
+        ariaLabel: 'Filter by type',
+        options: [
+          { value: '', label: 'All types' },
+          { value: 'movie', label: 'Movies' },
+        ],
+      },
+    });
+    const trigger = selectWrapper.find('[data-ui-select-trigger]');
+    expect(trigger.exists()).toBe(true);
+    expect(trigger.attributes('aria-label')).toBe('Filter by type');
+    expect(trigger.text()).toContain('All types');
+
+    const tooltipWrapper = mount(
+      {
+        components: { TooltipProvider, UiTooltip },
+        template:
+          '<TooltipProvider><UiTooltip label="Movies"><button type="button" data-test="rail-btn">M</button></UiTooltip></TooltipProvider>',
+      },
+    );
+    expect(tooltipWrapper.find('[data-test="rail-btn"]').exists()).toBe(true);
   });
 });

@@ -30,7 +30,9 @@ import type { VersionTargetDetailResponse } from '@/api/targets';
 import { addWatchlistItem, listWatchlist, removeWatchlistItem } from '@/api/watchlist';
 import { useMediaActions } from '@/composables/useMediaActions';
 import { useMediaDetail } from '@/composables/useMediaDetail';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { useToastStore } from '@/stores/toasts';
 
 const props = defineProps<{
   id: string;
@@ -38,6 +40,7 @@ const props = defineProps<{
 
 const router = useRouter();
 const auth = useAuthStore();
+const toasts = useToastStore();
 const idRef = toRef(props, 'id');
 
 const requestModalOpen = ref(false);
@@ -326,23 +329,28 @@ watch(
 
 async function handleToggleWatchlist(): Promise<void> {
   if (!media.value || !mediaTmdbId.value || watchlistBusy.value) return;
+  const prevVal = inWatchlist.value;
+  const nextVal = !prevVal;
+  const title = media.value.title;
+  inWatchlist.value = nextVal;
   watchlistBusy.value = true;
   try {
-    if (inWatchlist.value) {
-      await removeWatchlistItem(media.value.media_type, mediaTmdbId.value);
-      inWatchlist.value = false;
-    } else {
+    if (nextVal) {
       await addWatchlistItem({
         media_type: media.value.media_type,
         tmdb_id: mediaTmdbId.value,
-        title: media.value.title,
+        title,
         year: media.value.year ?? null,
         poster_url: media.value.poster_url ?? null,
       });
-      inWatchlist.value = true;
+      toasts.success('Added to Watchlist', title);
+    } else {
+      await removeWatchlistItem(media.value.media_type, mediaTmdbId.value);
+      toasts.info('Removed from Watchlist', title);
     }
-  } catch {
-    // ignore transient errors
+  } catch (err) {
+    inWatchlist.value = prevVal;
+    toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
   } finally {
     watchlistBusy.value = false;
   }
@@ -360,10 +368,42 @@ function openRequestModal(seasonNumber: number | null = null): void {
     <!-- Loading -->
     <div
       v-if="loading"
-      class="border border-border bg-card rounded-ui py-16 flex flex-col items-center justify-center gap-2 text-muted"
+      data-media-skeleton
+      role="status"
+      aria-label="Loading media details"
+      class="space-y-4"
     >
-      <Loader2 class="h-6 w-6 animate-spin text-accent" />
-      <span class="font-mono text-xs">Loading media details…</span>
+      <span class="sr-only">Loading media details…</span>
+      <section class="rounded-xl border border-border bg-card p-4 sm:p-6 space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <div class="skeleton h-8 w-24 rounded-md" />
+          <div class="flex items-center gap-2">
+            <div class="skeleton h-8 w-20 rounded-md" />
+            <div class="skeleton h-8 w-8 rounded-md" />
+          </div>
+        </div>
+        <div class="flex flex-col sm:flex-row gap-4 sm:gap-6 items-start">
+          <div class="skeleton w-[112px] sm:w-[140px] aspect-[2/3] rounded-lg shrink-0" />
+          <div class="flex-1 min-w-0 w-full space-y-3 pt-1">
+            <div class="skeleton h-4 w-28 rounded" />
+            <div class="skeleton h-7 w-2/3 max-w-md rounded" />
+            <div class="skeleton h-3.5 w-1/2 max-w-sm rounded" />
+            <div class="space-y-2 pt-2">
+              <div class="skeleton h-3 w-full max-w-2xl rounded" />
+              <div class="skeleton h-3 w-5/6 max-w-xl rounded" />
+              <div class="skeleton h-3 w-2/3 max-w-lg rounded" />
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="rounded-ui border border-border bg-card p-4 space-y-3">
+        <div class="flex gap-2">
+          <div class="skeleton h-8 w-24 rounded-ui" />
+          <div class="skeleton h-8 w-24 rounded-ui" />
+          <div class="skeleton h-8 w-24 rounded-ui" />
+        </div>
+        <div class="skeleton h-16 w-full rounded-ui" />
+      </div>
     </div>
 
     <!-- Error -->

@@ -755,6 +755,17 @@ impl CatalogService {
         if let Some(year) = filter.year {
             cond = cond.add(media_items::Column::Year.eq(year));
         }
+        if let Some(cr) = filter
+            .content_rating
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cond = cond.add(
+                Expr::expr(Func::lower(Expr::col(media_items::Column::ContentRating)))
+                    .eq(cr.to_lowercase()),
+            );
+        }
         if let Some(cid) = filter.collection_id {
             cond = cond.add(media_items::Column::CollectionId.eq(cid.as_i64()));
         }

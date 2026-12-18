@@ -47,6 +47,7 @@ defineProps<{
   filterProfileId: string;
   filterResolution: string;
   filterHdr: string;
+  filterContentRating?: string;
   filterGenreId: string;
   filterPersonId?: string;
   filterTagId: string;
@@ -85,6 +86,7 @@ const emit = defineEmits<{
   'update:filterProfileId': [value: string];
   'update:filterResolution': [value: string];
   'update:filterHdr': [value: string];
+  'update:filterContentRating': [value: string];
   'update:filterGenreId': [value: string];
   'update:filterPersonId': [value: string];
   'update:filterTagId': [value: string];
@@ -355,6 +357,27 @@ const emit = defineEmits<{
           >
             <option value="">Any</option>
             <option v-for="b in facets?.hdr_formats ?? []" :key="b.value" :value="b.value">
+              {{ b.value }} ({{ b.count }})
+            </option>
+          </select>
+        </div>
+
+        <div class="space-y-1">
+          <label class="block micro-label">Content Rating</label>
+          <select
+            :value="filterContentRating ?? ''"
+            aria-label="Filter by content rating"
+            class="h-10 sm:h-8 w-full border border-border bg-bg px-2 text-base sm:text-xs text-fg rounded-ui"
+            @change="emit('update:filterContentRating', ($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">Any Rating</option>
+            <option
+              v-if="filterContentRating && !(facets?.content_ratings ?? []).some((b) => b.value.toLowerCase() === (filterContentRating ?? '').toLowerCase())"
+              :value="filterContentRating"
+            >
+              {{ filterContentRating }}
+            </option>
+            <option v-for="b in facets?.content_ratings ?? []" :key="b.value" :value="b.value">
               {{ b.value }} ({{ b.count }})
             </option>
           </select>

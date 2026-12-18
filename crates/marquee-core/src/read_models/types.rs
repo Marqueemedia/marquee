@@ -56,6 +56,8 @@ pub struct VirtualLibraryRules {
     #[serde(default)]
     pub hdr_formats: Vec<String>,
     #[serde(default)]
+    pub content_ratings: Vec<String>,
+    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub year_min: Option<i32>,
@@ -133,6 +135,7 @@ pub struct LibraryBrowseQuery {
     pub quality_profile_id: Option<QualityProfileId>,
     pub resolution: Option<String>,
     pub hdr: Option<String>,
+    pub content_rating: Option<String>,
     pub label: Option<String>,
     pub year_min: Option<i32>,
     pub year_max: Option<i32>,
@@ -158,6 +161,7 @@ pub struct BrowseTargetCard {
     pub title: String,
     pub sort_title: String,
     pub year: Option<i32>,
+    pub content_rating: Option<String>,
     pub tmdb_rating: Option<f64>,
     pub tmdb_votes: Option<i32>,
     pub imdb_rating: Option<f64>,
@@ -189,6 +193,7 @@ pub struct BrowseFacets {
     pub media_types: Vec<FacetBucket>,
     pub resolutions: Vec<FacetBucket>,
     pub hdr_formats: Vec<FacetBucket>,
+    pub content_ratings: Vec<FacetBucket>,
     pub statuses: Vec<FacetBucket>,
     pub labels: Vec<FacetBucket>,
     pub monitored_count: u64,

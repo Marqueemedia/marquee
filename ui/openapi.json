@@ -6008,6 +6008,17 @@
             }
           },
           {
+            "name": "content_rating",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "label",
             "in": "query",
             "required": false,
@@ -7032,6 +7043,17 @@
                 "null"
               ],
               "format": "int32"
+            }
+          },
+          {
+            "name": "content_rating",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           {
@@ -16810,12 +16832,19 @@
           "media_types",
           "resolutions",
           "hdr_formats",
+          "content_ratings",
           "statuses",
           "labels",
           "monitored_count",
           "unmonitored_count"
         ],
         "properties": {
+          "content_ratings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FacetBucketResponse"
+            }
+          },
           "hdr_formats": {
             "type": "array",
             "items": {
@@ -16890,6 +16919,12 @@
             ]
           },
           "best_resolution": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_rating": {
             "type": [
               "string",
               "null"
@@ -20687,6 +20722,20 @@
               "$ref": "#/components/schemas/IndexerCategory"
             }
           },
+          "movie_search_params": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Supported `t=movie` query parameters advertised by `<caps>` (e.g. `[\"q\", \"imdbid\", \"tmdbid\"]`)."
+          },
+          "search_params": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Supported `t=search` query parameters advertised by `<caps>` (e.g. `[\"q\"]`)."
+          },
           "server_title": {
             "type": [
               "string",
@@ -20704,6 +20753,13 @@
           },
           "supports_tv": {
             "type": "boolean"
+          },
+          "tv_search_params": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Supported `t=tvsearch` query parameters advertised by `<caps>` (e.g. `[\"q\", \"tvdbid\", \"season\", \"ep\"]`)."
           }
         }
       },
@@ -32922,6 +32978,12 @@
       "VirtualLibraryRulesDto": {
         "type": "object",
         "properties": {
+          "content_ratings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "cutoff_met": {
             "type": [
               "boolean",

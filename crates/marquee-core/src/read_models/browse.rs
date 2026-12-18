@@ -176,6 +176,12 @@ impl ReadModelService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
+        let content_rating_filter = query
+            .content_rating
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
         let label_filter = query
             .label
             .as_deref()
@@ -199,6 +205,17 @@ impl ReadModelService {
                     .hdr_formats
                     .iter()
                     .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let vl_content_ratings: Vec<String> = vl
+            .as_ref()
+            .map(|v| {
+                v.rules
+                    .content_ratings
+                    .iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -256,6 +273,8 @@ impl ReadModelService {
             res_filter,
             vl_hdrs,
             hdr_filter,
+            vl_content_ratings,
+            content_rating_filter,
             label_filter,
             year_min,
             year_max,
@@ -354,6 +373,10 @@ impl ReadModelService {
                 .expr_as(
                     Expr::col((media_items::Entity, media_items::Column::Year)),
                     Alias::new("year"),
+                )
+                .expr_as(
+                    Expr::col((media_items::Entity, media_items::Column::ContentRating)),
+                    Alias::new("content_rating"),
                 )
                 .expr_as(
                     Expr::col((media_items::Entity, media_items::Column::TmdbRating)),
@@ -536,6 +559,7 @@ impl ReadModelService {
                     title: r.title,
                     sort_title: r.sort_title,
                     year: r.year,
+                    content_rating: r.content_rating,
                     tmdb_rating: r.tmdb_rating,
                     tmdb_votes: r.tmdb_votes,
                     imdb_rating: r.imdb_rating,
@@ -568,6 +592,7 @@ impl ReadModelService {
                     include_status: true,
                     include_res: true,
                     include_hdr: true,
+                    include_content_rating: true,
                     include_label: true,
                     include_starts_with: false,
                 },
@@ -583,6 +608,7 @@ impl ReadModelService {
                     include_status: false,
                     include_res: true,
                     include_hdr: true,
+                    include_content_rating: true,
                     include_label: true,
                     include_starts_with: false,
                 },
@@ -598,6 +624,7 @@ impl ReadModelService {
                     include_status: true,
                     include_res: false,
                     include_hdr: true,
+                    include_content_rating: true,
                     include_label: true,
                     include_starts_with: false,
                 },
@@ -616,10 +643,27 @@ impl ReadModelService {
                     include_status: true,
                     include_res: true,
                     include_hdr: false,
+                    include_content_rating: true,
                     include_label: true,
                     include_starts_with: false,
                 },
                 Expr::col((version_targets::Entity, version_targets::Column::BestHdr)),
+                true,
+            )
+            .await?;
+            let content_ratings = query_facet_buckets(
+                conn,
+                &filters,
+                BrowseFilterScope {
+                    include_media_type: true,
+                    include_status: true,
+                    include_res: true,
+                    include_hdr: true,
+                    include_content_rating: false,
+                    include_label: true,
+                    include_starts_with: false,
+                },
+                Expr::col((media_items::Entity, media_items::Column::ContentRating)),
                 true,
             )
             .await?;
@@ -631,6 +675,7 @@ impl ReadModelService {
                     include_status: true,
                     include_res: true,
                     include_hdr: true,
+                    include_content_rating: true,
                     include_label: false,
                     include_starts_with: false,
                 },
@@ -689,6 +734,7 @@ impl ReadModelService {
                 media_types,
                 resolutions,
                 hdr_formats,
+                content_ratings,
                 statuses,
                 labels,
                 monitored_count,
@@ -770,6 +816,7 @@ fn empty_browse_response(query: &LibraryBrowseQuery) -> LibraryBrowseResponse {
             media_types: Vec::new(),
             resolutions: Vec::new(),
             hdr_formats: Vec::new(),
+            content_ratings: Vec::new(),
             statuses: Vec::new(),
             labels: Vec::new(),
             monitored_count: 0,
@@ -788,6 +835,7 @@ struct BrowsePageRow {
     title: String,
     sort_title: String,
     year: Option<i32>,
+    content_rating: Option<String>,
     tmdb_rating: Option<f64>,
     tmdb_votes: Option<i32>,
     imdb_rating: Option<f64>,
@@ -814,6 +862,7 @@ struct BrowseFilterScope {
     include_status: bool,
     include_res: bool,
     include_hdr: bool,
+    include_content_rating: bool,
     include_label: bool,
     include_starts_with: bool,
 }
@@ -824,6 +873,7 @@ impl BrowseFilterScope {
         include_status: true,
         include_res: true,
         include_hdr: true,
+        include_content_rating: true,
         include_label: true,
         include_starts_with: true,
     };
@@ -833,6 +883,7 @@ impl BrowseFilterScope {
         include_status: true,
         include_res: true,
         include_hdr: true,
+        include_content_rating: true,
         include_label: true,
         include_starts_with: false,
     };
@@ -862,6 +913,8 @@ struct BrowseSqlFilters {
     res_filter: Option<String>,
     vl_hdrs: Vec<String>,
     hdr_filter: Option<String>,
+    vl_content_ratings: Vec<String>,
+    content_rating_filter: Option<String>,
     label_filter: Option<String>,
     year_min: Option<i32>,
     year_max: Option<i32>,
@@ -1167,6 +1220,15 @@ impl BrowseSqlFilters {
                 .is_in(self.vl_hdrs.iter().cloned()),
             );
         }
+        if !self.vl_content_ratings.is_empty() {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    media_items::Entity,
+                    media_items::Column::ContentRating,
+                ))))
+                .is_in(self.vl_content_ratings.iter().cloned()),
+            );
+        }
         if let Some(ref vst) = self.vl_status {
             stmt.and_where(
                 Expr::expr(Func::lower(Expr::col((
@@ -1220,6 +1282,17 @@ impl BrowseSqlFilters {
                     version_targets::Column::BestHdr,
                 ))))
                 .eq(hf.clone()),
+            );
+        }
+        if scope.include_content_rating
+            && let Some(ref cr) = self.content_rating_filter
+        {
+            stmt.and_where(
+                Expr::expr(Func::lower(Expr::col((
+                    media_items::Entity,
+                    media_items::Column::ContentRating,
+                ))))
+                .eq(cr.clone()),
             );
         }
         if scope.include_label

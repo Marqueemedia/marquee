@@ -9,8 +9,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use marquee_core::{
     AppRuntime, AuditLogFilter, AutomationSettings, BrowseSortField, CreateLibraryInput,
     CreateUserInput, CreateVersionTargetInput, GeneralSettings, ImportFileRequest, ImportMode,
-    LibraryBrowseQuery, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    OutboxDispatcher, OutboxEventInput, PermissionOverrideInput, SaveMediaServerInput,
+    LibraryBrowseQuery, MediaCatalogFilter, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxEventInput, PageRequest,
+    PermissionOverrideInput, SaveMediaServerInput,
     SaveNotificationChannelInput, SaveQualityProfileInput, SaveRoleInput, SaveVirtualLibraryInput,
     SetupRequest, SortDirection, UpdateAuthSettingsInput, UpdateMetadataSettingsInput,
     UpdateUserInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
@@ -416,7 +417,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             poster_url: None,
             backdrop_url: None,
             runtime_mins: Some(116),
-            content_rating: None,
+            content_rating: Some("PG-13".to_string()),
             original_language: Some("en".to_string()),
             collection_id: None,
             in_cinemas_date: None,
@@ -467,7 +468,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             poster_url: None,
             backdrop_url: None,
             runtime_mins: Some(164),
-            content_rating: None,
+            content_rating: Some("R".to_string()),
             original_language: Some("en".to_string()),
             collection_id: None,
             in_cinemas_date: None,
@@ -555,7 +556,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             poster_url: None,
             backdrop_url: None,
             runtime_mins: Some(50),
-            content_rating: None,
+            content_rating: Some("TV-MA".to_string()),
             original_language: Some("en".to_string()),
             series_type: SeriesType::Standard,
             broadcast_type: None,
@@ -735,6 +736,51 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     assert!(mt_facets.iter().any(|b| b.value == "movie" && b.count == 2));
     assert!(mt_facets.iter().any(|b| b.value == "series" && b.count == 1));
 
+    // 2b. Content ratings on browse cards, disjunctive facets, query filter, and catalog filter
+    assert_eq!(browse.items[0].content_rating.as_deref(), Some("PG-13"));
+    assert_eq!(browse.items[1].content_rating.as_deref(), Some("R"));
+    assert_eq!(browse.items[2].content_rating.as_deref(), Some("TV-MA"));
+    let cr_facets = &browse.facets.as_ref().unwrap().content_ratings;
+    assert!(cr_facets.iter().any(|b| b.value == "PG-13" && b.count == 1));
+    assert!(cr_facets.iter().any(|b| b.value == "R" && b.count == 1));
+    assert!(cr_facets.iter().any(|b| b.value == "TV-MA" && b.count == 1));
+
+    let pg13_browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            content_rating: Some("pg-13".to_string()),
+            include_facets: true,
+            ..Default::default()
+        })
+        .await
+        .expect("browse filtered by content_rating");
+    assert_eq!(pg13_browse.total, 1);
+    assert_eq!(pg13_browse.items[0].title, "Arrival");
+    // Disjunctive facets still show all ratings in scope.
+    assert_eq!(
+        pg13_browse
+            .facets
+            .as_ref()
+            .unwrap()
+            .content_ratings
+            .len(),
+        3
+    );
+
+    let r_catalog = runtime
+        .catalog
+        .list_items(
+            MediaCatalogFilter {
+                content_rating: Some("r".to_string()),
+                ..Default::default()
+            },
+            PageRequest::default(),
+        )
+        .await
+        .expect("catalog list filtered by content_rating");
+    assert_eq!(r_catalog.total, 1);
+    assert_eq!(r_catalog.items[0].title, "Blade Runner 2049");
+
     // 3. Virtual library CRUD & evaluation
     let vl = runtime
         .read_models
@@ -760,6 +806,33 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
         .expect("browse virtual library");
     assert_eq!(vl_browse.total, 1);
     assert_eq!(vl_browse.items[0].title, "Arrival");
+
+    let vl_rated = runtime
+        .read_models
+        .create_virtual_library(SaveVirtualLibraryInput {
+            name: "PG-13 & TV-MA".to_string(),
+            media_type: VirtualMediaType::Any,
+            rules: VirtualLibraryRules {
+                content_ratings: vec!["PG-13".to_string(), "TV-MA".to_string()],
+                ..Default::default()
+            },
+            enabled: true,
+        })
+        .await
+        .expect("create content-rated virtual library");
+    let vl_rated_browse = runtime
+        .read_models
+        .browse(LibraryBrowseQuery {
+            virtual_library_id: Some(vl_rated.id),
+            sort_by: BrowseSortField::SortTitle,
+            sort_dir: SortDirection::Asc,
+            ..Default::default()
+        })
+        .await
+        .expect("browse content-rated virtual library");
+    assert_eq!(vl_rated_browse.total, 2);
+    assert_eq!(vl_rated_browse.items[0].title, "Arrival");
+    assert_eq!(vl_rated_browse.items[1].title, "Severance");
 
     // 3b. Lightweight unmatched count matches full list_unmatched (global & per-library)
     let unmatched_full = runtime.catalog.list_unmatched(None).await.expect("list unmatched");
@@ -3627,7 +3700,7 @@ async fn browse_has_versions_filter() {
             poster_url: None,
             backdrop_url: None,
             runtime_mins: Some(116),
-            content_rating: None,
+            content_rating: Some("PG-13".to_string()),
             original_language: Some("en".to_string()),
             collection_id: None,
             in_cinemas_date: None,

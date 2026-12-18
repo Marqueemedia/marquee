@@ -500,6 +500,7 @@ pub struct ListMediaQuery {
     pub media_type: Option<MediaType>,
     pub search: Option<String>,
     pub year: Option<i32>,
+    pub content_rating: Option<String>,
     pub genre: Option<String>,
     pub collection_id: Option<i64>,
     pub tmdb_id: Option<i32>,
@@ -534,6 +535,11 @@ async fn list_media(
 ) -> Result<Json<Paginated<MediaItemSummaryResponse>>, ApiError> {
     principal.require_permission("library.view")?;
     validate_query_text_opt("search", q.search.as_deref(), MAX_QUERY_TEXT_CHARS)?;
+    validate_query_text_opt(
+        "content_rating",
+        q.content_rating.as_deref(),
+        MAX_QUERY_TEXT_CHARS,
+    )?;
     validate_query_text_opt("genre", q.genre.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     validate_query_text_opt("imdb_id", q.imdb_id.as_deref(), 32)?;
     let page = PageRequest {
@@ -548,6 +554,7 @@ async fn list_media(
                 media_type: q.media_type,
                 search: q.search,
                 year: q.year,
+                content_rating: q.content_rating,
                 genre: q.genre,
                 collection_id: q.collection_id.map(CollectionId::new),
                 tmdb_id: q.tmdb_id,

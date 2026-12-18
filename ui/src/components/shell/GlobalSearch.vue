@@ -2,8 +2,22 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { onClickOutside, useDebounceFn } from '@vueuse/core';
-import { Film, Plus, Search, Tv, User, X } from 'lucide-vue-next';
+import {
+  ArrowRight,
+  Film,
+  Moon,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Sun,
+  Terminal,
+  Tv,
+  User,
+  X,
+} from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { scanAllLibraries } from '@/api/libraries';
 import {
   type DiscoverSearchMatch,
   globalSearch,
@@ -11,7 +25,13 @@ import {
   type PersonSearchMatch,
   type SearchLifecycleTone,
 } from '@/api/search';
+import { errorMessage } from '@/lib/api';
+import { ACTIVITY_NAV_ITEMS, SETTINGS_NAV_GROUPS } from '@/lib/navigation';
+import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
+import { useJobsStore } from '@/stores/jobs';
+import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 
 const props = withDefaults(
   defineProps<{
@@ -27,11 +47,16 @@ const props = withDefaults(
 const emit = defineEmits<{
   close: [];
   addDiscover: [item: DiscoverSearchMatch];
+  openAddTitle: [];
 }>();
 
 const { t } = useI18n();
 const router = useRouter();
 const auth = useAuthStore();
+const shell = useShellStore();
+const appearance = useAppearanceStore();
+const jobs = useJobsStore();
+const toasts = useToastStore();
 
 const containerRef = ref<HTMLElement | null>(null);
 const inputRef = ref<HTMLInputElement | null>(null);
@@ -102,19 +127,190 @@ const DEMO_PEOPLE: PersonSearchMatch[] = [
   },
 ];
 
+interface PaletteCommand {
+  id: string;
+  label: string;
+  subtitle: string;
+  kind: 'action' | 'settings' | 'navigate';
+  icon: 'scan' | 'add' | 'theme' | 'settings' | 'navigate';
+  keywords: string[];
+  featured?: boolean;
+  run: () => void;
+}
+
 type FlatResult =
   | { kind: 'library'; item: InLibrarySearchMatch }
   | { kind: 'discover'; item: DiscoverSearchMatch }
-  | { kind: 'person'; item: PersonSearchMatch };
-
-const flatResults = computed<FlatResult[]>(() => [
-  ...inLibrary.value.map((item) => ({ kind: 'library' as const, item })),
-  ...discover.value.map((item) => ({ kind: 'discover' as const, item })),
-  ...people.value.map((item) => ({ kind: 'person' as const, item })),
-]);
+  | { kind: 'person'; item: PersonSearchMatch }
+  | { kind: 'command'; item: PaletteCommand };
 
 const canManageLibrary = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 const canCreateRequests = computed(() => auth.canCreateRequests);
+
+const isCommandMode = computed(() => query.value.trimStart().startsWith('>'));
+const commandQuery = computed(() => {
+  const trimmed = query.value.trim();
+  if (trimmed.startsWith('>')) return trimmed.slice(1).trim().toLowerCase();
+  return trimmed.toLowerCase();
+});
+
+async function runScanAllCommand(): Promise<void> {
+  if (!canManageLibrary.value) return;
+  try {
+    const res = await scanAllLibraries();
+    jobs.track(String(res.job_id), 'library_scan_all');
+    toasts.info('Library scan queued', 'Scanning all libraries in the background.');
+  } catch (err) {
+    toasts.error('Scan failed to start', errorMessage(err, 'Failed to start library scan.'));
+  }
+}
+
+const allCommands = computed<PaletteCommand[]>(() => {
+  const list: PaletteCommand[] = [];
+
+  if (canManageLibrary.value) {
+    list.push({
+      id: 'act-add-title',
+      label: 'Add Title',
+      subtitle: 'Search TMDB and add a movie or series',
+      kind: 'action',
+      icon: 'add',
+      keywords: ['add', 'new', 'movie', 'series', 'show', 'anime', 'title'],
+      featured: true,
+      run: () => emit('openAddTitle'),
+    });
+    list.push({
+      id: 'act-scan-all',
+      label: 'Scan All Libraries',
+      subtitle: 'Queue a disk rescan across all libraries',
+      kind: 'action',
+      icon: 'scan',
+      keywords: ['scan', 'rescan', 'disk', 'refresh', 'libraries'],
+      featured: true,
+      run: () => {
+        void runScanAllCommand();
+      },
+    });
+  }
+
+  list.push({
+    id: 'act-toggle-theme',
+    label: appearance.resolvedMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode',
+    subtitle: 'Toggle light and dark appearance',
+    kind: 'action',
+    icon: 'theme',
+    keywords: ['theme', 'dark', 'light', 'mode', 'appearance', 'color'],
+    featured: true,
+    run: () => {
+      appearance.toggleColorMode(!auth.demoPreview);
+      toasts.info(
+        appearance.resolvedMode === 'dark' ? 'Switched to Dark Mode' : 'Switched to Light Mode',
+      );
+    },
+  });
+
+  // Libraries
+  for (const lib of shell.libraries) {
+    list.push({
+      id: `nav-lib-${lib.id}`,
+      label: lib.name,
+      subtitle: `Library · ${lib.media_type}`,
+      kind: 'navigate',
+      icon: 'navigate',
+      keywords: [lib.name.toLowerCase(), lib.media_type, 'library'],
+      featured: true,
+      run: () => {
+        void router.push(`/library/${lib.id}`);
+      },
+    });
+  }
+
+  // Activity routes
+  for (const item of ACTIVITY_NAV_ITEMS) {
+    if (item.operatorOnly && auth.isRequesterMode) continue;
+    const allowed = item.permissions?.length
+      ? auth.hasAnyPermission(item.permissions)
+      : !item.permission || auth.hasPermission(item.permission);
+    if (!allowed) continue;
+    const label = t(item.labelKey);
+    list.push({
+      id: `nav-act-${item.id}`,
+      label,
+      subtitle: 'Activity',
+      kind: 'navigate',
+      icon: 'navigate',
+      keywords: [label.toLowerCase(), item.id, 'activity'],
+      featured: item.id === 'queue' || item.id === 'discover' || item.id === 'requests',
+      run: () => {
+        void router.push(item.to);
+      },
+    });
+  }
+
+  // All permitted Settings & Account pages
+  for (const group of SETTINGS_NAV_GROUPS) {
+    const groupLabel = t(group.labelKey);
+    for (const item of group.items) {
+      if (item.permissions.length > 0 && !auth.hasAnyPermission(item.permissions)) continue;
+      const label = t(item.labelKey);
+      const desc = t(item.descKey);
+      list.push({
+        id: `nav-set-${item.id}`,
+        label,
+        subtitle: `Settings · ${groupLabel}`,
+        kind: 'settings',
+        icon: 'settings',
+        keywords: [
+          label.toLowerCase(),
+          desc.toLowerCase(),
+          groupLabel.toLowerCase(),
+          'settings',
+          ...item.keywords,
+        ],
+        run: () => {
+          void router.push(item.to);
+        },
+      });
+    }
+  }
+
+  return list;
+});
+
+const matchedCommands = computed<PaletteCommand[]>(() => {
+  const q = commandQuery.value;
+  if (!q) {
+    return allCommands.value.filter((c) => c.featured).slice(0, 6);
+  }
+  const scored = allCommands.value.filter(
+    (c) =>
+      c.label.toLowerCase().includes(q) ||
+      c.subtitle.toLowerCase().includes(q) ||
+      c.keywords.some((kw) => kw.includes(q)),
+  );
+  return scored.slice(0, isCommandMode.value ? 10 : 4);
+});
+
+const flatResults = computed<FlatResult[]>(() => {
+  if (isCommandMode.value) {
+    return matchedCommands.value.map((item) => ({ kind: 'command' as const, item }));
+  }
+  const trimmed = query.value.trim();
+  if (trimmed.length < 2) {
+    return matchedCommands.value.map((item) => ({ kind: 'command' as const, item }));
+  }
+  return [
+    ...inLibrary.value.map((item) => ({ kind: 'library' as const, item })),
+    ...discover.value.map((item) => ({ kind: 'discover' as const, item })),
+    ...people.value.map((item) => ({ kind: 'person' as const, item })),
+    ...matchedCommands.value.map((item) => ({ kind: 'command' as const, item })),
+  ];
+});
+
+const commandOffset = computed(() => {
+  if (isCommandMode.value || query.value.trim().length < 2) return 0;
+  return inLibrary.value.length + discover.value.length + people.value.length;
+});
 const listboxId = `global-search-listbox-${Math.random().toString(36).slice(2, 8)}`;
 
 const activeOptionId = computed(() => {
@@ -161,7 +357,7 @@ function clearQuery(): void {
 
 async function runSearch(raw: string): Promise<void> {
   const trimmed = raw.trim();
-  if (trimmed.length < 2) {
+  if (trimmed.startsWith('>') || trimmed.length < 2) {
     if (abortController) {
       abortController.abort();
       abortController = null;
@@ -264,6 +460,12 @@ function handleDiscoverAction(item: DiscoverSearchMatch): void {
   void router.push(q ? { path: '/search', query: { q } } : { path: '/search' });
 }
 
+function runCommand(cmd: PaletteCommand): void {
+  clearQuery();
+  closeDropdown();
+  cmd.run();
+}
+
 function goToFullSearch(): void {
   const q = query.value.trim();
   closeDropdown();
@@ -299,9 +501,13 @@ function handleKeydown(event: KeyboardEvent): void {
         navigateToLibraryMatch(chosen.item);
       } else if (chosen.kind === 'person') {
         navigateToPersonMatch(chosen.item);
+      } else if (chosen.kind === 'command') {
+        runCommand(chosen.item);
       } else {
         handleDiscoverAction(chosen.item);
       }
+    } else if (isCommandMode.value && matchedCommands.value.length > 0) {
+      runCommand(matchedCommands.value[0]!);
     } else if (query.value.trim().length > 0) {
       goToFullSearch();
     }
@@ -413,29 +619,112 @@ watch(
       </kbd>
     </div>
 
-    <!-- Flat Architectural Search Popover -->
-    <div
-      v-if="open"
-      :id="listboxId"
-      role="listbox"
-      class="absolute left-0 right-0 z-40 mt-1.5 border border-border-strong bg-card rounded-ui shadow-xl max-h-[78dvh] overflow-y-auto"
-    >
+    <!-- Flat Architectural Search & Command Palette Popover -->
+    <Transition name="popover">
       <div
-        v-if="query.trim().length < 2"
-        class="px-3.5 py-3.5 text-sm text-muted"
+        v-if="open"
+        :id="listboxId"
+        role="listbox"
+        class="absolute left-0 right-0 z-40 mt-1.5 border border-border-strong bg-card rounded-ui shadow-xl max-h-[78dvh] overflow-y-auto"
       >
-        {{ t('search.typePrompt') }}
-      </div>
+        <template v-if="isCommandMode">
+          <div class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2">
+            <span class="micro-label inline-flex items-center gap-1.5">
+              <Terminal class="h-3 w-3 text-accent" aria-hidden="true" />
+              COMMANDS &amp; SETTINGS
+            </span>
+            <span class="font-mono text-[11px] tabular-nums text-subtle">{{ matchedCommands.length }}</span>
+          </div>
+          <div v-if="matchedCommands.length === 0" class="px-3.5 py-3.5 text-sm text-muted">
+            No matching commands or settings pages.
+          </div>
+          <div v-else class="divide-y divide-border">
+            <button
+              v-for="(cmd, cIdx) in matchedCommands"
+              :id="`${listboxId}-opt-${cIdx}`"
+              :key="cmd.id"
+              type="button"
+              role="option"
+              data-palette-command
+              :aria-selected="activeIndex === cIdx"
+              class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
+              :class="activeIndex === cIdx ? 'bg-obi text-fg' : 'hover:bg-obi text-fg'"
+              @click="runCommand(cmd)"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-bg text-muted">
+                  <RefreshCw v-if="cmd.icon === 'scan'" class="h-4 w-4" aria-hidden="true" />
+                  <Plus v-else-if="cmd.icon === 'add'" class="h-4 w-4" aria-hidden="true" />
+                  <Sun v-else-if="cmd.icon === 'theme' && appearance.resolvedMode === 'dark'" class="h-4 w-4" aria-hidden="true" />
+                  <Moon v-else-if="cmd.icon === 'theme'" class="h-4 w-4" aria-hidden="true" />
+                  <Settings v-else-if="cmd.icon === 'settings'" class="h-4 w-4" aria-hidden="true" />
+                  <ArrowRight v-else class="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div class="min-w-0">
+                  <div class="text-sm font-medium truncate">{{ cmd.label }}</div>
+                  <div class="text-[11px] text-muted truncate">{{ cmd.subtitle }}</div>
+                </div>
+              </div>
+              <span class="font-mono text-[10px] uppercase text-subtle shrink-0">
+                {{ cmd.kind === 'action' ? 'Action' : 'Jump' }}
+              </span>
+            </button>
+          </div>
+        </template>
 
-      <div v-else-if="loading" class="px-3.5 py-3.5 font-mono text-xs text-muted">
-        {{ t('search.searching') }}
-      </div>
+        <template v-else-if="query.trim().length < 2">
+          <div class="px-3.5 py-2.5 text-xs text-muted border-b border-border">
+            {{ t('search.typePrompt') }} · Prefix with <kbd class="rounded-chip border border-border bg-bg px-1 py-0.5 font-mono text-[10px] text-fg">&gt;</kbd> for commands &amp; settings.
+          </div>
+          <template v-if="matchedCommands.length > 0">
+            <div class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2">
+              <span class="micro-label">QUICK ACTIONS &amp; JUMP</span>
+              <span class="font-mono text-[11px] tabular-nums text-subtle">{{ matchedCommands.length }}</span>
+            </div>
+            <div class="divide-y divide-border">
+              <button
+                v-for="(cmd, cIdx) in matchedCommands"
+                :id="`${listboxId}-opt-${cIdx}`"
+                :key="cmd.id"
+                type="button"
+                role="option"
+                data-palette-command
+                :aria-selected="activeIndex === cIdx"
+                class="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors cursor-pointer"
+                :class="activeIndex === cIdx ? 'bg-obi text-fg' : 'hover:bg-obi text-fg'"
+                @click="runCommand(cmd)"
+              >
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-bg text-muted">
+                    <RefreshCw v-if="cmd.icon === 'scan'" class="h-3.5 w-3.5" aria-hidden="true" />
+                    <Plus v-else-if="cmd.icon === 'add'" class="h-3.5 w-3.5" aria-hidden="true" />
+                    <Sun v-else-if="cmd.icon === 'theme' && appearance.resolvedMode === 'dark'" class="h-3.5 w-3.5" aria-hidden="true" />
+                    <Moon v-else-if="cmd.icon === 'theme'" class="h-3.5 w-3.5" aria-hidden="true" />
+                    <Settings v-else-if="cmd.icon === 'settings'" class="h-3.5 w-3.5" aria-hidden="true" />
+                    <ArrowRight v-else class="h-3.5 w-3.5" aria-hidden="true" />
+                  </span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-medium truncate">{{ cmd.label }}</div>
+                    <div class="text-[11px] text-muted truncate">{{ cmd.subtitle }}</div>
+                  </div>
+                </div>
+                <span class="font-mono text-[10px] uppercase text-subtle shrink-0">
+                  {{ cmd.kind === 'action' ? 'Action' : 'Jump' }}
+                </span>
+              </button>
+            </div>
+          </template>
+        </template>
 
-      <template v-else-if="inLibrary.length === 0 && people.length === 0 && discover.length === 0">
-        <div class="px-3.5 py-3.5 text-sm text-muted">
-          {{ t('search.noResults', { query: query.trim() }) }}
+        <div v-else-if="loading" class="px-3.5 py-3.5 font-mono text-xs text-muted">
+          {{ t('search.searching') }}
         </div>
-      </template>
+
+        <template v-else-if="inLibrary.length === 0 && people.length === 0 && discover.length === 0 && matchedCommands.length === 0">
+          <div class="px-3.5 py-3.5 text-sm text-muted">
+            {{ t('search.noResults', { query: query.trim() }) }}
+          </div>
+        </template>
 
       <template v-else>
         <!-- IN LIBRARY -->
@@ -636,12 +925,55 @@ watch(
             </button>
           </div>
         </template>
+        <!-- QUICK JUMP & SETTINGS -->
+        <template v-if="matchedCommands.length > 0">
+          <div
+            class="flex items-center justify-between border-b border-border bg-obi px-3.5 py-2"
+            :class="inLibrary.length > 0 || discover.length > 0 || people.length > 0 ? 'border-t' : ''"
+          >
+            <span class="micro-label">QUICK JUMP &amp; COMMANDS</span>
+            <span class="font-mono text-[11px] tabular-nums text-subtle">{{ matchedCommands.length }}</span>
+          </div>
+          <div class="divide-y divide-border">
+            <button
+              v-for="(cmd, cIdx) in matchedCommands"
+              :id="`${listboxId}-opt-${commandOffset + cIdx}`"
+              :key="cmd.id"
+              type="button"
+              role="option"
+              data-palette-command
+              :aria-selected="activeIndex === commandOffset + cIdx"
+              class="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
+              :class="activeIndex === commandOffset + cIdx ? 'bg-obi text-fg' : 'hover:bg-obi text-fg'"
+              @click="runCommand(cmd)"
+            >
+              <div class="flex items-center gap-3 min-w-0">
+                <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-bg text-muted">
+                  <RefreshCw v-if="cmd.icon === 'scan'" class="h-4 w-4" aria-hidden="true" />
+                  <Plus v-else-if="cmd.icon === 'add'" class="h-4 w-4" aria-hidden="true" />
+                  <Sun v-else-if="cmd.icon === 'theme' && appearance.resolvedMode === 'dark'" class="h-4 w-4" aria-hidden="true" />
+                  <Moon v-else-if="cmd.icon === 'theme'" class="h-4 w-4" aria-hidden="true" />
+                  <Settings v-else-if="cmd.icon === 'settings'" class="h-4 w-4" aria-hidden="true" />
+                  <ArrowRight v-else class="h-4 w-4" aria-hidden="true" />
+                </span>
+                <div class="min-w-0">
+                  <div class="text-sm font-medium truncate">{{ cmd.label }}</div>
+                  <div class="text-[11px] text-muted truncate">{{ cmd.subtitle }}</div>
+                </div>
+              </div>
+              <span class="font-mono text-[10px] uppercase text-subtle shrink-0">
+                {{ cmd.kind === 'action' ? 'Action' : 'Jump' }}
+              </span>
+            </button>
+          </div>
+        </template>
       </template>
 
       <!-- Footer -->
       <div class="flex items-center justify-between border-t border-border bg-bg px-3.5 py-2.5 font-mono text-xs text-muted">
         <span class="hidden sm:inline">{{ t('search.keyboardHint') }}</span>
         <button
+          v-if="!isCommandMode"
           type="button"
           class="ml-auto font-semibold text-accent hover:underline cursor-pointer"
           @click="goToFullSearch"
@@ -649,6 +981,7 @@ watch(
           {{ t('search.viewAll') }}
         </button>
       </div>
-    </div>
+      </div>
+    </Transition>
   </div>
 </template>

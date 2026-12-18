@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ArrowLeft, PanelLeftClose, Search, Settings, X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
+import UiTooltip from '@/components/primitives/UiTooltip.vue';
 import SidebarMainNav from '@/components/shell/SidebarMainNav.vue';
 import SidebarSettingsNav from '@/components/shell/SidebarSettingsNav.vue';
 import { firstAccessibleSettingsPath } from '@/lib/navigation';
@@ -81,14 +82,16 @@ function exitSettings(): void {
       </template>
 
       <template v-else-if="isCollapsed">
-        <button
-          type="button"
-          class="mx-auto flex h-9 w-9 items-center justify-center rounded-md cursor-pointer"
-          :aria-label="t('nav.expandSidebar')"
-          @click="shell.toggleCollapsed()"
-        >
-          <MarqueeLogo :show-wordmark="false" compact />
-        </button>
+        <UiTooltip :label="t('nav.expandSidebar')" side="right">
+          <button
+            type="button"
+            class="mx-auto flex h-9 w-9 items-center justify-center rounded-md cursor-pointer"
+            :aria-label="t('nav.expandSidebar')"
+            @click="shell.toggleCollapsed()"
+          >
+            <MarqueeLogo :show-wordmark="false" compact />
+          </button>
+        </UiTooltip>
       </template>
 
       <template v-else>
@@ -185,44 +188,53 @@ function exitSettings(): void {
         </span>
       </div>
 
-      <button
+      <UiTooltip
         v-else-if="canAccessSettings"
-        type="button"
-        :aria-label="
+        :label="
           shell.totalHealthCount > 0
             ? t('nav.healthNoticesTooltip', { count: shell.totalHealthCount })
             : t('nav.items.settings')
         "
-        class="relative flex items-center rounded-md transition-colors cursor-pointer text-rail-muted hover:bg-rail-hover hover:text-rail-fg"
-        :class="[
-          isCollapsed ? 'mx-auto h-10 w-10 justify-center p-0' : 'w-full gap-2.5 px-3 text-left text-sm font-medium',
-          mode === 'mobile' ? 'min-h-[40px] py-2' : !isCollapsed ? 'py-1.5' : '',
-        ]"
-        @click="firstAccessibleSettingsRoute && goTo(firstAccessibleSettingsRoute)"
+        :disabled="!isCollapsed"
       >
-        <Settings class="h-4 w-4 shrink-0" />
-        <template v-if="isCollapsed">
-          <span
-            v-if="shell.highestHealthSeverity"
-            class="absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
-            :class="shell.highestHealthSeverity === 'err' ? 'bg-err' : 'bg-warn'"
-          />
-        </template>
-        <template v-else>
-          <span class="flex-1 truncate">{{ t('nav.items.settings') }}</span>
-          <span
-            v-if="shell.totalHealthCount > 0"
-            class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none"
-            :style="
-              shell.highestHealthSeverity === 'err'
-                ? { backgroundColor: 'var(--err-soft)', color: 'var(--err)' }
-                : { backgroundColor: 'var(--warn-soft)', color: 'var(--warn)' }
-            "
-          >
-            {{ shell.totalHealthCount }}
-          </span>
-        </template>
-      </button>
+        <button
+          type="button"
+          :aria-label="
+            shell.totalHealthCount > 0
+              ? t('nav.healthNoticesTooltip', { count: shell.totalHealthCount })
+              : t('nav.items.settings')
+          "
+          class="relative flex items-center rounded-md transition-colors cursor-pointer text-rail-muted hover:bg-rail-hover hover:text-rail-fg"
+          :class="[
+            isCollapsed ? 'mx-auto h-10 w-10 justify-center p-0' : 'w-full gap-2.5 px-3 text-left text-sm font-medium',
+            mode === 'mobile' ? 'min-h-[40px] py-2' : !isCollapsed ? 'py-1.5' : '',
+          ]"
+          @click="firstAccessibleSettingsRoute && goTo(firstAccessibleSettingsRoute)"
+        >
+          <Settings class="h-4 w-4 shrink-0" />
+          <template v-if="isCollapsed">
+            <span
+              v-if="shell.highestHealthSeverity"
+              class="absolute top-1.5 right-1.5 h-2 w-2 rounded-full"
+              :class="shell.highestHealthSeverity === 'err' ? 'bg-err' : 'bg-warn'"
+            />
+          </template>
+          <template v-else>
+            <span class="flex-1 truncate">{{ t('nav.items.settings') }}</span>
+            <span
+              v-if="shell.totalHealthCount > 0"
+              class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none"
+              :style="
+                shell.highestHealthSeverity === 'err'
+                  ? { backgroundColor: 'var(--err-soft)', color: 'var(--err)' }
+                  : { backgroundColor: 'var(--warn-soft)', color: 'var(--warn)' }
+              "
+            >
+              {{ shell.totalHealthCount }}
+            </span>
+          </template>
+        </button>
+      </UiTooltip>
     </div>
   </div>
 </template>

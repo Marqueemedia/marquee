@@ -4026,6 +4026,7 @@ export interface components {
         /** @example 1 */
         BlocklistId: string;
         BrowseFacetsResponse: {
+            content_ratings: components["schemas"]["FacetBucketResponse"][];
             hdr_formats: components["schemas"]["FacetBucketResponse"][];
             labels: components["schemas"]["FacetBucketResponse"][];
             media_types: components["schemas"]["FacetBucketResponse"][];
@@ -4041,6 +4042,7 @@ export interface components {
             available_episode_count: number;
             best_hdr?: string | null;
             best_resolution?: string | null;
+            content_rating?: string | null;
             /** Format: date-time */
             created_at: string;
             cutoff_met: boolean;
@@ -4976,11 +4978,17 @@ export interface components {
         ImportModeDto: "auto" | "hardlink_or_copy" | "copy" | "move";
         IndexerCapabilities: {
             categories: components["schemas"]["IndexerCategory"][];
+            /** @description Supported `t=movie` query parameters advertised by `<caps>` (e.g. `["q", "imdbid", "tmdbid"]`). */
+            movie_search_params?: string[];
+            /** @description Supported `t=search` query parameters advertised by `<caps>` (e.g. `["q"]`). */
+            search_params?: string[];
             server_title?: string | null;
             supports_anime: boolean;
             supports_movies: boolean;
             supports_search: boolean;
             supports_tv: boolean;
+            /** @description Supported `t=tvsearch` query parameters advertised by `<caps>` (e.g. `["q", "tvdbid", "season", "ep"]`). */
+            tv_search_params?: string[];
         };
         IndexerCategory: {
             /** Format: int32 */
@@ -8010,6 +8018,7 @@ export interface components {
             updated_at: string;
         };
         VirtualLibraryRulesDto: {
+            content_ratings?: string[];
             cutoff_met?: boolean | null;
             genre_ids?: components["schemas"]["GenreId"][];
             has_file?: boolean | null;
@@ -11641,6 +11650,7 @@ export interface operations {
                 quality_profile_id?: number | null;
                 resolution?: string | null;
                 hdr?: string | null;
+                content_rating?: string | null;
                 label?: string | null;
                 year_min?: number | null;
                 year_max?: number | null;
@@ -12180,6 +12190,7 @@ export interface operations {
                 media_type?: components["schemas"]["MediaType"] | null;
                 search?: string | null;
                 year?: number | null;
+                content_rating?: string | null;
                 genre?: string | null;
                 collection_id?: number | null;
                 tmdb_id?: number | null;

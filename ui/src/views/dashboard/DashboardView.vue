@@ -60,12 +60,14 @@ import { useAuthStore } from '@/stores/auth';
 import { useDashboardStore } from '@/stores/dashboard';
 import { useJobsStore } from '@/stores/jobs';
 import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 
 const router = useRouter();
 const auth = useAuthStore();
 const shell = useShellStore();
 const jobs = useJobsStore();
 const dashStore = useDashboardStore();
+const toasts = useToastStore();
 
 const loading = ref(true);
 const scanningAll = ref(false);
@@ -268,8 +270,11 @@ async function handleScanAll(): Promise<void> {
   try {
     const res = await scanAllLibraries();
     jobs.track(String(res.job_id), 'library_scan_all');
+    toasts.info('Library scan queued', 'Scanning all libraries in the background.');
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to start library scan.');
+    const msg = errorMessage(err, 'Failed to start library scan.');
+    actionError.value = msg;
+    toasts.error('Scan failed to start', msg);
   } finally {
     scanningAll.value = false;
   }
@@ -366,10 +371,13 @@ async function handleQuickApprove(req: MediaRequestResponse): Promise<void> {
   approvingRequestId.value = String(req.id);
   try {
     await approveRequest(String(req.id), {});
+    toasts.success('Request approved', req.title);
     void shell.refreshRequestsSummary();
     await loadDashboardData({ includeDiscover: false });
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to approve request.');
+    const msg = errorMessage(err, 'Failed to approve request.');
+    actionError.value = msg;
+    toasts.error('Approval failed', msg);
   } finally {
     approvingRequestId.value = null;
   }
@@ -388,8 +396,9 @@ async function handleSyncPlexWatchlist(): Promise<void> {
   syncingPlexWatchlist.value = true;
   try {
     await syncPlexWatchlist();
-  } catch {
-    // ignore transient sync queue errors
+    toasts.info('Plex Watchlist sync queued');
+  } catch (err) {
+    toasts.error('Plex Watchlist sync failed', errorMessage(err, 'Could not trigger Plex sync.'));
   } finally {
     syncingPlexWatchlist.value = false;
   }
@@ -532,9 +541,41 @@ useSseEvent('watchlist.updated', () => {
       :checklist="checklist"
     />
 
-    <div v-if="loading && !dashboard" class="py-16 flex flex-col items-center justify-center gap-2 text-muted">
-      <Loader2 class="h-6 w-6 animate-spin text-accent" />
-      <span class="font-mono text-xs">Loading dashboard…</span>
+    <div
+      v-if="loading && !dashboard"
+      data-dashboard-skeleton
+      role="status"
+      aria-label="Loading dashboard"
+      class="space-y-4"
+    >
+      <span class="sr-only">Loading dashboard…</span>
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div
+          v-for="n in 4"
+          :key="`kpi-sk-${n}`"
+          class="rounded-ui border border-border bg-card p-3.5 space-y-2.5"
+        >
+          <div class="skeleton h-3 w-20 rounded" />
+          <div class="skeleton h-6 w-24 rounded" />
+          <div class="skeleton h-2.5 w-28 rounded" />
+        </div>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div
+          v-for="n in 2"
+          :key="`widget-sk-${n}`"
+          class="rounded-ui border border-border bg-card overflow-hidden"
+        >
+          <div class="border-b border-border bg-obi px-4 py-2.5">
+            <div class="skeleton h-3 w-32 rounded" />
+          </div>
+          <div class="p-4 space-y-3">
+            <div class="skeleton h-10 w-full rounded-ui" />
+            <div class="skeleton h-10 w-full rounded-ui" />
+            <div class="skeleton h-10 w-4/5 rounded-ui" />
+          </div>
+        </div>
+      </div>
     </div>
 
     <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
@@ -690,7 +731,7 @@ useSseEvent('watchlist.updated', () => {
             <button
               v-if="canManageRequests && req.status === 'pending'"
               type="button"
-              class="inline-flex shrink-0 items-center gap-1 rounded bg-ok px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              class="inline-flex shrink-0 items-center gap-1 rounded-ui border border-ok/40 bg-ok-soft px-2.5 py-1 text-[11px] font-medium text-ok hover:bg-ok/20 disabled:opacity-50 cursor-pointer"
               :disabled="approvingRequestId === String(req.id)"
               @click="handleQuickApprove(req)"
             >
@@ -700,7 +741,7 @@ useSseEvent('watchlist.updated', () => {
             </button>
             <span
               v-else
-              class="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 font-mono text-[10px] uppercase text-muted"
+              class="shrink-0 rounded-full bg-obi px-2 py-0.5 font-mono text-[10px] uppercase text-muted"
             >
               {{ req.status.replace('_', ' ') }}
             </span>

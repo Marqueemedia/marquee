@@ -100,6 +100,32 @@ export function cardProgress(c: BrowseTargetCardResponse): string | null {
   return `${c.available_episode_count}/${c.monitored_episode_count}`;
 }
 
+/**
+ * Formats the primary user score (`IMDb ?? TMDB`, matching `BrowseSortField::Rating`)
+ * for compact display when sorting by Rating.
+ */
+export function cardScore(
+  c: BrowseTargetCardResponse,
+): { label: string; title: string } | null {
+  if (typeof c.imdb_rating === 'number' && Number.isFinite(c.imdb_rating)) {
+    const val = c.imdb_rating.toFixed(1);
+    const votes =
+      typeof c.imdb_votes === 'number' && c.imdb_votes > 0
+        ? ` (${c.imdb_votes.toLocaleString()} votes)`
+        : '';
+    return { label: `★ ${val}`, title: `IMDb ${val}/10${votes}` };
+  }
+  if (typeof c.tmdb_rating === 'number' && Number.isFinite(c.tmdb_rating)) {
+    const val = c.tmdb_rating.toFixed(1);
+    const votes =
+      typeof c.tmdb_votes === 'number' && c.tmdb_votes > 0
+        ? ` (${c.tmdb_votes.toLocaleString()} votes)`
+        : '';
+    return { label: `★ ${val}`, title: `TMDB ${val}/10${votes}` };
+  }
+  return null;
+}
+
 export function shelfGridClassForDensity(density: 1 | 2 | 3): string {
   if (density === 1) {
     return 'grid-cols-3 gap-1.5 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 sm:gap-2.5';

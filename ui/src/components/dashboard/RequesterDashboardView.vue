@@ -11,7 +11,6 @@ import {
   Compass,
   Film,
   Inbox,
-  Loader2,
   RefreshCw,
   Tv,
   XCircle,
@@ -40,10 +39,13 @@ import {
 } from '@/api/watchlist';
 import { browseCardTone } from '@/api/search';
 import { useSseEvent } from '@/composables/useSseEvent';
+import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { useToastStore } from '@/stores/toasts';
 
 const router = useRouter();
 const auth = useAuthStore();
+const toasts = useToastStore();
 
 const loading = ref(true);
 const quota = ref<UserQuotaStatusResponse | null>(null);
@@ -105,8 +107,9 @@ async function handleSyncPlex(): Promise<void> {
   syncingPlex.value = true;
   try {
     await syncPlexWatchlist();
-  } catch {
-    // ignore transient sync queue errors
+    toasts.info('Plex Watchlist sync queued');
+  } catch (err) {
+    toasts.error('Plex Watchlist sync failed', errorMessage(err, 'Could not trigger Plex sync.'));
   } finally {
     syncingPlex.value = false;
   }
@@ -161,11 +164,11 @@ async function toggleDiscoverBookmark(entry: DiscoverEntryResponse, ev: Event): 
   ev.stopPropagation();
   const mediaType = entry.media_type === 'tv' ? 'series' : 'movie';
   const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
+  const prevVal = entry.in_watchlist;
+  const nextVal = !prevVal;
+  entry.in_watchlist = nextVal;
   try {
-    if (entry.in_watchlist) {
-      await removeWatchlistItem(mediaType, entry.tmdb_id);
-      entry.in_watchlist = false;
-    } else {
+    if (nextVal) {
       await addWatchlistItem({
         media_type: mediaType,
         tmdb_id: entry.tmdb_id,
@@ -173,12 +176,16 @@ async function toggleDiscoverBookmark(entry: DiscoverEntryResponse, ev: Event): 
         year,
         poster_url: entry.poster_url ?? null,
       });
-      entry.in_watchlist = true;
+      toasts.success('Added to Watchlist', entry.title);
+    } else {
+      await removeWatchlistItem(mediaType, entry.tmdb_id);
+      toasts.info('Removed from Watchlist', entry.title);
     }
     const wl = await listWatchlist({ page: 1, page_size: 20 });
     watchlist.value = wl.items;
-  } catch {
-    // ignore transient errors
+  } catch (err) {
+    entry.in_watchlist = prevVal;
+    toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
   }
 }
 
@@ -196,7 +203,7 @@ function requestStatusTone(status: RequestStatus): string {
     case 'failed':
       return 'bg-err-soft text-err';
     default:
-      return 'bg-surface-2 text-fg-muted';
+      return 'bg-obi text-muted';
   }
 }
 
@@ -212,9 +219,40 @@ useSseEvent('watchlist.updated', () => void loadHome());
 <template>
   <div class="space-y-5 min-w-0">
     <!-- Loading -->
-    <div v-if="loading && !summary" class="py-16 flex flex-col items-center justify-center gap-2 text-muted">
-      <Loader2 class="h-6 w-6 animate-spin text-accent" />
-      <span class="font-mono text-xs">Loading your home…</span>
+    <div
+      v-if="loading && !summary"
+      data-requester-skeleton
+      role="status"
+      aria-label="Loading your home"
+      class="space-y-5"
+    >
+      <span class="sr-only">Loading your home…</span>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div
+          v-for="n in 4"
+          :key="`req-kpi-${n}`"
+          class="rounded-ui border border-border bg-card p-3.5 space-y-2.5"
+        >
+          <div class="skeleton h-3 w-20 rounded" />
+          <div class="skeleton h-6 w-24 rounded" />
+          <div class="skeleton h-2.5 w-32 rounded" />
+        </div>
+      </div>
+      <div class="rounded-ui border border-border bg-card overflow-hidden">
+        <div class="border-b border-border bg-obi px-4 py-2.5">
+          <div class="skeleton h-3 w-28 rounded" />
+        </div>
+        <div class="flex gap-3 overflow-hidden p-4">
+          <div
+            v-for="n in 6"
+            :key="`req-poster-${n}`"
+            class="w-[116px] sm:w-[144px] shrink-0 space-y-2"
+          >
+            <div class="skeleton aspect-[2/3] w-full rounded-ui" />
+            <div class="skeleton h-3 w-4/5 rounded" />
+          </div>
+        </div>
+      </div>
     </div>
 
     <template v-else>
@@ -462,7 +500,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
                 class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
                 :class="
                   entry.in_watchlist
-                    ? 'border-accent bg-accent text-white'
+                    ? 'border-accent bg-accent text-accent-fg'
                     : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
                 "
                 @click="toggleDiscoverBookmark(entry, $event)"

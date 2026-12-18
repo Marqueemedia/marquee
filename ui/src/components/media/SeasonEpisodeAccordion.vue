@@ -467,7 +467,7 @@ async function confirmDeleteFile(): Promise<void> {
           <button
             v-if="canRequest && !canManage && seasonStats(season).owned < seasonStats(season).total"
             type="button"
-            class="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-white hover:opacity-90 transition-opacity cursor-pointer"
+            class="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-[11px] font-medium text-accent-fg hover:opacity-90 transition-opacity cursor-pointer"
             @click.stop="emit('requestSeason', season.season_number)"
           >
             Request Season

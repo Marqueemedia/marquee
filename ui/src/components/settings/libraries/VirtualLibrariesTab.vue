@@ -36,6 +36,7 @@ function summarizeVlibRules(v: VirtualLibraryResponse): string[] {
   }
   if (r.resolutions?.length) out.push(`Res: ${r.resolutions.join(', ')}`);
   if (r.hdr_formats?.length) out.push(`HDR: ${r.hdr_formats.join(', ')}`);
+  if (r.content_ratings?.length) out.push(`Rated: ${r.content_ratings.join(', ')}`);
   if (r.quality_profile_ids?.length) {
     const names = r.quality_profile_ids
       .map((id) => props.profiles.find((p) => Number(p.id) === Number(id))?.name ?? `#${id}`);

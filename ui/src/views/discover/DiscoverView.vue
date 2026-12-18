@@ -32,6 +32,7 @@ import {
 import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { useToastStore } from '@/stores/toasts';
 
 type ShelfId = 'watchlist' | 'trending' | 'digital' | 'theaters' | 'physical' | 'upcoming' | 'tv';
 
@@ -53,6 +54,7 @@ const ALL_SHELVES: ShelfDef[] = [
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
+const toasts = useToastStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 const canCreateRequests = computed(() => auth.canCreateRequests);
 
@@ -335,11 +337,24 @@ function cardStatusTone(entry: DiscoverEntryResponse): 'ok' | 'warn' | 'accent' 
   return 'accent';
 }
 
+function setShelfWatchlistFlag(mediaType: string, tmdbId: number, val: boolean): void {
+  for (const id of Object.keys(shelfData.value) as ShelfId[]) {
+    for (const item of shelfData.value[id]) {
+      if (item.media_type === mediaType && item.tmdb_id === tmdbId) {
+        item.in_watchlist = val;
+      }
+    }
+  }
+}
+
 async function toggleBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<void> {
   ev.stopPropagation();
   const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
   const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
-  const nextVal = !entry.in_watchlist;
+  const prevVal = entry.in_watchlist;
+  const nextVal = !prevVal;
+  // Optimistically flip bookmark across all loaded shelves.
+  setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, nextVal);
   try {
     if (nextVal) {
       await addWatchlistItem({
@@ -349,22 +364,17 @@ async function toggleBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<
         year,
         poster_url: entry.poster_url ?? null,
       });
+      toasts.success('Added to Watchlist', entry.title);
     } else {
       await removeWatchlistItem(mediaType, entry.tmdb_id);
-    }
-    // Sync bookmark flag across all loaded shelves & refresh watchlist shelf.
-    for (const id of Object.keys(shelfData.value) as ShelfId[]) {
-      for (const item of shelfData.value[id]) {
-        if (item.media_type === entry.media_type && item.tmdb_id === entry.tmdb_id) {
-          item.in_watchlist = nextVal;
-        }
-      }
+      toasts.info('Removed from Watchlist', entry.title);
     }
     if (enabledShelves.value.includes('watchlist')) {
       void loadShelf('watchlist', 1, loadSeq);
     }
-  } catch {
-    // ignore transient bookmark errors
+  } catch (err) {
+    setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, prevVal);
+    toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
   }
 }
 
@@ -381,12 +391,15 @@ async function handleSyncPlexWatchlist(): Promise<void> {
   syncingPlex.value = true;
   try {
     await syncPlexWatchlist();
+    toasts.info('Plex Watchlist sync queued');
     await loadShelf('watchlist', 1, loadSeq);
   } catch (err) {
+    const msg = errorMessage(err, 'Failed to trigger Plex Watchlist sync.');
     shelfErrors.value = {
       ...shelfErrors.value,
-      watchlist: errorMessage(err, 'Failed to trigger Plex Watchlist sync.'),
+      watchlist: msg,
     };
+    toasts.error('Plex Watchlist sync failed', msg);
   } finally {
     syncingPlex.value = false;
   }
@@ -535,9 +548,35 @@ watch(
       </RouterLink>
     </div>
 
-    <div v-if="loading" class="py-16 flex flex-col items-center justify-center gap-2 text-muted">
-      <Loader2 class="h-6 w-6 animate-spin text-accent" />
-      <span class="font-mono text-xs">Loading Discover shelves…</span>
+    <div
+      v-if="loading"
+      data-discover-skeleton
+      role="status"
+      aria-label="Loading Discover shelves"
+      class="space-y-4"
+    >
+      <span class="sr-only">Loading Discover shelves…</span>
+      <section
+        v-for="s in 2"
+        :key="`disc-sk-${s}`"
+        class="border border-border bg-card rounded-ui overflow-hidden"
+      >
+        <div class="border-b border-border bg-obi px-4 py-2.5 flex items-center justify-between">
+          <div class="skeleton h-3 w-28 rounded" />
+          <div class="skeleton h-3 w-14 rounded" />
+        </div>
+        <div class="flex gap-3 overflow-hidden p-3 sm:p-4">
+          <div
+            v-for="n in 7"
+            :key="`disc-card-${s}-${n}`"
+            class="w-[116px] sm:w-[144px] md:w-[156px] shrink-0 space-y-2"
+          >
+            <div class="skeleton aspect-[2/3] w-full rounded-ui" />
+            <div class="skeleton h-3 w-4/5 rounded" />
+            <div class="skeleton h-2.5 w-1/2 rounded" />
+          </div>
+        </div>
+      </section>
     </div>
 
     <div
@@ -621,7 +660,7 @@ watch(
               class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
               :class="
                 entry.in_watchlist
-                  ? 'border-accent bg-accent text-white'
+                  ? 'border-accent bg-accent text-accent-fg'
                   : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
               "
               @click="toggleBookmark(entry, $event)"
@@ -755,7 +794,7 @@ watch(
                 class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
                 :class="
                   entry.in_watchlist
-                    ? 'border-accent bg-accent text-white'
+                    ? 'border-accent bg-accent text-accent-fg'
                     : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
                 "
                 @click="toggleBookmark(entry, $event)"

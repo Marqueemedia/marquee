@@ -5,6 +5,7 @@ import { listJobs } from '@/api/system';
 import { isApiClientError } from '@/lib/api';
 import { useAuthStore } from './auth';
 import { useShellStore } from './shell';
+import { useToastStore } from './toasts';
 
 export type TrackedJobState = 'running' | 'completed' | 'failed';
 
@@ -27,6 +28,27 @@ const STALE_RUNNING_MS = 60 * 60_000;
 /** Job kinds that represent library scans (see marquee-core JOB_LIBRARY_* constants). */
 export function isScanJobKind(kind: string): boolean {
   return kind.includes('scan') || kind.includes('rescan');
+}
+
+const JOB_KIND_LABELS: Record<string, string> = {
+  library_scan: 'Library Scan',
+  library_scan_all: 'Scan All Libraries',
+  media_rescan: 'Media Rescan',
+  metadata_refresh: 'Metadata Refresh',
+  metadata_refresh_all: 'Refresh All Metadata',
+  organize_apply: 'Organize & Rename',
+  target_move: 'Move Version',
+  backup_create: 'Database Backup',
+  watchlist_sync: 'Watchlist Sync',
+  plex_watchlist_sync: 'Plex Watchlist Sync',
+};
+
+export function formatJobKind(kind: string): string {
+  if (JOB_KIND_LABELS[kind]) return JOB_KIND_LABELS[kind];
+  return kind
+    .replace(/[._-]+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 /**
@@ -103,12 +125,20 @@ export const useJobsStore = defineStore('jobs', () => {
       });
     });
     shell.onEvent('job.completed', (e: SseEventMap['job.completed']) => {
+      const wasRunning = jobs.value[e.job_id]?.state === 'running';
       upsert(e.job_id, { kind: e.kind, state: 'completed' });
       prune();
+      if (wasRunning) {
+        useToastStore().success(`${formatJobKind(e.kind)} completed`);
+      }
     });
     shell.onEvent('job.failed', (e: SseEventMap['job.failed']) => {
+      const wasRunning = jobs.value[e.job_id]?.state === 'running';
       upsert(e.job_id, { kind: e.kind, state: 'failed', error: e.error });
       prune();
+      if (wasRunning) {
+        useToastStore().error(`${formatJobKind(e.kind)} failed`, e.error || undefined);
+      }
     });
     shell.onEvent('system.resync', () => {
       void hydrateRunning();
@@ -172,8 +202,22 @@ export const useJobsStore = defineStore('jobs', () => {
     return jobs.value[jobId] ?? null;
   }
 
+  const runningJobs = computed(() =>
+    Object.values(jobs.value)
+      .filter((j) => j.state === 'running')
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+
+  const recentFinishedJobs = computed(() =>
+    Object.values(jobs.value)
+      .filter((j) => j.state !== 'running')
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+  );
+
+  const allJobs = computed(() => [...runningJobs.value, ...recentFinishedJobs.value]);
+
   const activeScans = computed(() =>
-    Object.values(jobs.value).filter((j) => j.state === 'running' && isScanJobKind(j.kind)),
+    runningJobs.value.filter((j) => isScanJobKind(j.kind)),
   );
 
   function activeScanForLibrary(libraryId: string | null | undefined): TrackedJob | null {
@@ -181,9 +225,30 @@ export const useJobsStore = defineStore('jobs', () => {
     return activeScans.value.find((j) => j.libraryId === String(libraryId)) ?? null;
   }
 
+  function clearFinished(): void {
+    const next: Record<string, TrackedJob> = {};
+    for (const [id, job] of Object.entries(jobs.value)) {
+      if (job.state === 'running') next[id] = job;
+    }
+    jobs.value = next;
+  }
+
   function reset(): void {
     jobs.value = {};
   }
 
-  return { jobs, wire, hydrateRunning, track, get, activeScans, activeScanForLibrary, reset };
+  return {
+    jobs,
+    wire,
+    hydrateRunning,
+    track,
+    get,
+    runningJobs,
+    recentFinishedJobs,
+    allJobs,
+    activeScans,
+    activeScanForLibrary,
+    clearFinished,
+    reset,
+  };
 });

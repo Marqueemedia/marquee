@@ -3,7 +3,7 @@ import LibraryQuickInspector from '@/components/library/LibraryQuickInspector.vu
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import type { QualityProfileResponse } from '@/api/quality';
 import { formatBytes } from '@/lib/format';
-import { cardProgress, cardStatusLabel, cardTone } from '@/lib/libraryCard';
+import { cardProgress, cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
 defineProps<{
   items: BrowseTargetCardResponse[];
@@ -13,6 +13,7 @@ defineProps<{
   selectedIds: Set<string>;
   profileNames: Record<string, string>;
   profiles: QualityProfileResponse[];
+  showScore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -78,6 +79,20 @@ const emit = defineEmits<{
             <span class="truncate text-xs font-semibold text-fg">{{ card.title }}</span>
             <span v-if="card.year" class="shrink-0 font-mono text-[11px] text-muted tabular-nums">
               {{ card.year }}
+            </span>
+            <span
+              v-if="card.content_rating"
+              class="shrink-0 border border-border bg-bg px-1 py-0.5 font-mono text-[10px] leading-none text-muted rounded-chip"
+            >
+              {{ card.content_rating }}
+            </span>
+            <span
+              v-if="showScore && cardScore(card)"
+              data-card-score
+              :title="cardScore(card)!.title"
+              class="shrink-0 border border-warn/40 bg-warn-soft px-1 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums text-warn rounded-chip"
+            >
+              {{ cardScore(card)!.label }}
             </span>
           </div>
           <div class="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">

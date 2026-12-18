@@ -16,6 +16,7 @@ import { qualityProfileOptionLabel } from '@/lib/quality';
 
 const RESOLUTION_CHIPS = ['2160p', '1080p', '720p', '480p'] as const;
 const HDR_CHIPS = ['DV', 'DV HDR10', 'HDR10+', 'HDR10', 'HLG', 'SDR'] as const;
+const CONTENT_RATING_CHIPS = ['G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'] as const;
 
 const props = defineProps<{
   open: boolean;
@@ -47,6 +48,8 @@ const form = reactive({
   custom_resolutions: '',
   hdr_formats: [] as string[],
   custom_hdr_formats: '',
+  content_ratings: [] as string[],
+  custom_content_ratings: '',
   status: '',
   monitored: 'any' as 'any' | 'true' | 'false',
   has_file: 'any' as 'any' | 'true' | 'false',
@@ -84,6 +87,8 @@ function hydrate(v: VirtualLibraryResponse | null): void {
     form.custom_resolutions = '';
     form.hdr_formats = [];
     form.custom_hdr_formats = '';
+    form.content_ratings = [];
+    form.custom_content_ratings = '';
     form.status = '';
     form.monitored = 'any';
     form.has_file = 'any';
@@ -112,6 +117,11 @@ function hydrate(v: VirtualLibraryResponse | null): void {
   const hdrAll = r.hdr_formats ?? [];
   form.hdr_formats = hdrAll.filter((x) => knownHdr.has(x));
   form.custom_hdr_formats = hdrAll.filter((x) => !knownHdr.has(x)).join(', ');
+
+  const knownRatings = new Set<string>(CONTENT_RATING_CHIPS);
+  const ratingAll = r.content_ratings ?? [];
+  form.content_ratings = ratingAll.filter((x) => knownRatings.has(x));
+  form.custom_content_ratings = ratingAll.filter((x) => !knownRatings.has(x)).join(', ');
 
   form.status = r.status ?? '';
   form.monitored = boolToTri(r.monitored);
@@ -154,6 +164,9 @@ async function save(): Promise<void> {
       genre_ids: [...form.genre_ids],
       resolutions: Array.from(new Set([...form.resolutions, ...split(form.custom_resolutions)])),
       hdr_formats: Array.from(new Set([...form.hdr_formats, ...split(form.custom_hdr_formats)])),
+      content_ratings: Array.from(
+        new Set([...form.content_ratings, ...split(form.custom_content_ratings)]),
+      ),
       status: form.status.trim() || null,
       monitored: triToBool(form.monitored),
       has_file: triToBool(form.has_file),
@@ -251,6 +264,23 @@ async function save(): Promise<void> {
           </div>
           <input v-model="form.custom_hdr_formats" type="text" placeholder="Extra (comma-separated)" class="field font-mono text-base sm:text-xs" />
         </div>
+      </div>
+
+      <div class="space-y-1.5">
+        <span class="micro-label block">Content Ratings</span>
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="rating in CONTENT_RATING_CHIPS"
+            :key="rating"
+            type="button"
+            class="px-2 py-1 rounded-ui border font-mono text-[11px] cursor-pointer"
+            :class="form.content_ratings.includes(rating) ? 'border-accent bg-accent text-accent-fg font-semibold' : 'border-border bg-bg text-muted'"
+            @click="toggleStr(form.content_ratings, rating)"
+          >
+            {{ rating }}
+          </button>
+        </div>
+        <input v-model="form.custom_content_ratings" type="text" placeholder="Extra ratings (comma-separated, e.g. U, 12A)" class="field font-mono text-base sm:text-xs" />
       </div>
 
       <div v-if="profiles.length" class="space-y-1.5">

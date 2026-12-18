@@ -307,7 +307,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
       return 'bg-warn-soft text-warn border-warn/40 hover:border-warn';
     case 'unrequested':
     default:
-      return 'bg-surface-2 text-fg border-hair hover:border-accent/60';
+      return 'bg-obi text-fg border-border hover:border-accent/60';
   }
 }
 </script>
@@ -323,9 +323,9 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
   >
     <div class="space-y-4">
       <!-- Media header summary + Watchlist toggle -->
-      <div class="flex items-start gap-3 rounded-lg border border-hair bg-surface-2/60 p-3">
+      <div class="flex items-start gap-3 rounded-lg border border-border bg-obi/60 p-3">
         <div
-          class="h-20 w-14 shrink-0 overflow-hidden rounded border border-hair bg-surface flex items-center justify-center"
+          class="h-20 w-14 shrink-0 overflow-hidden rounded border border-border bg-card flex items-center justify-center"
         >
           <img
             v-if="posterUrl"
@@ -333,18 +333,18 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             :alt="title"
             class="h-full w-full object-cover"
           />
-          <Film v-else-if="mediaType === 'movie'" class="h-5 w-5 text-fg-muted" />
-          <Sparkles v-else-if="mediaType === 'anime'" class="h-5 w-5 text-fg-muted" />
-          <Tv v-else class="h-5 w-5 text-fg-muted" />
+          <Film v-else-if="mediaType === 'movie'" class="h-5 w-5 text-muted" />
+          <Sparkles v-else-if="mediaType === 'anime'" class="h-5 w-5 text-muted" />
+          <Tv v-else class="h-5 w-5 text-muted" />
         </div>
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-1.5">
             <h4 class="text-sm font-semibold text-fg leading-snug">{{ title }}</h4>
-            <span v-if="year" class="font-mono text-xs text-fg-muted">{{ year }}</span>
+            <span v-if="year" class="font-mono text-xs text-muted">{{ year }}</span>
           </div>
           <div class="mt-1 flex flex-wrap items-center gap-1.5">
             <span
-              class="inline-flex items-center rounded bg-surface px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-fg-muted border border-hair"
+              class="inline-flex items-center rounded bg-card px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-muted border border-border"
             >
               {{ mediaType }}
             </span>
@@ -363,7 +363,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
           :class="
             inWatchlist
               ? 'border-accent/40 bg-accent-soft text-accent'
-              : 'border-hair bg-surface text-fg-muted hover:text-fg'
+              : 'border-border bg-card text-muted hover:text-fg'
           "
           :disabled="watchlistBusy"
           :aria-pressed="inWatchlist"
@@ -377,7 +377,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
       </div>
 
       <!-- Loading state -->
-      <div v-if="loading" class="flex items-center justify-center py-8 text-fg-muted gap-2 text-sm">
+      <div v-if="loading" class="flex items-center justify-center py-8 text-muted gap-2 text-sm">
         <Loader2 class="h-4 w-4 animate-spin" />
         <span>Loading available quality profiles…</span>
       </div>
@@ -405,14 +405,14 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
         <div class="space-y-2">
           <div class="flex items-center justify-between">
             <label class="text-xs font-medium text-fg">Quality Profile</label>
-            <span v-if="selectedProfile" class="text-[11px] text-fg-muted">
+            <span v-if="selectedProfile" class="text-[11px] text-muted">
               {{ selectedProfile.auto_approve ? 'Auto-approved' : 'Requires admin approval' }}
             </span>
           </div>
 
           <div
             v-if="options.profiles.length === 0"
-            class="rounded-lg border border-hair bg-surface-2/60 p-3 text-xs text-fg-muted"
+            class="rounded-lg border border-border bg-obi/60 p-3 text-xs text-muted"
           >
             You don't have access to request any quality profiles for this media type. Ask an
             administrator to grant a profile in Settings → Requests.
@@ -428,7 +428,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
               :class="[
                 String(prof.quality_profile_id) === selectedProfileId
                   ? 'border-accent bg-accent-soft/60'
-                  : 'border-hair bg-surface hover:border-accent/50',
+                  : 'border-border bg-card hover:border-accent/50',
                 !isTv && (prof.already_available || prof.already_requested)
                   ? 'opacity-60 cursor-not-allowed'
                   : 'cursor-pointer',
@@ -461,7 +461,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
                 >
                   <Zap class="h-3 w-3" /> Auto-approve
                 </span>
-                <span v-else class="text-fg-muted">Manual approval</span>
+                <span v-else class="text-muted">Manual approval</span>
               </div>
             </button>
           </div>
@@ -472,28 +472,28 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="text-xs font-medium text-fg">
               Seasons
-              <span v-if="selectedSeasons.length > 0" class="ml-1 font-mono text-fg-muted">
+              <span v-if="selectedSeasons.length > 0" class="ml-1 font-mono text-muted">
                 ({{ selectedSeasons.length }} selected)
               </span>
             </label>
             <div v-if="regularSeasons.length > 0" class="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                class="rounded border border-hair bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg hover:border-accent cursor-pointer"
+                class="rounded border border-border bg-obi px-2 py-0.5 text-[11px] font-medium text-fg hover:border-accent cursor-pointer"
                 @click="selectAllSeasons"
               >
                 All
               </button>
               <button
                 type="button"
-                class="rounded border border-hair bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg hover:border-accent cursor-pointer"
+                class="rounded border border-border bg-obi px-2 py-0.5 text-[11px] font-medium text-fg hover:border-accent cursor-pointer"
                 @click="selectLatestSeason"
               >
                 Latest
               </button>
               <button
                 type="button"
-                class="rounded border border-hair bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:text-fg cursor-pointer"
+                class="rounded border border-border bg-obi px-2 py-0.5 text-[11px] font-medium text-muted hover:text-fg cursor-pointer"
                 @click="clearSeasons"
               >
                 Clear
@@ -501,7 +501,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
               <button
                 v-if="specialSeasons.length > 0"
                 type="button"
-                class="rounded border border-hair bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:text-fg cursor-pointer"
+                class="rounded border border-border bg-obi px-2 py-0.5 text-[11px] font-medium text-muted hover:text-fg cursor-pointer"
                 @click="showSpecials = !showSpecials"
               >
                 {{ showSpecials ? 'Hide Specials' : 'Specials' }}
@@ -511,7 +511,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
 
           <div
             v-if="visibleSeasons.length === 0"
-            class="rounded-lg border border-hair bg-surface-2/60 p-3 text-xs text-fg-muted"
+            class="rounded-lg border border-border bg-obi/60 p-3 text-xs text-muted"
           >
             Season metadata isn't synced yet — submitting will request all available seasons once
             metadata loads.
@@ -526,7 +526,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
               class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors"
               :class="[
                 selectedSeasons.includes(s.season_number)
-                  ? 'border-accent bg-accent text-white cursor-pointer'
+                  ? 'border-accent bg-accent text-accent-fg cursor-pointer'
                   : `${seasonBadgeTone(seasonStatusForSelectedProfile(s.season_number))} ${
                       isSeasonSelectable(s.season_number) ? 'cursor-pointer' : ''
                     }`,
@@ -557,11 +557,11 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             </button>
           </div>
 
-          <label class="flex items-center gap-2 text-xs text-fg-muted cursor-pointer select-none pt-1">
+          <label class="flex items-center gap-2 text-xs text-muted cursor-pointer select-none pt-1">
             <input
               v-model="monitorFutureSeasons"
               type="checkbox"
-              class="h-4 w-4 rounded border-hair accent-accent"
+              class="h-4 w-4 rounded border-border accent-accent"
             />
             <span>Also monitor future seasons when announced</span>
           </label>
@@ -570,7 +570,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
         <!-- Optional requester note -->
         <div v-if="options.allow_requester_note && options.profiles.length > 0" class="space-y-1.5">
           <label for="request-note-input" class="text-xs font-medium text-fg">
-            Note <span class="font-normal text-fg-muted">(optional)</span>
+            Note <span class="font-normal text-muted">(optional)</span>
           </label>
           <textarea
             id="request-note-input"
@@ -578,7 +578,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
             rows="2"
             maxlength="500"
             placeholder="Optional note for the admin (e.g., preferred release or audio)…"
-            class="w-full rounded-md border border-hair bg-surface-2 px-3 py-2 text-base sm:text-sm text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+            class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>
 
@@ -589,7 +589,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
           :class="
             quotaExceeded
               ? 'border-err/40 bg-err-soft text-err'
-              : 'border-hair bg-surface-2/60 text-fg-muted'
+              : 'border-border bg-obi/60 text-muted'
           "
         >
           <span v-if="activeQuotaBucket.unlimited" class="font-medium text-fg">
@@ -621,7 +621,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
       <div class="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
-          class="rounded-md border border-hair bg-surface px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface-2 cursor-pointer"
+          class="rounded-md border border-border bg-card px-3.5 py-2 text-sm font-medium text-fg hover:bg-obi cursor-pointer"
           :disabled="submitting"
           @click="emit('close')"
         >
@@ -629,7 +629,7 @@ function seasonBadgeTone(status: SeasonRequestOptionStatusDto): string {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50"
+          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-fg transition-opacity disabled:opacity-50"
           :class="canSubmit ? 'cursor-pointer hover:opacity-90' : 'cursor-not-allowed'"
           :disabled="!canSubmit"
           @click="handleSubmit"

@@ -152,6 +152,8 @@ pub struct VirtualLibraryRulesDto {
     #[serde(default)]
     pub hdr_formats: Vec<String>,
     #[serde(default)]
+    pub content_ratings: Vec<String>,
+    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub year_min: Option<i32>,
@@ -173,6 +175,7 @@ impl From<VirtualLibraryRules> for VirtualLibraryRulesDto {
             cutoff_met: r.cutoff_met,
             resolutions: r.resolutions,
             hdr_formats: r.hdr_formats,
+            content_ratings: r.content_ratings,
             status: r.status,
             year_min: r.year_min,
             year_max: r.year_max,
@@ -193,6 +196,7 @@ impl From<VirtualLibraryRulesDto> for VirtualLibraryRules {
             cutoff_met: r.cutoff_met,
             resolutions: r.resolutions,
             hdr_formats: r.hdr_formats,
+            content_ratings: r.content_ratings,
             status: r.status,
             year_min: r.year_min,
             year_max: r.year_max,
@@ -264,6 +268,7 @@ pub struct BrowseQueryParams {
     pub quality_profile_id: Option<i64>,
     pub resolution: Option<String>,
     pub hdr: Option<String>,
+    pub content_rating: Option<String>,
     pub label: Option<String>,
     pub year_min: Option<i32>,
     pub year_max: Option<i32>,
@@ -287,6 +292,7 @@ pub struct BrowseTargetCardResponse {
     pub title: String,
     pub sort_title: String,
     pub year: Option<i32>,
+    pub content_rating: Option<String>,
     pub tmdb_rating: Option<f64>,
     pub tmdb_votes: Option<i32>,
     pub imdb_rating: Option<f64>,
@@ -317,6 +323,7 @@ impl From<BrowseTargetCard> for BrowseTargetCardResponse {
             title: c.title,
             sort_title: c.sort_title,
             year: c.year,
+            content_rating: c.content_rating,
             tmdb_rating: c.tmdb_rating,
             tmdb_votes: c.tmdb_votes,
             imdb_rating: c.imdb_rating,
@@ -359,6 +366,7 @@ pub struct BrowseFacetsResponse {
     pub media_types: Vec<FacetBucketResponse>,
     pub resolutions: Vec<FacetBucketResponse>,
     pub hdr_formats: Vec<FacetBucketResponse>,
+    pub content_ratings: Vec<FacetBucketResponse>,
     pub statuses: Vec<FacetBucketResponse>,
     pub labels: Vec<FacetBucketResponse>,
     pub monitored_count: u64,
@@ -371,6 +379,7 @@ impl From<BrowseFacets> for BrowseFacetsResponse {
             media_types: f.media_types.into_iter().map(Into::into).collect(),
             resolutions: f.resolutions.into_iter().map(Into::into).collect(),
             hdr_formats: f.hdr_formats.into_iter().map(Into::into).collect(),
+            content_ratings: f.content_ratings.into_iter().map(Into::into).collect(),
             statuses: f.statuses.into_iter().map(Into::into).collect(),
             labels: f.labels.into_iter().map(Into::into).collect(),
             monitored_count: f.monitored_count,
@@ -647,6 +656,7 @@ fn validate_virtual_library_body(body: &SaveVirtualLibraryBody) -> Result<(), Ap
         ("rules.quality_profile_ids", body.rules.quality_profile_ids.len()),
         ("rules.resolutions", body.rules.resolutions.len()),
         ("rules.hdr_formats", body.rules.hdr_formats.len()),
+        ("rules.content_ratings", body.rules.content_ratings.len()),
     ] {
         if len > MAX_VL_LIST {
             return Err(ApiError::validation(
@@ -729,6 +739,7 @@ async fn browse_libraries(
     validate_opt_filter_text("status", params.status.as_deref())?;
     validate_opt_filter_text("resolution", params.resolution.as_deref())?;
     validate_opt_filter_text("hdr", params.hdr.as_deref())?;
+    validate_opt_filter_text("content_rating", params.content_rating.as_deref())?;
     validate_opt_filter_text("label", params.label.as_deref())?;
     validate_opt_filter_text("starts_with", params.starts_with.as_deref())?;
     let sort_by = match params.sort_by.as_deref() {
@@ -763,6 +774,7 @@ async fn browse_libraries(
             quality_profile_id: params.quality_profile_id.map(QualityProfileId::new),
             resolution: params.resolution,
             hdr: params.hdr,
+            content_rating: params.content_rating,
             label: params.label,
             year_min: params.year_min,
             year_max: params.year_max,

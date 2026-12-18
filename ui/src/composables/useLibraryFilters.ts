@@ -68,6 +68,7 @@ export function useLibraryFilters(opts: {
   const filterProfileId = ref(queryStr('profile'));
   const filterResolution = ref(queryStr('res'));
   const filterHdr = ref(queryStr('hdr'));
+  const filterContentRating = ref(queryStr('rating'));
   const filterGenreId = ref(queryStr('genre'));
   const filterPersonId = ref(queryStr('person'));
   const filterTagId = ref(queryStr('tag'));
@@ -102,6 +103,7 @@ export function useLibraryFilters(opts: {
     if (filterProfileId.value) n++;
     if (filterResolution.value) n++;
     if (filterHdr.value) n++;
+    if (filterContentRating.value) n++;
     if (filterGenreId.value) n++;
     if (filterPersonId.value) n++;
     if (filterTagId.value) n++;
@@ -159,6 +161,7 @@ export function useLibraryFilters(opts: {
       quality_profile_id: filterProfileId.value ? Number(filterProfileId.value) : undefined,
       resolution: filterResolution.value || undefined,
       hdr: filterHdr.value || undefined,
+      content_rating: filterContentRating.value || undefined,
       label: filterLabel.value || undefined,
       genre_id: filterGenreId.value ? Number(filterGenreId.value) : undefined,
       person_id: filterPersonId.value ? Number(filterPersonId.value) : undefined,
@@ -184,6 +187,7 @@ export function useLibraryFilters(opts: {
     if (filterProfileId.value) nextQuery.profile = filterProfileId.value;
     if (filterResolution.value) nextQuery.res = filterResolution.value;
     if (filterHdr.value) nextQuery.hdr = filterHdr.value;
+    if (filterContentRating.value) nextQuery.rating = filterContentRating.value;
     if (filterGenreId.value) nextQuery.genre = filterGenreId.value;
     if (filterPersonId.value) nextQuery.person = filterPersonId.value;
     if (filterTagId.value) nextQuery.tag = filterTagId.value;
@@ -217,6 +221,7 @@ export function useLibraryFilters(opts: {
       filterProfileId.value = queryStr('profile');
       filterResolution.value = queryStr('res');
       filterHdr.value = queryStr('hdr');
+      filterContentRating.value = queryStr('rating');
       filterGenreId.value = queryStr('genre');
       filterPersonId.value = queryStr('person');
       filterTagId.value = queryStr('tag');
@@ -245,6 +250,7 @@ export function useLibraryFilters(opts: {
     filterProfileId.value = '';
     filterResolution.value = '';
     filterHdr.value = '';
+    filterContentRating.value = '';
     filterGenreId.value = '';
     filterPersonId.value = '';
     filterTagId.value = '';
@@ -298,6 +304,7 @@ export function useLibraryFilters(opts: {
     filterProfileId,
     filterResolution,
     filterHdr,
+    filterContentRating,
     filterGenreId,
     filterPersonId,
     filterTagId,

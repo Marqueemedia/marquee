@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { formatBytes } from '@/lib/format';
-import { cardStatusLabel, cardTone } from '@/lib/libraryCard';
+import { cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
 defineProps<{
   items: BrowseTargetCardResponse[];
@@ -10,6 +10,7 @@ defineProps<{
   profileNames: Record<string, string>;
   selectMode: boolean;
   selectedIds: Set<string>;
+  showScore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -84,6 +85,20 @@ const emit = defineEmits<{
             </span>
             <span class="px-1.5 py-0.5 border border-border bg-bg rounded-chip uppercase">
               {{ card.media_type }}
+            </span>
+            <span
+              v-if="card.content_rating"
+              class="px-1.5 py-0.5 border border-border bg-bg rounded-chip"
+            >
+              {{ card.content_rating }}
+            </span>
+            <span
+              v-if="showScore && cardScore(card)"
+              data-card-score
+              :title="cardScore(card)!.title"
+              class="px-1.5 py-0.5 border border-warn/40 bg-warn-soft text-warn font-semibold tabular-nums rounded-chip"
+            >
+              {{ cardScore(card)!.label }}
             </span>
             <span v-if="card.label" class="px-1.5 py-0.5 border border-border bg-bg rounded-chip">
               {{ card.label }}

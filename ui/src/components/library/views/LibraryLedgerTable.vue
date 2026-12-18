@@ -2,7 +2,7 @@
 import { RouterLink } from 'vue-router';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 import { formatBytes } from '@/lib/format';
-import { cardProgress, cardStatusLabel, cardTone } from '@/lib/libraryCard';
+import { cardProgress, cardScore, cardStatusLabel, cardTone } from '@/lib/libraryCard';
 
 defineProps<{
   items: BrowseTargetCardResponse[];
@@ -11,6 +11,7 @@ defineProps<{
   selectMode: boolean;
   selectedIds: Set<string>;
   allLoadedSelected: boolean;
+  showScore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -72,9 +73,19 @@ const emit = defineEmits<{
                   class="h-9 w-6 shrink-0 border border-border object-cover rounded-ui"
                 />
                 <div class="min-w-0">
-                  <div class="truncate font-semibold text-fg">{{ card.title }}</div>
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="truncate font-semibold text-fg">{{ card.title }}</span>
+                    <span
+                      v-if="showScore && cardScore(card)"
+                      data-card-score
+                      :title="cardScore(card)!.title"
+                      class="shrink-0 border border-warn/40 bg-warn-soft px-1 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-warn rounded-chip"
+                    >
+                      {{ cardScore(card)!.label }}
+                    </span>
+                  </div>
                   <div class="font-mono text-[10px] text-muted tabular-nums">
-                    {{ card.year || '—' }} · {{ card.media_type.toUpperCase() }}
+                    {{ card.year || '—' }} · {{ card.media_type.toUpperCase() }}{{ card.content_rating ? ` · ${card.content_rating}` : '' }}
                   </div>
                 </div>
               </div>
@@ -135,12 +146,22 @@ const emit = defineEmits<{
           class="min-w-0 flex-1 space-y-0.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-accent rounded-ui"
           @click="selectMode ? emit('toggleSelect', String(card.version_target_id)) : emit('openCard', card)"
         >
-          <div class="truncate text-xs font-semibold text-fg">{{ card.title }}</div>
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="truncate text-xs font-semibold text-fg">{{ card.title }}</span>
+            <span
+              v-if="showScore && cardScore(card)"
+              data-card-score
+              :title="cardScore(card)!.title"
+              class="shrink-0 border border-warn/40 bg-warn-soft px-1 py-0.2 font-mono text-[10px] font-semibold tabular-nums text-warn rounded-chip"
+            >
+              {{ cardScore(card)!.label }}
+            </span>
+          </div>
           <div class="font-mono text-[10px] text-muted tabular-nums">
             <template v-if="!libraryId && libraryNames[String(card.library_id)]">
               {{ libraryNames[String(card.library_id)] }} ·
             </template>
-            {{ card.year || '—' }} · {{ card.best_resolution || cardStatusLabel(card) }} ·
+            {{ card.year || '—' }}{{ card.content_rating ? ` · ${card.content_rating}` : '' }} · {{ card.best_resolution || cardStatusLabel(card) }} ·
             {{ card.total_size_bytes > 0 ? formatBytes(card.total_size_bytes) : '0 B' }}
           </div>
         </button>

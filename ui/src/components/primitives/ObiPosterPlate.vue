@@ -7,6 +7,9 @@ const props = withDefaults(
   defineProps<{
     title: string;
     year?: number | string | null;
+    contentRating?: string | null;
+    score?: string | null;
+    scoreTitle?: string | null;
     posterUrl?: string | null;
     mediaType?: string | null;
     status?: LifecycleTone;
@@ -20,6 +23,9 @@ const props = withDefaults(
   }>(),
   {
     year: null,
+    contentRating: null,
+    score: null,
+    scoreTitle: null,
     posterUrl: null,
     mediaType: null,
     status: 'muted',
@@ -117,13 +123,21 @@ function handlePlateClick(): void {
         class="pointer-events-none absolute inset-0 bg-accent/20 transition-colors"
       />
 
-      <!-- Top-left: Monitored status dot (v1 style) -->
+      <!-- Top-left: Monitored status dot + optional rating score pill -->
       <div class="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5">
         <span
           class="h-2.5 w-2.5 rounded-full border border-black/50 shadow-xs"
           :class="monitored ? 'bg-emerald-500' : 'bg-zinc-500/80'"
           aria-hidden="true"
         />
+        <span
+          v-if="score"
+          data-obi-score
+          :title="scoreTitle ?? undefined"
+          class="inline-flex items-center rounded-md border border-border/60 bg-bg/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-warn backdrop-blur-xs shadow-xs"
+        >
+          {{ score }}
+        </span>
       </div>
 
       <!-- Top-right: Frosted quality / version badge (v1 style) -->
@@ -192,7 +206,7 @@ function handlePlateClick(): void {
       </div>
 
       <div
-        v-if="versions.length > 0 || year || !monitored || progress || metaRight"
+        v-if="versions.length > 0 || year || contentRating || !monitored || progress || metaRight"
         data-obi-meta-row
         class="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0"
       >
@@ -211,7 +225,7 @@ function handlePlateClick(): void {
         </div>
 
         <div
-          v-if="year || !monitored || progress || metaRight"
+          v-if="year || contentRating || !monitored || progress || metaRight"
           class="ml-auto flex items-center gap-1.5 shrink-0"
         >
           <EyeOff
@@ -219,6 +233,13 @@ function handlePlateClick(): void {
             class="h-3 w-3 text-subtle"
             aria-hidden="true"
           />
+          <span
+            v-if="contentRating"
+            data-obi-content-rating
+            class="border border-border bg-obi px-1 py-0.5 font-mono text-[9px] leading-none text-muted rounded-chip"
+          >
+            {{ contentRating }}
+          </span>
           <span
             v-if="progress || metaRight"
             class="font-mono text-[10px] tabular-nums text-muted"

@@ -2,18 +2,21 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { onClickOutside, onKeyStroke } from '@vueuse/core';
+import { TooltipProvider } from 'reka-ui';
 import {
   ChevronDown,
   LogOut,
   Menu,
   Moon,
   Palette,
+  Search,
   Sun,
   User,
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
+import UiTooltip from '@/components/primitives/UiTooltip.vue';
 import type { DiscoverSearchMatch } from '@/api/search';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
@@ -22,7 +25,10 @@ import { useAppearanceStore } from '@/stores/appearance';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 import GlobalSearch from './GlobalSearch.vue';
+import MobileBottomNav from './MobileBottomNav.vue';
 import SidebarNav from './SidebarNav.vue';
+import ToastViewport from './ToastViewport.vue';
+import TopbarJobsMenu from './TopbarJobsMenu.vue';
 
 const { t } = useI18n();
 const route = useRoute();
@@ -49,6 +55,13 @@ function openGlobalAdd(item: DiscoverSearchMatch): void {
   if (auth.canCreateRequests) {
     globalRequestTarget.value = item;
     globalRequestOpen.value = true;
+  }
+}
+
+function openGlobalAddBlank(): void {
+  if (auth.hasPermission('library.manage') && auth.canWrite) {
+    globalAddTarget.value = null;
+    globalAddOpen.value = true;
   }
 }
 
@@ -114,7 +127,8 @@ async function handleSignOut(): Promise<void> {
 </script>
 
 <template>
-  <div class="flex min-h-dvh w-full bg-bg text-fg">
+  <TooltipProvider :delay-duration="220">
+    <div class="flex min-h-dvh w-full bg-bg text-fg">
     <a
       href="#main-content"
       class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:border focus:border-accent focus:bg-card focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-fg focus:rounded-ui"
@@ -163,20 +177,40 @@ async function handleSignOut(): Promise<void> {
 
         <!-- Center: Unified Command Search (Desktop md+) -->
         <div class="hidden md:block flex-1 max-w-2xl min-w-0">
-          <GlobalSearch variant="desktop" @add-discover="openGlobalAdd" />
+          <GlobalSearch
+            variant="desktop"
+            @add-discover="openGlobalAdd"
+            @open-add-title="openGlobalAddBlank"
+          />
         </div>
 
-        <!-- Right: Quick Dark/Light Toggle + User Menu -->
+        <!-- Right: Mobile Search Trigger + Background Jobs Pill + Quick Dark/Light Toggle + User Menu -->
         <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
-            class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border border-border bg-card text-muted hover:bg-obi hover:text-fg rounded-md shadow-xs cursor-pointer transition-colors"
-            :aria-label="t('nav.toggleTheme')"
-            @click="appearance.toggleColorMode(!auth.demoPreview)"
+            data-mobile-search-trigger
+            class="flex h-10 w-10 items-center justify-center border border-border bg-card text-muted hover:bg-obi hover:text-fg rounded-md shadow-xs cursor-pointer transition-colors md:hidden"
+            :class="shell.mobileSearchOpen ? 'border-accent text-accent bg-accent-soft' : ''"
+            :aria-label="t('search.placeholder')"
+            :aria-expanded="shell.mobileSearchOpen"
+            @click="shell.setMobileSearch(!shell.mobileSearchOpen)"
           >
-            <Sun v-if="appearance.resolvedMode === 'dark'" class="h-4 w-4" />
-            <Moon v-else class="h-4 w-4" />
+            <Search class="h-4 w-4" />
           </button>
+
+          <TopbarJobsMenu />
+
+          <UiTooltip :label="t('nav.toggleTheme')" side="bottom">
+            <button
+              type="button"
+              class="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center border border-border bg-card text-muted hover:bg-obi hover:text-fg rounded-md shadow-xs cursor-pointer transition-colors"
+              :aria-label="t('nav.toggleTheme')"
+              @click="appearance.toggleColorMode(!auth.demoPreview)"
+            >
+              <Sun v-if="appearance.resolvedMode === 'dark'" class="h-4 w-4" />
+              <Moon v-else class="h-4 w-4" />
+            </button>
+          </UiTooltip>
 
           <!-- User Menu -->
           <div ref="userMenuRef" class="relative">
@@ -198,11 +232,12 @@ async function handleSignOut(): Promise<void> {
             </button>
 
             <!-- v1 Elevated User Popover -->
-            <div
-              v-if="userMenuOpen"
-              class="absolute right-0 z-40 mt-2 w-60 border border-border bg-card rounded-xl shadow-lg overflow-hidden"
-              role="menu"
-            >
+            <Transition name="popover">
+              <div
+                v-if="userMenuOpen"
+                class="absolute right-0 z-40 mt-2 w-60 border border-border bg-card rounded-xl shadow-lg overflow-hidden"
+                role="menu"
+              >
               <div class="border-b border-border p-3">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-semibold text-fg truncate">
@@ -264,15 +299,28 @@ async function handleSignOut(): Promise<void> {
                   <span>{{ t('nav.items.signOut') }}</span>
                 </button>
               </div>
-            </div>
+              </div>
+            </Transition>
           </div>
         </div>
       </header>
 
-      <!-- Always-Visible Mobile Search Bar (16px font-size prevents iOS Safari zoom) -->
-      <div class="border-b border-border bg-rail px-3 py-2 md:hidden shrink-0">
-        <GlobalSearch variant="mobile" @add-discover="openGlobalAdd" />
-      </div>
+      <!-- Expandable Mobile Search Bar (reclaims vertical space when closed; 16px floor prevents iOS zoom) -->
+      <Transition name="popover">
+        <div
+          v-if="shell.mobileSearchOpen"
+          data-mobile-search-bar
+          class="border-b border-border bg-rail px-3 py-2 md:hidden shrink-0"
+        >
+          <GlobalSearch
+            variant="mobile"
+            :autofocus="true"
+            @close="shell.setMobileSearch(false)"
+            @add-discover="openGlobalAdd"
+            @open-add-title="openGlobalAddBlank"
+          />
+        </div>
+      </Transition>
 
       <!-- Global Read-Only Safe Mode Banner -->
       <div
@@ -303,33 +351,38 @@ async function handleSignOut(): Promise<void> {
       </div>
 
       <!-- Main Workspace Canvas -->
-      <main id="main-content" tabindex="-1" class="flex-1 min-w-0 p-4 sm:p-6 outline-none">
+      <main id="main-content" tabindex="-1" class="flex-1 min-w-0 p-4 pb-20 sm:p-6 sm:pb-20 md:pb-6 outline-none">
         <slot />
       </main>
     </div>
 
+    <MobileBottomNav />
+
     <!-- Mobile Slide-Over Navigation Drawer (< md) -->
     <Teleport to="body">
-      <div
-        v-if="shell.mobileDrawerOpen"
-        class="fixed inset-0 z-50 flex md:hidden"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="t('nav.openMenu')"
-      >
+      <Transition name="drawer-left">
         <div
-          ref="mobileDrawerPanelRef"
-          tabindex="-1"
-          class="relative z-10 h-dvh w-72 max-w-[85vw] border-r border-rail-border bg-rail shadow-xl pb-[env(safe-area-inset-bottom)] outline-none"
+          v-if="shell.mobileDrawerOpen"
+          class="fixed inset-0 z-50 flex md:hidden"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t('nav.openMenu')"
         >
-          <SidebarNav mode="mobile" @navigate="shell.setMobileDrawer(false)" />
+          <div
+            ref="mobileDrawerPanelRef"
+            data-drawer-panel
+            tabindex="-1"
+            class="relative z-10 h-dvh w-72 max-w-[85vw] border-r border-rail-border bg-rail shadow-xl pb-[env(safe-area-inset-bottom)] outline-none"
+          >
+            <SidebarNav mode="mobile" @navigate="shell.setMobileDrawer(false)" />
+          </div>
+          <div
+            class="flex-1 bg-black/50 backdrop-blur-xs"
+            aria-hidden="true"
+            @click="shell.setMobileDrawer(false)"
+          />
         </div>
-        <div
-          class="flex-1 bg-black/50 backdrop-blur-xs"
-          aria-hidden="true"
-          @click="shell.setMobileDrawer(false)"
-        />
-      </div>
+      </Transition>
     </Teleport>
 
     <AddMediaModal
@@ -351,5 +404,8 @@ async function handleSignOut(): Promise<void> {
       :poster-url="globalRequestTarget.poster_url ?? null"
       @close="globalRequestOpen = false"
     />
-  </div>
+
+    <ToastViewport />
+    </div>
+  </TooltipProvider>
 </template>

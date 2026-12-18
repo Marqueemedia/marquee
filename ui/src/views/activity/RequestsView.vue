@@ -21,6 +21,7 @@ import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
+import UiSelect from '@/components/primitives/UiSelect.vue';
 import type { PageTabItem } from '@/components/primitives/types';
 import {
   approveRequest,
@@ -39,11 +40,13 @@ import { useSseEvent } from '@/composables/useSseEvent';
 import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 
 type RequestTabId = 'pending' | 'all' | 'mine';
 
 const auth = useAuthStore();
 const shell = useShellStore();
+const toasts = useToastStore();
 
 const canManage = computed(() => auth.canManageRequests);
 const activeTab = ref<RequestTabId>(auth.hasPermission('requests.manage') ? 'pending' : 'mine');
@@ -148,14 +151,27 @@ useSseEvent('request.updated', () => {
 });
 
 async function handleApprove(req: MediaRequestResponse): Promise<void> {
+  const prevItems = items.value.slice();
+  const prevStatus = req.status;
   busyId.value = String(req.id);
   actionError.value = '';
+  // Optimistically reflect approval immediately
+  if (activeTab.value === 'pending') {
+    items.value = items.value.filter((i) => String(i.id) !== String(req.id));
+  } else {
+    req.status = 'approved';
+  }
   try {
     await approveRequest(String(req.id), {});
+    toasts.success('Request approved', req.title);
     void shell.refreshRequestsSummary();
     await loadData(false);
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to approve request.');
+    req.status = prevStatus;
+    items.value = prevItems;
+    const msg = errorMessage(err, 'Failed to approve request.');
+    actionError.value = msg;
+    toasts.error('Approval failed', msg);
   } finally {
     busyId.value = null;
   }
@@ -170,15 +186,19 @@ async function confirmDecline(): Promise<void> {
   if (!declineTarget.value || declining.value) return;
   declining.value = true;
   actionError.value = '';
+  const declinedTitle = declineTarget.value.title;
   try {
     await declineRequest(String(declineTarget.value.id), {
       reason: declineReason.value.trim() || null,
     });
     declineTarget.value = null;
+    toasts.info('Request declined', declinedTitle);
     void shell.refreshRequestsSummary();
     await loadData(false);
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to decline request.');
+    const msg = errorMessage(err, 'Failed to decline request.');
+    actionError.value = msg;
+    toasts.error('Decline failed', msg);
   } finally {
     declining.value = false;
   }
@@ -189,10 +209,13 @@ async function handleRetry(req: MediaRequestResponse): Promise<void> {
   actionError.value = '';
   try {
     await retryRequest(String(req.id));
+    toasts.info('Request retry queued', req.title);
     void shell.refreshRequestsSummary();
     await loadData(false);
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to retry request.');
+    const msg = errorMessage(err, 'Failed to retry request.');
+    actionError.value = msg;
+    toasts.error('Retry failed', msg);
   } finally {
     busyId.value = null;
   }
@@ -202,17 +225,39 @@ async function confirmDeleteOrCancel(): Promise<void> {
   if (!deleteTarget.value || deleting.value) return;
   deleting.value = true;
   actionError.value = '';
+  const removedTitle = deleteTarget.value.title;
   try {
     await cancelOrDeleteRequest(String(deleteTarget.value.id));
     deleteTarget.value = null;
+    toasts.info(canManage.value ? 'Request deleted' : 'Request cancelled', removedTitle);
     void shell.refreshRequestsSummary();
     await loadData(false);
   } catch (err) {
-    actionError.value = errorMessage(err, 'Failed to update request.');
+    const msg = errorMessage(err, 'Failed to update request.');
+    actionError.value = msg;
+    toasts.error('Update failed', msg);
   } finally {
     deleting.value = false;
   }
 }
+
+const STATUS_FILTER_OPTIONS = [
+  { value: '', label: 'All statuses' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'processing', label: 'Processing' },
+  { value: 'partially_available', label: 'Partially Available' },
+  { value: 'available', label: 'Available' },
+  { value: 'declined', label: 'Declined' },
+  { value: 'cancelled', label: 'Cancelled' },
+  { value: 'failed', label: 'Failed' },
+];
+
+const MEDIA_TYPE_FILTER_OPTIONS = [
+  { value: '', label: 'All types' },
+  { value: 'movie', label: 'Movies' },
+  { value: 'series', label: 'Series' },
+  { value: 'anime', label: 'Anime' },
+];
 
 function statusPillClass(status: RequestStatus): string {
   switch (status) {
@@ -229,7 +274,7 @@ function statusPillClass(status: RequestStatus): string {
       return 'bg-err-soft text-err';
     case 'cancelled':
     default:
-      return 'bg-surface-2 text-fg-muted';
+      return 'bg-obi text-muted';
   }
 }
 
@@ -274,36 +319,24 @@ function formatDate(iso: string): string {
 
       <template #right>
         <div class="flex flex-wrap items-center gap-2">
-          <select
+          <UiSelect
             v-if="activeTab !== 'pending'"
             v-model="statusFilter"
+            :options="STATUS_FILTER_OPTIONS"
             aria-label="Filter by status"
-            class="rounded-md border border-hair bg-surface-2 px-2.5 py-1.5 text-base sm:text-sm text-fg focus:border-accent focus:outline-none"
-          >
-            <option value="">All statuses</option>
-            <option value="pending">Pending</option>
-            <option value="processing">Processing</option>
-            <option value="partially_available">Partially Available</option>
-            <option value="available">Available</option>
-            <option value="declined">Declined</option>
-            <option value="cancelled">Cancelled</option>
-            <option value="failed">Failed</option>
-          </select>
+            size="sm"
+          />
 
-          <select
+          <UiSelect
             v-model="mediaTypeFilter"
+            :options="MEDIA_TYPE_FILTER_OPTIONS"
             aria-label="Filter by media type"
-            class="rounded-md border border-hair bg-surface-2 px-2.5 py-1.5 text-base sm:text-sm text-fg focus:border-accent focus:outline-none"
-          >
-            <option value="">All types</option>
-            <option value="movie">Movies</option>
-            <option value="series">Series</option>
-            <option value="anime">Anime</option>
-          </select>
+            size="sm"
+          />
 
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-md border border-hair bg-surface px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-obi cursor-pointer"
             :disabled="loading"
             @click="loadData(false)"
           >
@@ -317,9 +350,9 @@ function formatDate(iso: string): string {
     <!-- Quota summary strip -->
     <div
       v-if="quota"
-      class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 rounded-lg border border-hair bg-surface p-3"
+      class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 rounded-lg border border-border bg-card p-3"
     >
-      <div class="flex items-center justify-between gap-3 rounded-md bg-surface-2/60 px-3 py-2">
+      <div class="flex items-center justify-between gap-3 rounded-md bg-obi/60 px-3 py-2">
         <div class="flex items-center gap-2 text-xs font-medium text-fg">
           <Film class="h-4 w-4 text-accent shrink-0" />
           <span>Movie Quota</span>
@@ -328,11 +361,11 @@ function formatDate(iso: string): string {
           <template v-if="quota.movie.unlimited">Unlimited</template>
           <template v-else>
             {{ quota.movie.remaining ?? 0 }} / {{ quota.movie.limit }} left
-            <span class="text-fg-muted">({{ quota.movie.window_days }}d)</span>
+            <span class="text-muted">({{ quota.movie.window_days }}d)</span>
           </template>
         </span>
       </div>
-      <div class="flex items-center justify-between gap-3 rounded-md bg-surface-2/60 px-3 py-2">
+      <div class="flex items-center justify-between gap-3 rounded-md bg-obi/60 px-3 py-2">
         <div class="flex items-center gap-2 text-xs font-medium text-fg">
           <Tv class="h-4 w-4 text-accent shrink-0" />
           <span>TV Quota</span>
@@ -342,7 +375,7 @@ function formatDate(iso: string): string {
           <template v-else>
             {{ quota.tv.remaining ?? 0 }} / {{ quota.tv.limit }}
             {{ quota.tv_quota_mode === 'season' ? 'seasons' : 'series' }} left
-            <span class="text-fg-muted">({{ quota.tv.window_days }}d)</span>
+            <span class="text-muted">({{ quota.tv.window_days }}d)</span>
           </template>
         </span>
       </div>
@@ -357,21 +390,38 @@ function formatDate(iso: string): string {
     </div>
 
     <!-- Loading -->
-    <div v-if="loading && items.length === 0" class="flex items-center justify-center py-16 text-fg-muted gap-2 text-sm">
-      <Loader2 class="h-4 w-4 animate-spin" />
-      <span>Loading requests…</span>
+    <div
+      v-if="loading && items.length === 0"
+      data-requests-skeleton
+      role="status"
+      aria-label="Loading requests"
+      class="space-y-2.5"
+    >
+      <span class="sr-only">Loading requests…</span>
+      <div
+        v-for="n in 3"
+        :key="`req-sk-${n}`"
+        class="flex items-start gap-3 rounded-xl border border-border bg-card p-3.5"
+      >
+        <div class="skeleton h-20 w-14 shrink-0 rounded" />
+        <div class="flex-1 min-w-0 space-y-2 pt-1">
+          <div class="skeleton h-4 w-48 rounded" />
+          <div class="skeleton h-3 w-64 max-w-full rounded" />
+          <div class="skeleton h-3 w-32 rounded" />
+        </div>
+      </div>
     </div>
 
     <!-- Empty state -->
     <div
       v-else-if="items.length === 0"
-      class="flex flex-col items-center justify-center rounded-xl border border-hair bg-surface py-14 px-4 text-center"
+      class="flex flex-col items-center justify-center rounded-xl border border-border bg-card py-14 px-4 text-center"
     >
-      <Inbox class="h-9 w-9 text-fg-muted/60 mb-3" />
+      <Inbox class="h-9 w-9 text-muted/60 mb-3" />
       <h3 class="text-sm font-semibold text-fg">
         {{ activeTab === 'pending' ? 'No pending requests' : 'No requests yet' }}
       </h3>
-      <p class="mt-1 max-w-sm text-xs text-fg-muted">
+      <p class="mt-1 max-w-sm text-xs text-muted">
         {{
           activeTab === 'pending'
             ? 'All user requests have been reviewed.'
@@ -381,7 +431,7 @@ function formatDate(iso: string): string {
       <RouterLink
         v-if="activeTab !== 'pending'"
         to="/discover"
-        class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:opacity-90"
+        class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-accent-fg hover:opacity-90"
       >
         Browse Discover
       </RouterLink>
@@ -392,14 +442,14 @@ function formatDate(iso: string): string {
       <article
         v-for="req in items"
         :key="String(req.id)"
-        class="flex flex-col gap-3 rounded-xl border border-hair bg-surface p-3.5 sm:flex-row sm:items-start sm:justify-between"
+        class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 sm:flex-row sm:items-start sm:justify-between"
       >
         <div class="flex items-start gap-3 min-w-0 flex-1">
           <!-- Poster -->
           <component
             :is="req.media_item_id ? RouterLink : 'div'"
             :to="req.media_item_id ? `/media/${req.media_item_id}` : undefined"
-            class="h-20 w-14 shrink-0 overflow-hidden rounded border border-hair bg-surface-2 flex items-center justify-center"
+            class="h-20 w-14 shrink-0 overflow-hidden rounded border border-border bg-obi flex items-center justify-center"
           >
             <img
               v-if="req.poster_url"
@@ -407,9 +457,9 @@ function formatDate(iso: string): string {
               :alt="req.title"
               class="h-full w-full object-cover"
             />
-            <Film v-else-if="req.media_type === 'movie'" class="h-5 w-5 text-fg-muted" />
-            <Sparkles v-else-if="req.media_type === 'anime'" class="h-5 w-5 text-fg-muted" />
-            <Tv v-else class="h-5 w-5 text-fg-muted" />
+            <Film v-else-if="req.media_type === 'movie'" class="h-5 w-5 text-muted" />
+            <Sparkles v-else-if="req.media_type === 'anime'" class="h-5 w-5 text-muted" />
+            <Tv v-else class="h-5 w-5 text-muted" />
           </component>
 
           <!-- Details -->
@@ -423,7 +473,7 @@ function formatDate(iso: string): string {
                 {{ req.title }}
               </RouterLink>
               <span v-else class="text-sm font-semibold text-fg">{{ req.title }}</span>
-              <span v-if="req.year" class="font-mono text-xs text-fg-muted">{{ req.year }}</span>
+              <span v-if="req.year" class="font-mono text-xs text-muted">{{ req.year }}</span>
               <span
                 class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide"
                 :class="statusPillClass(req.status)"
@@ -435,8 +485,8 @@ function formatDate(iso: string): string {
               </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
-              <span class="rounded border border-hair bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-fg">
+            <div class="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span class="rounded border border-border bg-obi px-1.5 py-0.5 font-mono text-[11px] text-fg">
                 {{ req.quality_profile_name }}
               </span>
               <span class="uppercase font-mono text-[10px]">{{ req.media_type }}</span>
@@ -456,13 +506,13 @@ function formatDate(iso: string): string {
               </span>
               <span
                 v-if="req.monitor_future_seasons"
-                class="rounded border border-hair bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-fg-muted"
+                class="rounded border border-border bg-obi px-1.5 py-0.5 font-mono text-[10px] text-muted"
               >
                 + Future
               </span>
             </div>
 
-            <p v-if="req.note" class="text-xs text-fg-muted italic">
+            <p v-if="req.note" class="text-xs text-muted italic">
               “{{ req.note }}”
             </p>
             <p v-if="req.decline_reason" class="text-xs text-err">
@@ -479,7 +529,7 @@ function formatDate(iso: string): string {
           <template v-if="canManage && req.status === 'pending'">
             <button
               type="button"
-              class="inline-flex items-center gap-1 rounded-md bg-ok px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              class="inline-flex items-center gap-1 rounded-md border border-ok/40 bg-ok-soft px-3 py-1.5 text-xs font-medium text-ok hover:bg-ok/20 disabled:opacity-50 cursor-pointer"
               :disabled="busyId === String(req.id)"
               @click="handleApprove(req)"
             >
@@ -501,7 +551,7 @@ function formatDate(iso: string): string {
           <template v-if="canManage && req.status === 'failed'">
             <button
               type="button"
-              class="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              class="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg hover:opacity-90 disabled:opacity-50 cursor-pointer"
               :disabled="busyId === String(req.id)"
               @click="handleRetry(req)"
             >
@@ -514,7 +564,7 @@ function formatDate(iso: string): string {
           <button
             v-if="!canManage && req.status === 'pending' && auth.canWrite"
             type="button"
-            class="inline-flex items-center gap-1 rounded-md border border-hair bg-surface-2 px-3 py-1.5 text-xs font-medium text-fg-muted hover:text-err hover:border-err/40 cursor-pointer"
+            class="inline-flex items-center gap-1 rounded-md border border-border bg-obi px-3 py-1.5 text-xs font-medium text-muted hover:text-err hover:border-err/40 cursor-pointer"
             @click="deleteTarget = req"
           >
             <X class="h-3.5 w-3.5" />
@@ -525,7 +575,7 @@ function formatDate(iso: string): string {
             v-if="canManage"
             type="button"
             aria-label="Delete request"
-            class="inline-flex items-center gap-1 rounded-md border border-hair bg-surface px-2.5 py-1.5 text-xs text-fg-muted hover:text-err hover:border-err/40 cursor-pointer"
+            class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-muted hover:text-err hover:border-err/40 cursor-pointer"
             @click="deleteTarget = req"
           >
             <Trash2 class="h-3.5 w-3.5" />
@@ -537,13 +587,13 @@ function formatDate(iso: string): string {
       <!-- Pagination -->
       <div
         v-if="page > 1 || hasMore"
-        class="flex items-center justify-between pt-2 text-xs text-fg-muted"
+        class="flex items-center justify-between pt-2 text-xs text-muted"
       >
         <span>Showing page {{ page }} ({{ total }} total)</span>
         <div class="flex items-center gap-2">
           <button
             type="button"
-            class="rounded border border-hair bg-surface px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
+            class="rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
             :disabled="page <= 1"
             @click="page -= 1; loadData(false)"
           >
@@ -551,7 +601,7 @@ function formatDate(iso: string): string {
           </button>
           <button
             type="button"
-            class="rounded border border-hair bg-surface px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
+            class="rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-40 cursor-pointer"
             :disabled="!hasMore"
             @click="page += 1; loadData(false)"
           >
@@ -572,7 +622,7 @@ function formatDate(iso: string): string {
     >
       <div class="space-y-2">
         <label for="decline-reason-input" class="text-xs font-medium text-fg">
-          Reason <span class="font-normal text-fg-muted">(optional, shown to requester)</span>
+          Reason <span class="font-normal text-muted">(optional, shown to requester)</span>
         </label>
         <textarea
           id="decline-reason-input"
@@ -580,14 +630,14 @@ function formatDate(iso: string): string {
           rows="3"
           maxlength="500"
           placeholder="e.g., Not yet released on digital, or already available in another library…"
-          class="w-full rounded-md border border-hair bg-surface-2 px-3 py-2 text-base sm:text-sm text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+          class="w-full rounded-md border border-border bg-obi px-3 py-2 text-base sm:text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
         />
       </div>
       <template #footer>
         <div class="flex items-center justify-end gap-2">
           <button
             type="button"
-            class="rounded-md border border-hair bg-surface px-3 py-1.5 text-sm text-fg hover:bg-surface-2 cursor-pointer"
+            class="rounded-md border border-border bg-card px-3 py-1.5 text-sm text-fg hover:bg-obi cursor-pointer"
             :disabled="declining"
             @click="declineTarget = null"
           >
@@ -595,7 +645,7 @@ function formatDate(iso: string): string {
           </button>
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-md bg-err px-3.5 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-md border border-err/45 bg-err-soft px-3.5 py-1.5 text-sm font-medium text-err hover:bg-err/20 disabled:opacity-50 cursor-pointer"
             :disabled="declining"
             @click="confirmDecline"
           >

@@ -324,7 +324,7 @@ onUnmounted(() => {
   <SlideOverInspector
     :open="open && card !== null"
     :title="card?.title ?? 'Inspector'"
-    :subtitle="card ? `${card.media_type.toUpperCase()}${card.year ? ` · ${card.year}` : ''}` : null"
+    :subtitle="card ? `${card.media_type.toUpperCase()}${card.year ? ` · ${card.year}` : ''}${card.content_rating ? ` · ${card.content_rating}` : ''}` : null"
     :mode="mode"
     :busy="busy"
     dock-min-width="(min-width: 1024px)"
@@ -348,6 +348,7 @@ onUnmounted(() => {
           </h4>
           <div class="font-mono text-[11px] text-muted tabular-nums">
             <span v-if="card.year">{{ card.year }} · </span>
+            <span v-if="card.content_rating">{{ card.content_rating }} · </span>
             <span class="uppercase">{{ card.media_type }}</span>
             <span v-if="card.status"> · {{ card.status }}</span>
           </div>

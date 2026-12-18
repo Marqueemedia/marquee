@@ -191,6 +191,28 @@ const leadCrew = computed<MediaCreditResponse[]>(() => {
   return directors.slice(0, 3);
 });
 
+function handleMenuKeydown(ev: KeyboardEvent): void {
+  if (!menuOpen.value) return;
+  const container = menuContainerRef.value;
+  if (!container) return;
+  const items = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+  if (items.length === 0) return;
+  const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    items[(currentIdx + 1) % items.length]?.focus();
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    items[(currentIdx - 1 + items.length) % items.length]?.focus();
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    items[0]?.focus();
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    items[items.length - 1]?.focus();
+  }
+}
+
 function triggerMenuAction(action: () => void): void {
   closeMenu();
   action();
@@ -278,7 +300,7 @@ function triggerMenuAction(action: () => void): void {
           <button
             v-if="canRequest"
             type="button"
-            class="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-medium text-white hover:opacity-90 transition-opacity cursor-pointer"
+            class="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-medium text-accent-fg hover:opacity-90 transition-opacity cursor-pointer"
             @click="emit('request')"
           >
             <Inbox class="h-3.5 w-3.5" />
@@ -325,12 +347,14 @@ function triggerMenuAction(action: () => void): void {
               <MoreHorizontal class="h-4 w-4" />
             </button>
 
-            <div
-              v-if="menuOpen"
-              role="menu"
-              aria-label="Title actions"
-              class="absolute right-0 mt-1.5 w-56 rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
-            >
+            <Transition name="popover">
+              <div
+                v-if="menuOpen"
+                role="menu"
+                aria-label="Title actions"
+                class="absolute right-0 mt-1.5 w-56 rounded-xl border border-border bg-card shadow-lg py-1 z-30 text-xs overflow-hidden"
+                @keydown="handleMenuKeydown"
+              >
               <button
                 v-if="targetCount > 0"
                 type="button"
@@ -388,7 +412,8 @@ function triggerMenuAction(action: () => void): void {
                   <span>Delete Title…</span>
                 </button>
               </template>
-            </div>
+              </div>
+            </Transition>
           </div>
           </template>
         </div>

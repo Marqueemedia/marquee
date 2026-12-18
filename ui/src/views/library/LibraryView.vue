@@ -182,6 +182,7 @@ const {
   filterProfileId,
   filterResolution,
   filterHdr,
+  filterContentRating,
   filterGenreId,
   filterPersonId,
   filterTagId,
@@ -341,6 +342,7 @@ watch(
     filterProfileId,
     filterResolution,
     filterHdr,
+    filterContentRating,
     filterGenreId,
     filterPersonId,
     filterTagId,
@@ -458,6 +460,7 @@ onMounted(async () => {
       v-model:filter-profile-id="filterProfileId"
       v-model:filter-resolution="filterResolution"
       v-model:filter-hdr="filterHdr"
+      v-model:filter-content-rating="filterContentRating"
       v-model:filter-genre-id="filterGenreId"
       v-model:filter-person-id="filterPersonId"
       v-model:filter-tag-id="filterTagId"
@@ -607,6 +610,7 @@ onMounted(async () => {
       :selected-ids="selectedIds"
       :profile-names="profileNames"
       :profiles="profiles"
+      :show-score="sortBy === 'rating'"
       @inspect="handleSplitInspect"
       @toggle-select="toggleSelectCard"
       @updated="fetchBrowse(false)"
@@ -624,6 +628,7 @@ onMounted(async () => {
           :select-mode="selectMode"
           :selected-ids="selectedIds"
           :inspected-target-id="inspectedCard ? String(inspectedCard.version_target_id) : null"
+          :show-score="sortBy === 'rating'"
           @open-card="openCard"
           @toggle-select="toggleSelectCard"
         />
@@ -636,6 +641,7 @@ onMounted(async () => {
           :profile-names="profileNames"
           :select-mode="selectMode"
           :selected-ids="selectedIds"
+          :show-score="sortBy === 'rating'"
           @open-card="openCard"
           @toggle-select="toggleSelectCard"
         />
@@ -645,6 +651,7 @@ onMounted(async () => {
           :items="items"
           :select-mode="selectMode"
           :selected-ids="selectedIds"
+          :show-score="sortBy === 'rating'"
           @open-card="openCard"
           @toggle-select="toggleSelectCard"
         />
@@ -657,6 +664,7 @@ onMounted(async () => {
           :select-mode="selectMode"
           :selected-ids="selectedIds"
           :all-loaded-selected="allLoadedSelected"
+          :show-score="sortBy === 'rating'"
           @open-card="openCard"
           @toggle-select="toggleSelectCard"
           @toggle-select-all="toggleSelectAllLoaded"

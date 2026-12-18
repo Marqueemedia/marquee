@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import UiTooltip from '@/components/primitives/UiTooltip.vue';
 import { SETTINGS_NAV_GROUPS } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
@@ -17,6 +18,22 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const auth = useAuthStore();
 const shell = useShellStore();
+
+const MONITORED_HEALTH_IDS = new Set([
+  'libraries',
+  'indexers',
+  'downloads',
+  'media-servers',
+  'metadata',
+  'system',
+]);
+
+function healthTooltip(prefixes: string[]): string {
+  const issues = shell.healthIssuesForPrefix(prefixes);
+  if (issues.length === 0) return '';
+  if (issues.length === 1) return issues[0]!.message;
+  return `${issues.length} notices: ${issues[0]!.message}`;
+}
 
 const filteredSettingsGroups = computed(() => {
   const q = shell.settingsFilterQuery.trim().toLowerCase();
@@ -65,32 +82,46 @@ const filteredSettingsGroups = computed(() => {
         @click="emit('goTo', item.to)"
       >
         <span class="flex-1 truncate">{{ t(item.labelKey) }}</span>
-        <span
+        <UiTooltip
           v-if="shell.healthForPrefix(item.actionPrefixes)"
-          class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none"
-          :style="
-            isActive(item.to)
-              ? {
-                  backgroundColor:
-                    shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
-                      ? 'var(--err)'
-                      : 'var(--warn)',
-                  color: '#09090B',
-                }
-              : {
-                  backgroundColor:
-                    shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
-                      ? 'var(--err-soft)'
-                      : 'var(--warn-soft)',
-                  color:
-                    shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
-                      ? 'var(--err)'
-                      : 'var(--warn)',
-                }
-          "
+          :label="healthTooltip(item.actionPrefixes)"
+          side="right"
         >
-          {{ shell.healthForPrefix(item.actionPrefixes)?.count }}
-        </span>
+          <span
+            data-settings-health-badge
+            class="inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none"
+            :style="
+              isActive(item.to)
+                ? {
+                    backgroundColor:
+                      shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
+                        ? 'var(--err)'
+                        : 'var(--warn)',
+                    color: '#09090B',
+                  }
+                : {
+                    backgroundColor:
+                      shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
+                        ? 'var(--err-soft)'
+                        : 'var(--warn-soft)',
+                    color:
+                      shell.healthForPrefix(item.actionPrefixes)?.tone === 'err'
+                        ? 'var(--err)'
+                        : 'var(--warn)',
+                  }
+            "
+          >
+            {{ shell.healthForPrefix(item.actionPrefixes)?.count }}
+          </span>
+        </UiTooltip>
+        <span
+          v-else-if="shell.telemetryInitialized && MONITORED_HEALTH_IDS.has(item.id)"
+          data-settings-healthy-dot
+          class="h-1.5 w-1.5 shrink-0 rounded-full"
+          :class="isActive(item.to) ? 'bg-accent-fg/70' : 'bg-ok/75'"
+          title="Healthy"
+          aria-hidden="true"
+        />
       </button>
     </div>
   </template>

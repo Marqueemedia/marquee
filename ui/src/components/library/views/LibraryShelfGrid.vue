@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
-import { cardProgress, cardTone, cardVersions } from '@/lib/libraryCard';
+import { cardProgress, cardScore, cardTone, cardVersions } from '@/lib/libraryCard';
 
 defineProps<{
   items: BrowseTargetCardResponse[];
@@ -11,6 +11,7 @@ defineProps<{
   selectMode: boolean;
   selectedIds: Set<string>;
   inspectedTargetId: string | null;
+  showScore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +27,9 @@ const emit = defineEmits<{
       :key="String(card.version_target_id)"
       :title="card.title"
       :year="card.year"
+      :content-rating="card.content_rating"
+      :score="showScore ? cardScore(card)?.label ?? null : null"
+      :score-title="showScore ? cardScore(card)?.title ?? null : null"
       :poster-url="card.poster_url"
       :media-type="card.media_type"
       :status="cardTone(card)"

@@ -294,6 +294,7 @@ pub struct MediaCatalogFilter {
     pub media_type: Option<MediaType>,
     pub search: Option<String>,
     pub year: Option<i32>,
+    pub content_rating: Option<String>,
     pub genre: Option<String>,
     pub collection_id: Option<CollectionId>,
     pub tmdb_id: Option<i32>,
