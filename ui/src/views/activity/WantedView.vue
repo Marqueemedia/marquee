@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
-import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Zap } from 'lucide-vue-next';
+import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search, Zap } from 'lucide-vue-next';
+import InteractiveReleasePickerModal from '@/components/media/InteractiveReleasePickerModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import { automaticSearch } from '@/api/acquisition';
@@ -36,7 +37,26 @@ const cutoffTotal = ref<number | null>(null);
 const selectedKeys = ref<Set<string>>(new Set());
 const batchProgress = ref<{ current: number; total: number } | null>(null);
 const rowSearchingKey = ref<string | null>(null);
+const interactiveTarget = ref<WantedItemResponse | null>(null);
 const feedback = ref('');
+
+const interactiveScopeLabel = computed(() => {
+  const t = interactiveTarget.value;
+  if (!t || t.season_number == null || t.episode_number == null) return null;
+  return episodeCode(t.season_number, t.episode_number);
+});
+
+function openInteractiveSearch(item: WantedItemResponse): void {
+  interactiveTarget.value = item;
+}
+
+function handleInteractiveGrabbed(): void {
+  const title = interactiveTarget.value?.title;
+  feedback.value = title
+    ? `Release grabbed for "${title}".`
+    : 'Release sent to download client.';
+  void loadPage();
+}
 
 function itemKey(item: WantedItemResponse): string {
   return `${item.version_target_id}:${item.episode_id ?? 'title'}`;
@@ -346,21 +366,33 @@ async function searchSelected(): Promise<void> {
             </div>
           </div>
 
-          <div class="flex items-center justify-between sm:justify-end gap-3 shrink-0 pl-6 sm:pl-0">
+          <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0 pl-6 sm:pl-0">
             <span class="font-mono text-xs tabular-nums text-muted whitespace-nowrap">
               {{ formatDate(item.air_date) }}
             </span>
-            <button
-              v-if="canSearchQueue"
-              type="button"
-              class="btn btn-sm"
-              :disabled="rowSearchingKey === itemKey(item) || Boolean(batchProgress)"
-              @click="searchSingle(item)"
-            >
-              <Loader2 v-if="rowSearchingKey === itemKey(item)" class="h-3.5 w-3.5 animate-spin" />
-              <Zap v-else class="h-3.5 w-3.5" />
-              <span>Auto Search</span>
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="canSearchQueue"
+                type="button"
+                class="btn btn-sm"
+                :disabled="rowSearchingKey === itemKey(item) || Boolean(batchProgress)"
+                @click="searchSingle(item)"
+              >
+                <Loader2 v-if="rowSearchingKey === itemKey(item)" class="h-3.5 w-3.5 animate-spin" />
+                <Zap v-else class="h-3.5 w-3.5" />
+                <span>Auto</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="Boolean(batchProgress)"
+                :aria-label="`Interactive search ${item.title}`"
+                @click="openInteractiveSearch(item)"
+              >
+                <Search class="h-3.5 w-3.5" />
+                <span>Interactive</span>
+              </button>
+            </div>
           </div>
         </li>
       </ul>
@@ -393,5 +425,19 @@ async function searchSelected(): Promise<void> {
         </button>
       </footer>
     </div>
+
+    <InteractiveReleasePickerModal
+      :open="Boolean(interactiveTarget)"
+      :target-id="interactiveTarget ? String(interactiveTarget.version_target_id) : null"
+      :title="interactiveTarget?.title ?? ''"
+      :media-type="interactiveTarget?.media_type ?? 'movie'"
+      :scope-label="interactiveScopeLabel"
+      :season="interactiveTarget?.season_number ?? null"
+      :episode="interactiveTarget?.episode_number ?? null"
+      :scope-episode-ids="interactiveTarget?.episode_id ? [String(interactiveTarget.episode_id)] : []"
+      :can-grab="canSearchQueue"
+      @close="interactiveTarget = null"
+      @grabbed="handleInteractiveGrabbed"
+    />
   </div>
 </template>
