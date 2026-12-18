@@ -480,6 +480,21 @@ impl RequestService {
                 let resolved_seasons = resolved_seasons.clone();
                 let note = note.clone();
                 Box::pin(async move {
+                    // 0. On PostgreSQL, serialize concurrent requests per user (quota) and per
+                    //    (media_type, tmdb_id, quality_profile_id) target (duplicate check).
+                    let user_lock = format!("marquee:req:user:{}", principal.user_id);
+                    let target_lock = format!(
+                        "marquee:req:target:{}:{}:{}",
+                        media_type.as_str(),
+                        tmdb_id,
+                        profile_id.as_i64()
+                    );
+                    marquee_db::acquire_tx_advisory_locks(
+                        tx,
+                        &[user_lock.as_str(), target_lock.as_str()],
+                    )
+                    .await?;
+
                     // 1. Validate quality profile access grant.
                     let (grants, _) =
                         resolve_principal_profile_grants_conn(tx, &principal, media_type).await?;

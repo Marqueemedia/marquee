@@ -395,6 +395,44 @@ impl DbPools {
             .context("Database writer health check query failed")?;
         Ok(DbEngine::from_backend(backend))
     }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash for PostgreSQL transaction advisory lock keys.
+fn advisory_lock_key_hash(key: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as i64
+}
+
+/// Acquires transaction-scoped advisory locks in deterministic sorted order on PostgreSQL.
+///
+/// On SQLite this is a no-op because write transactions already serialize through a
+/// single-connection `BEGIN IMMEDIATE` pool.
+pub async fn acquire_tx_advisory_locks(
+    tx: &DatabaseTransaction,
+    keys: &[&str],
+) -> std::result::Result<(), DbErr> {
+    if tx.get_database_backend() != DatabaseBackend::Postgres || keys.is_empty() {
+        return Ok(());
+    }
+    let mut hashes: Vec<i64> = keys.iter().map(|k| advisory_lock_key_hash(k)).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    for h in hashes {
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [h.into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+impl DbPools {
 
     async fn checkpoint_with_mode(&self, mode: &str) {
         if self.engine == DbEngine::Sqlite && !self.is_in_memory_sqlite {

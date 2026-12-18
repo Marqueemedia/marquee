@@ -61,6 +61,13 @@ impl AuthPrincipal {
         self.permissions.contains(perm)
     }
 
+    /// Returns `true` only when the principal holds the system `Admin` role and is not
+    /// constrained by a scoped API key.
+    pub fn is_effective_admin(&self) -> bool {
+        !matches!(self.auth_method, AuthMethod::ApiKey { scoped: true })
+            && self.roles.iter().any(|r| r == ROLE_ADMIN)
+    }
+
     pub fn require_permission(&self, perm: &str) -> Result<(), CoreError> {
         if self.has_permission(perm) {
             Ok(())

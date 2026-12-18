@@ -26,8 +26,7 @@ use super::types::{
 };
 use super::{InviteService, PendingPlexInvitePin, user_invite_code_aad};
 use crate::auth::{
-    AuditContext, AuthPrincipal, ROLE_ADMIN, ROLE_REQUESTER, normalize_and_validate_email,
-    record_audit_tx,
+    AuditContext, AuthPrincipal, ROLE_REQUESTER, normalize_and_validate_email, record_audit_tx,
 };
 use crate::crypto::{MAX_PASSWORD_BYTES, generate_opaque_token, hash_password, sha256_hex};
 use crate::error::{CoreError, is_unique_violation};
@@ -168,7 +167,7 @@ impl InviteService {
                 .collect()
         };
 
-        let actor_is_admin = actor.roles.iter().any(|r| r == ROLE_ADMIN);
+        let actor_is_admin = actor.is_effective_admin();
         let now = Utc::now();
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
@@ -280,7 +279,7 @@ impl InviteService {
         let expires_at = input
             .expires_in_hours
             .map(|h| (now + Duration::hours(h)).fixed_offset());
-        let actor_is_admin = actor.roles.iter().any(|r| r == ROLE_ADMIN);
+        let actor_is_admin = actor.is_effective_admin();
         let actor_perms = actor.permissions.clone();
         let actor_uid = actor.user_id.to_string();
         let actor_username = actor.username.clone();
@@ -436,7 +435,7 @@ impl InviteService {
                 "Revoking invites requires 'system.users' or 'requests.manage' permission".into(),
             ));
         }
-        let actor_is_admin = actor.roles.iter().any(|r| r == ROLE_ADMIN);
+        let actor_is_admin = actor.is_effective_admin();
         let actor_perms = actor.permissions.clone();
         let actor_uid = actor.user_id.to_string();
         self.db

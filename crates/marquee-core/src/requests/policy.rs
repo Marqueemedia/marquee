@@ -24,7 +24,7 @@ use super::types::{
     UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput, UpdateUserRequestPreferencesInput,
     UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
 };
-use crate::auth::{AuthPrincipal, ROLE_ADMIN};
+use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 
 pub const CONFIG_KEY_REQUESTS_SETTINGS: &str = "requests.settings";
@@ -33,14 +33,13 @@ const MIN_PLEX_SYNC_INTERVAL_SECS: i64 = 300;
 const MAX_PLEX_SYNC_INTERVAL_SECS: i64 = 86_400;
 
 pub(super) fn is_unrestricted_manager(principal: &AuthPrincipal) -> bool {
-    principal.roles.iter().any(|r| r == ROLE_ADMIN)
+    principal.is_effective_admin()
         || (principal.has_permission("requests.manage")
             && principal.has_permission("library.manage"))
 }
 
 pub(super) fn is_unlimited_quota(principal: &AuthPrincipal) -> bool {
-    principal.roles.iter().any(|r| r == ROLE_ADMIN)
-        || principal.has_permission("requests.unlimited")
+    principal.is_effective_admin() || principal.has_permission("requests.unlimited")
 }
 
 pub(crate) fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), CoreError> {
@@ -327,23 +326,95 @@ impl RequestService {
         role_id: RoleId,
         input: UpdateRoleRequestPolicyInput,
     ) -> Result<RoleRequestPolicyView, CoreError> {
+        self.put_role_policy_inner(None, role_id, input).await
+    }
+
+    pub async fn put_role_policy_for_actor(
+        &self,
+        actor: &AuthPrincipal,
+        role_id: RoleId,
+        input: UpdateRoleRequestPolicyInput,
+    ) -> Result<RoleRequestPolicyView, CoreError> {
+        if !actor.has_permission("system.users") && !actor.has_permission("requests.manage") {
+            return Err(CoreError::Forbidden(
+                "Missing required permission 'system.users' or 'requests.manage'".to_string(),
+            ));
+        }
+        self.put_role_policy_inner(Some(actor), role_id, input).await
+    }
+
+    async fn put_role_policy_inner(
+        &self,
+        actor: Option<&AuthPrincipal>,
+        role_id: RoleId,
+        input: UpdateRoleRequestPolicyInput,
+    ) -> Result<RoleRequestPolicyView, CoreError> {
         validate_quota_override(&input.quota)?;
+        if let Some(actor) = actor
+            && !actor.is_effective_admin()
+        {
+            if input
+                .profile_grants
+                .iter()
+                .any(|g| g.auto_approve == Some(true))
+                && !actor.has_permission("requests.auto_approve")
+                && !is_unrestricted_manager(actor)
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot grant auto-approve without 'requests.auto_approve' permission"
+                        .to_string(),
+                ));
+            }
+            if (input.quota.movie_limit == Some(0) || input.quota.tv_limit == Some(0))
+                && !is_unlimited_quota(actor)
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot grant unlimited request quota without 'requests.unlimited' permission"
+                        .to_string(),
+                ));
+            }
+        }
         let now = Utc::now().fixed_offset();
+        let actor_clone = actor.cloned();
 
         self.db
             .write_tx(|tx| {
                 let grants = input.profile_grants.clone();
                 let quota = input.quota;
+                let actor_clone = actor_clone.clone();
                 Box::pin(async move {
-                    if roles::Entity::find_by_id(role_id.as_i64())
+                    let Some(role) = roles::Entity::find_by_id(role_id.as_i64())
                         .one(tx)
                         .await?
-                        .is_none()
-                    {
+                    else {
                         return Err(CoreError::NotFound(format!(
                             "Role {} not found",
                             role_id.as_i64()
                         )));
+                    };
+
+                    if let Some(ref actor) = actor_clone
+                        && !actor.is_effective_admin()
+                    {
+                        if role.is_system {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can modify request policies for system roles"
+                                    .to_string(),
+                            ));
+                        }
+                        let role_perms = role_permissions::Entity::find()
+                            .filter(role_permissions::Column::RoleId.eq(role.id))
+                            .all(tx)
+                            .await?;
+                        if role_perms
+                            .iter()
+                            .any(|rp| !actor.permissions.contains(&rp.permission))
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify request policy for a role holding permissions you do not hold"
+                                    .to_string(),
+                            ));
+                        }
                     }
 
                     // Validate referenced quality profiles exist and match media_type.
@@ -629,9 +700,56 @@ impl RequestService {
         user_id: UserId,
         input: UpdateUserRequestPolicyInput,
     ) -> Result<UserRequestPolicyView, CoreError> {
+        self.put_user_policy_inner(None, user_id, input).await
+    }
+
+    pub async fn put_user_policy_for_actor(
+        &self,
+        actor: &AuthPrincipal,
+        user_id: UserId,
+        input: UpdateUserRequestPolicyInput,
+    ) -> Result<UserRequestPolicyView, CoreError> {
+        if !actor.has_permission("system.users") && !actor.has_permission("requests.manage") {
+            return Err(CoreError::Forbidden(
+                "Missing required permission 'system.users' or 'requests.manage'".to_string(),
+            ));
+        }
+        self.put_user_policy_inner(Some(actor), user_id, input).await
+    }
+
+    async fn put_user_policy_inner(
+        &self,
+        actor: Option<&AuthPrincipal>,
+        user_id: UserId,
+        input: UpdateUserRequestPolicyInput,
+    ) -> Result<UserRequestPolicyView, CoreError> {
         validate_quota_override(&input.quota_override)?;
+        if let Some(actor) = actor
+            && !actor.is_effective_admin()
+        {
+            if input.profile_overrides.iter().any(|ov| {
+                ov.effect == PermissionEffect::Grant && ov.auto_approve == Some(true)
+            }) && !actor.has_permission("requests.auto_approve")
+                && !is_unrestricted_manager(actor)
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot grant auto-approve without 'requests.auto_approve' permission"
+                        .to_string(),
+                ));
+            }
+            if (input.quota_override.movie_limit == Some(0)
+                || input.quota_override.tv_limit == Some(0))
+                && !is_unlimited_quota(actor)
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot grant unlimited request quota without 'requests.unlimited' permission"
+                        .to_string(),
+                ));
+            }
+        }
         let now = Utc::now().fixed_offset();
         let uid_str = user_id.to_string();
+        let actor_clone = actor.cloned();
 
         self.db
             .write_tx(|tx| {
@@ -640,9 +758,28 @@ impl RequestService {
                 let quota = input.quota_override;
                 let plex_movies = input.plex_auto_request_movies;
                 let plex_tv = input.plex_auto_request_tv;
+                let actor_clone = actor_clone.clone();
                 Box::pin(async move {
-                    if users::Entity::find_by_id(&uid_str).one(tx).await?.is_none() {
+                    let Some(target_user) = users::Entity::find_by_id(&uid_str).one(tx).await?
+                    else {
                         return Err(CoreError::NotFound(format!("User {user_id} not found")));
+                    };
+
+                    if let Some(ref actor) = actor_clone
+                        && !actor.is_effective_admin()
+                    {
+                        let target_principal =
+                            crate::auth::load_principal_conn(tx, &target_user).await?;
+                        if target_principal
+                            .permissions
+                            .iter()
+                            .any(|p| !actor.permissions.contains(p))
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify request policy for a user holding permissions you do not hold"
+                                    .to_string(),
+                            ));
+                        }
                     }
 
                     let dedup_overrides = validate_and_dedup_user_overrides(tx, overrides).await?;

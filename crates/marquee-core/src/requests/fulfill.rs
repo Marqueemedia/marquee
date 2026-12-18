@@ -21,7 +21,10 @@ use super::RequestService;
 use super::reconcile::reconcile_requests_for_target_tx;
 use super::types::MediaRequestView;
 use crate::acquisition::JOB_TARGET_SEARCH;
-use crate::catalog::{UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput};
+use crate::catalog::{
+    UpsertAliasInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput, UpsertSeriesInput,
+    detect_daily_series,
+};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::jobs::{EnqueueJobRequest, target_search_dedup_key};
@@ -75,6 +78,35 @@ fn pick_non_colliding_label(preferred: &str, existing_labels: &BTreeSet<String>)
         }
     }
     format!("{base}-{}", Utc::now().timestamp())
+}
+
+fn tmdb_aliases_to_inputs(
+    title: &str,
+    original_title: Option<&str>,
+    original_language: Option<&str>,
+    alternative_titles: Vec<String>,
+) -> Vec<UpsertAliasInput> {
+    let mut out = Vec::new();
+    if let Some(orig) = original_title.map(str::trim).filter(|s| !s.is_empty())
+        && !orig.eq_ignore_ascii_case(title.trim())
+    {
+        out.push(UpsertAliasInput {
+            alias: orig.to_string(),
+            language: original_language.map(str::to_string),
+            source: "tmdb".to_string(),
+        });
+    }
+    for alt in alternative_titles {
+        let trimmed = alt.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(title.trim()) {
+            out.push(UpsertAliasInput {
+                alias: trimmed.to_string(),
+                language: None,
+                source: "tmdb".to_string(),
+            });
+        }
+    }
+    out
 }
 
 struct DestinationResolution {
@@ -191,6 +223,20 @@ impl RequestService {
                                 active.failure_reason = Set(Some(reason));
                                 active.updated_at = Set(now);
                                 active.update(tx).await?;
+
+                                let srows = media_request_seasons::Entity::find()
+                                    .filter(
+                                        media_request_seasons::Column::RequestId
+                                            .eq(request_id.as_i64()),
+                                    )
+                                    .all(tx)
+                                    .await?;
+                                for srow in srows {
+                                    let mut sa: media_request_seasons::ActiveModel = srow.into();
+                                    sa.status = Set(RequestStatus::Failed.as_str().to_string());
+                                    sa.updated_at = Set(now);
+                                    sa.update(tx).await?;
+                                }
                             }
                             Ok::<_, CoreError>(())
                         })
@@ -257,6 +303,22 @@ impl RequestService {
                     }
                 }
                 MediaType::Series | MediaType::Anime => {
+                    // Upgrade `none` -> `future` when the request asks to monitor future seasons,
+                    // without downgrading broader presets such as `all` or `missing`.
+                    if req.monitor_future_seasons
+                        && vt.monitor_preset == MonitorPreset::None.as_str()
+                    {
+                        let _ = self
+                            .targets
+                            .update_target(
+                                tid,
+                                crate::targets::UpdateVersionTargetInput {
+                                    monitor_preset: Some(MonitorPreset::Future),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                    }
                     // Additive season merge: enable monitoring on every newly requested season
                     // without disturbing any existing seasons' monitoring state.
                     for &sn in requested_seasons {
@@ -302,13 +364,17 @@ impl RequestService {
             let label = pick_non_colliding_label(preferred_label, &existing_labels);
             let folder_path = sanitize_folder_segment(&req.title, req.year);
 
-            // For TV/Anime with explicit season selection, start with MonitorPreset::None so
-            // unrequested seasons stay unmonitored, then monitor requested seasons immediately.
+            // For TV/Anime with explicit season selection, start with `MonitorPreset::Future`
+            // when `monitor_future_seasons` is enabled (so upcoming seasons auto-monitor on
+            // metadata refresh) or `MonitorPreset::None` otherwise, then explicitly monitor the
+            // requested seasons immediately.
             let monitor_preset = match media_type {
                 MediaType::Movie => MonitorPreset::All,
                 MediaType::Series | MediaType::Anime => {
                     if requested_seasons.is_empty() {
                         MonitorPreset::All
+                    } else if req.monitor_future_seasons {
+                        MonitorPreset::Future
                     } else {
                         MonitorPreset::None
                     }
@@ -426,6 +492,12 @@ impl RequestService {
                     if let Some(ref imdb) = d.imdb_id {
                         ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
                     }
+                    let aliases = tmdb_aliases_to_inputs(
+                        &d.title,
+                        d.original_title.as_deref(),
+                        d.original_language.as_deref(),
+                        d.alternative_titles,
+                    );
                     UpsertMovieInput {
                         title: d.title,
                         year: d.year.or(req.year),
@@ -441,7 +513,7 @@ impl RequestService {
                         digital_release_date: d.digital_release_date,
                         physical_release_date: d.physical_release_date,
                         external_ids: ext_ids,
-                        aliases: Vec::new(),
+                        aliases,
                         genres: d.genres,
                         synced_now: true,
                     }
@@ -546,6 +618,23 @@ impl RequestService {
                             }
                         })
                         .collect();
+                    let detected_series_type = if media_type == MediaType::Anime {
+                        SeriesType::Anime
+                    } else if detect_daily_series(
+                        d.show_type.as_deref(),
+                        &d.genres,
+                        &seasons_in,
+                    ) {
+                        SeriesType::Daily
+                    } else {
+                        SeriesType::Standard
+                    };
+                    let aliases = tmdb_aliases_to_inputs(
+                        &d.title,
+                        d.original_name.as_deref(),
+                        d.original_language.as_deref(),
+                        d.alternative_titles,
+                    );
                     (
                         UpsertSeriesInput {
                             media_type,
@@ -558,13 +647,13 @@ impl RequestService {
                             runtime_mins: d.runtime_mins,
                             content_rating: d.content_rating,
                             original_language: d.original_language,
-                            series_type,
+                            series_type: detected_series_type,
                             broadcast_type: None,
                             network_name: d.network_name,
                             episode_ordering: EpisodeOrdering::TmdbAired,
                             tmdb_episode_group_id: None,
                             external_ids: ext_ids,
-                            aliases: Vec::new(),
+                            aliases,
                             genres: d.genres,
                             synced_now: true,
                         },

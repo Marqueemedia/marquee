@@ -44,9 +44,10 @@ import { useAuthStore } from '@/stores/auth';
 type TabKey = 'users' | 'defaults';
 
 const auth = useAuthStore();
-const canEditSettings = computed(
+const canViewSettings = computed(
   () => auth.hasPermission('system.settings') || auth.hasPermission('requests.manage'),
 );
+const canEditSettings = computed(() => auth.hasPermission('system.settings') && auth.canWrite);
 const canEditPolicies = computed(
   () => auth.hasPermission('system.users') || auth.hasPermission('requests.manage'),
 );
@@ -285,7 +286,7 @@ async function loadAll(): Promise<void> {
   loadError.value = '';
   try {
     const [cfgRes, profRes, rolesRes, usersRes, invitesRes] = await Promise.allSettled([
-      canEditSettings.value ? getRequestSettings() : Promise.resolve(null),
+      canViewSettings.value ? getRequestSettings() : Promise.resolve(null),
       listQualityProfiles(),
       canEditPolicies.value ? listRoleRequestPolicies() : Promise.resolve([]),
       canEditPolicies.value ? listUserRequestPolicies() : Promise.resolve([]),
@@ -846,7 +847,11 @@ onMounted(() => void loadAll());
         </div>
 
         <div class="flex justify-end pt-2 border-t border-border">
-          <button type="submit" class="btn btn-primary" :disabled="savingGeneral">
+          <button
+            type="submit"
+            class="btn btn-primary"
+            :disabled="savingGeneral || !canEditSettings"
+          >
             <Loader2 v-if="savingGeneral" class="h-3.5 w-3.5 animate-spin" />
             <Save v-else class="h-3.5 w-3.5" />
             <span>Save Defaults</span>

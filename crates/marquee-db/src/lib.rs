@@ -6,4 +6,4 @@ pub mod rollups;
 pub mod seed;
 
 pub use pagination::{NormalizedPage, PageRequest, Paginated};
-pub use pools::{DbEngine, DbPools, ReadDb};
+pub use pools::{DbEngine, DbPools, ReadDb, acquire_tx_advisory_locks};

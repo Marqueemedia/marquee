@@ -2112,3 +2112,289 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     assert!(!revoked_preview.valid);
     assert_eq!(revoked_preview.status, InviteStatus::Revoked);
 }
+
+#[tokio::test]
+async fn scoped_api_key_and_moderator_policy_anti_escalation() {
+    use marquee_core::CreateInviteInput;
+
+    let (_dir, rt) = test_runtime_without_ffprobe("scoped_key_rbac.sqlite", false).await;
+    let (admin, _requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let p4k = create_simple_profile(&rt, "Scoped 4K", VirtualMediaType::Movie).await;
+
+    let admin_role_id = RoleId::new(
+        roles::Entity::find()
+            .filter(roles::Column::Name.eq("Admin"))
+            .one(rt.db.read().conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+    );
+
+    // 1. Admin creates a scoped API key with ONLY `requests.manage`.
+    let (_summary, raw_manage_key) = rt
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "triage-bot",
+            Some(vec!["requests.manage".to_string()]),
+        )
+        .await
+        .unwrap();
+    let scoped_manage = rt.auth.authenticate_api_key(&raw_manage_key).await.unwrap();
+    assert!(
+        !scoped_manage.is_effective_admin(),
+        "scoped API key owned by Admin must not be treated as effective Admin"
+    );
+
+    // Scoped key MUST NOT create an Admin invite.
+    let esc_inv = rt
+        .invites
+        .create_invite(
+            &scoped_manage,
+            CreateInviteInput {
+                label: Some("Scoped Esc".to_string()),
+                role_id: Some(admin_role_id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(
+        esc_inv,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Admin creates an Admin invite: scoped key MUST NOT see its code or revoke it.
+    let admin_inv = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Real Admin".to_string()),
+                role_id: Some(admin_role_id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: Some(24),
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let scoped_listed = rt.invites.list_invites(&scoped_manage).await.unwrap();
+    assert!(
+        scoped_listed
+            .iter()
+            .find(|i| i.id == admin_inv.id)
+            .unwrap()
+            .code
+            .is_none(),
+        "scoped API key must not decrypt Admin invite code"
+    );
+    assert!(matches!(
+        rt.invites
+            .revoke_invite(&scoped_manage, admin_inv.id, AuditContext::default())
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Scoped `requests.manage` key MUST NOT edit Admin role/user policies or grant auto_approve/unlimited.
+    assert!(matches!(
+        rt.requests
+            .put_role_policy_for_actor(
+                &scoped_manage,
+                admin_role_id,
+                UpdateRoleRequestPolicyInput {
+                    profile_grants: vec![],
+                    quota: QuotaOverrideSpec::default(),
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        rt.requests
+            .put_user_policy_for_actor(
+                &scoped_manage,
+                admin.user_id,
+                UpdateUserRequestPolicyInput {
+                    profile_overrides: vec![],
+                    quota_override: QuotaOverrideSpec::default(),
+                    plex_auto_request_movies: None,
+                    plex_auto_request_tv: None,
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        rt.requests
+            .put_role_policy_for_actor(
+                &scoped_manage,
+                req_role_id,
+                UpdateRoleRequestPolicyInput {
+                    profile_grants: vec![RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: p4k,
+                        auto_approve: Some(true),
+                    }],
+                    quota: QuotaOverrideSpec::default(),
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+    assert!(matches!(
+        rt.requests
+            .put_role_policy_for_actor(
+                &scoped_manage,
+                req_role_id,
+                UpdateRoleRequestPolicyInput {
+                    profile_grants: vec![],
+                    quota: QuotaOverrideSpec {
+                        movie_limit: Some(0),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // 2. Scoped API key with ONLY `requests.create` is NOT an unrestricted manager or unlimited quota.
+    let (_s2, raw_create_key) = rt
+        .auth
+        .create_api_key(
+            admin.user_id,
+            "requester-bot",
+            Some(vec!["requests.create".to_string()]),
+        )
+        .await
+        .unwrap();
+    let scoped_create = rt.auth.authenticate_api_key(&raw_create_key).await.unwrap();
+    assert!(!marquee_core::RequestService::is_unrestricted_manager(
+        &scoped_create
+    ));
+    let scoped_opts = rt
+        .requests
+        .get_request_options(&scoped_create, MediaType::Movie, 777_111)
+        .await
+        .unwrap();
+    assert!(
+        scoped_opts.profiles.is_empty(),
+        "scoped requests.create key must not bypass profile grants via Admin role"
+    );
+}
+
+#[tokio::test]
+async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
+    let (dir, rt) = test_runtime_without_ffprobe("fulfill_future_fail.sqlite", false).await;
+    let (admin, _requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let p1080 = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+    let tv_root = dir.path().join("tv_future");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = create_test_library(
+        &rt,
+        "TV Future",
+        MediaType::Series,
+        Some(p1080),
+        vec![tv_root.to_string_lossy().to_string()],
+    )
+    .await;
+
+    // 1. Auto-approved TV request with `monitor_future_seasons = true` sets target preset to `future`.
+    let created = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 888_420,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Future Season Show".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p1080,
+                target_library_id: Some(tv_lib),
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: true,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, RequestStatus::Processing);
+    let vt_id = created.version_target_id.expect("target created");
+    let vt = marquee_db::entities::version_targets::Entity::find_by_id(vt_id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(vt.monitor_preset, "future");
+
+    // 2. When fulfillment fails (disable all TV libraries), child season rows are also marked Failed.
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                marquee_db::entities::libraries::Entity::update_many()
+                    .col_expr(
+                        marquee_db::entities::libraries::Column::Enabled,
+                        sea_orm::sea_query::Expr::value(false),
+                    )
+                    .filter(marquee_db::entities::libraries::Column::MediaType.eq("series"))
+                    .exec(tx)
+                    .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let failed = rt
+        .requests
+        .create_request(
+            &admin,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 888_421,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("No Library Show".to_string()),
+                year: Some(2025),
+                poster_url: None,
+                quality_profile_id: p1080,
+                target_library_id: None,
+                seasons: vec![1, 2],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, RequestStatus::Failed);
+    assert_eq!(failed.seasons.len(), 2);
+    assert!(
+        failed
+            .seasons
+            .iter()
+            .all(|s| s.status == RequestStatus::Failed),
+        "child request seasons must be marked Failed when fulfillment fails"
+    );
+}

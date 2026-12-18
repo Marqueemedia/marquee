@@ -1331,7 +1331,7 @@ async fn update_request_settings(
     AuthUser(principal): AuthUser,
     Json(body): Json<UpdateRequestSettingsBody>,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
-    require_request_settings_access(&principal)?;
+    principal.require_permission("system.settings")?;
     let updated = state
         .runtime
         .requests
@@ -1441,7 +1441,8 @@ async fn put_role_request_policy(
     let updated = state
         .runtime
         .requests
-        .put_role_policy(
+        .put_role_policy_for_actor(
+            &principal,
             RoleId::new(id),
             UpdateRoleRequestPolicyInput {
                 profile_grants: body.profile_grants,
@@ -1479,8 +1480,19 @@ async fn list_user_request_policies(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<UserRequestPolicyResponse>>, ApiError> {
     require_request_policy_access(&principal)?;
+    let include_email = principal.has_permission("system.users");
     let policies = state.runtime.requests.list_user_policies().await?;
-    Ok(Json(policies.into_iter().map(Into::into).collect()))
+    Ok(Json(
+        policies
+            .into_iter()
+            .map(|mut p| {
+                if !include_email {
+                    p.email = None;
+                }
+                p.into()
+            })
+            .collect(),
+    ))
 }
 
 #[utoipa::path(
@@ -1501,7 +1513,10 @@ async fn get_user_request_policy(
     Path(id): Path<UserId>,
 ) -> Result<Json<UserRequestPolicyResponse>, ApiError> {
     require_request_policy_access(&principal)?;
-    let policy = state.runtime.requests.get_user_policy(id).await?;
+    let mut policy = state.runtime.requests.get_user_policy(id).await?;
+    if !principal.has_permission("system.users") {
+        policy.email = None;
+    }
     Ok(Json(policy.into()))
 }
 
@@ -1533,10 +1548,11 @@ async fn put_user_request_policy(
             format!("profile_overrides cannot exceed {MAX_POLICY_GRANTS_INPUT} items"),
         ));
     }
-    let updated = state
+    let mut updated = state
         .runtime
         .requests
-        .put_user_policy(
+        .put_user_policy_for_actor(
+            &principal,
             id,
             UpdateUserRequestPolicyInput {
                 profile_overrides: body.profile_overrides,
@@ -1546,6 +1562,9 @@ async fn put_user_request_policy(
             },
         )
         .await?;
+    if !principal.has_permission("system.users") {
+        updated.email = None;
+    }
     state
         .record_audit(
             Some(principal.user_id),
