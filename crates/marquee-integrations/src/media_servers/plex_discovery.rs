@@ -438,6 +438,57 @@ pub async fn poll_discovery_pin(
     })
 }
 
+/// Discovers the `clientIdentifier` (`machine_id`) of the first Plex server accessible with
+/// `auth_token`, preferring servers owned by the token holder.
+pub async fn discover_owned_machine_id(
+    http: &HttpClientFactory,
+    api_base_url: &str,
+    client_identifier: &str,
+    auth_token: &str,
+) -> Result<Option<String>> {
+    let base = api_base_url.trim_end_matches('/');
+    reject_cloud_metadata_url(base)?;
+    let client = http.get_or_build_no_redirects(false, None).await?;
+
+    let resources_url = format!("{base}/api/v2/resources?includeHttps=1&includeRelay=1");
+    let res = client
+        .get(&resources_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Token", auth_token)
+        .header("X-Plex-Client-Identifier", client_identifier)
+        .send()
+        .await
+        .map_err(|e| e.without_url())
+        .context("Failed to fetch Plex server resources")?;
+
+    if !res.status().is_success() {
+        bail!("Plex resources request returned HTTP {}", res.status());
+    }
+
+    let resources: Vec<PlexResourceApi> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .context("Invalid Plex resources JSON response")?;
+
+    let mut fallback: Option<String> = None;
+    for r in resources {
+        if !r.provides.split(',').any(|p| p.trim() == "server") {
+            continue;
+        }
+        let mid = r.client_identifier.trim();
+        if mid.is_empty() {
+            continue;
+        }
+        if r.owned {
+            return Ok(Some(mid.to_string()));
+        }
+        if fallback.is_none() {
+            fallback = Some(mid.to_string());
+        }
+    }
+
+    Ok(fallback)
+}
+
 /// Fetches the Plex server owner and all shared Plex users who have access to `machine_id`,
 /// using the server-side token from a short-lived `PlexDiscoveryStore` session.
 pub async fn fetch_server_users(
@@ -447,37 +498,63 @@ pub async fn fetch_server_users(
     discovery_token: &str,
     machine_id: &str,
 ) -> Result<Vec<DiscoveredPlexUser>> {
-    let target_machine = machine_id.trim();
-    if target_machine.is_empty() {
-        bail!("Plex Server Machine ID is required");
-    }
-
     let Some((auth_token, client_identifier, api_base_url)) =
         store.resolve_account_session(user_id, discovery_token).await
     else {
         bail!("Plex discovery session expired. Please sign in with Plex again.");
     };
 
-    reject_cloud_metadata_url(&api_base_url)?;
+    fetch_server_users_with_token(
+        http,
+        &api_base_url,
+        &client_identifier,
+        &auth_token,
+        machine_id,
+    )
+    .await
+}
+
+/// Fetches the Plex server owner and all shared Plex users who have access to `machine_id`,
+/// using a directly supplied Plex authentication token (e.g. from a stored Plex Auth identity
+/// or configured Plex Media Server integration).
+pub async fn fetch_server_users_with_token(
+    http: &HttpClientFactory,
+    api_base_url: &str,
+    client_identifier: &str,
+    auth_token: &str,
+    machine_id: &str,
+) -> Result<Vec<DiscoveredPlexUser>> {
+    let target_machine = machine_id.trim();
+    if target_machine.is_empty() {
+        bail!("Plex Server Machine ID is required");
+    }
+
+    let base = api_base_url.trim_end_matches('/');
+    reject_cloud_metadata_url(base)?;
     let client = http.get_or_build_no_redirects(false, None).await?;
 
     let mut users: Vec<DiscoveredPlexUser> = Vec::new();
     let mut seen_ids = HashSet::new();
 
     // 1. Fetch the authenticated Plex account (server owner).
-    let owner_url = format!("{api_base_url}/api/v2/user");
+    let owner_url = format!("{base}/api/v2/user");
     let owner_res = client
         .get(&owner_url)
         .header("Accept", "application/json")
-        .header("X-Plex-Token", &auth_token)
-        .header("X-Plex-Client-Identifier", &client_identifier)
+        .header("X-Plex-Token", auth_token)
+        .header("X-Plex-Client-Identifier", client_identifier)
         .send()
         .await
         .map_err(|e| e.without_url())
         .context("Failed to fetch Plex account profile")?;
 
+    if owner_res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        bail!("Plex token was rejected (HTTP 401)");
+    }
+
     if owner_res.status().is_success()
-        && let Ok(owner) = read_limited_json::<PlexUserApi>(owner_res, DEFAULT_MAX_RESPONSE_BYTES).await
+        && let Ok(owner) =
+            read_limited_json::<PlexUserApi>(owner_res, DEFAULT_MAX_RESPONSE_BYTES).await
     {
         let plex_id = owner.id.to_string();
         let username = owner
@@ -501,11 +578,12 @@ pub async fn fetch_server_users(
     }
 
     // 2. Fetch shared Plex users via /api/users (XML) and filter to those with access to `target_machine`.
-    let shared_url = format!("{api_base_url}/api/users");
+    let shared_url = format!("{base}/api/users");
     let shared_res = client
         .get(&shared_url)
-        .header("X-Plex-Token", &auth_token)
-        .header("X-Plex-Client-Identifier", &client_identifier)
+        .header("Accept", "application/xml")
+        .header("X-Plex-Token", auth_token)
+        .header("X-Plex-Client-Identifier", client_identifier)
         .send()
         .await
         .map_err(|e| e.without_url())

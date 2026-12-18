@@ -304,23 +304,36 @@ watch(
               <span>Plex Server Users</span>
             </div>
             <p class="text-[11px] text-muted">
-              Sign in with your Plex owner account to fetch shared friends and import them directly.
+              <template v-if="serverUsers.length > 0 && !plexDiscoveryToken">
+                Loaded from your existing Plex connection. Refresh or switch accounts if needed.
+              </template>
+              <template v-else>
+                Sign in with your Plex owner account to fetch shared friends and import them directly.
+              </template>
             </p>
           </div>
           <div class="flex items-center gap-2">
             <button
               type="button"
               class="btn btn-sm"
-              :class="availableToImport.length === 0 ? 'btn-primary' : ''"
+              :class="serverUsers.length === 0 ? 'btn-primary' : ''"
               :disabled="plexPolling"
               @click="beginDiscovery"
             >
               <Loader2 v-if="plexPolling" class="h-3.5 w-3.5 animate-spin" />
               <KeyRound v-else class="h-3.5 w-3.5" />
-              <span>{{ plexPolling ? 'Waiting for Plex…' : 'Sign in with Plex' }}</span>
+              <span>
+                {{
+                  plexPolling
+                    ? 'Waiting for Plex…'
+                    : serverUsers.length > 0
+                      ? 'Switch Plex Account'
+                      : 'Sign in with Plex'
+                }}
+              </span>
             </button>
             <button
-              v-if="plexDiscoveryToken || selectedMachineId"
+              v-if="plexDiscoveryToken || selectedMachineId || serverUsers.length > 0"
               type="button"
               class="btn btn-sm"
               :disabled="loading"

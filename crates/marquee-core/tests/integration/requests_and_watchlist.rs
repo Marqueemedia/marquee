@@ -2398,3 +2398,180 @@ async fn fulfillment_honors_monitor_future_seasons_and_marks_failed_seasons() {
         "child request seasons must be marked Failed when fulfillment fails"
     );
 }
+
+#[tokio::test]
+async fn plex_import_reuses_existing_plex_auth_and_media_server_tokens() {
+    use marquee_core::{AuditContext, ExternalAuthService};
+    use marquee_db::entities::media_servers;
+    use marquee_integrations::media_servers::PlexDiscoveryStore;
+    use sea_orm::{ActiveModelTrait, Set};
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime_without_ffprobe("plex_import_reuse.sqlite", false).await;
+    let (admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let plex_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 92001,
+            "code": "OWNERPIN1"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/92001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 92001,
+            "code": "OWNERPIN1",
+            "authToken": "plex-owner-auth-tok"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "Home Plex",
+                "clientIdentifier": "machine-home-01",
+                "provides": "server",
+                "owned": true,
+                "connections": []
+            }
+        ])))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(header("X-Plex-Token", "plex-owner-auth-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1001,
+            "username": "owner_plex",
+            "email": "owner@plex.example"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(header("X-Plex-Token", "plex-integration-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1002,
+            "username": "server_owner_plex",
+            "email": "srv@plex.example"
+        })))
+        .mount(&plex_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer>
+  <User id="2001" username="friend_bob" email="bob@plex.example">
+    <Server machineIdentifier="machine-home-01" />
+  </User>
+  <User id="2002" username="other_server_user" email="other@plex.example">
+    <Server machineIdentifier="machine-other-99" />
+  </User>
+</MediaContainer>"#,
+        ))
+        .mount(&plex_srv)
+        .await;
+
+    let ext_auth = ExternalAuthService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.auth.clone(),
+        rt.settings.clone(),
+        rt.http_factory.clone(),
+    )
+    .with_plex_api_base(plex_srv.uri());
+
+    let store = PlexDiscoveryStore::new();
+
+    // 1. Link admin's Plex account (persists encrypted token in user_identities).
+    let pin = ext_auth.plex_link_start(admin.user_id).await.unwrap();
+    let linked = ext_auth
+        .plex_link_poll(admin.user_id, pin.pin_id, AuditContext::default())
+        .await
+        .unwrap();
+    assert!(linked.authorized);
+
+    // Calling list_plex_auth_users with NO discovery_token and NO machine_id must reuse
+    // the admin's stored Plex Auth token and auto-discover `machine-home-01`.
+    let from_auth = ext_auth
+        .list_plex_auth_users(&store, &admin.user_id.to_string(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(from_auth.server_users.len(), 2);
+    assert!(
+        from_auth
+            .server_users
+            .iter()
+            .any(|u| u.external_id == "1001" && u.username == "owner_plex" && u.is_owner)
+    );
+    assert!(
+        from_auth
+            .server_users
+            .iter()
+            .any(|u| u.external_id == "2001" && u.username == "friend_bob" && !u.is_owner)
+    );
+
+    // 2. For a caller WITHOUT a Plex user_identity, a configured Plex Media Server integration
+    //    must automatically supply the token for user discovery.
+    let now = chrono::Utc::now().fixed_offset();
+    let secret_key = rt.secret_key.clone();
+    rt.db
+        .write_tx(|tx| {
+            let secret_key = secret_key.clone();
+            Box::pin(async move {
+                let inserted = media_servers::ActiveModel {
+                    name: Set("Main Plex".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32400".to_string()),
+                    api_token_enc: Set(None),
+                    allow_insecure_tls: Set(false),
+                    enabled: Set(true),
+                    notify_on_import: Set(true),
+                    notify_on_upgrade: Set(true),
+                    notify_on_rename: Set(true),
+                    notify_on_delete: Set(false),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let aad = format!("media_servers:{}:api_token", inserted.id);
+                let enc = secret_key
+                    .encrypt_with_aad("plex-integration-tok", aad.as_bytes())
+                    .unwrap();
+                let mut am: media_servers::ActiveModel = inserted.into();
+                am.api_token_enc = Set(Some(enc));
+                am.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let from_integration = ext_auth
+        .list_plex_auth_users(&store, &requester.user_id.to_string(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(from_integration.server_users.len(), 2);
+    assert!(
+        from_integration
+            .server_users
+            .iter()
+            .any(|u| u.external_id == "1002" && u.username == "server_owner_plex" && u.is_owner)
+    );
+    assert!(
+        from_integration
+            .server_users
+            .iter()
+            .any(|u| u.external_id == "2001" && u.username == "friend_bob")
+    );
+}

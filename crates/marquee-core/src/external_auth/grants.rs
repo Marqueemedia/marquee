@@ -12,7 +12,11 @@ use marquee_integrations::http::{
     DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
 };
 use marquee_integrations::media_servers::{
-    PlexDiscoveryStore, plex_discovery::fetch_server_users as fetch_plex_server_users,
+    PlexDiscoveryStore,
+    plex_discovery::{
+        DiscoveredPlexUser, discover_owned_machine_id as discover_plex_owned_machine_id,
+        fetch_server_users_with_token as fetch_plex_server_users_with_token,
+    },
 };
 
 use crate::auth::{AuditContext, record_audit_tx};
@@ -26,7 +30,7 @@ use super::identity::{
 };
 use super::{
     ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
-    GrantExternalUserInput, MarqueeUserOptionView, non_empty_trimmed,
+    GrantExternalUserInput, MarqueeUserOptionView, non_empty_trimmed, plex_identity_token_aad,
 };
 
 #[derive(Debug, Deserialize)]
@@ -187,20 +191,73 @@ impl ExternalAuthService {
     ) -> Result<ExternalAuthUsersView, CoreError> {
         let ctx = self.load_provider_identity_context("plex").await?;
 
-        let mut server_users = Vec::new();
-        if let (Some(dt), Some(mid)) = (
-            non_empty_trimmed(discovery_token),
-            non_empty_trimmed(machine_id),
-        ) {
-            let discovered =
-                fetch_plex_server_users(&self.http, plex_store, caller_user_id, dt, mid)
-                    .await
-                    .map_err(|e| CoreError::External(e.to_string()))?;
+        let configured_machine_id = self
+            .settings
+            .get_auth()
+            .await
+            .ok()
+            .and_then(|res| {
+                res.settings
+                    .plex
+                    .allowed_machine_ids
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .find(|s| !s.is_empty())
+            });
+        let preferred_machine_id = non_empty_trimmed(machine_id)
+            .map(str::to_string)
+            .or(configured_machine_id);
 
-            for du in discovered {
+        let discovered: Vec<DiscoveredPlexUser> = if let Some(dt) =
+            non_empty_trimmed(discovery_token)
+        {
+            let Some((auth_token, client_identifier, api_base_url)) =
+                plex_store.resolve_account_session(caller_user_id, dt).await
+            else {
+                return Err(CoreError::External(
+                    "Plex discovery session expired. Please sign in with Plex again.".into(),
+                ));
+            };
+
+            let resolved_machine_id = match preferred_machine_id {
+                Some(mid) => Some(mid),
+                None => discover_plex_owned_machine_id(
+                    &self.http,
+                    &api_base_url,
+                    &client_identifier,
+                    &auth_token,
+                )
+                .await
+                .map_err(|e| CoreError::External(e.to_string()))?,
+            };
+
+            if let Some(mid) = resolved_machine_id {
+                fetch_plex_server_users_with_token(
+                    &self.http,
+                    &api_base_url,
+                    &client_identifier,
+                    &auth_token,
+                    &mid,
+                )
+                .await
+                .map_err(|e| CoreError::External(e.to_string()))?
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.discover_plex_users_from_stored_connections(
+                caller_user_id,
+                preferred_machine_id.as_deref(),
+            )
+            .await
+        };
+
+        let server_users = discovered
+            .into_iter()
+            .map(|du| {
                 let (linked_user_id, linked_username, linked_roles) =
                     ctx.linked_summary(&du.plex_id);
-                server_users.push(ExternalServerUserView {
+                ExternalServerUserView {
                     external_id: du.plex_id,
                     username: du.username,
                     email: du.email,
@@ -211,15 +268,146 @@ impl ExternalAuthService {
                     linked_user_id,
                     linked_username,
                     linked_roles,
-                });
-            }
-        }
+                }
+            })
+            .collect();
 
         Ok(ExternalAuthUsersView {
             server_users,
             linked_users: ctx.linked_users,
             marquee_users: ctx.marquee_users,
         })
+    }
+
+    /// Best-effort discovery of Plex server users using existing stored Plex credentials:
+    /// 1. The authenticated caller's stored Plex Auth token (`user_identities.access_token_enc`)
+    /// 2. Any configured Plex Media Server integration token (`media_servers.api_token_enc`)
+    async fn discover_plex_users_from_stored_connections(
+        &self,
+        caller_user_id: &str,
+        preferred_machine_id: Option<&str>,
+    ) -> Vec<DiscoveredPlexUser> {
+        let mut candidates: Vec<(&'static str, String)> = Vec::new();
+        let conn = self.db.read().conn();
+
+        // 1. Caller's stored Plex OAuth token (from Plex Auth login or Account Plex link).
+        if let Ok(Some(ident)) = user_identities::Entity::find()
+            .filter(user_identities::Column::UserId.eq(caller_user_id))
+            .filter(user_identities::Column::Provider.eq("plex"))
+            .one(conn)
+            .await
+        {
+            let is_stale = ident
+                .metadata_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.get("token_stale").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !is_stale
+                && let Some(enc) = ident
+                    .access_token_enc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let aad = plex_identity_token_aad(ident.id);
+                if let Ok(tok) = self.secret_key.decrypt_with_aad(enc, aad.as_bytes()) {
+                    let raw = tok.expose_secret().trim().to_string();
+                    if !raw.is_empty() {
+                        candidates.push(("user_plex_auth", raw));
+                    }
+                }
+            }
+        }
+
+        // 2. Configured Plex Media Server integrations (enabled servers first).
+        if let Ok(plex_servers) = media_servers::Entity::find()
+            .filter(media_servers::Column::ServerType.eq("plex"))
+            .order_by_desc(media_servers::Column::Enabled)
+            .order_by_asc(media_servers::Column::Id)
+            .all(conn)
+            .await
+        {
+            for srv in plex_servers {
+                if let Ok(tok) = decrypt_media_server_token(
+                    &self.secret_key,
+                    srv.id,
+                    srv.api_token_enc.as_deref(),
+                ) {
+                    let raw = tok.expose_secret().trim().to_string();
+                    if !raw.is_empty() && !candidates.iter().any(|(_, existing)| existing == &raw) {
+                        candidates.push(("plex_media_server", raw));
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let Ok(client_identifier) = self.instance_client_id().await else {
+            return Vec::new();
+        };
+        let api_base = self.plex_api_base.as_str();
+
+        let mut best: Vec<DiscoveredPlexUser> = Vec::new();
+        for (source, token) in candidates {
+            let resolved_machine_id = match preferred_machine_id {
+                Some(mid) => Some(mid.to_string()),
+                None => match discover_plex_owned_machine_id(
+                    &self.http,
+                    api_base,
+                    &client_identifier,
+                    &token,
+                )
+                .await
+                {
+                    Ok(mid) => mid,
+                    Err(e) => {
+                        tracing::debug!(
+                            source,
+                            error = %e,
+                            "Stored Plex token failed machine_id discovery"
+                        );
+                        None
+                    }
+                },
+            };
+
+            let Some(mid) = resolved_machine_id else {
+                continue;
+            };
+
+            match fetch_plex_server_users_with_token(
+                &self.http,
+                api_base,
+                &client_identifier,
+                &token,
+                &mid,
+            )
+            .await
+            {
+                Ok(users) => {
+                    if users.len() > best.len() {
+                        best = users;
+                    }
+                    // If we found the owner + at least one shared user, we're done.
+                    if best.len() > 1 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        source,
+                        error = %e,
+                        "Stored Plex token could not list server users; trying next source"
+                    );
+                }
+            }
+        }
+
+        best
     }
 
     /// Lists users from a configured Jellyfin or Emby media server (`GET {base_url}/Users`)
