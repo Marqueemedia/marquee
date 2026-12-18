@@ -254,9 +254,13 @@ function handleDiscoverAction(item: DiscoverSearchMatch): void {
     void router.push(`/media/${item.media_item_id}`);
     return;
   }
-  emit('addDiscover', item);
   closeDropdown();
-  void router.push({ path: '/discover', query: { q: query.value.trim(), tmdb: String(item.tmdb_id) } });
+  if (canManageLibrary.value) {
+    emit('addDiscover', item);
+    return;
+  }
+  const q = query.value.trim();
+  void router.push(q ? { path: '/search', query: { q } } : { path: '/search' });
 }
 
 function goToFullSearch(): void {

@@ -152,7 +152,21 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     expect(text).toContain('Dune: Messiah');
     expect(text.indexOf('IN LIBRARY')).toBeLessThan(text.indexOf('DISCOVER · TMDB'));
 
-    // Pressing Enter without arrow-selecting opens the full-page search view
+    // Clicking a Discover item emits addDiscover without redirecting to /discover
+    const discoverBtn = wrapper
+      .findAll('[role="option"]')
+      .find((el) => el.text().includes('Dune: Messiah'));
+    expect(discoverBtn).toBeDefined();
+    await discoverBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.emitted('addDiscover')?.[0]?.[0]).toMatchObject({
+      tmdb_id: 1179850,
+      title: 'Dune: Messiah',
+    });
+    expect(router.currentRoute.value.path).toBe('/');
+
+    // Re-focus and press Enter without arrow-selecting opens the full-page search view
+    await input.trigger('focus');
     await input.trigger('keydown', { key: 'Enter' });
     await vi.waitFor(() => {
       expect(router.currentRoute.value.path).toBe('/search');

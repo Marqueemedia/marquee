@@ -12,6 +12,8 @@ import {
   User,
 } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import AddMediaModal from '@/components/media/AddMediaModal.vue';
+import type { DiscoverSearchMatch } from '@/api/search';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { useOverlayStack } from '@/composables/useOverlayStack';
 import { resolveTopbarContext } from '@/lib/navigation';
@@ -32,6 +34,19 @@ const userMenuOpen = ref(false);
 const userMenuRef = ref<HTMLElement | null>(null);
 const mobileDrawerPanelRef = ref<HTMLElement | null>(null);
 const mobileDrawerActive = computed(() => shell.mobileDrawerOpen);
+const globalAddOpen = ref(false);
+const globalAddTarget = ref<DiscoverSearchMatch | null>(null);
+
+function openGlobalAdd(item: DiscoverSearchMatch): void {
+  globalAddTarget.value = item;
+  globalAddOpen.value = true;
+}
+
+function handleGlobalAdded(mediaItemId: string): void {
+  globalAddOpen.value = false;
+  globalAddTarget.value = null;
+  void router.push(`/media/${mediaItemId}`);
+}
 
 useFocusTrap(mobileDrawerPanelRef, mobileDrawerActive);
 useOverlayStack(mobileDrawerActive, {
@@ -138,7 +153,7 @@ async function handleSignOut(): Promise<void> {
 
         <!-- Center: Unified Command Search (Desktop md+) -->
         <div class="hidden md:block flex-1 max-w-2xl min-w-0">
-          <GlobalSearch variant="desktop" />
+          <GlobalSearch variant="desktop" @add-discover="openGlobalAdd" />
         </div>
 
         <!-- Right: Quick Dark/Light Toggle + User Menu -->
@@ -246,7 +261,7 @@ async function handleSignOut(): Promise<void> {
 
       <!-- Always-Visible Mobile Search Bar (16px font-size prevents iOS Safari zoom) -->
       <div class="border-b border-border bg-rail px-3 py-2 md:hidden shrink-0">
-        <GlobalSearch variant="mobile" />
+        <GlobalSearch variant="mobile" @add-discover="openGlobalAdd" />
       </div>
 
       <!-- Global Read-Only Safe Mode Banner -->
@@ -306,5 +321,14 @@ async function handleSignOut(): Promise<void> {
         />
       </div>
     </Teleport>
+
+    <AddMediaModal
+      :open="globalAddOpen"
+      :media-type="globalAddTarget?.media_type ?? null"
+      :initial-query="globalAddTarget?.title ?? null"
+      :initial-tmdb-id="globalAddTarget?.tmdb_id ?? null"
+      @close="globalAddOpen = false"
+      @added="handleGlobalAdded"
+    />
   </div>
 </template>
