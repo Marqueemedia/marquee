@@ -152,119 +152,120 @@ impl AcquisitionService {
             .parse::<DownloadClientType>()
             .ok()
             .is_some_and(is_blackhole);
-        let matched = tracked_downloads::Entity::find()
-            .filter(tracked_downloads::Column::ClientId.eq(client_row.id))
-            .filter(tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]))
-            .all(self.db.read().conn())
-            .await?
-            .into_iter()
-            .find(|t| {
-                t.external_id
-                    .as_deref()
-                    .is_some_and(|e| external_ids_match(external_id, e, is_bh))
-            });
+        let client_id_raw = client_row.id;
+        let client_name = client_row.name.clone();
+        let ext_id_owned = external_id.to_string();
+        self.db
+            .write_tx(|tx| {
+                let client_name = client_name.clone();
+                let ext_id_owned = ext_id_owned.clone();
+                Box::pin(async move {
+                    let matched = tracked_downloads::Entity::find()
+                        .filter(tracked_downloads::Column::ClientId.eq(client_id_raw))
+                        .filter(
+                            tracked_downloads::Column::State
+                                .is_not_in(["imported", "failed", "removed"]),
+                        )
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .find(|t| {
+                            t.external_id
+                                .as_deref()
+                                .is_some_and(|e| external_ids_match(&ext_id_owned, e, is_bh))
+                        });
 
-        if let Some(td) = matched {
-            let cur_state = td
-                .state
-                .parse::<DownloadState>()
-                .unwrap_or(DownloadState::Queued);
-            let event = if blocklist {
-                match cur_state {
-                    DownloadState::Submitting => DownloadEvent::SubmitFailed,
-                    DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
-                    _ => DownloadEvent::DownloadFailed,
-                }
-            } else {
-                DownloadEvent::RemovedFromClient
-            };
-            if let Ok(next_state) = cur_state.transition(event) {
-                let td_id = td.id;
-                let client_name = client_row.name.clone();
-                let _ = self
-                    .db
-                    .write_tx(|tx| {
-                        Box::pin(async move {
-                            let res = tracked_downloads::Entity::update_many()
-                                .col_expr(
-                                    tracked_downloads::Column::State,
-                                    sea_orm::sea_query::Expr::value(next_state.as_str()),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::StatusMessage,
-                                    sea_orm::sea_query::Expr::value(if blocklist {
-                                        "Removed and blocklisted by user"
-                                    } else {
-                                        "Removed from download client"
-                                    }),
-                                )
-                                .col_expr(
-                                    tracked_downloads::Column::UpdatedAt,
-                                    sea_orm::sea_query::Expr::value(now),
-                                )
-                                .filter(tracked_downloads::Column::Id.eq(td_id))
-                                .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
-                                .exec(tx)
-                                .await?;
-                            if res.rows_affected == 0 {
-                                return Ok::<_, CoreError>(());
-                            }
-                            let Some(row) =
-                                tracked_downloads::Entity::find_by_id(td_id).one(tx).await?
-                            else {
-                                return Ok::<_, CoreError>(());
-                            };
+                    let Some(td) = matched else {
+                        return Ok::<_, CoreError>(());
+                    };
+                    let td_id = td.id;
+                    let cur_state = td
+                        .state
+                        .parse::<DownloadState>()
+                        .unwrap_or(DownloadState::Queued);
+                    let event = if blocklist {
+                        match cur_state {
+                            DownloadState::Submitting => DownloadEvent::SubmitFailed,
+                            DownloadState::ImportedSeeding => DownloadEvent::SeedingFailed,
+                            _ => DownloadEvent::DownloadFailed,
+                        }
+                    } else {
+                        DownloadEvent::RemovedFromClient
+                    };
+                    let Ok(next_state) = cur_state.transition(event) else {
+                        return Ok::<_, CoreError>(());
+                    };
 
-                            active_download_claims::Entity::delete_many()
-                                .filter(
-                                    active_download_claims::Column::TrackedDownloadId.eq(td_id),
-                                )
-                                .exec(tx)
-                                .await?;
+                    let res = tracked_downloads::Entity::update_many()
+                        .col_expr(
+                            tracked_downloads::Column::State,
+                            sea_orm::sea_query::Expr::value(next_state.as_str()),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::StatusMessage,
+                            sea_orm::sea_query::Expr::value(if blocklist {
+                                "Removed and blocklisted by user"
+                            } else {
+                                "Removed from download client"
+                            }),
+                        )
+                        .col_expr(
+                            tracked_downloads::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now),
+                        )
+                        .filter(tracked_downloads::Column::Id.eq(td_id))
+                        .filter(
+                            tracked_downloads::Column::State
+                                .is_not_in(["imported", "failed", "removed"]),
+                        )
+                        .exec(tx)
+                        .await?;
+                    if res.rows_affected == 0 {
+                        return Ok::<_, CoreError>(());
+                    }
 
-                            if blocklist {
-                                download_blocklist::ActiveModel {
-                                    media_item_id: Set(row.media_item_id),
-                                    indexer_name: Set(row.indexer_name.clone()),
-                                    protocol: Set(row.protocol.clone()),
-                                    release_title: Set(row.release_title.clone()),
-                                    download_id: Set(row.external_id.clone()),
-                                    reason: Set("Removed and blocklisted from queue".to_string()),
-                                    created_at: Set(now),
-                                    ..Default::default()
-                                }
-                                .insert(tx)
-                                .await?;
+                    active_download_claims::Entity::delete_many()
+                        .filter(active_download_claims::Column::TrackedDownloadId.eq(td_id))
+                        .exec(tx)
+                        .await?;
 
-                                activity_history::ActiveModel {
-                                    event_type: Set(
-                                        ActivityEventType::Blocklisted.as_str().to_string(),
-                                    ),
-                                    media_item_id: Set(row.media_item_id),
-                                    version_target_id: Set(row.version_target_id),
-                                    episode_id: Set(None),
-                                    tracked_download_id: Set(Some(td_id)),
-                                    source_title: Set(row.release_title),
-                                    quality: Set(row.quality),
-                                    custom_format_score: Set(row.custom_format_score),
-                                    protocol: Set(Some(row.protocol)),
-                                    indexer_name: Set(row.indexer_name),
-                                    download_client_name: Set(Some(client_name)),
-                                    details_json: Set(
-                                        json!({ "external_id": row.external_id }).to_string(),
-                                    ),
-                                    created_at: Set(now),
-                                    ..Default::default()
-                                }
-                                .insert(tx)
-                                .await?;
-                            }
-                            Ok::<_, CoreError>(())
-                        })
-                    })
-                    .await;
-            }
-        }
+                    if blocklist {
+                        download_blocklist::ActiveModel {
+                            media_item_id: Set(td.media_item_id),
+                            indexer_name: Set(td.indexer_name.clone()),
+                            protocol: Set(td.protocol.clone()),
+                            release_title: Set(td.release_title.clone()),
+                            download_id: Set(td.external_id.clone()),
+                            reason: Set("Removed and blocklisted from queue".to_string()),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+
+                        activity_history::ActiveModel {
+                            event_type: Set(ActivityEventType::Blocklisted.as_str().to_string()),
+                            media_item_id: Set(td.media_item_id),
+                            version_target_id: Set(td.version_target_id),
+                            episode_id: Set(None),
+                            tracked_download_id: Set(Some(td_id)),
+                            source_title: Set(td.release_title),
+                            quality: Set(td.quality),
+                            custom_format_score: Set(td.custom_format_score),
+                            protocol: Set(Some(td.protocol)),
+                            indexer_name: Set(td.indexer_name),
+                            download_client_name: Set(Some(client_name)),
+                            details_json: Set(json!({ "external_id": td.external_id }).to_string()),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await?;
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await?;
 
         self.events.publish(DomainEvent::QueueUpdated);
         Ok(())

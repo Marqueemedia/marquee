@@ -22,6 +22,7 @@ import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
 import PageTabs from '@/components/primitives/PageTabs.vue';
 import { getGeneralSettings, putGeneralSettings } from '@/api/settings';
 import { copyToClipboard } from '@/lib/clipboard';
+import { useAuthStore } from '@/stores/auth';
 import {
   backupDownloadUrl,
   createBackup,
@@ -50,6 +51,9 @@ import {
 import { useSseEvent } from '@/composables/useSseEvent';
 import { ApiClientError } from '@/lib/api';
 import { formatBytes, formatDateTime, formatDuration, formatRelative } from '@/lib/format';
+
+const auth = useAuthStore();
+const canRestoreBackups = computed(() => auth.hasPermission('system.users'));
 
 const TASK_META: Record<string, { label: string; description: string }> = {
   session_cleanup: {
@@ -573,7 +577,12 @@ onUnmounted(() => {
           class="hidden"
           @change="onBackupFilePicked"
         />
-        <button type="button" class="btn" @click="uploadInput?.click()">
+        <button
+          v-if="canRestoreBackups"
+          type="button"
+          class="btn"
+          @click="uploadInput?.click()"
+        >
           <Upload class="h-3.5 w-3.5" />
           <span>Upload &amp; Restore</span>
         </button>
@@ -602,7 +611,12 @@ onUnmounted(() => {
               <Download class="h-3.5 w-3.5" />
               <span>Download</span>
             </a>
-            <button type="button" class="btn btn-sm" @click="requestBackupAction({ kind: 'restore', filename: b.filename })">
+            <button
+              v-if="canRestoreBackups"
+              type="button"
+              class="btn btn-sm"
+              @click="requestBackupAction({ kind: 'restore', filename: b.filename })"
+            >
               <RotateCcw class="h-3.5 w-3.5" />
               <span>Restore</span>
             </button>

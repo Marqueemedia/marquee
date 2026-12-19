@@ -82,6 +82,35 @@ pub(crate) fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), Co
     Ok(())
 }
 
+pub(crate) async fn sync_plex_watchlist_schedule(
+    db: &marquee_db::DbPools,
+    enabled: bool,
+    interval_secs: i64,
+) -> Result<(), CoreError> {
+    let clamped = interval_secs.clamp(MIN_PLEX_SYNC_INTERVAL_SECS, MAX_PLEX_SYNC_INTERVAL_SECS);
+    let clamped_i32 = clamped as i32;
+    let max_next_run = (Utc::now() + chrono::Duration::seconds(clamped)).fixed_offset();
+    db.write_tx(|tx| {
+        Box::pin(async move {
+            if let Some(row) = marquee_db::entities::job_schedules::Entity::find_by_id(
+                crate::watchlist::JOB_PLEX_WATCHLIST_SYNC,
+            )
+            .one(tx)
+            .await?
+            {
+                let clamped_next = row.next_run_at.min(max_next_run);
+                let mut active: marquee_db::entities::job_schedules::ActiveModel = row.into();
+                active.enabled = Set(enabled);
+                active.interval_secs = Set(clamped_i32);
+                active.next_run_at = Set(clamped_next);
+                active.update(tx).await?;
+            }
+            Ok::<(), CoreError>(())
+        })
+    })
+    .await
+}
+
 impl RequestService {
     pub async fn get_settings(&self) -> Result<RequestSettings, CoreError> {
         Ok(self
@@ -172,31 +201,12 @@ impl RequestService {
         if input.plex_watchlist_sync_enabled.is_some()
             || input.plex_watchlist_sync_interval_secs.is_some()
         {
-            let enabled = current.plex_watchlist_sync_enabled;
-            let interval_secs = current
-                .plex_watchlist_sync_interval_secs
-                .clamp(MIN_PLEX_SYNC_INTERVAL_SECS, MAX_PLEX_SYNC_INTERVAL_SECS)
-                as i32;
-            let _ = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        if let Some(row) = marquee_db::entities::job_schedules::Entity::find_by_id(
-                            crate::watchlist::JOB_PLEX_WATCHLIST_SYNC,
-                        )
-                        .one(tx)
-                        .await?
-                        {
-                            let mut active: marquee_db::entities::job_schedules::ActiveModel =
-                                row.into();
-                            active.enabled = Set(enabled);
-                            active.interval_secs = Set(interval_secs);
-                            active.update(tx).await?;
-                        }
-                        Ok::<(), CoreError>(())
-                    })
-                })
-                .await;
+            sync_plex_watchlist_schedule(
+                &self.db,
+                current.plex_watchlist_sync_enabled,
+                current.plex_watchlist_sync_interval_secs,
+            )
+            .await?;
         }
         Ok(current)
     }

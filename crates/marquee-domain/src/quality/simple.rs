@@ -523,6 +523,30 @@ pub fn evaluate_simple_rules(
     original_language: Option<&str>,
     seadex_match: Option<&SeaDexMatch>,
 ) -> (i32, Vec<MatchedFormat>, Vec<String>) {
+    evaluate_simple_rules_with_bonuses(
+        raw_title,
+        parsed,
+        cfg,
+        community_bad_groups,
+        original_language,
+        seadex_match,
+        3000,
+        1500,
+    )
+}
+
+/// Evaluate Simple Lifecycle Mode rules with explicit SeaDex Best / Alt score bonuses.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_simple_rules_with_bonuses(
+    raw_title: &str,
+    parsed: &ParsedRelease,
+    cfg: &SimpleProfileConfig,
+    community_bad_groups: &[String],
+    original_language: Option<&str>,
+    seadex_match: Option<&SeaDexMatch>,
+    seadex_best_bonus: i32,
+    seadex_preferred_bonus: i32,
+) -> (i32, Vec<MatchedFormat>, Vec<String>) {
     let mut score = 0i32;
     let mut matched = Vec::new();
     let mut rejections = Vec::new();
@@ -937,18 +961,18 @@ pub fn evaluate_simple_rules(
     let allow_seadex_boost = boost_seadex && (!is_dual_audio_preset || effective_dual_audio);
     if allow_seadex_boost && let Some(sd) = seadex_match {
         if sd.is_best {
-            score += 3000;
+            score = score.saturating_add(seadex_best_bonus);
             matched.push(MatchedFormat {
                 id: "simple:seadex_best".to_string(),
                 name: "SeaDex Best".to_string(),
-                score: 3000,
+                score: seadex_best_bonus,
             });
         } else {
-            score += 1500;
+            score = score.saturating_add(seadex_preferred_bonus);
             matched.push(MatchedFormat {
                 id: "simple:seadex_alt".to_string(),
                 name: "SeaDex Alt".to_string(),
-                score: 1500,
+                score: seadex_preferred_bonus,
             });
         }
     }

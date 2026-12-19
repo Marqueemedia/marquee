@@ -225,9 +225,11 @@ async fn update_general(
         .collect();
     if effective_next_proxies != current_proxies {
         principal.require_permission("system.users")?;
-        if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
+        if matches!(principal.auth_method, AuthMethod::ApiKey { .. })
+            || !principal.is_effective_admin()
+        {
             return Err(ApiError::Forbidden(
-                "Modifying trusted_proxies requires an interactive session login".to_string(),
+                "Modifying trusted_proxies requires an interactive Admin session login".to_string(),
             ));
         }
     }

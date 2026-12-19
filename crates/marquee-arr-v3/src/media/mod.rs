@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
 
 use chrono::{NaiveDate, Utc};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use marquee_core::{
@@ -40,17 +39,6 @@ pub use series::{
     add_series, bulk_delete_series, bulk_edit_series, delete_series, get_series, list_series,
     update_series_by_path, update_series_from_body,
 };
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteMediaQuery {
-    #[serde(default)]
-    pub delete_files: bool,
-    #[serde(default)]
-    pub add_import_exclusion: bool,
-    #[serde(default)]
-    pub add_import_list_exclusion: bool,
-}
 
 pub(crate) fn ext_id_int(item: &MediaItemDetail, provider: ExternalIdProvider) -> Option<i32> {
     item.external_ids
@@ -816,7 +804,7 @@ pub(crate) async fn resolve_routed_target_placement(
     ))
 }
 
-async fn resolve_scoped_root_folder(
+pub(super) async fn resolve_scoped_root_folder(
     runtime: &AppRuntime,
     scope: ArrScope,
     wanted_media_type: MediaType,
@@ -850,7 +838,15 @@ async fn resolve_scoped_root_folder(
         }
     }
 
-    for l in &matching_libs {
+    for l in matching_libs
+        .iter()
+        .filter(|l| l.media_type == wanted_media_type)
+        .chain(
+            matching_libs
+                .iter()
+                .filter(|l| l.media_type != wanted_media_type),
+        )
+    {
         if let Some(rf) = l
             .root_folders
             .iter()

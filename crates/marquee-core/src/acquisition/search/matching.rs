@@ -148,6 +148,9 @@ pub(super) fn candidate_eval_for_upgrade<'a>(
     runtime_mins: Option<i32>,
     original_language: Option<&'a str>,
     community_bad_groups: &'a [String],
+    seadex_match: Option<&'a marquee_domain::quality::SeaDexMatch>,
+    seadex_best_bonus: Option<i32>,
+    seadex_preferred_bonus: Option<i32>,
     profile: &QualityProfile,
     ruleset: &marquee_domain::quality::CompiledRuleset,
 ) -> ReleaseEvaluation {
@@ -160,7 +163,9 @@ pub(super) fn candidate_eval_for_upgrade<'a>(
         indexer_flags: &[],
         original_language,
         community_bad_groups,
-        seadex_match: None,
+        seadex_match,
+        seadex_best_bonus,
+        seadex_preferred_bonus,
     };
     let mut eval = score_release_with_context(raw_title, profile, ruleset, &ctx);
     eval.accepted = base_eval.accepted;
@@ -186,7 +191,7 @@ fn score_media_file(
         indexer_flags: &[],
         original_language,
         community_bad_groups,
-        seadex_match: None,
+        ..Default::default()
     };
     score_release_with_context(name, profile, ruleset, &ctx)
 }
@@ -697,6 +702,9 @@ mod tests {
             Some(120),
             Some("en"),
             &[],
+            None,
+            None,
+            None,
             &profile,
             &ruleset,
         );

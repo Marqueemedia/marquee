@@ -202,7 +202,7 @@ impl AppRuntime {
             events.clone(),
             ffprobe_semaphore.clone(),
         )
-        .with_target_locks(target_locks);
+        .with_target_locks(target_locks.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -211,7 +211,8 @@ impl AppRuntime {
             ffprobe_semaphore.clone(),
         )
         .with_routing(routing.clone())
-        .with_data_dir(data_dir.clone());
+        .with_data_dir(data_dir.clone())
+        .with_target_locks(target_locks);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -373,6 +374,47 @@ impl AppRuntime {
                     )),
                 ),
         )
+    }
+
+    /// Enforce that `target_path` lies within a configured library root folder or download
+    /// remote path mapping unless `principal` holds `system.settings`.
+    pub async fn ensure_path_within_configured_roots(
+        &self,
+        principal: &crate::AuthPrincipal,
+        target_path: &std::path::Path,
+        forbidden_message: &str,
+    ) -> Result<(), crate::CoreError> {
+        if principal.has_permission("system.settings") {
+            return Ok(());
+        }
+        let mut allowed_roots: Vec<PathBuf> = self
+            .libraries
+            .list()
+            .await?
+            .into_iter()
+            .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
+            .collect();
+        if let Ok(mappings) = self.acquisition.list_remote_path_mappings().await {
+            allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+        }
+        let check_path = target_path.to_path_buf();
+        let within_allowed = tokio::task::spawn_blocking(move || {
+            if crate::media_fs::reject_ancestor_symlinks(&check_path).is_err() {
+                return false;
+            }
+            allowed_roots.iter().any(|root| {
+                !root.as_os_str().is_empty()
+                    && crate::media_fs::ensure_within_root(root, &check_path).is_ok()
+            })
+        })
+        .await
+        .map_err(|e| {
+            crate::CoreError::Internal(anyhow::anyhow!("path confinement check failed: {e}"))
+        })?;
+        if !within_allowed {
+            return Err(crate::CoreError::Forbidden(forbidden_message.to_string()));
+        }
+        Ok(())
     }
 
     /// Initiate cooperative shutdown and wait up to `drain_timeout` for background

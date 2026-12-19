@@ -35,11 +35,16 @@ pub(crate) use validation::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use marquee_db::entities::{anime_id_mappings, media_external_ids, media_items};
 use marquee_db::DbPools;
-use marquee_domain::IndexerId;
+use marquee_domain::{IndexerId, MediaType};
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::indexers::IndexerCapabilities;
+use marquee_integrations::quality_sync::{
+    DEFAULT_SEADEX_BASE_URL, SeaDexClient, SeaDexEntry,
+};
 use marquee_integrations::resilience::HttpResilience;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
@@ -78,6 +83,7 @@ pub struct AcquisitionService {
     pub(crate) events: EventBus,
     pub(crate) http_factory: HttpClientFactory,
     pub(crate) http_resilience: HttpResilience,
+    pub(crate) seadex: SeaDexClient,
     pub(crate) grab_url_cache: moka::future::Cache<String, String>,
     pub(crate) indexer_caps_cache: moka::future::Cache<i64, IndexerCapabilities>,
     pub(crate) data_dir: Option<PathBuf>,
@@ -103,6 +109,9 @@ impl AcquisitionService {
             .max_capacity(500)
             .time_to_live(std::time::Duration::from_secs(6 * 60 * 60))
             .build();
+        let seadex = SeaDexClient::new(http_factory.clone(), DEFAULT_SEADEX_BASE_URL)
+            .expect("default SeaDex base URL is valid")
+            .with_resilience(http_resilience.clone());
         Self {
             db,
             secret_key,
@@ -112,9 +121,97 @@ impl AcquisitionService {
             events,
             http_factory,
             http_resilience,
+            seadex,
             grab_url_cache,
             indexer_caps_cache,
             data_dir: None,
+        }
+    }
+
+    pub fn with_seadex_client(mut self, seadex: SeaDexClient) -> Self {
+        self.seadex = seadex;
+        self
+    }
+
+    /// Best-effort SeaDex lookup for an anime `media_items` row using its AniList external ID
+    /// (falling back to `anime_id_mappings` by TMDB/TVDB ID). Never fails searches or grabs if
+    /// SeaDex is unreachable.
+    pub(crate) async fn resolve_seadex_entry_for_item(
+        &self,
+        item: &media_items::Model,
+        ext_ids: Option<&[media_external_ids::Model]>,
+    ) -> Option<SeaDexEntry> {
+        if item.media_type != MediaType::Anime.as_str() {
+            return None;
+        }
+        let conn = self.db.read().conn();
+        let owned_ext;
+        let rows: &[media_external_ids::Model] = match ext_ids {
+            Some(r) => r,
+            None => {
+                owned_ext = media_external_ids::Entity::find()
+                    .filter(media_external_ids::Column::MediaItemId.eq(item.id))
+                    .all(conn)
+                    .await
+                    .unwrap_or_default();
+                &owned_ext
+            }
+        };
+
+        let mut anilist_id = rows
+            .iter()
+            .find(|r| r.provider.eq_ignore_ascii_case("anilist"))
+            .and_then(|r| r.external_id.trim().parse::<i32>().ok())
+            .filter(|&id| id > 0);
+
+        if anilist_id.is_none() {
+            let tvdb_id = rows
+                .iter()
+                .find(|r| r.provider.eq_ignore_ascii_case("tvdb"))
+                .and_then(|r| r.external_id.trim().parse::<i32>().ok());
+            let tmdb_id = rows
+                .iter()
+                .find(|r| {
+                    r.provider.eq_ignore_ascii_case("tmdb_tv")
+                        || r.provider.eq_ignore_ascii_case("tmdb_movie")
+                })
+                .and_then(|r| r.external_id.trim().parse::<i32>().ok());
+            if let Some(tvdb) = tvdb_id {
+                anilist_id = anime_id_mappings::Entity::find()
+                    .filter(anime_id_mappings::Column::TvdbId.eq(tvdb))
+                    .one(conn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.anilist_id)
+                    .filter(|&id| id > 0);
+            }
+            if anilist_id.is_none()
+                && let Some(tmdb) = tmdb_id
+            {
+                anilist_id = anime_id_mappings::Entity::find()
+                    .filter(anime_id_mappings::Column::TmdbId.eq(tmdb))
+                    .one(conn)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.anilist_id)
+                    .filter(|&id| id > 0);
+            }
+        }
+
+        let al_id = anilist_id?;
+        match self.seadex.fetch_entry(al_id).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::debug!(
+                    media_item_id = item.id,
+                    anilist_id = al_id,
+                    error = %err,
+                    "SeaDex lookup failed; continuing without SeaDex bonus"
+                );
+                None
+            }
         }
     }
 

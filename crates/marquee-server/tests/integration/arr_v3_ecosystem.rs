@@ -2343,7 +2343,9 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
     let scf_id = scf["id"].as_i64().unwrap();
     let s_specs = scf["specifications"].as_array().unwrap();
     assert_eq!(s_specs[0]["fields"][0]["value"], 3); // Sonarr WEB = 3
-    assert_eq!(s_specs[1]["negate"], true); // exceptLanguage XOR
+    assert_eq!(s_specs[1]["negate"], false);
+    assert_eq!(s_specs[1]["fields"][1]["name"], "exceptLanguage");
+    assert_eq!(s_specs[1]["fields"][1]["value"], true);
     assert_eq!(s_specs[2]["fields"][0]["value"], 32); // integer bitmask
     assert_eq!(s_specs[3]["implementation"], "ReleaseTypeSpecification");
 

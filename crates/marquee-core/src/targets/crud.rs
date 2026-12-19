@@ -770,6 +770,14 @@ impl TargetService {
         add_import_exclusion: bool,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
+        let target_ids_to_lock: Vec<VersionTargetId> = version_targets::Entity::find()
+            .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
+            .all(self.db.read().conn())
+            .await?
+            .into_iter()
+            .map(|t| VersionTargetId::new(t.id))
+            .collect();
+        let _target_locks = self.target_locks.lock_targets(target_ids_to_lock).await;
 
         let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;
@@ -889,6 +897,7 @@ impl TargetService {
         add_import_exclusion: bool,
     ) -> Result<(), CoreError> {
         let now = Utc::now().fixed_offset();
+        let _target_lock = self.target_locks.lock_target(id).await;
 
         let disk_plan = if delete_files {
             let mm_cfg = load_media_management_config(&self.config_store).await?;

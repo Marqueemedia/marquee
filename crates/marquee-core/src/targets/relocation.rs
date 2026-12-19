@@ -627,6 +627,21 @@ impl TargetService {
                     }
 
                     if let Some(rep_id) = replaced_id {
+                        marquee_db::entities::media_requests::Entity::update_many()
+                            .col_expr(
+                                marquee_db::entities::media_requests::Column::VersionTargetId,
+                                sea_orm::sea_query::Expr::value(Some(target_id)),
+                            )
+                            .col_expr(
+                                marquee_db::entities::media_requests::Column::TargetLibraryId,
+                                sea_orm::sea_query::Expr::value(Some(dest_lib_id)),
+                            )
+                            .filter(
+                                marquee_db::entities::media_requests::Column::VersionTargetId
+                                    .eq(rep_id.as_i64()),
+                            )
+                            .exec(tx)
+                            .await?;
                         version_targets::Entity::delete_by_id(rep_id.as_i64())
                             .exec(tx)
                             .await?;
@@ -694,6 +709,14 @@ impl TargetService {
                         Some(ruleset.as_ref()),
                     )
                     .await?;
+
+                    if replaced_id.is_some() {
+                        let _ = crate::requests::reconcile::reconcile_requests_for_target_tx(
+                            tx,
+                            VersionTargetId::new(target_id),
+                        )
+                        .await?;
+                    }
 
                     let details = serde_json::json!({
                         "old_library_id": old_library_id.as_i64(),
@@ -1048,10 +1071,7 @@ async fn transfer_target_files_on_disk(
             } else {
                 dest_dir.join(&rel_path)
             };
-            let same_file = std::fs::canonicalize(&src_abs)
-                .ok()
-                .zip(std::fs::canonicalize(&dst_abs).ok())
-                .is_some_and(|(s, d)| s == d);
+            let same_file = crate::media_fs::is_case_only_same_file(&src_abs, &dst_abs);
 
             if !same_file && std::fs::symlink_metadata(&dst_abs).is_ok() {
                 if allow_filename_disambig {

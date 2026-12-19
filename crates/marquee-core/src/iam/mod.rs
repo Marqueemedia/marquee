@@ -1,6 +1,6 @@
 mod roles;
 mod sessions_audit;
-mod users;
+pub(crate) mod users;
 
 use std::collections::BTreeSet;
 

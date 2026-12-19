@@ -46,35 +46,10 @@ async fn ensure_path_within_configured_roots(
     target_path: &std::path::Path,
     forbidden_message: &str,
 ) -> Result<(), ApiError> {
-    if principal.has_permission("system.settings") {
-        return Ok(());
-    }
-    let mut allowed_roots: Vec<PathBuf> = state
+    state
         .runtime
-        .libraries
-        .list()
-        .await?
-        .into_iter()
-        .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
-        .collect();
-    if let Ok(mappings) = state.runtime.acquisition.list_remote_path_mappings().await {
-        allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
-    }
-    let check_path = target_path.to_path_buf();
-    let within_allowed = tokio::task::spawn_blocking(move || {
-        if marquee_core::media_fs::reject_ancestor_symlinks(&check_path).is_err() {
-            return false;
-        }
-        allowed_roots.iter().any(|root| {
-            !root.as_os_str().is_empty()
-                && marquee_core::media_fs::ensure_within_root(root, &check_path).is_ok()
-        })
-    })
-    .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("path confinement check failed: {e}")))?;
-    if !within_allowed {
-        return Err(ApiError::Forbidden(forbidden_message.to_string()));
-    }
+        .ensure_path_within_configured_roots(principal, target_path, forbidden_message)
+        .await?;
     Ok(())
 }
 
@@ -470,10 +445,10 @@ async fn update_hygiene(
 ) -> Result<Json<HygienePolicy>, ApiError> {
     principal.require_permission("system.settings")?;
     validate_extension_list("blocked_extensions", &pol.blocked_extensions)?;
-    state
+    let saved = state
         .runtime
         .importer
-        .update_hygiene_policy(pol.clone())
+        .update_hygiene_policy(pol)
         .await?;
     state
         .record_audit(
@@ -482,12 +457,12 @@ async fn update_hygiene(
             None,
             &ctx,
             json!({
-                "blocked_extensions_count": pol.blocked_extensions.len(),
-                "block_no_video_torrents": pol.block_no_video_torrents,
+                "blocked_extensions_count": saved.blocked_extensions.len(),
+                "block_no_video_torrents": saved.block_no_video_torrents,
             }),
         )
         .await;
-    Ok(Json(pol))
+    Ok(Json(saved))
 }
 
 #[derive(Debug, Serialize, ToSchema)]

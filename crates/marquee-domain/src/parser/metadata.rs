@@ -912,8 +912,14 @@ pub fn is_video_file(path: &Path) -> bool {
         .filter(|s| !s.is_empty())
         .collect();
     let is_scene_sample_group = tokens.len() >= 3
-        && tokens[tokens.len() - 2] == "sample"
-        && !tokens[tokens.len() - 1].chars().all(|c| c.is_ascii_digit());
+        && lower.rsplit_once('-').is_some_and(|(prefix, group)| {
+            !group.is_empty()
+                && group.chars().all(|c| c.is_ascii_alphanumeric())
+                && group.chars().any(|c| c.is_ascii_alphabetic())
+                && (prefix.ends_with(".sample")
+                    || prefix.ends_with("-sample")
+                    || prefix.ends_with("_sample"))
+        });
     let is_sample = lower == "sample"
         || tokens.first() == Some(&"sample")
         || tokens.last() == Some(&"sample")

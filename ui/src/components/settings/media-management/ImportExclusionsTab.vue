@@ -30,9 +30,9 @@ const removeError = ref<string | null>(null);
 
 const form = reactive({
   media_type: 'movie' as 'movie' | 'series' | 'anime',
-  tmdb_id: '',
+  tmdb_id: '' as string | number,
   title: '',
-  year: '',
+  year: '' as string | number,
 });
 
 async function handleAdd(): Promise<void> {
@@ -46,7 +46,8 @@ async function handleAdd(): Promise<void> {
   emit('error', '');
   emit('feedback', '');
   try {
-    const yearNum = form.year.trim() ? Number(form.year) : null;
+    const yearStr = String(form.year ?? '').trim();
+    const yearNum = yearStr ? Number(yearStr) : null;
     const saved = await addImportExclusion({
       media_type: form.media_type,
       tmdb_id: Math.trunc(tmdbNum),

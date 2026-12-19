@@ -173,7 +173,7 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
         "source" => "SourceSpecification",
         "resolution" => "ResolutionSpecification",
         "quality_modifier" => "QualityModifierSpecification",
-        "language" => "LanguageSpecification",
+        "language" | "language_except" => "LanguageSpecification",
         "indexer_flag" => "IndexerFlagSpecification",
         "size" => "SizeSpecification",
         other => other,
@@ -195,7 +195,7 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
             { "name": "min", "value": min_val },
             { "name": "max", "value": max_val },
         ])
-    } else if cond.condition_type == "language" {
+    } else if cond.condition_type == "language" || cond.condition_type == "language_except" {
         let lang_val = crate::system::LANGUAGES
             .iter()
             .find(|(_, name)| name.eq_ignore_ascii_case(cond.pattern.trim()))
@@ -203,7 +203,7 @@ fn condition_to_arr_spec(cond: &FormatCondition, is_sonarr: bool) -> Value {
             .unwrap_or_else(|| Value::String(cond.pattern.clone()));
         json!([
             { "name": "value", "value": lang_val },
-            { "name": "exceptLanguage", "value": false },
+            { "name": "exceptLanguage", "value": cond.condition_type == "language_except" },
         ])
     } else {
         let field_val = match cond.condition_type.as_str() {
@@ -262,18 +262,21 @@ fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatConditio
         "SizeSpecification" => ("size".to_string(), true),
         other => (other.to_string(), false),
     };
-    let mut negate = spec.get("negate").and_then(Value::as_bool).unwrap_or(false);
+    let negate = spec.get("negate").and_then(Value::as_bool).unwrap_or(false);
     let required = spec
         .get("required")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    if field == "language" {
-        let except_lang = extract_arr_field(spec, "exceptLanguage")
+    let field = if field == "language"
+        && extract_arr_field(spec, "exceptLanguage")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        negate ^= except_lang;
-    }
+            .unwrap_or(false)
+    {
+        "language_except".to_string()
+    } else {
+        field
+    };
 
     let pattern = if field == "size" {
         let min_v = extract_arr_field(spec, "min").map(json_value_to_pattern);
@@ -308,7 +311,7 @@ fn arr_spec_to_condition(spec: &Value, is_sonarr: bool) -> Option<FormatConditio
             ("quality_modifier", Some(id)) => arr_modifier_id_to_name(id)
                 .map(str::to_string)
                 .unwrap_or_else(|| id.to_string()),
-            ("language", Some(id)) => i32::try_from(id)
+            ("language" | "language_except", Some(id)) => i32::try_from(id)
                 .ok()
                 .and_then(|id32| {
                     crate::system::LANGUAGES
@@ -588,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn language_except_language_xors_negate() {
+    fn language_except_language_roundtrips_without_xoring_negate() {
         let spec = json!({
             "name": "Not English",
             "implementation": "LanguageSpecification",
@@ -600,9 +603,14 @@ mod tests {
             ]
         });
         let cond = arr_spec_to_condition(&spec, false).unwrap();
-        assert_eq!(cond.condition_type, "language");
+        assert_eq!(cond.condition_type, "language_except");
         assert_eq!(cond.pattern, "English");
-        assert!(cond.negate);
+        assert!(!cond.negate);
+        let out = condition_to_arr_spec(&cond, false);
+        assert_eq!(out["implementation"], "LanguageSpecification");
+        assert_eq!(out["negate"], false);
+        assert_eq!(out["fields"][1]["name"], "exceptLanguage");
+        assert_eq!(out["fields"][1]["value"], true);
 
         let double_neg = json!({
             "name": "Double Neg",
@@ -615,8 +623,12 @@ mod tests {
             ]
         });
         let cond2 = arr_spec_to_condition(&double_neg, true).unwrap();
+        assert_eq!(cond2.condition_type, "language_except");
         assert_eq!(cond2.pattern, "Japanese");
-        assert!(!cond2.negate);
+        assert!(cond2.negate);
+        let out2 = condition_to_arr_spec(&cond2, true);
+        assert_eq!(out2["negate"], true);
+        assert_eq!(out2["fields"][1]["value"], true);
     }
 
     #[test]

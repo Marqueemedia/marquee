@@ -21,6 +21,18 @@ use crate::proxy::RequestContext;
 const MAX_ALLOWED_MACHINE_IDS: usize = 128;
 const MAX_GROUP_ROLE_MAP_ENTRIES: usize = 128;
 
+fn default_true_dto() -> bool {
+    true
+}
+
+fn default_oidc_scopes_dto() -> String {
+    "openid profile email".to_string()
+}
+
+fn default_auto_role_dto() -> String {
+    "User".to_string()
+}
+
 fn default_group_claim_dto() -> String {
     "groups".to_string()
 }
@@ -37,7 +49,7 @@ fn default_group_delimiter_dto() -> String {
     ",".to_string()
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct OidcPublicConfigDto {
     #[serde(default)]
     pub enabled: bool,
@@ -47,7 +59,7 @@ pub struct OidcPublicConfigDto {
     pub issuer_url: String,
     #[serde(default)]
     pub client_id: String,
-    #[serde(default)]
+    #[serde(default = "default_oidc_scopes_dto")]
     pub scopes: String,
     #[serde(default = "default_group_claim_dto")]
     pub group_claim: String,
@@ -55,10 +67,16 @@ pub struct OidcPublicConfigDto {
     pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
-    #[serde(default)]
+    #[serde(default = "default_auto_role_dto")]
     pub default_role: String,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+}
+
+impl Default for OidcPublicConfigDto {
+    fn default() -> Self {
+        OidcPublicConfig::default().into()
+    }
 }
 
 impl From<OidcPublicConfig> for OidcPublicConfigDto {
@@ -95,18 +113,24 @@ impl From<OidcPublicConfigDto> for OidcPublicConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct PlexAuthConfigDto {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub auto_provision: bool,
-    #[serde(default)]
+    #[serde(default = "default_auto_role_dto")]
     pub default_role: String,
-    #[serde(default)]
+    #[serde(default = "default_true_dto")]
     pub require_server_access: bool,
     #[serde(default)]
     pub allowed_machine_ids: Vec<String>,
+}
+
+impl Default for PlexAuthConfigDto {
+    fn default() -> Self {
+        PlexAuthConfig::default().into()
+    }
 }
 
 impl From<PlexAuthConfig> for PlexAuthConfigDto {
@@ -133,7 +157,7 @@ impl From<PlexAuthConfigDto> for PlexAuthConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct JellyfinAuthConfigDto {
     #[serde(default)]
     pub enabled: bool,
@@ -143,10 +167,16 @@ pub struct JellyfinAuthConfigDto {
     pub server_url: String,
     #[serde(default)]
     pub auto_provision: bool,
-    #[serde(default)]
+    #[serde(default = "default_auto_role_dto")]
     pub default_role: String,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+}
+
+impl Default for JellyfinAuthConfigDto {
+    fn default() -> Self {
+        JellyfinAuthConfig::default().into()
+    }
 }
 
 impl From<JellyfinAuthConfig> for JellyfinAuthConfigDto {
@@ -175,7 +205,7 @@ impl From<JellyfinAuthConfigDto> for JellyfinAuthConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ForwardAuthConfigDto {
     #[serde(default)]
     pub enabled: bool,
@@ -193,8 +223,14 @@ pub struct ForwardAuthConfigDto {
     pub group_role_map: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_provision: bool,
-    #[serde(default)]
+    #[serde(default = "default_auto_role_dto")]
     pub default_role: String,
+}
+
+impl Default for ForwardAuthConfigDto {
+    fn default() -> Self {
+        ForwardAuthConfig::default().into()
+    }
 }
 
 impl From<ForwardAuthConfig> for ForwardAuthConfigDto {
@@ -388,19 +424,22 @@ async fn update_auth(
     let updated = state
         .runtime
         .settings
-        .update_auth(UpdateAuthSettingsInput {
-            settings: AuthSettings {
-                local_auth_enabled: body.local_auth_enabled,
-                session_lifetime_days: body.session_lifetime_days,
-                oidc: body.oidc.into(),
-                plex: body.plex.into(),
-                jellyfin: body.jellyfin.into(),
-                forward_auth: body.forward_auth.into(),
+        .update_auth_for_actor(
+            UpdateAuthSettingsInput {
+                settings: AuthSettings {
+                    local_auth_enabled: body.local_auth_enabled,
+                    session_lifetime_days: body.session_lifetime_days,
+                    oidc: body.oidc.into(),
+                    plex: body.plex.into(),
+                    jellyfin: body.jellyfin.into(),
+                    forward_auth: body.forward_auth.into(),
+                },
+                oidc_client_secret: body
+                    .oidc_client_secret
+                    .map(|s| s.expose_secret().to_string()),
             },
-            oidc_client_secret: body
-                .oidc_client_secret
-                .map(|s| s.expose_secret().to_string()),
-        })
+            Some(&principal.permissions),
+        )
         .await?;
     state
         .record_audit(

@@ -810,12 +810,32 @@ fn validate_known_setting_json(key: &str, json_text: &str) -> Result<(), CoreErr
             }
         }
         CONFIG_KEY_REQUESTS_SETTINGS => {
-            let _: RequestSettings = serde_json::from_str(json_text).map_err(|e| {
+            let parsed: RequestSettings = serde_json::from_str(json_text).map_err(|e| {
                 CoreError::validation(
                     format!("Invalid requests.settings payload in backup: {e}"),
                     Some("content"),
                 )
             })?;
+            if parsed.movie_limit < 0 || parsed.tv_limit < 0 {
+                return Err(CoreError::validation(
+                    "requests.settings quota limits in backup must be >= 0",
+                    Some("content"),
+                ));
+            }
+            if !(1..=365).contains(&parsed.movie_window_days)
+                || !(1..=365).contains(&parsed.tv_window_days)
+            {
+                return Err(CoreError::validation(
+                    "requests.settings quota window_days in backup must be between 1 and 365",
+                    Some("content"),
+                ));
+            }
+            if !(300..=86_400).contains(&parsed.plex_watchlist_sync_interval_secs) {
+                return Err(CoreError::validation(
+                    "requests.settings plex_watchlist_sync_interval_secs in backup must be between 300 and 86400",
+                    Some("content"),
+                ));
+            }
         }
         CONFIG_KEY_QUALITY_GITHUB_TOKEN => {
             if json_text.chars().any(char::is_control) || json_text.len() > 512 {
@@ -1262,6 +1282,20 @@ impl SystemService {
             self.settings
                 .sync_automation_schedules(&restored_automation)
                 .await?;
+        }
+        if seen_keys.contains(CONFIG_KEY_REQUESTS_SETTINGS) {
+            let restored_requests: RequestSettings = self
+                .config
+                .get_json(CONFIG_KEY_REQUESTS_SETTINGS)
+                .await?
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            crate::requests::sync_plex_watchlist_schedule(
+                &self.db,
+                restored_requests.plex_watchlist_sync_enabled,
+                restored_requests.plex_watchlist_sync_interval_secs,
+            )
+            .await?;
         }
 
         tracing::info!(

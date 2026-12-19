@@ -140,6 +140,18 @@ fn validate_and_normalize_automation(input: &mut AutomationSettings) -> Result<(
             Some("max_auto_grabs_per_hour"),
         ));
     }
+    if !(0..=100_000).contains(&input.seadex_preferred_bonus) {
+        return Err(CoreError::validation(
+            "seadex_preferred_bonus must be between 0 and 100000",
+            Some("seadex_preferred_bonus"),
+        ));
+    }
+    if !(0..=100_000).contains(&input.seadex_best_bonus) {
+        return Err(CoreError::validation(
+            "seadex_best_bonus must be between 0 and 100000",
+            Some("seadex_best_bonus"),
+        ));
+    }
     if let Some(ratio) = input.default_seed_ratio_limit
         && (!ratio.is_finite() || !(0.0..=1_000.0).contains(&ratio))
     {
@@ -310,7 +322,15 @@ impl SettingsService {
 
     pub async fn update_auth(
         &self,
+        input: UpdateAuthSettingsInput,
+    ) -> Result<AuthSettingsView, CoreError> {
+        self.update_auth_for_actor(input, None).await
+    }
+
+    pub async fn update_auth_for_actor(
+        &self,
         mut input: UpdateAuthSettingsInput,
+        actor_permissions: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<AuthSettingsView, CoreError> {
         if input.settings.session_lifetime_days < 1 || input.settings.session_lifetime_days > 365 {
             return Err(CoreError::validation(
@@ -491,19 +511,33 @@ impl SettingsService {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let found_roles: HashSet<String> = roles::Entity::find()
+        let found_roles: std::collections::HashMap<String, roles::Model> = roles::Entity::find()
             .filter(roles::Column::Name.is_in(unique_role_names))
             .all(self.config.db().read().conn())
             .await?
             .into_iter()
-            .map(|r| r.name)
+            .map(|r| (r.name.clone(), r))
             .collect();
         for (field, role_name) in role_checks {
-            if !found_roles.contains(role_name) {
+            let Some(role_row) = found_roles.get(role_name) else {
                 return Err(CoreError::validation(
                     format!("Role '{role_name}' does not exist"),
                     Some(field),
                 ));
+            };
+            if let Some(actor_p) = actor_permissions {
+                let role_perms = crate::iam::users::load_roles_effective_permissions_conn(
+                    self.config.db().read().conn(),
+                    &[role_row.id],
+                )
+                .await?;
+                crate::iam::users::ensure_perms_subset(
+                    actor_p,
+                    &role_perms,
+                    &format!(
+                        "Cannot configure '{field}' with role '{role_name}' holding permissions you do not hold"
+                    ),
+                )?;
             }
         }
 

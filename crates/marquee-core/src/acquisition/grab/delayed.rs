@@ -778,6 +778,28 @@ impl AcquisitionService {
         let ruleset = self.quality.compiled_ruleset().await?;
 
         let bad_groups = self.quality.active_bad_groups().await;
+        let auto_cfg: crate::settings::AutomationSettings = self
+            .config_store
+            .get_json(crate::settings::CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let seadex_match = if auto_cfg.seadex_enabled && item.media_type == "anime" {
+            self.resolve_seadex_entry_for_item(&item, None)
+                .await
+                .and_then(|entry| {
+                    let parsed = marquee_domain::parser::parse_release_name(&row.release_title);
+                    marquee_integrations::quality_sync::match_release_to_seadex(
+                        &entry,
+                        row.info_hash.as_deref(),
+                        &parsed,
+                    )
+                })
+        } else {
+            None
+        };
         let cand_size = row
             .size_bytes
             .and_then(|b| u64::try_from(b).ok())
@@ -795,7 +817,9 @@ impl AcquisitionService {
             indexer_flags: &[],
             original_language: item.original_language.as_deref(),
             community_bad_groups: &bad_groups,
-            seadex_match: None,
+            seadex_match: seadex_match.as_ref(),
+            seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
+            seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
         };
         let cand_eval = marquee_domain::quality::score_release_with_context(
             &row.release_title,

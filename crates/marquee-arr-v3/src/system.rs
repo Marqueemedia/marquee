@@ -1,11 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{
-    Json,
-    extract::{Query, State},
-    http::StatusCode,
-};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -914,22 +910,20 @@ pub async fn update_media_management_config_by_id(
 // Release Parser (`/parse?title=...`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-pub struct ParseQuery {
-    pub title: String,
-}
-
 pub async fn parse_release(
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<ParseQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    if q.title.len() > MAX_PARSE_TITLE_LEN {
+    let title = q
+        .get_str("title")
+        .ok_or_else(|| ArrError::bad_request("Query parameter 'title' is required"))?;
+    if title.len() > MAX_PARSE_TITLE_LEN {
         return Err(ArrError::bad_request(format!(
             "title cannot exceed {MAX_PARSE_TITLE_LEN} bytes"
         )));
     }
-    let parsed = parse_release_name(&q.title);
+    let parsed = parse_release_name(title);
     let quality_name = resolve_quality_name(&parsed);
     let ep_nums = if !parsed.episodes.is_empty() {
         parsed.episodes.clone()
@@ -941,7 +935,7 @@ pub async fn parse_release(
     let abs_nums: Vec<i32> = parsed.absolute_episode.into_iter().collect();
     let full_season = parsed.season.is_some() && ep_nums.is_empty() && abs_nums.is_empty();
     Ok(Json(json!({
-        "title": q.title,
+        "title": title,
         "parsedMovieInfo": {
             "movieTitles": [parsed.title],
             "year": parsed.year.unwrap_or(0),

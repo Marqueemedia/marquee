@@ -615,9 +615,10 @@ async fn restore_backup(
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if principal.auth_method != AuthMethod::Session {
+    if principal.auth_method != AuthMethod::Session || !principal.is_effective_admin() {
         return Err(ApiError::Forbidden(
-            "Restoring a configuration backup requires an interactive session login".to_string(),
+            "Restoring a configuration backup requires an interactive Admin session login"
+                .to_string(),
         ));
     }
     let res = state.runtime.system.restore_backup(&filename).await?;
@@ -694,9 +695,10 @@ async fn restore_backup_upload(
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if principal.auth_method != AuthMethod::Session {
+    if principal.auth_method != AuthMethod::Session || !principal.is_effective_admin() {
         return Err(ApiError::Forbidden(
-            "Restoring a configuration backup requires an interactive session login".to_string(),
+            "Restoring a configuration backup requires an interactive Admin session login"
+                .to_string(),
         ));
     }
     let size_bytes = body.content.len();

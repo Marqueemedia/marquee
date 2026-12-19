@@ -395,6 +395,10 @@ impl ImportService {
         enqueue_per_file_refresh: bool,
         emit_media_updated: bool,
     ) -> Result<OrganizeApplyReport, CoreError> {
+        let _target_lock = self
+            .target_locks
+            .lock_target(VersionTargetId::new(ctx.target.id))
+            .await;
         let root_path = PathBuf::from(&ctx.root_folder.path);
         let folder_rel = ctx.target.folder_path.clone();
 
@@ -930,9 +934,11 @@ fn plan_and_execute_organize_moves(
             continue;
         }
         if std::fs::symlink_metadata(&cand.dest_abs).is_ok() {
-            let is_safe_same_or_swap = std::fs::canonicalize(&cand.dest_abs)
-                .ok()
-                .is_some_and(|dc| dc == cand.src_canon || active_src_canons.contains(&dc));
+            let is_safe_same_or_swap =
+                crate::media_fs::is_case_only_same_file(&cand.src_abs, &cand.dest_abs)
+                    || std::fs::canonicalize(&cand.dest_abs)
+                        .ok()
+                        .is_some_and(|dc| dc == cand.src_canon || active_src_canons.contains(&dc));
             if !is_safe_same_or_swap {
                 skipped += 1;
                 continue;
@@ -1181,9 +1187,11 @@ fn relocate_matching_sidecars(
 
         let mut is_case_only_same = false;
         if std::fs::symlink_metadata(&sidecar_dest).is_ok() {
-            is_case_only_same = std::fs::canonicalize(&sidecar_dest)
-                .ok()
-                .is_some_and(|dc| dc == src_canon);
+            is_case_only_same =
+                crate::media_fs::is_case_only_same_file(&sidecar_src, &sidecar_dest)
+                    || std::fs::canonicalize(&sidecar_dest)
+                        .ok()
+                        .is_some_and(|dc| dc == src_canon);
             if !is_case_only_same {
                 continue;
             }
