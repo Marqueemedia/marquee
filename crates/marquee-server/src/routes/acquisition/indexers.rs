@@ -232,6 +232,8 @@ pub struct TestIndexerConfigBody {
     #[serde(default)]
     pub allow_insecure_tls: bool,
     pub additional_params: Option<String>,
+    #[serde(default)]
+    pub use_proxy: Option<bool>,
 }
 
 impl fmt::Debug for TestIndexerConfigBody {
@@ -247,6 +249,7 @@ impl fmt::Debug for TestIndexerConfigBody {
                 "additional_params",
                 &self.additional_params.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("use_proxy", &self.use_proxy)
             .finish()
     }
 }
@@ -587,6 +590,7 @@ async fn test_indexer_config(
             body.api_key.map(|s| s.expose_secret().to_string()),
             body.allow_insecure_tls,
             body.additional_params,
+            body.use_proxy,
         )
         .await?;
     Ok(Json(caps))

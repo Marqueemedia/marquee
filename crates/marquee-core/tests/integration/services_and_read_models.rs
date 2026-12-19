@@ -3293,6 +3293,7 @@ async fn wave_1b_security_secrets_encryption_data_dir_and_iam_anti_escalation() 
         None,
         false,
         updated_rss.additional_params.clone(),
+        None,
     )
     .await
     .unwrap();

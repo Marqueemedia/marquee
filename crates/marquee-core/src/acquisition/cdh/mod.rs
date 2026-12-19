@@ -49,6 +49,27 @@ pub struct CdhCycleSummary {
     pub errors: Vec<String>,
 }
 
+pub(super) fn is_hex_of_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn external_ids_match(client_ext_id: &str, tracked_ext_id: &str, is_bh: bool) -> bool {
+    let a = client_ext_id.trim();
+    let b = tracked_ext_id.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if is_bh {
+        return marquee_integrations::downloads::blackhole::matches_external_id(a, b);
+    }
+    // BitTorrent v2 SHA-256 (64-char hex) <-> 40-char truncated torrent ID matching.
+    (is_hex_of_len(a, 64) && is_hex_of_len(b, 40) && a[..40].eq_ignore_ascii_case(b))
+        || (is_hex_of_len(a, 40) && is_hex_of_len(b, 64) && b[..40].eq_ignore_ascii_case(a))
+}
+
 pub(super) fn apply_mapped_path(
     base_url: &str,
     client_id: &str,

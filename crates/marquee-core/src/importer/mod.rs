@@ -34,8 +34,9 @@ use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::events::EventBus;
 use crate::media_fs::{
-    RecycleBinCleanupSummary, TransferOutcome, cleanup_expired_recycle_bin, load_hygiene_policy,
-    load_media_management_config, save_hygiene_policy, save_media_management_config,
+    RecycleBinCleanupSummary, TransferOutcome, cleanup_expired_recycle_bin_with_data_dir,
+    load_hygiene_policy, load_media_management_config, save_hygiene_policy,
+    save_media_management_config_with_data_dir,
 };
 use crate::quality::QualityService;
 use crate::routing::RoutingService;
@@ -245,7 +246,12 @@ impl ImportService {
                 .await?;
             }
         }
-        save_media_management_config(&self.config_store, cfg).await
+        save_media_management_config_with_data_dir(
+            &self.config_store,
+            cfg,
+            self.data_dir.as_deref(),
+        )
+        .await
     }
 
     pub async fn get_hygiene_policy(&self) -> Result<HygienePolicy, CoreError> {
@@ -282,7 +288,10 @@ impl ImportService {
             .await?;
         }
         let cleanup_days = cfg.recycle_bin_cleanup_days;
-        tokio::task::spawn_blocking(move || cleanup_expired_recycle_bin(&path_buf, cleanup_days))
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            cleanup_expired_recycle_bin_with_data_dir(&path_buf, cleanup_days, data_dir.as_deref())
+        })
             .await
             .map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Recycle bin cleanup task panicked: {e}"))

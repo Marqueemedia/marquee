@@ -398,8 +398,26 @@ pub async fn ensure_recycle_bin_disjoint_from_root_async(
 }
 
 pub fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
+    validate_recycle_bin_path_with_data_dir(bin_path, None)
+}
+
+pub fn validate_recycle_bin_path_with_data_dir(
+    bin_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), CoreError> {
     validate_recycle_bin_path_syntax(bin_path)?;
     reject_ancestor_symlinks_for_field(bin_path, "recycle_bin_path")?;
+    if let Some(dd) = data_dir
+        && overlaps_data_dir(bin_path, dd)
+    {
+        return Err(CoreError::validation(
+            format!(
+                "recycle_bin_path '{}' cannot equal, be inside, or be an ancestor of Marquee's data directory",
+                bin_path.display()
+            ),
+            Some("recycle_bin_path"),
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(bin_path) {
         if meta.file_type().is_symlink() {
             return Err(CoreError::validation(
@@ -418,10 +436,30 @@ pub fn validate_recycle_bin_path(bin_path: &Path) -> Result<(), CoreError> {
 }
 
 pub async fn validate_recycle_bin_path_async(bin_path: &Path) -> Result<(), CoreError> {
+    validate_recycle_bin_path_async_with_data_dir(bin_path, None).await
+}
+
+pub async fn validate_recycle_bin_path_async_with_data_dir(
+    bin_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<(), CoreError> {
     validate_recycle_bin_path_syntax(bin_path)?;
     let check_path = bin_path.to_path_buf();
+    let data_dir_owned = data_dir.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-        reject_ancestor_symlinks_for_field(&check_path, "recycle_bin_path")
+        reject_ancestor_symlinks_for_field(&check_path, "recycle_bin_path")?;
+        if let Some(ref dd) = data_dir_owned
+            && overlaps_data_dir(&check_path, dd)
+        {
+            return Err(CoreError::validation(
+                format!(
+                    "recycle_bin_path '{}' cannot equal, be inside, or be an ancestor of Marquee's data directory",
+                    check_path.display()
+                ),
+                Some("recycle_bin_path"),
+            ));
+        }
+        Ok(())
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("recycle_bin symlink check panicked: {e}")))??;

@@ -50,12 +50,16 @@ function serverStatus(s: MediaServerResponse): { state: 'ok' | 'error' | 'disabl
 }
 
 async function load(silent = false): Promise<void> {
-  if (!silent) loading.value = true;
-  error.value = '';
+  if (!silent) {
+    loading.value = true;
+    error.value = '';
+  }
   try {
     servers.value = await listMediaServers();
   } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to load media servers.';
+    if (!silent || !error.value) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load media servers.';
+    }
   } finally {
     loading.value = false;
   }

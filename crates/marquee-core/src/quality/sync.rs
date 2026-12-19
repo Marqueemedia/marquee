@@ -389,6 +389,31 @@ impl QualityService {
         })
     }
 
+    pub async fn record_sync_source_error(&self, id: ProfileSyncSourceId, err: &str) {
+        let now = Utc::now().fixed_offset();
+        let clean_err = marquee_integrations::http::redact_urls_in_text(err);
+        let _ = self
+            .db
+            .write_tx(|tx| {
+                let clean_err = clean_err.clone();
+                Box::pin(async move {
+                    if let Some(src) = profile_sync_sources::Entity::find_by_id(id.as_i64())
+                        .one(tx)
+                        .await?
+                    {
+                        let mut active: profile_sync_sources::ActiveModel = src.into();
+                        active.last_synced_at = Set(Some(now));
+                        active.last_status = Set(Some("error".to_string()));
+                        active.last_error = Set(Some(clean_err));
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                    }
+                    Ok::<_, CoreError>(())
+                })
+            })
+            .await;
+    }
+
     pub async fn import_raw_payload(
         &self,
         kind: &str,
@@ -1360,13 +1385,23 @@ impl JobHandler for ProfileSyncJobHandler {
                         );
                     }
                     Err(err) => {
-                        tracing::warn!(source = %src.name, error = %err, "failed applying sync bundle");
-                        errors.push(format!("{}: {err}", src.name));
+                        let err_str = err.to_string();
+                        ctx.runtime
+                            .quality
+                            .record_sync_source_error(src.id, &err_str)
+                            .await;
+                        tracing::warn!(source = %src.name, error = %err_str, "failed applying sync bundle");
+                        errors.push(format!("{}: {err_str}", src.name));
                     }
                 },
                 Err(err) => {
-                    tracing::warn!(source = %src.name, error = %err, "failed fetching sync bundle");
-                    errors.push(format!("{}: {err}", src.name));
+                    let err_str = err.to_string();
+                    ctx.runtime
+                        .quality
+                        .record_sync_source_error(src.id, &err_str)
+                        .await;
+                    tracing::warn!(source = %src.name, error = %err_str, "failed fetching sync bundle");
+                    errors.push(format!("{}: {err_str}", src.name));
                 }
             }
         }

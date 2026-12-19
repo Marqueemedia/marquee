@@ -62,6 +62,17 @@ watch(deleteSelectedFilesCount, (count) => {
 });
 
 watch(
+  () => props.media.id,
+  () => {
+    deletingMedia.value = false;
+    emit('update:deletingMedia', false);
+    removingTarget.value = false;
+    deleteMediaError.value = null;
+    removeError.value = null;
+  },
+);
+
+watch(
   () => props.deleteMediaOpen,
   (isOpen) => {
     if (!isOpen) return;
@@ -109,10 +120,8 @@ async function confirmDeleteMedia(): Promise<void> {
     deleteMediaError.value =
       err instanceof ApiClientError ? err.message : 'Failed to delete title from library.';
   } finally {
-    if (String(props.media.id) === itemId) {
-      deletingMedia.value = false;
-      emit('update:deletingMedia', false);
-    }
+    deletingMedia.value = false;
+    emit('update:deletingMedia', false);
   }
 }
 
@@ -133,7 +142,7 @@ async function confirmRemoveTarget(): Promise<void> {
     if (String(props.media.id) !== itemId) return;
     removeError.value = err instanceof ApiClientError ? err.message : 'Failed to delete version.';
   } finally {
-    if (String(props.media.id) === itemId) removingTarget.value = false;
+    removingTarget.value = false;
   }
 }
 </script>

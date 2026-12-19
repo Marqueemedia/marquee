@@ -1242,6 +1242,8 @@ impl CatalogService {
                                 } else {
                                     tvmaze_broadcast_type.or(existing_sd.broadcast_type.clone())
                                 };
+                                let existing_is_standard =
+                                    existing_sd.series_type == SeriesType::Standard.as_str();
                                 let mut sd_am: series_details::ActiveModel = existing_sd.into();
                                 sd_am.network_name = Set(next_network);
                                 sd_am.broadcast_type = Set(next_broadcast);
@@ -1251,6 +1253,8 @@ impl CatalogService {
                                     sd_am.episode_ordering =
                                         Set(EpisodeOrdering::TmdbAired.as_str().to_string());
                                     sd_am.tmdb_episode_group_id = Set(None);
+                                } else if auto_daily && existing_is_standard {
+                                    sd_am.series_type = Set(SeriesType::Daily.as_str().to_string());
                                 }
                                 sd_am.update(tx).await?;
                             } else {

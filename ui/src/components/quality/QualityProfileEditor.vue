@@ -117,8 +117,10 @@ function selectProfileById(id: string): void {
 }
 
 watch(
-  [modeProfiles, () => props.initialProfileId],
-  ([list, initial]) => {
+  [modeProfiles, () => props.initialProfileId] as const,
+  ([list, initial], oldVal) => {
+    const prevInitial = oldVal?.[1];
+    const initialChanged = Boolean(initial) && initial !== prevInitial;
     if (!list.length) {
       selectedId.value = '';
       draft.value = null;
@@ -130,11 +132,24 @@ watch(
     if (!selectedId.value) {
       showAllProfiles.value = list.length <= 4;
     }
+    const initialMatch = initial
+      ? list.find((p) => String(p.id) === String(initial))
+      : undefined;
+    const currentMatch = selectedId.value
+      ? list.find((p) => String(p.id) === selectedId.value)
+      : undefined;
     const preferred =
-      (initial && list.find((p) => String(p.id) === String(initial))) ||
-      list.find((p) => String(p.id) === selectedId.value) ||
+      (initialChanged && initialMatch) ||
+      currentMatch ||
+      (!selectedId.value && initialMatch) ||
       list[0];
-    if (!draft.value || String(preferred.id) !== selectedId.value || !dirty.value) {
+    if (!draft.value || String(preferred.id) !== selectedId.value) {
+      if (dirty.value && currentMatch && String(preferred.id) !== selectedId.value) {
+        pendingSwitchProfile.value = preferred;
+      } else {
+        applyProfileSelection(preferred);
+      }
+    } else if (!dirty.value) {
       applyProfileSelection(preferred);
     }
   },

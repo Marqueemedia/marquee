@@ -44,6 +44,7 @@ impl ImdbRatingsClient {
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("IMDb ratings dataset URL must use http or https");
         }
+        crate::http::reject_cloud_metadata_url(url_str)?;
         let http = factory.build(false, None)?;
         Ok(Self {
             http,
@@ -72,11 +73,31 @@ impl ImdbRatingsClient {
             });
         }
 
-        let mut req = self.http.get(&self.dataset_url).timeout(Duration::from_secs(120));
-        if let Some(etag) = cached_etag.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(IF_NONE_MATCH, etag);
-        }
-        let resp = req.send().await.context("IMDb ratings dataset request failed")?;
+        let etag_hdr = cached_etag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let make_req = || {
+            let mut req = self
+                .http
+                .get(&self.dataset_url)
+                .timeout(Duration::from_secs(120));
+            if let Some(ref etag) = etag_hdr {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            req
+        };
+        let resp = if let Some(ref resilience) = self.resilience {
+            resilience
+                .send_with_retry("imdb_ratings", make_req)
+                .await
+                .context("IMDb ratings dataset request failed")?
+        } else {
+            make_req()
+                .send()
+                .await
+                .context("IMDb ratings dataset request failed")?
+        };
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(ImdbRatingsSyncResult::NotModified);
         }
@@ -94,18 +115,9 @@ impl ImdbRatingsClient {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        if let Some(len) = resp.content_length()
-            && len as usize > MAX_DATASET_BYTES
-        {
-            bail!("IMDb ratings dataset exceeds size limit ({len} bytes)");
-        }
-        let bytes = resp
-            .bytes()
+        let bytes = crate::http::read_limited_bytes(resp, MAX_DATASET_BYTES)
             .await
             .context("Failed reading IMDb ratings dataset body")?;
-        if bytes.len() > MAX_DATASET_BYTES {
-            bail!("IMDb ratings dataset exceeds size limit ({} bytes)", bytes.len());
-        }
 
         let targets: HashSet<String> = target_imdb_ids
             .iter()

@@ -340,10 +340,6 @@ pub struct UpsertMovieBody {
     pub backdrop_url: Option<String>,
     pub runtime_mins: Option<i32>,
     pub content_rating: Option<String>,
-    pub tmdb_rating: Option<f64>,
-    pub tmdb_votes: Option<i32>,
-    pub imdb_rating: Option<f64>,
-    pub imdb_votes: Option<i32>,
     pub original_language: Option<String>,
     pub collection_id: Option<CollectionId>,
     pub in_cinemas_date: Option<String>,
@@ -370,10 +366,6 @@ pub struct UpsertSeriesBody {
     pub backdrop_url: Option<String>,
     pub runtime_mins: Option<i32>,
     pub content_rating: Option<String>,
-    pub tmdb_rating: Option<f64>,
-    pub tmdb_votes: Option<i32>,
-    pub imdb_rating: Option<f64>,
-    pub imdb_votes: Option<i32>,
     pub original_language: Option<String>,
     #[serde(default = "default_series_type")]
     pub series_type: SeriesType,
@@ -1308,10 +1300,13 @@ async fn request_media(
 
     // Resolve target library: explicit -> routing rules -> first library matching media_type.
     let libs = state.runtime.libraries.list().await?;
+    let mut routed_root_folder_id = None;
+    let mut routed_label = None;
+    let mut routed_by_rule_id = None;
     let chosen_lib_id = if let Some(explicit) = body.library_id {
         explicit
     } else {
-        let routed = state
+        let routed_output = state
             .runtime
             .routing
             .evaluate_for_context(EvaluateRoutingInput {
@@ -1332,8 +1327,17 @@ async fn request_media(
                 proposed_label: body.label.clone(),
             })
             .await
-            .ok()
-            .and_then(|out| out.evaluation.target_library_id);
+            .ok();
+        let routed = if let Some(out) = routed_output
+            && let Some(lib_id) = out.evaluation.target_library_id
+        {
+            routed_root_folder_id = out.evaluation.target_root_folder_id;
+            routed_label = out.resolved_label;
+            routed_by_rule_id = out.evaluation.matched_rule_id;
+            Some(lib_id)
+        } else {
+            None
+        };
         routed
             .or_else(|| {
                 libs.iter()
@@ -1351,6 +1355,9 @@ async fn request_media(
     let lib = state.runtime.libraries.get(chosen_lib_id).await?;
     let root_folder_id = body
         .root_folder_id
+        .or_else(|| {
+            routed_root_folder_id.filter(|rf_id| lib.root_folders.iter().any(|rf| rf.id == *rf_id))
+        })
         .or_else(|| {
             lib.root_folders
                 .iter()
@@ -1380,25 +1387,32 @@ async fn request_media(
     let target = state
         .runtime
         .targets
-        .create_target(CreateVersionTargetInput {
-            media_item_id: media_item.id,
-            library_id: chosen_lib_id,
-            root_folder_id,
-            label: body.label.unwrap_or_else(|| "Default".to_string()),
-            folder_path,
-            quality_profile_id: body.quality_profile_id.or(lib.default_quality_profile_id),
-            monitored: body.monitored,
-            monitor_preset: body.monitor_preset.unwrap_or(MonitorPreset::All),
-            edition: None,
-            preferred_language: None,
-            minimum_availability: body
-                .minimum_availability
-                .unwrap_or(MinimumAvailability::Released),
-            use_season_folders: body.use_season_folders,
-            source_kind: SourceKind::Manual,
-            tag_ids: body.tag_ids,
-            inherit_library_defaults: true,
-        })
+        .create_target_with_routing(
+            CreateVersionTargetInput {
+                media_item_id: media_item.id,
+                library_id: chosen_lib_id,
+                root_folder_id,
+                label: body
+                    .label
+                    .or(routed_label)
+                    .unwrap_or_else(|| "Default".to_string()),
+                folder_path,
+                quality_profile_id: body.quality_profile_id.or(lib.default_quality_profile_id),
+                monitored: body.monitored,
+                monitor_preset: body.monitor_preset.unwrap_or(MonitorPreset::All),
+                edition: None,
+                preferred_language: None,
+                minimum_availability: body
+                    .minimum_availability
+                    .unwrap_or(MinimumAvailability::Released),
+                use_season_folders: body.use_season_folders,
+                source_kind: SourceKind::Manual,
+                tag_ids: body.tag_ids,
+                inherit_library_defaults: true,
+            },
+            marquee_domain::RoutingMode::Auto,
+            routed_by_rule_id,
+        )
         .await?;
 
     let mut search_job_id = None;

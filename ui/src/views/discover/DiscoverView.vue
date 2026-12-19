@@ -679,7 +679,7 @@ watch(
         <div v-else class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
           <div
             v-for="entry in filteredEntries(activeFocusedShelfDef.id)"
-            :key="`grid-${activeFocusedShelfDef.id}-${entry.tmdb_id}`"
+            :key="`grid-${activeFocusedShelfDef.id}-${entry.media_type}-${entry.tmdb_id}`"
             class="relative"
           >
             <button
@@ -813,7 +813,7 @@ watch(
           >
             <div
               v-for="entry in filteredEntries(shelf.id)"
-              :key="`${shelf.id}-${entry.tmdb_id}`"
+              :key="`${shelf.id}-${entry.media_type}-${entry.tmdb_id}`"
               class="relative w-[116px] sm:w-[144px] md:w-[156px] lg:w-[164px] shrink-0 snap-start"
             >
               <button

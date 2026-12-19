@@ -175,6 +175,7 @@ async function handleScanAll(): Promise<void> {
 }
 
 function requestCancelScan(job: TrackedJob): void {
+  if (!canManage.value) return;
   cancelScanError.value = null;
   cancelScanTarget.value = job;
 }
@@ -186,7 +187,7 @@ function closeCancelScanModal(): void {
 }
 
 async function confirmCancelScan(): Promise<void> {
-  if (!cancelScanTarget.value || cancellingJobId.value) return;
+  if (!canManage.value || !cancelScanTarget.value || cancellingJobId.value) return;
   const jobId = cancelScanTarget.value.jobId;
   cancellingJobId.value = jobId;
   cancelScanError.value = null;
@@ -326,6 +327,7 @@ onMounted(() => {
               </template>
             </span>
             <button
+              v-if="canManage"
               type="button"
               class="btn btn-sm"
               :disabled="cancellingJobId === job.jobId"

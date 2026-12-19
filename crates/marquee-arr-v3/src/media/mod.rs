@@ -120,8 +120,10 @@ pub(crate) fn format_arr_utc_datetime(raw: Option<&str>) -> Option<String> {
     if trimmed.contains('T') {
         return Some(trimmed.to_string());
     }
-    if trimmed.len() >= 10 && NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d").is_ok() {
-        return Some(format!("{}T00:00:00Z", &trimmed[..10]));
+    if let Some(date_part) = trimmed.get(..10)
+        && NaiveDate::parse_from_str(date_part, "%Y-%m-%d").is_ok()
+    {
+        return Some(format!("{date_part}T00:00:00Z"));
     }
     None
 }

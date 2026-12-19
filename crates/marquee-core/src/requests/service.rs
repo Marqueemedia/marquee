@@ -896,6 +896,9 @@ impl RequestService {
                 let reviewer_id = reviewer_id.clone();
                 let override_seasons = override_seasons.clone();
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{}", id.as_i64());
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -1065,6 +1068,9 @@ impl RequestService {
                 let reviewer_id = reviewer_id.clone();
                 let reason = reason.clone();
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{}", id.as_i64());
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -1155,6 +1161,9 @@ impl RequestService {
             .write_tx(|tx| {
                 let principal_uid_str = principal_uid_str.clone();
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{}", id.as_i64());
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -1229,6 +1238,9 @@ impl RequestService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{}", id.as_i64());
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?

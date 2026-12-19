@@ -670,8 +670,15 @@ pub fn looks_like_nzb_xml(bytes: &[u8]) -> bool {
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(bytes);
     let head_len = trimmed.len().min(4096);
-    let Ok(head) = std::str::from_utf8(&trimmed[..head_len]) else {
-        return false;
+    let head = match std::str::from_utf8(&trimmed[..head_len]) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => {
+            match std::str::from_utf8(&trimmed[..e.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
     };
     let head_trim = head.trim_start();
     if !(starts_with_ascii_ci(head_trim, b"<?xml")

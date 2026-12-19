@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {
   AlertCircle,
@@ -102,8 +102,12 @@ const tabs = computed<PageTabItem[]>(() => {
   ];
 });
 
+let loadSeq = 0;
+let sseReloadTimer: ReturnType<typeof setTimeout> | null = null;
+
 async function loadData(resetPage = false): Promise<void> {
   if (resetPage) page.value = 1;
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = '';
   try {
@@ -122,15 +126,26 @@ async function loadData(resetPage = false): Promise<void> {
       getRequestsSummary().catch(() => null),
       getMyRequestQuota().catch(() => null),
     ]);
+    if (seq !== loadSeq) return;
+    if (listRes.items.length === 0 && page.value > 1) {
+      page.value = Math.min(page.value - 1, Math.max(1, Math.ceil(listRes.total / 25)));
+      if (sumRes) summary.value = sumRes;
+      if (quotaRes) quota.value = quotaRes;
+      await loadData(false);
+      return;
+    }
     items.value = listRes.items;
     total.value = listRes.total;
     hasMore.value = listRes.has_more;
     if (sumRes) summary.value = sumRes;
     if (quotaRes) quota.value = quotaRes;
   } catch (err) {
+    if (seq !== loadSeq) return;
     loadError.value = errorMessage(err, 'Failed to load requests.');
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -142,11 +157,22 @@ onMounted(() => {
   void loadData(true);
 });
 
-useSseEvent('request.created', () => {
-  void loadData(false);
-});
-useSseEvent('request.updated', () => {
-  void loadData(false);
+function scheduleSseReload(): void {
+  if (sseReloadTimer !== null) clearTimeout(sseReloadTimer);
+  sseReloadTimer = setTimeout(() => {
+    sseReloadTimer = null;
+    void loadData(false);
+  }, 300);
+}
+
+useSseEvent('request.created', scheduleSseReload);
+useSseEvent('request.updated', scheduleSseReload);
+
+onUnmounted(() => {
+  if (sseReloadTimer !== null) {
+    clearTimeout(sseReloadTimer);
+    sseReloadTimer = null;
+  }
 });
 
 async function handleApprove(req: MediaRequestResponse): Promise<void> {

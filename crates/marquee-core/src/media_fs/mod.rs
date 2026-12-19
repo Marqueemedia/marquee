@@ -25,12 +25,14 @@ pub use paths::{
     overlaps_data_dir, probe_disk_usage, reject_ancestor_symlinks,
     reject_ancestor_symlinks_for_field, resolve_target_base_dir, resolve_target_dir,
     validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
+    validate_recycle_bin_path_async_with_data_dir, validate_recycle_bin_path_with_data_dir,
 };
 pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{
     RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
-    atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin, move_to_recycle_bin,
-    move_to_recycle_bin_as, prune_empty_dirs_up_to,
+    atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin,
+    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
+    prune_empty_dirs_up_to,
 };
 
 use transfer::parse_safe_unix_mode;
@@ -78,7 +80,15 @@ pub async fn load_media_management_config(
 
 pub async fn save_media_management_config(
     config_store: &ConfigStore,
+    cfg: MediaManagementConfig,
+) -> Result<MediaManagementConfig, CoreError> {
+    save_media_management_config_with_data_dir(config_store, cfg, None).await
+}
+
+pub async fn save_media_management_config_with_data_dir(
+    config_store: &ConfigStore,
     mut cfg: MediaManagementConfig,
+    data_dir: Option<&Path>,
 ) -> Result<MediaManagementConfig, CoreError> {
     if cfg.set_permissions {
         if parse_safe_unix_mode(&cfg.chmod_folder).is_none() {
@@ -99,7 +109,7 @@ pub async fn save_media_management_config(
         cfg.read_only_mode = true;
     }
     if let Some(ref bin) = cfg.recycle_bin_path {
-        paths::validate_recycle_bin_path_async(Path::new(bin)).await?;
+        paths::validate_recycle_bin_path_async_with_data_dir(Path::new(bin), data_dir).await?;
     }
     config_store
         .set_json(CONFIG_KEY_MEDIA_MANAGEMENT, &cfg, 1)

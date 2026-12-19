@@ -173,8 +173,13 @@ function initializeSeasonSelection(): void {
   selectedSeasons.value = [...selectableRegularSeasonNumbers.value];
 }
 
+let loadSeq = 0;
+
 async function loadOptions(): Promise<void> {
   if (!props.open || props.tmdbId <= 0) return;
+  const seq = ++loadSeq;
+  const reqMediaType = props.mediaType;
+  const reqTmdbId = props.tmdbId;
   loading.value = true;
   loadError.value = '';
   submitError.value = '';
@@ -184,17 +189,28 @@ async function loadOptions(): Promise<void> {
   inWatchlist.value = props.initialInWatchlist;
   try {
     const res = await getRequestOptions({
-      media_type: props.mediaType,
-      tmdb_id: props.tmdbId,
+      media_type: reqMediaType,
+      tmdb_id: reqTmdbId,
     });
+    if (
+      seq !== loadSeq ||
+      !props.open ||
+      props.mediaType !== reqMediaType ||
+      props.tmdbId !== reqTmdbId
+    ) {
+      return;
+    }
     options.value = res;
     selectedProfileId.value = pickDefaultProfile(res);
     initializeSeasonSelection();
   } catch (err) {
+    if (seq !== loadSeq || !props.open) return;
     loadError.value = errorMessage(err, 'Failed to load request options.');
     options.value = null;
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -203,6 +219,9 @@ watch(
   ([isOpen]) => {
     if (isOpen) {
       void loadOptions();
+    } else {
+      loadSeq += 1;
+      loading.value = false;
     }
   },
   { immediate: true },

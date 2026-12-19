@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use super::paths::{ensure_within_root, normalize_rel_path, validate_recycle_bin_path};
+use super::paths::{
+    ensure_within_root, normalize_rel_path, validate_recycle_bin_path,
+    validate_recycle_bin_path_with_data_dir,
+};
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,10 +692,18 @@ pub fn cleanup_expired_recycle_bin(
     recycle_bin_path: &Path,
     cleanup_days: u32,
 ) -> Result<RecycleBinCleanupSummary, CoreError> {
+    cleanup_expired_recycle_bin_with_data_dir(recycle_bin_path, cleanup_days, None)
+}
+
+pub fn cleanup_expired_recycle_bin_with_data_dir(
+    recycle_bin_path: &Path,
+    cleanup_days: u32,
+    data_dir: Option<&Path>,
+) -> Result<RecycleBinCleanupSummary, CoreError> {
     if cleanup_days == 0 {
         return Ok(RecycleBinCleanupSummary::default());
     }
-    validate_recycle_bin_path(recycle_bin_path)?;
+    validate_recycle_bin_path_with_data_dir(recycle_bin_path, data_dir)?;
     match std::fs::symlink_metadata(recycle_bin_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {

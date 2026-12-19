@@ -6,8 +6,8 @@ use marquee_db::entities::{
     tracked_downloads,
 };
 use marquee_domain::{
-    ActivityEventType, DownloadClientId, DownloadEvent, DownloadState, MediaItemId,
-    TrackedDownloadId, VersionTargetId,
+    ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadState,
+    MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{QueueItem, blackhole, is_blackhole};
 use marquee_integrations::http::redact_urls_in_text;
@@ -22,8 +22,8 @@ use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
 use super::{
-    QueueEntryView, apply_mapped_path, category_matches, load_tracked_episodes_map,
-    normalize_match_title,
+    QueueEntryView, apply_mapped_path, category_matches, external_ids_match,
+    load_tracked_episodes_map, normalize_match_title,
 };
 
 impl AcquisitionService {
@@ -69,18 +69,14 @@ impl AcquisitionService {
             let cid_str = c.id.to_string();
             for item in &mut items {
                 apply_mapped_path(&c.base_url, &cid_str, item, &mappings);
+                let is_bh = is_blackhole(item.client_type);
                 let tracked = tracked_by_key
                     .get(&(c.id, item.external_id.to_ascii_lowercase()))
                     .or_else(|| {
-                        if is_blackhole(item.client_type) {
-                            tracked_by_key.iter().find_map(|((cid, ext), view)| {
-                                (*cid == c.id
-                                    && blackhole::matches_external_id(&item.external_id, ext))
+                        tracked_by_key.iter().find_map(|((cid, ext), view)| {
+                            (*cid == c.id && external_ids_match(&item.external_id, ext, is_bh))
                                 .then_some(view)
-                            })
-                        } else {
-                            None
-                        }
+                        })
                     })
                     .cloned();
                 entries.push(QueueEntryView {
@@ -151,7 +147,11 @@ impl AcquisitionService {
         }
 
         let now = Utc::now().fixed_offset();
-        let ext_lower = external_id.trim().to_ascii_lowercase();
+        let is_bh = client_row
+            .client_type
+            .parse::<DownloadClientType>()
+            .ok()
+            .is_some_and(is_blackhole);
         let matched = tracked_downloads::Entity::find()
             .filter(tracked_downloads::Column::ClientId.eq(client_row.id))
             .filter(tracked_downloads::Column::State.is_not_in(["imported", "failed", "removed"]))
@@ -161,7 +161,7 @@ impl AcquisitionService {
             .find(|t| {
                 t.external_id
                     .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(&ext_lower))
+                    .is_some_and(|e| external_ids_match(external_id, e, is_bh))
             });
 
         if let Some(td) = matched {

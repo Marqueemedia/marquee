@@ -40,6 +40,44 @@ const MAX_EXTENSION_LEN: usize = 32;
 const MAX_TEMPLATE_LEN: usize = 512;
 const MAX_RECYCLE_BIN_CLEANUP_DAYS: u32 = 3650;
 
+async fn ensure_path_within_configured_roots(
+    state: &ServerState,
+    principal: &marquee_core::AuthPrincipal,
+    target_path: &std::path::Path,
+    forbidden_message: &str,
+) -> Result<(), ApiError> {
+    if principal.has_permission("system.settings") {
+        return Ok(());
+    }
+    let mut allowed_roots: Vec<PathBuf> = state
+        .runtime
+        .libraries
+        .list()
+        .await?
+        .into_iter()
+        .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
+        .collect();
+    if let Ok(mappings) = state.runtime.acquisition.list_remote_path_mappings().await {
+        allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
+    }
+    let check_path = target_path.to_path_buf();
+    let within_allowed = tokio::task::spawn_blocking(move || {
+        if marquee_core::media_fs::reject_ancestor_symlinks(&check_path).is_err() {
+            return false;
+        }
+        allowed_roots.iter().any(|root| {
+            !root.as_os_str().is_empty()
+                && marquee_core::media_fs::ensure_within_root(root, &check_path).is_ok()
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::anyhow!("path confinement check failed: {e}")))?;
+    if !within_allowed {
+        return Err(ApiError::Forbidden(forbidden_message.to_string()));
+    }
+    Ok(())
+}
+
 fn validate_template(field: &str, value: &str) -> Result<(), ApiError> {
     if value.chars().any(char::is_control) || value.chars().count() > MAX_TEMPLATE_LEN {
         return Err(ApiError::validation(
@@ -764,37 +802,13 @@ async fn import_file(
             "source_path must not contain '..' segments".to_string(),
         ));
     }
-    if !principal.has_permission("system.settings") {
-        let mut allowed_roots: Vec<PathBuf> = state
-            .runtime
-            .libraries
-            .list()
-            .await?
-            .into_iter()
-            .flat_map(|lib| lib.root_folders.into_iter().map(|rf| PathBuf::from(rf.path)))
-            .collect();
-        if let Ok(mappings) = state.runtime.acquisition.list_remote_path_mappings().await {
-            allowed_roots.extend(mappings.into_iter().map(|m| PathBuf::from(m.local_path)));
-        }
-        let check_source = source_path.clone();
-        let within_allowed = tokio::task::spawn_blocking(move || {
-            if marquee_core::media_fs::reject_ancestor_symlinks(&check_source).is_err() {
-                return false;
-            }
-            allowed_roots.iter().any(|root| {
-                !root.as_os_str().is_empty()
-                    && marquee_core::media_fs::ensure_within_root(root, &check_source).is_ok()
-            })
-        })
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("path confinement check failed: {e}")))?;
-        if !within_allowed {
-            return Err(ApiError::Forbidden(
-                "Importing files outside configured library root folders or download path mappings requires system.settings permission"
-                    .to_string(),
-            ));
-        }
-    }
+    ensure_path_within_configured_roots(
+        &state,
+        &principal,
+        &source_path,
+        "Importing files outside configured library root folders or download path mappings requires system.settings permission",
+    )
+    .await?;
     let target_id = body.version_target_id;
     let res = state
         .runtime
@@ -1034,11 +1048,35 @@ async fn scan_manual_import(
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
         return Err(ApiError::validation("folder", "Invalid folder path"));
     }
+    let folder_path = PathBuf::from(trimmed);
+    if !folder_path.is_absolute() {
+        return Err(ApiError::validation(
+            "folder",
+            "folder must be an absolute path",
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        || folder_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::validation(
+            "folder",
+            "folder must not contain '..' segments",
+        ));
+    }
+    ensure_path_within_configured_roots(
+        &state,
+        &principal,
+        &folder_path,
+        "Scanning folders outside configured library root folders or download path mappings requires system.settings permission",
+    )
+    .await?;
     let items = state
         .runtime
         .importer
         .scan_manual_import(
-            std::path::Path::new(trimmed),
+            &folder_path,
             body.version_target_id,
             body.filter_existing_files,
         )

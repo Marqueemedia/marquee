@@ -15,6 +15,7 @@ defineProps<{
   files: UnmatchedFileResponse[];
   loading: boolean;
   canManage: boolean;
+  canDeleteFile: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -89,36 +90,39 @@ async function handleAssignEpisode(file: UnmatchedFileResponse): Promise<void> {
           </div>
         </div>
 
-        <div v-if="canManage" class="flex flex-wrap items-center gap-2 shrink-0">
-          <select
-            v-model="selectedEpisodeByFile[String(file.file_id)]"
-            aria-label="Select episode to assign"
-            class="field text-base sm:text-sm w-full sm:w-56"
-            @focus="ensureSeasonsLoaded(String(file.media_item_id))"
-          >
-            <option value="">
-              {{ loadingSeasonsFor[String(file.media_item_id)] ? 'Loading episodes…' : 'Select episode…' }}
-            </option>
-            <optgroup
-              v-for="season in seasonsCache[String(file.media_item_id)] ?? []"
-              :key="season.season_number"
-              :label="season.name || `Season ${season.season_number}`"
+        <div v-if="canManage || canDeleteFile" class="flex flex-wrap items-center gap-2 shrink-0">
+          <template v-if="canManage">
+            <select
+              v-model="selectedEpisodeByFile[String(file.file_id)]"
+              aria-label="Select episode to assign"
+              class="field text-base sm:text-sm w-full sm:w-56"
+              @focus="ensureSeasonsLoaded(String(file.media_item_id))"
             >
-              <option v-for="ep in season.episodes" :key="String(ep.id)" :value="String(ep.id)">
-                {{ episodeCode(ep.season_number, ep.episode_number) }}{{ ep.title ? ` — ${ep.title}` : '' }}
+              <option value="">
+                {{ loadingSeasonsFor[String(file.media_item_id)] ? 'Loading episodes…' : 'Select episode…' }}
               </option>
-            </optgroup>
-          </select>
+              <optgroup
+                v-for="season in seasonsCache[String(file.media_item_id)] ?? []"
+                :key="season.season_number"
+                :label="season.name || `Season ${season.season_number}`"
+              >
+                <option v-for="ep in season.episodes" :key="String(ep.id)" :value="String(ep.id)">
+                  {{ episodeCode(ep.season_number, ep.episode_number) }}{{ ep.title ? ` — ${ep.title}` : '' }}
+                </option>
+              </optgroup>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="!selectedEpisodeByFile[String(file.file_id)] || assigningFileId === String(file.file_id)"
+              @click="handleAssignEpisode(file)"
+            >
+              <Loader2 v-if="assigningFileId === String(file.file_id)" class="h-3.5 w-3.5 animate-spin" />
+              <span>Assign</span>
+            </button>
+          </template>
           <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            :disabled="!selectedEpisodeByFile[String(file.file_id)] || assigningFileId === String(file.file_id)"
-            @click="handleAssignEpisode(file)"
-          >
-            <Loader2 v-if="assigningFileId === String(file.file_id)" class="h-3.5 w-3.5 animate-spin" />
-            <span>Assign</span>
-          </button>
-          <button
+            v-if="canDeleteFile"
             type="button"
             class="btn btn-sm text-err"
             aria-label="Delete unmatched file"

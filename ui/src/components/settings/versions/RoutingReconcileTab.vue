@@ -231,7 +231,7 @@ onMounted(() => {
             </option>
           </select>
         </label>
-        <button type="button" class="btn" :disabled="loading" @click="loadPreview">
+        <button type="button" class="btn" :disabled="loading || !canManage" @click="loadPreview">
           <Loader2 v-if="loading" class="h-4 w-4 animate-spin" />
           <RefreshCw v-else class="h-4 w-4" />
           <span>Scan Diff</span>
@@ -265,11 +265,18 @@ onMounted(() => {
         </button>
       </div>
       <span v-else class="text-xs font-mono text-muted">
-        Read-only preview — requires library.manage permission to apply moves.
+        Requires library.manage permission to preview or apply routing reconciliation.
       </span>
     </div>
 
-    <div v-if="loading" class="py-10 text-center text-sm text-muted">
+    <div
+      v-if="!canManage"
+      class="border border-border bg-card rounded-ui p-8 text-center text-sm text-muted"
+    >
+      Routing reconciliation preview requires the <code class="font-mono">library.manage</code> permission.
+    </div>
+
+    <div v-else-if="loading" class="py-10 text-center text-sm text-muted">
       <Loader2 class="h-5 w-5 animate-spin inline-block mr-2" />
       Evaluating non-pinned targets against routing rules…
     </div>

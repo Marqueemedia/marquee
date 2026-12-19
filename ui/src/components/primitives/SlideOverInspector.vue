@@ -133,9 +133,10 @@ useOverlayStack(
             </div>
             <button
               type="button"
-              class="flex h-10 w-10 sm:h-8 sm:w-8 shrink-0 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer"
+              class="flex h-10 w-10 sm:h-8 sm:w-8 shrink-0 items-center justify-center border border-border bg-bg text-muted hover:text-fg hover:bg-obi rounded-ui cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              :disabled="busy"
               :aria-label="t('common.close')"
-              @click="emit('close')"
+              @click="requestClose"
             >
               <X class="h-4 w-4" />
             </button>

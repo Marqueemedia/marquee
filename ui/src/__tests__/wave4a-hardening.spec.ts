@@ -419,7 +419,7 @@ describe('Wave 4A — ManualImportModal & DiskFileImportTab TV/Anime workflows (
     mockImportFile.mockResolvedValue({});
 
     const wrapper = mount(DiskFileImportTab, {
-      props: { initialPath: '/import', canManage: true },
+      props: { initialPath: '/import', canManage: true, canDelete: true },
       global: { plugins: [i18n] },
     });
     await flushPromises();

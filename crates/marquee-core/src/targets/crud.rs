@@ -33,7 +33,7 @@ use crate::jobs::{EnqueueJobRequest, target_move_dedup_key};
 use crate::media_fs::{
     OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
     create_dir_all_with_perms, ensure_within_root, hash_dedup_key, load_media_management_config,
-    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_base_dir,
+    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_base_dir, resolve_target_dir,
 };
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use crate::routing::{EvaluateRoutingInput, RoutingSuggestion};
@@ -83,7 +83,7 @@ impl TargetService {
         let now_utc = Utc::now();
         let now = now_utc.fixed_offset();
 
-        let target_id = self
+        let (target_id, root_path) = self
             .db
             .write_tx(|tx| {
                 let label = label.clone();
@@ -278,13 +278,14 @@ impl TargetService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>(VersionTargetId::new(inserted.id))
+                    Ok::<_, CoreError>((VersionTargetId::new(inserted.id), PathBuf::from(rf.path)))
                 })
             })
             .await?;
 
         if input.source_kind != SourceKind::Scan {
-            self.maybe_precreate_empty_folder(&folder_path).await;
+            self.maybe_precreate_empty_folder(&root_path, &folder_path)
+                .await;
         }
 
         self.events.publish(DomainEvent::MediaUpdated {
@@ -295,17 +296,19 @@ impl TargetService {
         self.get_target(target_id).await
     }
 
-    async fn maybe_precreate_empty_folder(&self, folder_path: &str) {
+    async fn maybe_precreate_empty_folder(&self, root_path: &Path, folder_path: &str) {
         let Ok(mm_cfg) = load_media_management_config(&self.config_store).await else {
             return;
         };
         if !mm_cfg.create_empty_folders || mm_cfg.read_only_mode {
             return;
         }
-        let dir_path = PathBuf::from(folder_path);
+        let root_owned = root_path.to_path_buf();
+        let folder_owned = folder_path.to_string();
         let dir_mode = mm_cfg.set_permissions.then(|| mm_cfg.chmod_folder.clone());
         let create_res = tokio::task::spawn_blocking(move || {
-            create_dir_all_with_perms(&dir_path, dir_mode.as_deref())
+            let resolved_dir = resolve_target_dir(&root_owned, &folder_owned)?;
+            create_dir_all_with_perms(&resolved_dir, dir_mode.as_deref())
         })
         .await;
         match create_res {

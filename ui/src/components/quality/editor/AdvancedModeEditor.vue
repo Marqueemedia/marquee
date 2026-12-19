@@ -95,11 +95,14 @@ function moveTier(idx: number, delta: -1 | 1): void {
   emit('dirty');
 }
 
-function toggleTierAllowed(idx: number): void {
+function toggleTierAllowed(idx: number, ev?: Event): void {
   const tier = props.draft.qualities[idx];
   if (tier.allowed) {
     const others = props.draft.qualities.filter((q, i) => i !== idx && q.allowed);
     if (!others.length) {
+      if (ev?.target instanceof HTMLInputElement) {
+        ev.target.checked = true;
+      }
       emit('error', 'At least one quality tier must remain allowed.');
       return;
     }
@@ -381,7 +384,7 @@ async function toggleFormatIncludeWhenRenaming(cf: CustomFormatResponse): Promis
               type="checkbox"
               :checked="tier.allowed"
               class="accent-[var(--accent)] cursor-pointer"
-              @change="toggleTierAllowed(idx)"
+              @change="toggleTierAllowed(idx, $event)"
             />
             <span class="text-xs font-semibold text-fg">{{ qualityDisplayLabel(tier.name) }}</span>
             <span v-if="showRawScores" class="font-mono text-[11px] text-muted">{{ tier.name }}</span>

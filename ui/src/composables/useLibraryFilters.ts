@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from 'vue';
+import { computed, nextTick, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useDebounceFn, useStorage } from '@vueuse/core';
 import type { MediaType } from '@/api/media';
@@ -83,6 +83,23 @@ export function useLibraryFilters(opts: {
   const sortDir = ref<'asc' | 'desc'>(queryStr('dir') === 'desc' ? 'desc' : 'asc');
 
   let hydratingFromRoute = false;
+  let hydratingSeq = 0;
+  let lastSyncedPath: string | null = null;
+  let lastSyncedRouteKey: string | null = null;
+  let pendingSelfSyncCount = 0;
+
+  function serializeRouteKey(path: string, query: Record<string, unknown>): string {
+    const queryStrPart = Object.keys(query)
+      .filter((k) => query[k] !== undefined && query[k] !== null)
+      .sort()
+      .map((k) => {
+        const v = query[k];
+        const str = Array.isArray(v) ? String(v[0] ?? '') : String(v);
+        return `${k}=${str}`;
+      })
+      .join('&');
+    return `${path}?${queryStrPart}`;
+  }
 
   const yearRangeInvalid = computed(() => {
     const yMin = filterYearMin.value.trim() ? Number(filterYearMin.value) : null;
@@ -205,40 +222,47 @@ export function useLibraryFilters(opts: {
       currentKeys.length === nextKeys.length &&
       nextKeys.every((k) => String(route.query[k] ?? '') === nextQuery[k]);
     if (!same) {
-      void router.replace({ query: nextQuery });
+      lastSyncedPath = route.path;
+      lastSyncedRouteKey = serializeRouteKey(route.path, nextQuery);
+      pendingSelfSyncCount += 1;
+      void Promise.resolve(router.replace({ query: nextQuery })).finally(() => {
+        pendingSelfSyncCount = Math.max(0, pendingSelfSyncCount - 1);
+      });
     }
   }
 
   function hydrateFiltersFromRoute(): void {
+    const seq = ++hydratingSeq;
     hydratingFromRoute = true;
-    try {
-      const q = queryStr('q');
-      searchText.value = q;
-      debouncedSearch.value = q;
-      quickStatus.value = initialQuickStatus();
-      filterVersions.value = initialVersionsFilter();
-      filterLabel.value = queryStr('label');
-      filterProfileId.value = queryStr('profile');
-      filterResolution.value = queryStr('res');
-      filterHdr.value = queryStr('hdr');
-      filterContentRating.value = queryStr('rating');
-      filterGenreId.value = queryStr('genre');
-      filterPersonId.value = queryStr('person');
-      filterTagId.value = queryStr('tag');
-      filterStatus.value = queryStr('status');
-      filterMediaType.value = initialMediaType();
-      const yMin = queryStr('ymin');
-      const yMax = queryStr('ymax');
-      filterYearMin.value = yMin;
-      filterYearMax.value = yMax;
-      debouncedYearMin.value = yMin;
-      debouncedYearMax.value = yMax;
-      startsWith.value = queryStr('letter') || null;
-      sortBy.value = initialSortBy();
-      sortDir.value = queryStr('dir') === 'desc' ? 'desc' : 'asc';
-    } finally {
-      hydratingFromRoute = false;
-    }
+    const q = queryStr('q');
+    searchText.value = q;
+    debouncedSearch.value = q;
+    quickStatus.value = initialQuickStatus();
+    filterVersions.value = initialVersionsFilter();
+    filterLabel.value = queryStr('label');
+    filterProfileId.value = queryStr('profile');
+    filterResolution.value = queryStr('res');
+    filterHdr.value = queryStr('hdr');
+    filterContentRating.value = queryStr('rating');
+    filterGenreId.value = queryStr('genre');
+    filterPersonId.value = queryStr('person');
+    filterTagId.value = queryStr('tag');
+    filterStatus.value = queryStr('status');
+    filterMediaType.value = initialMediaType();
+    const yMin = queryStr('ymin');
+    const yMax = queryStr('ymax');
+    filterYearMin.value = yMin;
+    filterYearMax.value = yMax;
+    debouncedYearMin.value = yMin;
+    debouncedYearMax.value = yMax;
+    startsWith.value = queryStr('letter') || null;
+    sortBy.value = initialSortBy();
+    sortDir.value = queryStr('dir') === 'desc' ? 'desc' : 'asc';
+    void nextTick(() => {
+      if (seq === hydratingSeq) {
+        hydratingFromRoute = false;
+      }
+    });
   }
 
   function resetFilters(): void {
@@ -275,9 +299,18 @@ export function useLibraryFilters(opts: {
     debouncedYearMax.value = val;
   }, 250);
 
-  watch(searchText, (val) => scheduleSearch(val));
-  watch(filterYearMin, (val) => scheduleYearMin(val));
-  watch(filterYearMax, (val) => scheduleYearMax(val));
+  watch(searchText, (val) => {
+    if (hydratingFromRoute) return;
+    scheduleSearch(val);
+  });
+  watch(filterYearMin, (val) => {
+    if (hydratingFromRoute) return;
+    scheduleYearMin(val);
+  });
+  watch(filterYearMax, (val) => {
+    if (hydratingFromRoute) return;
+    scheduleYearMax(val);
+  });
 
   watch(sortBy, (next) => {
     if (next !== 'sort_title' && startsWith.value) {
@@ -288,6 +321,21 @@ export function useLibraryFilters(opts: {
   watch(
     () => route.fullPath,
     () => {
+      if (route.path === lastSyncedPath) {
+        const currentKey = serializeRouteKey(
+          route.path,
+          route.query as Record<string, unknown>,
+        );
+        if (lastSyncedRouteKey !== null && currentKey === lastSyncedRouteKey) {
+          lastSyncedRouteKey = null;
+          return;
+        }
+        if (pendingSelfSyncCount > 0) {
+          return;
+        }
+      }
+      lastSyncedPath = null;
+      lastSyncedRouteKey = null;
       hydrateFiltersFromRoute();
     },
   );

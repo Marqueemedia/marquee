@@ -93,8 +93,8 @@ const roleOptions = computed(() => {
   return names.length > 0 ? names : ['Requester', 'User', 'Viewer'];
 });
 
-function parseOptionalInt(raw: string): number | null {
-  const trimmed = raw.trim();
+function parseOptionalInt(raw: string | number | null | undefined): number | null {
+  const trimmed = String(raw ?? '').trim();
   if (!trimmed) return null;
   const n = Number(trimmed);
   return Number.isFinite(n) ? Math.trunc(n) : null;
@@ -167,12 +167,18 @@ async function beginDiscovery(): Promise<void> {
       }
       try {
         const res = await pollPlexPin(pin.pin_id);
+        if (seq !== pollSeq || !props.open) return;
         if (res.status === 'authenticated') {
           stopPolling();
           plexDiscoveryToken.value = res.discovery_token;
           plexServers.value = res.servers ?? [];
-          if (plexServers.value.length > 0 && !selectedMachineId.value) {
+          if (
+            plexServers.value.length > 0 &&
+            !plexServers.value.some((s) => s.machine_id === selectedMachineId.value)
+          ) {
             selectedMachineId.value = plexServers.value[0]!.machine_id;
+          } else if (plexServers.value.length === 0) {
+            selectedMachineId.value = '';
           }
           await loadServerUsers();
         }
@@ -213,10 +219,10 @@ async function handleBulkImport(): Promise<void> {
   );
   const hasPolicyOverrides =
     draft.profileOverrides.length > 0 ||
-    draft.movie_limit.trim() !== '' ||
-    draft.movie_window_days.trim() !== '' ||
-    draft.tv_limit.trim() !== '' ||
-    draft.tv_window_days.trim() !== '' ||
+    String(draft.movie_limit ?? '').trim() !== '' ||
+    String(draft.movie_window_days ?? '').trim() !== '' ||
+    String(draft.tv_limit ?? '').trim() !== '' ||
+    String(draft.tv_window_days ?? '').trim() !== '' ||
     draft.plex_auto_request_movies ||
     draft.plex_auto_request_tv;
 

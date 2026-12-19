@@ -433,19 +433,49 @@ async function handleSaveForward(payload: SaveForwardPayload): Promise<void> {
   }
 }
 
+const removeSsoError = ref<string | null>(null);
+
+function requestRemoveSso(kind: SsoProviderKind): void {
+  removeSsoError.value = null;
+  pendingRemoveSso.value = kind;
+}
+
+function closeRemoveSsoModal(): void {
+  pendingRemoveSso.value = null;
+  removeSsoError.value = null;
+}
+
 async function handleToggleSso(kind: SsoProviderKind): Promise<void> {
+  const prevOidcEnabled = form.oidc.enabled;
+  const prevForwardEnabled = form.forward_auth.enabled;
+  const prevForwardConfigured = forwardSessionConfigured.value;
   if (kind === 'oidc') {
     form.oidc.enabled = !form.oidc.enabled;
   } else {
     forwardSessionConfigured.value = true;
     form.forward_auth.enabled = !form.forward_auth.enabled;
   }
-  await save();
+  const ok = await save();
+  if (!ok) {
+    form.oidc.enabled = prevOidcEnabled;
+    form.forward_auth.enabled = prevForwardEnabled;
+    forwardSessionConfigured.value = prevForwardConfigured;
+  }
 }
 
 async function confirmRemoveSso(): Promise<void> {
   const kind = pendingRemoveSso.value;
   if (!kind) return;
+  removeSsoError.value = null;
+
+  const prevOidc = { ...form.oidc };
+  const prevOidcGroupRows = form.oidc_group_rows.map((r) => ({ ...r }));
+  const prevOidcClientSecret = form.oidc_client_secret;
+  const prevClearOidcSecret = clearOidcSecret.value;
+  const prevForward = { ...form.forward_auth };
+  const prevForwardGroupRows = form.forward_group_rows.map((r) => ({ ...r }));
+  const prevForwardConfigured = forwardSessionConfigured.value;
+
   if (kind === 'oidc') {
     form.oidc.enabled = false;
     form.oidc.display_name = 'SSO';
@@ -473,7 +503,16 @@ async function confirmRemoveSso(): Promise<void> {
   }
   const ok = await save();
   if (ok) {
-    pendingRemoveSso.value = null;
+    closeRemoveSsoModal();
+  } else {
+    Object.assign(form.oidc, prevOidc);
+    form.oidc_group_rows = prevOidcGroupRows;
+    form.oidc_client_secret = prevOidcClientSecret;
+    clearOidcSecret.value = prevClearOidcSecret;
+    Object.assign(form.forward_auth, prevForward);
+    form.forward_group_rows = prevForwardGroupRows;
+    forwardSessionConfigured.value = prevForwardConfigured;
+    removeSsoError.value = error.value || 'Failed to remove authentication provider.';
   }
 }
 
@@ -529,7 +568,7 @@ onMounted(() => void load());
           @add="openAddSsoModal"
           @edit="openEditSsoModal"
           @toggle="handleToggleSso"
-          @remove="pendingRemoveSso = $event"
+          @remove="requestRemoveSso"
         />
 
         <PlexAuthTab
@@ -613,7 +652,8 @@ onMounted(() => void load());
       confirm-label="Remove Provider"
       danger
       :busy="saving"
-      @close="pendingRemoveSso = null"
+      :error="removeSsoError"
+      @close="closeRemoveSsoModal"
       @confirm="confirmRemoveSso"
     />
 

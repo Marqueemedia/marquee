@@ -352,6 +352,7 @@ pub async fn test_indexer(
                 input.api_key,
                 input.allow_insecure_tls,
                 input.additional_params,
+                None,
             )
             .await?;
     }
@@ -626,10 +627,30 @@ pub async fn update_download_client(
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
     let is_sonarr = scope_is_sonarr(&runtime, scope).await?;
-    let input = parse_arr_download_client_input(&body)?;
+    let client_id = DownloadClientId::new(id);
+    let existing = runtime.acquisition.get_download_client(client_id).await?;
+    let mut input = parse_arr_download_client_input(&body)?;
+    if let Some(obj) = body.as_object() {
+        if find_field(obj, "movieCategory").is_none() {
+            input.category_movies =
+                (!existing.category_movies.is_empty()).then_some(existing.category_movies);
+        }
+        if find_field(obj, "tvCategory").is_none() {
+            input.category_tv = (!existing.category_tv.is_empty()).then_some(existing.category_tv);
+        }
+        if find_field(obj, "animeCategory").is_none() {
+            input.category_anime =
+                (!existing.category_anime.is_empty()).then_some(existing.category_anime);
+        }
+        if find_field(obj, "addPaused").is_none() {
+            input.add_paused = existing.add_paused;
+        }
+    }
+    input.ignore_tls_errors = existing.ignore_tls_errors;
+    input.seed_relocate_path = existing.seed_relocate_path;
     let saved = runtime
         .acquisition
-        .update_download_client(DownloadClientId::new(id), input)
+        .update_download_client(client_id, input)
         .await?;
     Ok(Json(download_client_to_arr_json(&saved, is_sonarr)))
 }
@@ -1065,6 +1086,23 @@ pub async fn notification_schema(
 // Radarr Collections (/collection)
 // ---------------------------------------------------------------------------
 
+fn min_availability_to_arr(v: MinimumAvailability) -> &'static str {
+    match v {
+        MinimumAvailability::Announced => "announced",
+        MinimumAvailability::InCinemas => "inCinemas",
+        MinimumAvailability::Released => "released",
+    }
+}
+
+fn parse_arr_min_availability(raw: &str) -> Option<MinimumAvailability> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "announced" => Some(MinimumAvailability::Announced),
+        "incinemas" | "in_cinemas" => Some(MinimumAvailability::InCinemas),
+        "released" => Some(MinimumAvailability::Released),
+        _ => None,
+    }
+}
+
 fn collection_summary_to_arr_json(c: &CollectionSummary) -> Value {
     json!({
         "id": c.id.as_i64(),
@@ -1075,7 +1113,7 @@ fn collection_summary_to_arr_json(c: &CollectionSummary) -> Value {
         "monitored": c.monitored,
         "qualityProfileId": c.quality_profile_id.map(|id| id.as_i64()).unwrap_or(0),
         "searchOnAdd": c.search_on_add,
-        "minimumAvailability": c.minimum_availability.as_str(),
+        "minimumAvailability": min_availability_to_arr(c.minimum_availability),
         "images": c.poster_url.as_ref().map(|u| vec![json!({"coverType": "poster", "remoteUrl": u})]).unwrap_or_default(),
         "missingMovies": c.missing_count,
     })
@@ -1147,7 +1185,7 @@ pub async fn update_collection(
     let min_avail = obj
         .get("minimumAvailability")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<MinimumAvailability>().ok());
+        .and_then(parse_arr_min_availability);
     let quality_profile_id = obj
         .get("qualityProfileId")
         .and_then(Value::as_i64)

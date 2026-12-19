@@ -19,6 +19,7 @@ import {
 } from '@/api/acquisition';
 import type { TagResponse } from '@/api/tags';
 import { ApiClientError } from '@/lib/api';
+import { toFiniteInt } from '@/lib/formUtils';
 
 interface ClientPresetInfo {
   label: string;
@@ -299,28 +300,28 @@ async function submit(): Promise<void> {
   }
   saving.value = true;
   error.value = '';
-  const body = {
-    name: form.name.trim(),
-    client_type: form.client_type,
-    base_url: form.base_url.trim(),
-    username: showUsername.value ? form.username.trim() || null : null,
-    secret: activePreset.value.needsSecret ? form.secret.trim() || null : null,
-    category_movies: form.category_movies.trim() || 'movies',
-    category_tv: form.category_tv.trim() || 'tv',
-    category_anime: form.category_anime.trim() || 'anime',
-    priority: form.priority,
-    enabled: form.enabled,
-    remove_completed: form.remove_completed,
-    remove_failed: form.remove_failed,
-    add_paused: form.add_paused,
-    ignore_tls_errors: form.ignore_tls_errors,
-    seed_relocate_path:
-      activePreset.value.supportsRelocate || isBlackhole.value
-        ? form.seed_relocate_path.trim() || null
-        : null,
-    tag_ids: form.tag_ids,
-  };
   try {
+    const body = {
+      name: form.name.trim(),
+      client_type: form.client_type,
+      base_url: form.base_url.trim(),
+      username: showUsername.value ? form.username.trim() || null : null,
+      secret: activePreset.value.needsSecret ? form.secret.trim() || null : null,
+      category_movies: form.category_movies.trim() || 'movies',
+      category_tv: form.category_tv.trim() || 'tv',
+      category_anime: form.category_anime.trim() || 'anime',
+      priority: toFiniteInt(form.priority, 1, { min: 1, max: 100 }),
+      enabled: form.enabled,
+      remove_completed: form.remove_completed,
+      remove_failed: form.remove_failed,
+      add_paused: form.add_paused,
+      ignore_tls_errors: form.ignore_tls_errors,
+      seed_relocate_path:
+        activePreset.value.supportsRelocate || isBlackhole.value
+          ? form.seed_relocate_path.trim() || null
+          : null,
+      tag_ids: form.tag_ids,
+    };
     const saved = props.editing
       ? await updateDownloadClient(String(props.editing.id), body)
       : await createDownloadClient(body);

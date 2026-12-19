@@ -3450,6 +3450,7 @@ async fn stored_secret_origin_guards_block_exfiltration_across_test_and_prowlarr
             None,
             false,
             None,
+            None,
         )
         .await;
     assert!(matches!(err_idx, Err(CoreError::Validation { field: Some(ref f), .. }) if f == "api_key"));

@@ -18,7 +18,13 @@ import { useShellStore } from '@/stores/shell';
 
 const auth = useAuthStore();
 const shell = useShellStore();
-const canSearchQueue = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
+const canInteractiveSearch = computed(() => auth.hasPermission('library.manage'));
+const canSearchQueue = computed(
+  () =>
+    auth.hasPermission('library.manage') &&
+    auth.hasPermission('queue.manage') &&
+    auth.canWrite,
+);
 
 const activeTab = ref<'missing' | 'cutoff'>('missing');
 const mediaTypeFilter = ref<'all' | 'movie' | 'series' | 'anime'>('all');
@@ -47,6 +53,7 @@ const interactiveScopeLabel = computed(() => {
 });
 
 function openInteractiveSearch(item: WantedItemResponse): void {
+  if (!canInteractiveSearch.value) return;
   interactiveTarget.value = item;
 }
 
@@ -383,6 +390,7 @@ async function searchSelected(): Promise<void> {
                 <span>Auto</span>
               </button>
               <button
+                v-if="canInteractiveSearch"
                 type="button"
                 class="btn btn-sm"
                 :disabled="Boolean(batchProgress)"

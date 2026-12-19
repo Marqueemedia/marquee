@@ -69,7 +69,7 @@ async function runSearch(): Promise<void> {
     if (seq !== searchSeq || String(props.media.id) !== itemId) return;
     error.value = err instanceof ApiClientError ? err.message : 'TMDB lookup failed.';
   } finally {
-    if (seq === searchSeq && String(props.media.id) === itemId) {
+    if (seq === searchSeq) {
       searching.value = false;
     }
   }
@@ -103,13 +103,15 @@ async function applyMatch(hit: MediaLookupResult): Promise<void> {
     if (String(props.media.id) !== itemId) return;
     error.value = err instanceof ApiClientError ? err.message : 'Failed to re-match item.';
   } finally {
-    if (String(props.media.id) === itemId) applyingTmdbId.value = null;
+    applyingTmdbId.value = null;
   }
 }
 
 watch(
   () => [props.open, props.media.id] as const,
   ([isOpen]) => {
+    searching.value = false;
+    applyingTmdbId.value = null;
     if (!isOpen) {
       searchSeq += 1;
       confirmHit.value = null;

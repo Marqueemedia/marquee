@@ -378,6 +378,7 @@ pub async fn fetch_queue(
     Ok(map
         .iter()
         .map(|(hash, t)| {
+            let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
             let name = t
                 .get("name")
                 .and_then(Value::as_str)
@@ -422,8 +423,7 @@ pub async fn fetch_queue(
             let save_path = t
                 .get("save_path")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|dir| format!("{}/{}", dir.trim_end_matches(['/', '\\']), name));
+                .and_then(|dir| resolve_output_path(dir, raw_name));
             let error_message = if status == "failed" {
                 if let Some(tmsg) = fatal_tracker_msg {
                     Some(format!("Tracker error: {tmsg}"))
@@ -587,6 +587,34 @@ pub async fn set_seed_limits(
         .await?;
     }
     Ok(())
+}
+
+fn resolve_output_path(save_path: &str, name: &str) -> Option<String> {
+    let dir = save_path.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let leaf = name.trim();
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+    {
+        return None;
+    }
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean_dir = dir.trim_end_matches(['/', '\\']);
+    if clean_dir.is_empty() {
+        Some(format!("{sep}{leaf}"))
+    } else {
+        Some(format!("{clean_dir}{sep}{leaf}"))
+    }
 }
 
 #[cfg(test)]

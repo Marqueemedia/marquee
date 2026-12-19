@@ -63,7 +63,7 @@ const form = reactive({
   url: '',
   username: '',
   chat_id: '',
-  priority: '',
+  priority: '' as string | number,
   webhook_url: '',
   token: '',
   user_key: '',
@@ -120,7 +120,7 @@ function openCreate(): void {
     url: '',
     username: '',
     chat_id: '',
-    priority: '',
+    priority: '' as string | number,
     webhook_url: '',
     token: '',
     user_key: '',
@@ -163,7 +163,8 @@ function openEdit(c: NotificationChannelResponse): void {
 }
 
 function buildPayload(): SaveNotificationChannelBody {
-  const priorityNum = form.priority.trim() ? Number(form.priority) : null;
+  const priorityStr = String(form.priority ?? '').trim();
+  const priorityNum = priorityStr ? Number(priorityStr) : null;
   const secrets =
     form.webhook_url.trim() || form.token.trim() || form.user_key.trim() || form.signing_secret.trim()
       ? {

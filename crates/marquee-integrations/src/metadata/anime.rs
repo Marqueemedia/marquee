@@ -280,11 +280,12 @@ const AIR_DATE_SANITY_WINDOW_DAYS: i64 = 2;
 
 fn parse_air_date(raw: Option<&str>) -> Option<NaiveDate> {
     let trimmed = raw?.trim();
-    if trimmed.len() >= 10 {
-        NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d").ok()
+    let candidate = if trimmed.len() >= 10 {
+        trimmed.get(..10)?
     } else {
-        NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
-    }
+        trimmed
+    };
+    NaiveDate::parse_from_str(candidate, "%Y-%m-%d").ok()
 }
 
 fn air_date_within_window(ep_date: Option<NaiveDate>, na_dt: DateTime<Utc>) -> bool {

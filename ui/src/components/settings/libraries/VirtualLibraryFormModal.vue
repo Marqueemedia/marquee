@@ -148,35 +148,37 @@ async function save(): Promise<void> {
   }
   saving.value = true;
   modalError.value = '';
-  const split = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
-  const parseYear = (s: string) => {
-    const n = Number.parseInt(s.trim(), 10);
-    return Number.isFinite(n) && n > 1800 ? n : null;
-  };
-  const body = {
-    name: form.name.trim(),
-    media_type: form.media_type,
-    enabled: form.enabled,
-    rules: {
-      library_ids: [...form.library_ids],
-      quality_profile_ids: [...form.quality_profile_ids],
-      tag_ids: [...form.tag_ids],
-      genre_ids: [...form.genre_ids],
-      resolutions: Array.from(new Set([...form.resolutions, ...split(form.custom_resolutions)])),
-      hdr_formats: Array.from(new Set([...form.hdr_formats, ...split(form.custom_hdr_formats)])),
-      content_ratings: Array.from(
-        new Set([...form.content_ratings, ...split(form.custom_content_ratings)]),
-      ),
-      status: form.status.trim() || null,
-      monitored: triToBool(form.monitored),
-      has_file: triToBool(form.has_file),
-      cutoff_met: triToBool(form.cutoff_met),
-      year_min: parseYear(form.year_min),
-      year_max: parseYear(form.year_max),
-      search: form.search.trim() || null,
-    },
-  };
   try {
+    const split = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
+    const parseYear = (s: string | number | null | undefined) => {
+      const trimmed = String(s ?? '').trim();
+      if (!trimmed) return null;
+      const n = Number.parseInt(trimmed, 10);
+      return Number.isFinite(n) && n > 1800 ? n : null;
+    };
+    const body = {
+      name: form.name.trim(),
+      media_type: form.media_type,
+      enabled: form.enabled,
+      rules: {
+        library_ids: [...form.library_ids],
+        quality_profile_ids: [...form.quality_profile_ids],
+        tag_ids: [...form.tag_ids],
+        genre_ids: [...form.genre_ids],
+        resolutions: Array.from(new Set([...form.resolutions, ...split(form.custom_resolutions)])),
+        hdr_formats: Array.from(new Set([...form.hdr_formats, ...split(form.custom_hdr_formats)])),
+        content_ratings: Array.from(
+          new Set([...form.content_ratings, ...split(form.custom_content_ratings)]),
+        ),
+        status: form.status.trim() || null,
+        monitored: triToBool(form.monitored),
+        has_file: triToBool(form.has_file),
+        cutoff_met: triToBool(form.cutoff_met),
+        year_min: parseYear(form.year_min),
+        year_max: parseYear(form.year_max),
+        search: form.search.trim() || null,
+      },
+    };
     if (props.editing) await updateVirtualLibrary(String(props.editing.id), body);
     else await createVirtualLibrary(body);
     emit('saved', body.name);

@@ -310,18 +310,34 @@ const availableVersionLabels = computed(() => {
   return [...new Set(labels)];
 });
 
+let watchlistSeq = 0;
+const matchedWatchlistMediaType = ref<'movie' | 'series' | 'anime' | null>(null);
+
+function normalizeWatchlistMediaType(mediaType: 'movie' | 'series' | 'anime'): 'movie' | 'series' {
+  return mediaType === 'movie' ? 'movie' : 'series';
+}
+
 watch(
   () => [media.value?.id, mediaTmdbId.value] as const,
   async ([, tmdbId]) => {
+    const seq = ++watchlistSeq;
     inWatchlist.value = false;
-    if (!media.value || !tmdbId) return;
+    matchedWatchlistMediaType.value = null;
+    const currentMedia = media.value;
+    if (!currentMedia || !tmdbId) return;
+    const targetType = normalizeWatchlistMediaType(currentMedia.media_type);
     try {
       const wl = await listWatchlist({ page: 1, page_size: 200 });
-      inWatchlist.value = wl.items.some(
-        (item) => item.media_type === media.value?.media_type && item.tmdb_id === tmdbId,
+      if (seq !== watchlistSeq) return;
+      const matched = wl.items.find(
+        (item) => normalizeWatchlistMediaType(item.media_type) === targetType && item.tmdb_id === tmdbId,
       );
+      inWatchlist.value = Boolean(matched);
+      matchedWatchlistMediaType.value = matched?.media_type ?? null;
     } catch {
+      if (seq !== watchlistSeq) return;
       inWatchlist.value = false;
+      matchedWatchlistMediaType.value = null;
     }
   },
   { immediate: true },
@@ -330,26 +346,31 @@ watch(
 async function handleToggleWatchlist(): Promise<void> {
   if (!media.value || !mediaTmdbId.value || watchlistBusy.value) return;
   const prevVal = inWatchlist.value;
+  const prevMatchedType = matchedWatchlistMediaType.value;
   const nextVal = !prevVal;
   const title = media.value.title;
+  const canonicalType = normalizeWatchlistMediaType(media.value.media_type);
   inWatchlist.value = nextVal;
   watchlistBusy.value = true;
   try {
     if (nextVal) {
       await addWatchlistItem({
-        media_type: media.value.media_type,
+        media_type: canonicalType,
         tmdb_id: mediaTmdbId.value,
         title,
         year: media.value.year ?? null,
         poster_url: media.value.poster_url ?? null,
       });
+      matchedWatchlistMediaType.value = canonicalType;
       toasts.success('Added to Watchlist', title);
     } else {
-      await removeWatchlistItem(media.value.media_type, mediaTmdbId.value);
+      await removeWatchlistItem(prevMatchedType ?? canonicalType, mediaTmdbId.value);
+      matchedWatchlistMediaType.value = null;
       toasts.info('Removed from Watchlist', title);
     }
   } catch (err) {
     inWatchlist.value = prevVal;
+    matchedWatchlistMediaType.value = prevMatchedType;
     toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
   } finally {
     watchlistBusy.value = false;

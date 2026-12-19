@@ -9,8 +9,7 @@ use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
-    QueueItem, apply_remote_path_mappings, blackhole, is_blackhole,
-    remote_path_mapping_matches_client,
+    QueueItem, apply_remote_path_mappings, is_blackhole, remote_path_mapping_matches_client,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -22,7 +21,10 @@ use crate::importer::{ImportFileRequest, ImportFileResult, ImportMode};
 use crate::media_fs::{TransferOutcome, ensure_within_root, load_media_management_config};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::{apply_mapped_path, is_seeding_finished, relocate_base_dir};
+use super::{
+    apply_mapped_path, external_ids_match, is_seeding_finished, load_tracked_episodes_map,
+    relocate_base_dir,
+};
 
 impl AcquisitionService {
     pub async fn manual_import_tracked_download(
@@ -217,8 +219,19 @@ impl AcquisitionService {
                         .as_ref()
                         .map(|i| i.status.to_ascii_lowercase())
                         .unwrap_or_default();
+                    let tracked_eps =
+                        load_tracked_episodes_map(self.db.read().conn(), std::slice::from_ref(&td))
+                            .await
+                            .ok()
+                            .and_then(|mut map| map.remove(&td.id))
+                            .unwrap_or_default();
+                    let seeding_eps = if tracked_eps.is_empty() {
+                        episode_ids.as_slice()
+                    } else {
+                        tracked_eps.as_slice()
+                    };
                     let seeding_done = live_item.as_ref().is_some_and(|live| {
-                        is_seeding_finished(live, &episode_ids, &auto_cfg, indexer_opt.as_ref())
+                        is_seeding_finished(live, seeding_eps, &auto_cfg, indexer_opt.as_ref())
                     });
 
                     let (event, msg, should_remove_now) = if already_in_place {
@@ -364,17 +377,7 @@ impl AcquisitionService {
                 && let Ok(adapter) = self.build_client_adapter(c)
                 && let Ok(items) = adapter.list_queue().await
                 && let Some(mut item) = items.into_iter().find(|i| {
-                    let ext_trimmed = ext_id.trim();
-                    let item_ext = i.external_id.trim();
-                    item_ext.eq_ignore_ascii_case(ext_trimmed)
-                        || (ext_trimmed.len() == 64
-                            && item_ext.len() == 40
-                            && ext_trimmed[..40].eq_ignore_ascii_case(item_ext))
-                        || (ext_trimmed.len() == 40
-                            && item_ext.len() == 64
-                            && item_ext[..40].eq_ignore_ascii_case(ext_trimmed))
-                        || (is_blackhole(i.client_type)
-                            && blackhole::matches_external_id(&i.external_id, ext_trimmed))
+                    external_ids_match(&i.external_id, ext_id, is_blackhole(i.client_type))
                 })
             {
                 apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);

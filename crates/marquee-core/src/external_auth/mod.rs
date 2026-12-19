@@ -21,7 +21,7 @@ use marquee_integrations::http::HttpClientFactory;
 
 use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
 use crate::crypto::SecretKey;
-use crate::error::{CoreError, is_unique_violation};
+use crate::error::CoreError;
 use crate::settings::SettingsService;
 
 use self::oidc::PendingOidcState;
@@ -255,34 +255,36 @@ impl ExternalAuthService {
                         return Ok(generated);
                     }
 
-                    let insert_res = settings_entity::ActiveModel {
+                    match settings_entity::Entity::insert(settings_entity::ActiveModel {
                         key: Set(INSTANCE_CLIENT_ID_SETTING_KEY.to_string()),
                         schema_version: Set(1),
                         value_text: Set(generated.clone()),
                         encrypted: Set(false),
                         updated_at: Set(now),
+                    })
+                    .on_conflict(
+                        sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
+                            .do_nothing()
+                            .to_owned(),
+                    )
+                    .exec(tx)
+                    .await
+                    {
+                        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                        Err(err) => return Err(CoreError::from(err)),
                     }
-                    .insert(tx)
-                    .await;
 
-                    match insert_res {
-                        Ok(_) => Ok(generated),
-                        Err(err) if is_unique_violation(&err) => {
-                            if let Some(row) = settings_entity::Entity::find_by_id(
-                                INSTANCE_CLIENT_ID_SETTING_KEY,
-                            )
+                    if let Some(row) =
+                        settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
                             .one(tx)
                             .await?
-                            {
-                                let trimmed = row.value_text.trim();
-                                if !trimmed.is_empty() {
-                                    return Ok(trimmed.to_string());
-                                }
-                            }
-                            Err(CoreError::from(err))
+                    {
+                        let trimmed = row.value_text.trim();
+                        if !trimmed.is_empty() {
+                            return Ok(trimmed.to_string());
                         }
-                        Err(err) => Err(CoreError::from(err)),
                     }
+                    Ok(generated)
                 })
             })
             .await?;

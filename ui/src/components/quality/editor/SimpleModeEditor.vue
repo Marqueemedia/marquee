@@ -188,11 +188,14 @@ function ensureAllowedCutoff(preferredStage?: LifecycleStage): void {
   );
 }
 
-function toggleSubTier(stage: LifecycleStage, tierName: string): void {
+function toggleSubTier(stage: LifecycleStage, tierName: string, ev?: Event): void {
   const lower = tierName.toLowerCase();
   const currentlyAllowed = isTierAllowed(tierName);
   const totalAllowed = props.draft.qualities.filter((q) => q.allowed).length;
   if (currentlyAllowed && totalAllowed <= 1) {
+    if (ev?.target instanceof HTMLInputElement) {
+      ev.target.checked = true;
+    }
     emit('error', 'At least one quality tier must remain allowed.');
     return;
   }
@@ -533,7 +536,7 @@ function removeGroupChip(listKey: 'avoid_groups' | 'prefer_groups', name: string
                 class="accent-[var(--accent)]"
                 :checked="isTierAllowed(tierName)"
                 :aria-label="`Allow ${tierName}`"
-                @change="toggleSubTier(stage, tierName)"
+                @change="toggleSubTier(stage, tierName, $event)"
               />
               <span>{{ subTierShortLabel(tierName) }}</span>
             </label>

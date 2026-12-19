@@ -591,7 +591,7 @@ impl SettingsService {
         Ok(input)
     }
 
-    async fn sync_automation_schedules(
+    pub(crate) async fn sync_automation_schedules(
         &self,
         settings: &AutomationSettings,
     ) -> Result<(), CoreError> {

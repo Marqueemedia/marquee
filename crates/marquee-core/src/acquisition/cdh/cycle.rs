@@ -33,7 +33,7 @@ use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::discovery::{discover_output_files, validate_output_path_safety};
 use super::{
-    CdhCycleSummary, apply_mapped_path, category_matches, has_active_unpack_markers,
+    CdhCycleSummary, apply_mapped_path, category_matches, has_active_unpack_markers, is_hex_of_len,
     is_ready_to_import, is_seeding_finished, load_tracked_episodes_map, normalize_match_title,
     path_is_within, relocation_moving_ceiling_minutes, relocation_timeout_minutes,
     resolve_relocate_target,
@@ -75,10 +75,6 @@ fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
     } else {
         DEFAULT_VANISH_GRACE_SECS
     }
-}
-
-fn is_hex_of_len(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn find_live_item<'a>(
@@ -453,6 +449,7 @@ impl AcquisitionService {
                         cur_state,
                         client_row,
                         &ext_id,
+                        &live.external_id,
                         media_cfg.read_only_mode,
                         auto_cfg.auto_blocklist_on_failure,
                         &compiled_hygiene,
@@ -640,7 +637,7 @@ impl AcquisitionService {
                     && (live.is_metadata_stalled || live.is_stalled || live.download_speed_bps == 0)
                     && (!exempt || live.progress_pct < 5.0)
                     && let Ok(adapter) = self.build_client_adapter(client_row)
-                    && let Ok(Some(tracker_err)) = adapter.tracker_error(&ext_id).await
+                    && let Ok(Some(tracker_err)) = adapter.tracker_error(&live.external_id).await
                     && let Ok(next_state) = effective_state.transition(DownloadEvent::DownloadFailed)
                 {
                     let msg = format!("Fatal tracker error: {tracker_err}");
@@ -987,8 +984,7 @@ impl AcquisitionService {
 
         if td.grabbed_at.with_timezone(&Utc) <= Utc::now() - Duration::minutes(10)
             && let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed)
-        {
-            let _ = self
+            && self
                 .fail_and_blocklist_tracked(
                     td,
                     cur_state,
@@ -998,7 +994,8 @@ impl AcquisitionService {
                     ActivityEventType::Failed,
                     auto_blocklist_on_failure,
                 )
-                .await?;
+                .await?
+        {
             *any_changed = true;
             summary.failed += 1;
         }
@@ -1012,6 +1009,7 @@ impl AcquisitionService {
         cur_state: DownloadState,
         client_row: &download_clients::Model,
         ext_id: &str,
+        live_ext_id: &str,
         read_only_mode: bool,
         auto_blocklist_on_failure: bool,
         compiled_hygiene: &CompiledHygienePolicy,
@@ -1021,7 +1019,7 @@ impl AcquisitionService {
         let Ok(adapter) = self.build_client_adapter(client_row) else {
             return Ok(EarlyHygieneResult::Continue);
         };
-        let Ok(entries) = adapter.list_files(ext_id).await else {
+        let Ok(entries) = adapter.list_files(live_ext_id).await else {
             return Ok(EarlyHygieneResult::Continue);
         };
         if entries.is_empty() {
@@ -1065,7 +1063,7 @@ impl AcquisitionService {
                                 .unwrap_or(true)
                             && let Ok(adapter) = self.build_client_adapter(client_row)
                         {
-                            let _ = adapter.remove(ext_id, true).await;
+                            let _ = adapter.remove(live_ext_id, true).await;
                         }
                         return Ok(EarlyHygieneResult::BlockedAndRemoved);
                     }
@@ -1126,7 +1124,7 @@ impl AcquisitionService {
                                 .unwrap_or(true)
                             && let Ok(adapter) = self.build_client_adapter(client_row)
                         {
-                            let _ = adapter.remove(ext_id, true).await;
+                            let _ = adapter.remove(live_ext_id, true).await;
                         }
                         return Ok(EarlyHygieneResult::BlockedAndRemoved);
                     }
@@ -1181,7 +1179,7 @@ impl AcquisitionService {
                 .is_some_and(|r| path_is_within(r, &reloc_path));
             if !already_relocated {
                 match self.build_client_adapter(client_row) {
-                    Ok(adapter) => match adapter.relocate(ext_id, &reloc_path).await {
+                    Ok(adapter) => match adapter.relocate(&live.external_id, &reloc_path).await {
                         Ok(()) => {
                             if let Ok(next_state) =
                                 cur_state.transition(DownloadEvent::RelocationStarted)
@@ -1422,7 +1420,7 @@ impl AcquisitionService {
                     .unwrap_or(DownloadState::Failed);
                 let msg =
                     format!("Blocked by download hygiene policy: {reason} ({offending_file})");
-                let _ = self
+                if self
                     .fail_and_blocklist_tracked(
                         td,
                         importing_state,
@@ -1432,19 +1430,21 @@ impl AcquisitionService {
                         ActivityEventType::ImportFailed,
                         auto_cfg.auto_blocklist_on_failure,
                     )
-                    .await?;
-                summary.failed += 1;
-                if !media_cfg.read_only_mode
-                    && client_row.remove_failed
-                    && !self
-                        .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
-                        .await
-                        .unwrap_or(true)
-                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                    .await?
                 {
-                    let _ = adapter.remove(&live.external_id, true).await;
+                    summary.failed += 1;
+                    if !media_cfg.read_only_mode
+                        && client_row.remove_failed
+                        && !self
+                            .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                            .await
+                            .unwrap_or(true)
+                        && let Ok(adapter) = self.build_client_adapter(client_row)
+                    {
+                        let _ = adapter.remove(&live.external_id, true).await;
+                    }
+                    self.try_trigger_fallback_search(td, td_eps).await;
                 }
-                self.try_trigger_fallback_search(td, td_eps).await;
                 return Ok(());
             }
         }
@@ -1612,7 +1612,7 @@ impl AcquisitionService {
                     errors = %import_errors.join("; "),
                     "CDH auto-failing corrupt/unplayable download for blocklist and fallback search"
                 );
-                let _ = self
+                if self
                     .fail_and_blocklist_tracked(
                         td,
                         importing_state,
@@ -1622,19 +1622,21 @@ impl AcquisitionService {
                         ActivityEventType::ImportFailed,
                         auto_cfg.auto_blocklist_on_failure,
                     )
-                    .await?;
-                summary.failed += 1;
-                if !media_cfg.read_only_mode
-                    && client_row.remove_failed
-                    && !self
-                        .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
-                        .await
-                        .unwrap_or(true)
-                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                    .await?
                 {
-                    let _ = adapter.remove(&live.external_id, true).await;
+                    summary.failed += 1;
+                    if !media_cfg.read_only_mode
+                        && client_row.remove_failed
+                        && !self
+                            .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                            .await
+                            .unwrap_or(true)
+                        && let Ok(adapter) = self.build_client_adapter(client_row)
+                    {
+                        let _ = adapter.remove(&live.external_id, true).await;
+                    }
+                    self.try_trigger_fallback_search(td, td_eps).await;
                 }
-                self.try_trigger_fallback_search(td, td_eps).await;
                 return Ok(());
             }
             tracing::warn!(

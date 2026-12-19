@@ -116,6 +116,16 @@ const compatibleClients = computed(() => {
   return props.downloadClients.filter((c) => c.protocol === targetProto);
 });
 
+watch(isTorrent, () => {
+  if (
+    form.download_client_id &&
+    props.downloadClients.length > 0 &&
+    !compatibleClients.value.some((c) => String(c.id) === form.download_client_id)
+  ) {
+    form.download_client_id = '';
+  }
+});
+
 function parseCategories(raw: string): number[] {
   return raw
     .split(',')
@@ -233,6 +243,7 @@ async function runTestAndDiscover(): Promise<void> {
       api_key: form.api_key.trim() || null,
       allow_insecure_tls: form.allow_insecure_tls,
       additional_params: form.additional_params.trim() || null,
+      use_proxy: form.use_proxy,
     });
     discoveredCategories.value = caps.categories ?? [];
     if (discoveredCategories.value.length > 0) catsOpen.value = true;
@@ -244,15 +255,15 @@ async function runTestAndDiscover(): Promise<void> {
   }
 }
 
-function parseOptInt(val: string): number | null {
-  const trimmed = val.trim();
+function parseOptInt(val: string | number | null | undefined): number | null {
+  const trimmed = String(val ?? '').trim();
   if (!trimmed) return null;
   const n = Number.parseInt(trimmed, 10);
   return Number.isFinite(n) ? n : null;
 }
 
-function parseOptFloat(val: string): number | null {
-  const trimmed = val.trim();
+function parseOptFloat(val: string | number | null | undefined): number | null {
+  const trimmed = String(val ?? '').trim();
   if (!trimmed) return null;
   const n = Number.parseFloat(trimmed);
   return Number.isFinite(n) ? n : null;
@@ -265,33 +276,33 @@ async function submit(): Promise<void> {
   }
   saving.value = true;
   error.value = '';
-  const body = {
-    name: form.name.trim(),
-    protocol: form.protocol,
-    base_url: form.base_url.trim(),
-    api_path: form.api_path.trim() || '/api',
-    api_key: form.api_key.trim() || null,
-    categories: parseCategories(form.categoriesText),
-    enabled: form.enabled,
-    enable_rss: form.enable_rss,
-    enable_automatic_search: isRssOnly.value ? false : form.enable_automatic_search,
-    enable_interactive_search: isRssOnly.value ? false : form.enable_interactive_search,
-    priority: toFiniteInt(form.priority, 25, { min: 1, max: 100 }),
-    rate_limit_per_min: toFiniteInt(form.rate_limit_per_min, 30, { min: 1, max: 1000 }),
-    minimum_seeders: toFiniteInt(form.minimum_seeders, 1, { min: 0, max: 10000 }),
-    download_client_id: form.download_client_id || null,
-    additional_params: form.additional_params.trim() || null,
-    retention_days: !isTorrent.value ? parseOptInt(form.retention_days) : null,
-    seed_ratio_limit: isTorrent.value ? parseOptFloat(form.seed_ratio_limit) : null,
-    seed_time_limit_mins: isTorrent.value ? parseOptInt(form.seed_time_limit_mins) : null,
-    season_pack_seed_time_mins: isTorrent.value ? parseOptInt(form.season_pack_seed_time_mins) : null,
-    freeleech_mode: isTorrent.value ? form.freeleech_mode : ('none' as FreeleechMode),
-    skip_stalled_strikes: isTorrent.value ? form.skip_stalled_strikes : false,
-    allow_insecure_tls: form.allow_insecure_tls,
-    use_proxy: form.use_proxy,
-    tag_ids: form.tag_ids,
-  };
   try {
+    const body = {
+      name: form.name.trim(),
+      protocol: form.protocol,
+      base_url: form.base_url.trim(),
+      api_path: form.api_path.trim() || '/api',
+      api_key: form.api_key.trim() || null,
+      categories: parseCategories(form.categoriesText),
+      enabled: form.enabled,
+      enable_rss: form.enable_rss,
+      enable_automatic_search: isRssOnly.value ? false : form.enable_automatic_search,
+      enable_interactive_search: isRssOnly.value ? false : form.enable_interactive_search,
+      priority: toFiniteInt(form.priority, 25, { min: 1, max: 100 }),
+      rate_limit_per_min: toFiniteInt(form.rate_limit_per_min, 30, { min: 1, max: 1000 }),
+      minimum_seeders: toFiniteInt(form.minimum_seeders, 1, { min: 0, max: 10000 }),
+      download_client_id: form.download_client_id || null,
+      additional_params: form.additional_params.trim() || null,
+      retention_days: !isTorrent.value ? parseOptInt(form.retention_days) : null,
+      seed_ratio_limit: isTorrent.value ? parseOptFloat(form.seed_ratio_limit) : null,
+      seed_time_limit_mins: isTorrent.value ? parseOptInt(form.seed_time_limit_mins) : null,
+      season_pack_seed_time_mins: isTorrent.value ? parseOptInt(form.season_pack_seed_time_mins) : null,
+      freeleech_mode: isTorrent.value ? form.freeleech_mode : ('none' as FreeleechMode),
+      skip_stalled_strikes: isTorrent.value ? form.skip_stalled_strikes : false,
+      allow_insecure_tls: form.allow_insecure_tls,
+      use_proxy: form.use_proxy,
+      tag_ids: form.tag_ids,
+    };
     const saved = props.editing
       ? await updateIndexer(String(props.editing.id), body)
       : await createIndexer(body);

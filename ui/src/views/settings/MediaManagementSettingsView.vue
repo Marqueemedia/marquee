@@ -325,7 +325,7 @@ onBeforeUnmount(() => {
     />
 
     <ImportExclusionsTab
-      v-else
+      v-else-if="activeTab === 'exclusions'"
       v-model:exclusions="exclusions"
       @feedback="feedback = $event"
       @error="error = $event"

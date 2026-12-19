@@ -431,7 +431,23 @@ pub async fn run_command(
 
     match name {
         "ClearBlocklist" => {
-            let deleted = runtime.acquisition.clear_blocklist().await?;
+            let deleted = if scope == ArrScope::Unified && scoped_library_id.is_none() {
+                runtime.acquisition.clear_blocklist().await?
+            } else {
+                let effective_scope = scoped_library_id
+                    .map(|id| ArrScope::Library(LibraryId::new(id)))
+                    .unwrap_or(scope);
+                let scoped = load_scoped_blocklist_entries(&runtime, effective_scope).await?;
+                let mut count = 0u64;
+                for (entry, _, _) in scoped {
+                    runtime
+                        .acquisition
+                        .delete_blocklist_entry(entry.id)
+                        .await?;
+                    count += 1;
+                }
+                count
+            };
             return Ok((
                 StatusCode::CREATED,
                 Json(json!({
@@ -445,7 +461,9 @@ pub async fn run_command(
             ));
         }
         "RenameFiles" | "RenameMovie" => {
-            let target_ids = if name == "RenameMovie" {
+            let is_movie = name == "RenameMovie";
+            let label = if is_movie { "Movie" } else { "Series" };
+            let target_ids = if is_movie {
                 collect_body_i64_ids(body_obj, "movieId", "movieIds")
             } else {
                 collect_body_i64_ids(body_obj, "seriesId", "seriesIds")
@@ -455,8 +473,44 @@ pub async fn run_command(
                     "Rename command requires movieId/movieIds or seriesId",
                 ));
             }
-            let first_tid = target_ids[0];
-            let enqueued = if target_ids.len() == 1 {
+            if target_ids.len() > MAX_COMMAND_TARGET_IDS {
+                return Err(ArrError::bad_request(format!(
+                    "Rename target IDs cannot exceed {MAX_COMMAND_TARGET_IDS} entries"
+                )));
+            }
+            let mut validated_ids = Vec::with_capacity(target_ids.len());
+            let mut seen = HashSet::with_capacity(target_ids.len());
+            for tid in target_ids {
+                if !seen.insert(tid) {
+                    continue;
+                }
+                let (detail, _) = load_scoped_target_and_item(
+                    &runtime,
+                    scope,
+                    VersionTargetId::new(tid),
+                    is_movie,
+                    label,
+                )
+                .await?;
+                if let Some(req_lib) = scoped_library_id
+                    && detail.summary.library_id.as_i64() != req_lib
+                {
+                    return Err(ArrError::not_found(format!("{label} {tid} not found")));
+                }
+                validated_ids.push(tid);
+            }
+            let first_tid = validated_ids[0];
+            let enqueued = if validated_ids.len() == 1 {
+                let mut payload = json!({
+                    "target_id": first_tid,
+                    "arr_command": name,
+                    "arr_scope": scope.scope_tag(),
+                });
+                if let Some(lib_id) = scoped_library_id
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("library_id".to_string(), json!(lib_id));
+                }
                 runtime
                     .jobs
                     .enqueue(EnqueueJobRequest {
@@ -464,16 +518,22 @@ pub async fn run_command(
                         queue_class: QueueClass::DiskIo,
                         dedup_key: Some(format!("organize:target:{first_tid}")),
                         priority: 5,
-                        payload: json!({
-                            "target_id": first_tid,
-                            "arr_command": name,
-                            "arr_scope": scope.scope_tag(),
-                        }),
+                        payload,
                         max_attempts: 1,
                         created_by_user_id: Some(principal.user_id),
                     })
                     .await?
             } else {
+                let mut payload = json!({
+                    "target_ids": validated_ids,
+                    "arr_command": name,
+                    "arr_scope": scope.scope_tag(),
+                });
+                if let Some(lib_id) = scoped_library_id
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("library_id".to_string(), json!(lib_id));
+                }
                 runtime
                     .jobs
                     .enqueue(EnqueueJobRequest {
@@ -481,11 +541,7 @@ pub async fn run_command(
                         queue_class: QueueClass::DiskIo,
                         dedup_key: None,
                         priority: 5,
-                        payload: json!({
-                            "target_ids": target_ids,
-                            "arr_command": name,
-                            "arr_scope": scope.scope_tag(),
-                        }),
+                        payload,
                         max_attempts: 1,
                         created_by_user_id: Some(principal.user_id),
                     })
@@ -2737,6 +2793,7 @@ pub async fn list_wanted_cutoff(
 
 pub async fn manual_import_scan(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     query: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
@@ -2744,17 +2801,51 @@ pub async fn manual_import_scan(
     let folder = query
         .get_non_empty_str("folder")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'folder' is required"))?;
-    let target_id = query
-        .get_i64("movieId")
-        .or_else(|| query.get_i64("seriesId"))
-        .filter(|&id| id > 0)
-        .map(VersionTargetId::new);
+    let movie_id = query.get_i64("movieId").filter(|&id| id > 0);
+    let series_id = query.get_i64("seriesId").filter(|&id| id > 0);
+    let target_id = if let Some(mid) = movie_id {
+        let _ = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            VersionTargetId::new(mid),
+            true,
+            "Movie",
+        )
+        .await?;
+        Some(VersionTargetId::new(mid))
+    } else if let Some(sid) = series_id {
+        let _ = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            VersionTargetId::new(sid),
+            false,
+            "Series",
+        )
+        .await?;
+        Some(VersionTargetId::new(sid))
+    } else {
+        None
+    };
     let filter_existing = query.get_bool("filterExistingFiles").unwrap_or(true);
 
-    let candidates = runtime
+    let mut candidates = runtime
         .importer
         .scan_manual_import(std::path::Path::new(folder), target_id, filter_existing)
         .await?;
+
+    if scope != ArrScope::Unified {
+        let target_map = load_target_scope_map_for_ids(
+            &runtime,
+            candidates.iter().filter_map(|c| c.version_target_id),
+        )
+        .await?;
+        candidates.retain(|c| match c.version_target_id {
+            Some(tid) => target_map
+                .get(&tid.as_i64())
+                .is_some_and(|&(lib_id, mt)| scope.allows_library(lib_id, mt)),
+            None => true,
+        });
+    }
 
     let items: Vec<Value> = candidates
         .into_iter()
@@ -2786,6 +2877,7 @@ pub async fn manual_import_scan(
 
 pub async fn manual_import_execute(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
@@ -2799,8 +2891,13 @@ pub async fn manual_import_execute(
             "Expected JSON array or object for manual import",
         ));
     };
+    if items.len() > MAX_COMMAND_TARGET_IDS {
+        return Err(ArrError::bad_request(format!(
+            "Manual import batch cannot exceed {MAX_COMMAND_TARGET_IDS} items"
+        )));
+    }
 
-    let mut results = Vec::with_capacity(items.len());
+    let mut validated_requests = Vec::with_capacity(items.len());
     for item in items {
         let obj = item
             .as_object()
@@ -2811,12 +2908,29 @@ pub async fn manual_import_execute(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ArrError::bad_request("path is required"))?;
-        let target_id = obj
+        let movie_id = obj
             .get("movieId")
-            .or_else(|| obj.get("seriesId"))
             .and_then(Value::as_i64)
-            .filter(|&id| id > 0)
-            .ok_or_else(|| ArrError::bad_request("movieId or seriesId is required"))?;
+            .filter(|&id| id > 0);
+        let series_id = obj
+            .get("seriesId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0);
+        let (target_id, is_movie) = if let Some(mid) = movie_id {
+            (mid, true)
+        } else if let Some(sid) = series_id {
+            (sid, false)
+        } else {
+            return Err(ArrError::bad_request("movieId or seriesId is required"));
+        };
+        let _ = load_scoped_target_and_item(
+            &runtime,
+            scope,
+            VersionTargetId::new(target_id),
+            is_movie,
+            if is_movie { "Movie" } else { "Series" },
+        )
+        .await?;
         let episode_ids: Vec<EpisodeId> = obj
             .get("episodeIds")
             .and_then(Value::as_array)
@@ -2839,14 +2953,18 @@ pub async fn manual_import_execute(
             "move" => ImportMode::Move,
             _ => ImportMode::Auto,
         };
-        let res = runtime
-            .importer
-            .import_file(ImportFileRequest {
+        let replace_existing = obj
+            .get("replaceExisting")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        validated_requests.push((
+            target_id,
+            ImportFileRequest {
                 source_path: std::path::PathBuf::from(path),
                 version_target_id: VersionTargetId::new(target_id),
                 episode_ids,
                 mode,
-                replace_existing: true,
+                replace_existing,
                 tracked_download_id: None,
                 source_title: obj
                     .get("name")
@@ -2855,8 +2973,13 @@ pub async fn manual_import_execute(
                 protocol: None,
                 indexer_name: None,
                 download_client_name: None,
-            })
-            .await?;
+            },
+        ));
+    }
+
+    let mut results = Vec::with_capacity(validated_requests.len());
+    for (target_id, req) in validated_requests {
+        let res = runtime.importer.import_file(req).await?;
         results.push(json!({
             "path": res.destination_path.to_string_lossy(),
             "relativePath": res.relative_path,
@@ -2913,15 +3036,56 @@ pub async fn rename_preview(
 
 pub async fn mark_history_failed(
     State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("queue.manage")?;
+    if scope != ArrScope::Unified {
+        let mut visible = false;
+        for page_num in 1..=MAX_HISTORY_FILTER_SCAN_PAGES {
+            let page = runtime
+                .acquisition
+                .list_activity_history(
+                    ActivityHistoryFilter {
+                        library_id: scope.library_id(),
+                        media_types: scope_media_types(scope),
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        page: Some(page_num),
+                        page_size: Some(200),
+                    },
+                )
+                .await?;
+            if page.items.iter().any(|h| h.id.as_i64() == id) {
+                visible = true;
+                break;
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        if !visible {
+            return Err(ArrError::not_found(format!(
+                "History entry {id} not found"
+            )));
+        }
+    }
     let res = runtime
         .acquisition
         .mark_history_failed(ActivityHistoryId::new(id))
         .await?;
     if let Some(tid) = res.version_target_id {
+        let mut payload = json!({
+            "version_target_id": tid.as_i64(),
+            "arr_scope": scope.scope_tag(),
+        });
+        if let Some(lib_id) = scope.library_id()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("library_id".to_string(), json!(lib_id.as_i64()));
+        }
         let _ = runtime
             .jobs
             .enqueue(EnqueueJobRequest {
@@ -2929,7 +3093,7 @@ pub async fn mark_history_failed(
                 queue_class: QueueClass::ExternalApi,
                 dedup_key: Some(target_search_dedup_key(tid.as_i64())),
                 priority: 10,
-                payload: json!({ "version_target_id": tid.as_i64() }),
+                payload,
                 max_attempts: 1,
                 created_by_user_id: Some(principal.user_id),
             })

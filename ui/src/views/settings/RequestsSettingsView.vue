@@ -92,10 +92,10 @@ const addUserDraft = reactive({
   password: '',
   roleId: '',
   profileOverrides: [] as UserProfileGrantOverrideSpec[],
-  movie_limit: '',
-  movie_window_days: '',
-  tv_limit: '',
-  tv_window_days: '',
+  movie_limit: '' as string | number,
+  movie_window_days: '' as string | number,
+  tv_limit: '' as string | number,
+  tv_window_days: '' as string | number,
   plex_auto_request_movies: false,
   plex_auto_request_tv: false,
 });
@@ -106,10 +106,10 @@ const savingRole = ref(false);
 const roleModalError = ref('');
 const roleDraft = reactive({
   grants: [] as RoleProfileGrantSpec[],
-  movie_limit: '',
-  movie_window_days: '',
-  tv_limit: '',
-  tv_window_days: '',
+  movie_limit: '' as string | number,
+  movie_window_days: '' as string | number,
+  tv_limit: '' as string | number,
+  tv_window_days: '' as string | number,
 });
 
 // Edit user modal
@@ -121,10 +121,10 @@ const userDraft = reactive({
   originalRoleId: '',
   hasMultipleRoles: false,
   profileOverrides: [] as UserProfileGrantOverrideSpec[],
-  movie_limit: '',
-  movie_window_days: '',
-  tv_limit: '',
-  tv_window_days: '',
+  movie_limit: '' as string | number,
+  movie_window_days: '' as string | number,
+  tv_limit: '' as string | number,
+  tv_window_days: '' as string | number,
   plex_auto_request_movies: false,
   plex_auto_request_tv: false,
 });
@@ -257,8 +257,8 @@ function formatLiveBucket(bucket: { limit: number; used: number; unlimited: bool
   return `${bucket.used}/${bucket.limit} (${bucket.window_days}d)`;
 }
 
-function parseOptionalInt(raw: string): number | null {
-  const trimmed = raw.trim();
+function parseOptionalInt(raw: string | number | null | undefined): number | null {
+  const trimmed = String(raw ?? '').trim();
   if (!trimmed) return null;
   const n = Number(trimmed);
   return Number.isFinite(n) ? Math.trunc(n) : null;
@@ -383,10 +383,10 @@ async function saveNewUser(): Promise<void> {
 
     const hasPolicy =
       addUserDraft.profileOverrides.length > 0 ||
-      addUserDraft.movie_limit.trim() !== '' ||
-      addUserDraft.movie_window_days.trim() !== '' ||
-      addUserDraft.tv_limit.trim() !== '' ||
-      addUserDraft.tv_window_days.trim() !== '' ||
+      String(addUserDraft.movie_limit ?? '').trim() !== '' ||
+      String(addUserDraft.movie_window_days ?? '').trim() !== '' ||
+      String(addUserDraft.tv_limit ?? '').trim() !== '' ||
+      String(addUserDraft.tv_window_days ?? '').trim() !== '' ||
       addUserDraft.plex_auto_request_movies ||
       addUserDraft.plex_auto_request_tv;
 

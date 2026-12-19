@@ -745,6 +745,12 @@ impl ImportService {
             .write_tx(|tx| {
                 Box::pin(async move {
                     let renamed_len = moves_for_tx.len();
+                    let mut staged_rows: Vec<(&PlannedOrganizeMove, media_files::Model)> =
+                        Vec::with_capacity(renamed_len);
+
+                    // Phase 1: move all affected rows to unique temporary placeholders so
+                    // cyclic swaps (a <-> b) and chain renames (a -> b -> c) cannot trigger
+                    // `uq_media_files_target_path` violations mid-batch.
                     for mv in &moves_for_tx {
                         let Some(file_row) = media_files::Entity::find_by_id(mv.media_file_id)
                             .one(tx)
@@ -755,6 +761,18 @@ impl ImportService {
                                 mv.media_file_id
                             )));
                         };
+                        let mut active: media_files::ActiveModel = file_row.into();
+                        active.relative_path = Set(format!(
+                            ".marquee-org-tmp-{}-{}",
+                            mv.media_file_id,
+                            Uuid::new_v4().simple()
+                        ));
+                        let updated = active.update(tx).await?;
+                        staged_rows.push((mv, updated));
+                    }
+
+                    // Phase 2: apply final destination relative paths and emit audit/outbox rows.
+                    for (mv, file_row) in staged_rows {
                         let title = file_row
                             .original_filename
                             .clone()

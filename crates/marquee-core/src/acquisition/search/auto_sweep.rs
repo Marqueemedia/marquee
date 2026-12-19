@@ -30,7 +30,7 @@ fn parse_iso_date(raw: Option<&str>) -> Option<NaiveDate> {
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
 }
 
-fn is_episode_pre_air(ep: &episodes::Model, now: DateTime<Utc>) -> bool {
+pub(super) fn is_episode_pre_air(ep: &episodes::Model, now: DateTime<Utc>) -> bool {
     if let Some(air_ts) = ep.air_timestamp {
         return air_ts.with_timezone(&Utc) > now;
     }
@@ -40,7 +40,7 @@ fn is_episode_pre_air(ep: &episodes::Model, now: DateTime<Utc>) -> bool {
     false
 }
 
-fn is_movie_pre_air(
+pub(super) fn is_movie_pre_air(
     minimum_availability: &str,
     details: Option<&movie_details::Model>,
     today: NaiveDate,
@@ -539,6 +539,7 @@ impl AcquisitionService {
             summary.errors.extend(search_res.indexer_errors);
 
             let pre_air_eps = pre_air_eps_by_item.get(&target.media_item_id);
+            let mut covered_episodes: HashSet<EpisodeId> = HashSet::new();
             for best in search_res.releases.into_iter().filter(|r| r.accepted) {
                 if auto_cfg.broadcast_pre_air_guard_enabled
                     && !best.matched_episode_ids.is_empty()
@@ -550,15 +551,24 @@ impl AcquisitionService {
                 {
                     continue;
                 }
+                if !best.matched_episode_ids.is_empty()
+                    && best
+                        .matched_episode_ids
+                        .iter()
+                        .any(|eid| covered_episodes.contains(eid))
+                {
+                    continue;
+                }
                 if proto_failures.get(&best.protocol).copied().unwrap_or(0)
                     >= MAX_PROTOCOL_FAILURES_PER_RUN
                 {
                     continue;
                 }
                 let protocol = best.protocol;
+                let matched_eps = best.matched_episode_ids;
                 let grab_req = GrabReleaseRequest {
                     version_target_id: tid,
-                    episode_ids: best.matched_episode_ids,
+                    episode_ids: matched_eps.clone(),
                     release_title: best.title,
                     download_url: best.download_url,
                     protocol,
@@ -579,13 +589,44 @@ impl AcquisitionService {
                         proto_failures.insert(protocol, 0);
                         summary.grabs_triggered += 1;
                         hourly_grabs = hourly_grabs.saturating_add(1);
-                        break;
+                        if matched_eps.is_empty() {
+                            break;
+                        }
+                        covered_episodes.extend(matched_eps);
+                        if max_per_hour > 0 && hourly_grabs >= max_per_hour {
+                            tracing::info!(
+                                hourly_grabs,
+                                max_per_hour,
+                                "max_auto_grabs_per_hour cap reached mid-sweep; stopping"
+                            );
+                            break 'targets;
+                        }
+                        if let Some(cap) = max_concurrent_cap
+                            && self.active_download_count().await.unwrap_or(0) >= cap
+                        {
+                            tracing::info!(
+                                cap,
+                                "max_concurrent_downloads cap reached mid-sweep; stopping early"
+                            );
+                            break 'targets;
+                        }
                     }
                     Ok(GrabOutcome::Delayed(_)) => {
                         proto_failures.insert(protocol, 0);
                         summary.delayed_grabs += 1;
                         hourly_grabs = hourly_grabs.saturating_add(1);
-                        break;
+                        if matched_eps.is_empty() {
+                            break;
+                        }
+                        covered_episodes.extend(matched_eps);
+                        if max_per_hour > 0 && hourly_grabs >= max_per_hour {
+                            tracing::info!(
+                                hourly_grabs,
+                                max_per_hour,
+                                "max_auto_grabs_per_hour cap reached mid-sweep; stopping"
+                            );
+                            break 'targets;
+                        }
                     }
                     Err(CoreError::Conflict(_)) => continue,
                     Err(CoreError::Forbidden(msg)) => {

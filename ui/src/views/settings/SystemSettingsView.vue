@@ -295,14 +295,21 @@ async function executeBackupAction(): Promise<void> {
   }
 }
 
-async function loadLogTail(): Promise<void> {
-  const res = await tailLogs({
-    filename: selectedLogFile.value || undefined,
-    lines: logLineCount.value,
-    level: logLevelFilter.value || undefined,
-  });
-  logLines.value = res.lines;
-  logTotalMatched.value = res.total_matched;
+async function loadLogTail(silent = false): Promise<void> {
+  if (!silent) error.value = '';
+  try {
+    const res = await tailLogs({
+      filename: selectedLogFile.value || undefined,
+      lines: logLineCount.value,
+      level: logLevelFilter.value || undefined,
+    });
+    logLines.value = res.lines;
+    logTotalMatched.value = res.total_matched;
+  } catch (err) {
+    if (!silent) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to load log lines.';
+    }
+  }
 }
 
 function stopLogAutoRefresh(): void {
@@ -316,7 +323,7 @@ function syncLogAutoRefresh(): void {
   stopLogAutoRefresh();
   if (autoRefreshLogs.value && activeTab.value === 'logs') {
     logRefreshTimer = setInterval(() => {
-      void loadLogTail().catch(() => {});
+      void loadLogTail(true);
     }, 5000);
   }
 }
@@ -659,7 +666,7 @@ onUnmounted(() => {
             <input v-model="autoRefreshLogs" type="checkbox" class="accent-accent" />
             <span>Auto</span>
           </label>
-          <button type="button" class="btn btn-sm" @click="loadLogTail">
+          <button type="button" class="btn btn-sm" @click="loadLogTail()">
             <RefreshCw class="h-3.5 w-3.5" />
             <span>Refresh</span>
           </button>

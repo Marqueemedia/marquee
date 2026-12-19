@@ -7414,6 +7414,7 @@ export interface components {
             base_url: string;
             id?: components["schemas"]["IndexerId"] | null;
             protocol: components["schemas"]["IndexerProtocol"];
+            use_proxy?: boolean | null;
         };
         TestJellyfinAuthBody: {
             allow_insecure_tls?: boolean;
@@ -7847,10 +7848,6 @@ export interface components {
             digital_release_date?: string | null;
             external_ids?: components["schemas"]["ExternalIdDto"][];
             genres?: string[];
-            /** Format: double */
-            imdb_rating?: number | null;
-            /** Format: int32 */
-            imdb_votes?: number | null;
             in_cinemas_date?: string | null;
             original_language?: string | null;
             overview?: string | null;
@@ -7861,10 +7858,6 @@ export interface components {
             status?: string | null;
             synced_now?: boolean;
             title: string;
-            /** Format: double */
-            tmdb_rating?: number | null;
-            /** Format: int32 */
-            tmdb_votes?: number | null;
             /** Format: int32 */
             year?: number | null;
         };
@@ -7885,10 +7878,6 @@ export interface components {
             episode_ordering?: components["schemas"]["EpisodeOrdering"];
             external_ids?: components["schemas"]["ExternalIdDto"][];
             genres?: string[];
-            /** Format: double */
-            imdb_rating?: number | null;
-            /** Format: int32 */
-            imdb_votes?: number | null;
             media_type: components["schemas"]["MediaType"];
             network_name?: string | null;
             original_language?: string | null;
@@ -7901,10 +7890,6 @@ export interface components {
             synced_now?: boolean;
             title: string;
             tmdb_episode_group_id?: string | null;
-            /** Format: double */
-            tmdb_rating?: number | null;
-            /** Format: int32 */
-            tmdb_votes?: number | null;
             /** Format: int32 */
             year?: number | null;
         };

@@ -77,16 +77,19 @@ const requestModal = ref<{
 });
 
 const canRequest = computed(() => auth.canCreateRequests);
+const canViewLibrary = computed(() => auth.hasPermission('library.view'));
+let discoverSeq = 0;
 
 async function loadHome(): Promise<void> {
   loading.value = true;
+  const discSeq = ++discoverSeq;
   const [qRes, sumRes, reqRes, wlRes, discRes, recRes, plexRes] = await Promise.allSettled([
     getMyRequestQuota(),
     getRequestsSummary(),
     listRequests({ mine: true, page: 1, page_size: 6 }),
     listWatchlist({ page: 1, page_size: 20 }),
     getDiscoverShelves({ shelf: discoverShelf.value, page: 1 }),
-    auth.hasPermission('library.view')
+    canViewLibrary.value
       ? browseLibrary({ page: 1, page_size: 12, sort_by: 'added', sort_dir: 'desc' })
       : Promise.resolve({ items: [] as BrowseTargetCardResponse[], total: 0, page: 1, page_size: 12, has_more: false }),
     getAccountPlexStatus(),
@@ -96,7 +99,7 @@ async function loadHome(): Promise<void> {
   if (sumRes.status === 'fulfilled') summary.value = sumRes.value;
   if (reqRes.status === 'fulfilled') myRequests.value = reqRes.value.items;
   if (wlRes.status === 'fulfilled') watchlist.value = wlRes.value.items;
-  if (discRes.status === 'fulfilled') discoverItems.value = discRes.value;
+  if (discRes.status === 'fulfilled' && discSeq === discoverSeq) discoverItems.value = discRes.value;
   if (recRes.status === 'fulfilled') recentItems.value = recRes.value.items;
   if (plexRes.status === 'fulfilled') plexStatus.value = plexRes.value;
   loading.value = false;
@@ -117,15 +120,19 @@ async function handleSyncPlex(): Promise<void> {
 
 async function switchDiscover(shelf: 'trending' | 'tv'): Promise<void> {
   discoverShelf.value = shelf;
+  const seq = ++discoverSeq;
   try {
-    discoverItems.value = await getDiscoverShelves({ shelf, page: 1 });
+    const items = await getDiscoverShelves({ shelf, page: 1 });
+    if (seq !== discoverSeq) return;
+    discoverItems.value = items;
   } catch {
+    if (seq !== discoverSeq) return;
     discoverItems.value = [];
   }
 }
 
 function openRequestForDiscover(entry: DiscoverEntryResponse): void {
-  if (entry.in_library && entry.media_item_id) {
+  if (entry.in_library && entry.media_item_id && canViewLibrary.value) {
     void router.push(`/media/${entry.media_item_id}`);
     return;
   }
@@ -144,7 +151,7 @@ function openRequestForDiscover(entry: DiscoverEntryResponse): void {
 }
 
 function openWatchlistCard(item: WatchlistItemResponse): void {
-  if (item.in_library && item.media_item_id) {
+  if (item.in_library && item.media_item_id && canViewLibrary.value) {
     void router.push(`/media/${item.media_item_id}`);
     return;
   }
@@ -413,8 +420,8 @@ useSseEvent('watchlist.updated', () => void loadHome());
               class="flex items-start gap-3 rounded-lg border border-border bg-bg p-2.5"
             >
               <component
-                :is="req.media_item_id ? RouterLink : 'div'"
-                :to="req.media_item_id ? `/media/${req.media_item_id}` : undefined"
+                :is="req.media_item_id && canViewLibrary ? RouterLink : 'div'"
+                :to="req.media_item_id && canViewLibrary ? `/media/${req.media_item_id}` : undefined"
                 class="h-16 w-11 shrink-0 overflow-hidden rounded border border-border bg-card flex items-center justify-center"
               >
                 <img
@@ -429,7 +436,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex items-center justify-between gap-2">
                   <RouterLink
-                    v-if="req.media_item_id"
+                    v-if="req.media_item_id && canViewLibrary"
                     :to="`/media/${req.media_item_id}`"
                     class="truncate text-xs font-semibold text-fg hover:text-accent"
                   >

@@ -122,6 +122,7 @@ const submitLabel = computed(() => {
 
 let lookupTimer: ReturnType<typeof setTimeout> | null = null;
 let lookupSeq = 0;
+let hydratingInitial = false;
 
 function clearLookupTimer(): void {
   if (lookupTimer !== null) {
@@ -166,6 +167,9 @@ async function runLookup(): Promise<void> {
 }
 
 function selectCandidate(hit: MediaLookupResult): void {
+  clearLookupTimer();
+  lookupSeq += 1;
+  searching.value = false;
   selected.value = hit;
   folderName.value = sanitizeFolderName(hit.title, hit.year);
   existingTargets.value = [];
@@ -331,10 +335,13 @@ watch(
     clearLookupTimer();
     if (!isOpen) {
       lookupSeq += 1;
+      hydratingInitial = false;
       cancelRoutingEval();
       searching.value = false;
+      selected.value = null;
       return;
     }
+    selected.value = null;
     errorMsg.value = '';
     results.value = [];
     resetRoutingState();
@@ -351,14 +358,18 @@ watch(
     }
     if (props.initialSelection) {
       const initial = props.initialSelection;
-      activeType.value = props.mediaType ?? initial.media_type;
-      searchTerm.value = initial.title;
-      await loadOptions();
+      hydratingInitial = true;
+      try {
+        activeType.value = props.mediaType ?? initial.media_type;
+        searchTerm.value = initial.title;
+        await loadOptions();
+      } finally {
+        hydratingInitial = false;
+      }
       if (!props.open) return;
       selectCandidate(initial);
       return;
     }
-    selected.value = null;
     activeType.value = props.mediaType ?? 'movie';
     searchTerm.value = props.initialQuery ?? '';
     await loadOptions();
@@ -370,7 +381,7 @@ watch(
 );
 
 watch(searchTerm, (raw) => {
-  if (!props.open) return;
+  if (!props.open || hydratingInitial) return;
   if (selected.value && raw === selected.value.title) return;
   clearLookupTimer();
   const trimmed = raw.trim();
@@ -392,6 +403,7 @@ watch(searchTerm, (raw) => {
 });
 
 watch(activeType, (next, prev) => {
+  if (hydratingInitial) return;
   const switchingTvKind =
     selected.value !== null &&
     (prev === 'series' || prev === 'anime') &&

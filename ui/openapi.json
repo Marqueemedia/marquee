@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-beta.2"
+    "version": "2.0.0-rc.1"
   },
   "paths": {
     "/api/v1/account/plex": {
@@ -30245,6 +30245,12 @@
           },
           "protocol": {
             "$ref": "#/components/schemas/IndexerProtocol"
+          },
+          "use_proxy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },
@@ -32171,20 +32177,6 @@
               "type": "string"
             }
           },
-          "imdb_rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "imdb_votes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
           "in_cinemas_date": {
             "type": [
               "string",
@@ -32233,20 +32225,6 @@
           },
           "title": {
             "type": "string"
-          },
-          "tmdb_rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "tmdb_votes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
           },
           "year": {
             "type": [
@@ -32345,20 +32323,6 @@
               "type": "string"
             }
           },
-          "imdb_rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "imdb_votes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
           },
@@ -32413,20 +32377,6 @@
               "string",
               "null"
             ]
-          },
-          "tmdb_rating": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
-          },
-          "tmdb_votes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
           },
           "year": {
             "type": [

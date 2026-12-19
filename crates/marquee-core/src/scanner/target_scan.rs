@@ -546,7 +546,7 @@ impl ScannerService {
                 meta.media_info_json.clone()
             } else if let Some(prev) = existing_real_json {
                 Some(prev)
-            } else if cfg.use_ffprobe {
+            } else if cfg.use_ffprobe && ffprobe_ok {
                 Some(PROBE_FAILED_SENTINEL.to_string())
             } else {
                 existing_opt.and_then(|e| e.media_info_json.clone())

@@ -170,6 +170,15 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => form.server_type,
+  () => {
+    if (!isPlex.value) {
+      stopPlexPolling();
+    }
+  },
+);
+
 async function beginPlexSignIn(): Promise<void> {
   stopPlexPolling();
   const seq = plexSessionSeq;
@@ -190,18 +199,24 @@ async function beginPlexSignIn(): Promise<void> {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
+    let pollInFlight = false;
     plexTimer = setInterval(async () => {
       if (isDisposed || !props.open || seq !== plexSessionSeq) {
         stopPlexPolling();
         return;
       }
+      if (pollInFlight) return;
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         error.value = 'Plex sign-in timed out. Please try again.';
         return;
       }
+      pollInFlight = true;
       try {
         const res = await pollPlexPin(pin.pin_id);
+        if (isDisposed || !props.open || seq !== plexSessionSeq) {
+          return;
+        }
         if (res.status === 'authenticated') {
           stopPlexPolling();
           plexDiscoveryToken.value = res.discovery_token;
@@ -212,11 +227,19 @@ async function beginPlexSignIn(): Promise<void> {
           testNotice.value = `Signed in to Plex — found ${plexServers.value.length} server(s).`;
         }
       } catch (err) {
+        if (isDisposed || !props.open || seq !== plexSessionSeq) {
+          return;
+        }
         stopPlexPolling();
         error.value = err instanceof ApiClientError ? err.message : 'Plex authentication failed.';
+      } finally {
+        pollInFlight = false;
       }
     }, 2000);
   } catch (err) {
+    if (isDisposed || !props.open || seq !== plexSessionSeq) {
+      return;
+    }
     stopPlexPolling();
     error.value = err instanceof ApiClientError ? err.message : 'Failed to start Plex sign-in.';
   }

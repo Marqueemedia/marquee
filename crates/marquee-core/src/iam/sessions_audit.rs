@@ -203,9 +203,9 @@ impl IamService {
             }
         }
         let total = q.clone().count(conn).await?;
-        let page = filter.page.unwrap_or(1).max(1);
+        let page = filter.page.unwrap_or(1).clamp(1, 1_000_000);
         let page_size = filter.page_size.unwrap_or(50).clamp(1, 200);
-        let offset = (page - 1) * page_size;
+        let offset = (page - 1).saturating_mul(page_size);
         let rows = q
             .order_by_desc(audit_logs::Column::CreatedAt)
             .order_by_desc(audit_logs::Column::Id)
@@ -230,7 +230,7 @@ impl IamService {
                 created_at: r.created_at.with_timezone(&Utc),
             })
             .collect();
-        let has_more = (offset + items.len() as u64) < total;
+        let has_more = offset.saturating_add(items.len() as u64) < total;
 
         Ok(AuditLogPageResponse {
             items,

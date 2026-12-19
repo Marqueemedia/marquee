@@ -94,6 +94,22 @@ fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn remap_sidecar_filename(sc_name: &str, old_stem: &str, new_stem: &str) -> String {
+    if new_stem == old_stem {
+        return sc_name.to_string();
+    }
+    if let Some(suffix) = sc_name.strip_prefix(old_stem) {
+        return format!("{new_stem}{suffix}");
+    }
+    if sc_name.len() >= old_stem.len()
+        && sc_name.is_char_boundary(old_stem.len())
+        && sc_name[..old_stem.len()].eq_ignore_ascii_case(old_stem)
+    {
+        return format!("{new_stem}{}", &sc_name[old_stem.len()..]);
+    }
+    sc_name.to_string()
+}
+
 fn disambiguate_dest_file_path(dest: &Path, label: &str) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| Path::new(""));
     let stem = dest
@@ -349,6 +365,7 @@ impl TargetService {
             &plan.cfg,
             plan.replaced_target,
             transfer.staged_backups,
+            transfer.transferred_pairs,
             plan.old_target_dir,
             plan.old_root_path,
             transfer.files_moved > 0,
@@ -1120,8 +1137,7 @@ async fn transfer_target_files_on_disk(
                 let Some(sc_name) = sc.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let suffix = sc_name.strip_prefix(old_stem).unwrap_or(sc_name);
-                let sc_dst = dst_parent.join(format!("{new_stem}{suffix}"));
+                let sc_dst = dst_parent.join(remap_sidecar_filename(sc_name, old_stem, new_stem));
                 if ensure_within_root(&dest_root, &sc_dst).is_err() {
                     continue;
                 }
@@ -1203,6 +1219,7 @@ async fn post_commit_move_cleanup(
     cfg: &marquee_domain::naming::MediaManagementConfig,
     replaced_target: Option<ReplacedTargetFiles>,
     staged_backups: Vec<(PathBuf, PathBuf, PathBuf)>,
+    transferred_pairs: Vec<(PathBuf, PathBuf)>,
     old_target_dir: PathBuf,
     old_root_path: PathBuf,
     moved_any: bool,
@@ -1215,6 +1232,23 @@ async fn post_commit_move_cleanup(
     let delete_empty_folders = cfg.delete_empty_folders;
 
     let _ = tokio::task::spawn_blocking(move || {
+        // Protect every destination path written by the moved target (media files and sidecars)
+        // plus every staged backup's original path so post-commit cleanup of `replaced_target`
+        // never deletes or recycles files that now belong to the relocated target.
+        let mut protected_paths: HashSet<PathBuf> = HashSet::new();
+        for (_, dst) in &transferred_pairs {
+            if let Ok(c) = std::fs::canonicalize(dst) {
+                protected_paths.insert(c);
+            }
+            protected_paths.insert(dst.clone());
+        }
+        for (_, logical_orig_path, _) in &staged_backups {
+            if let Ok(c) = std::fs::canonicalize(logical_orig_path) {
+                protected_paths.insert(c);
+            }
+            protected_paths.insert(logical_orig_path.clone());
+        }
+
         // Retire staged `.marquee-bak-*` backups of overwritten replaced-target files first.
         for (bak_path, logical_orig_path, rep_root) in staged_backups {
             if let Ok(meta) = std::fs::symlink_metadata(&bak_path)
@@ -1246,18 +1280,32 @@ async fn post_commit_move_cleanup(
                         && meta.file_type().is_file()
                         && let Ok(safe_abs) = ensure_within_root(&rep_root, &abs)
                     {
+                        let abs_protected = std::fs::canonicalize(&safe_abs)
+                            .ok()
+                            .is_some_and(|c| protected_paths.contains(&c))
+                            || protected_paths.contains(&safe_abs)
+                            || protected_paths.contains(&abs);
                         let sidecars = collect_matching_sidecars(&safe_abs);
-                        if let Some(ref rb) = recycle_bin_opt {
-                            let _ = move_to_recycle_bin(&safe_abs, &rep_root, rb);
-                            for sc in sidecars {
-                                if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
-                                    let _ = move_to_recycle_bin(&safe_sc, &rep_root, rb);
-                                }
+                        if !abs_protected {
+                            if let Some(ref rb) = recycle_bin_opt {
+                                let _ = move_to_recycle_bin(&safe_abs, &rep_root, rb);
+                            } else {
+                                let _ = std::fs::remove_file(&safe_abs);
                             }
-                        } else {
-                            let _ = std::fs::remove_file(&safe_abs);
-                            for sc in sidecars {
-                                if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
+                        }
+                        for sc in sidecars {
+                            if let Ok(safe_sc) = ensure_within_root(&rep_root, &sc) {
+                                let sc_protected = std::fs::canonicalize(&safe_sc)
+                                    .ok()
+                                    .is_some_and(|c| protected_paths.contains(&c))
+                                    || protected_paths.contains(&safe_sc)
+                                    || protected_paths.contains(&sc);
+                                if sc_protected {
+                                    continue;
+                                }
+                                if let Some(ref rb) = recycle_bin_opt {
+                                    let _ = move_to_recycle_bin(&safe_sc, &rep_root, rb);
+                                } else {
                                     let _ = std::fs::remove_file(&safe_sc);
                                 }
                             }

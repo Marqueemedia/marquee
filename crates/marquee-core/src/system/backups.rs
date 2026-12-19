@@ -1257,6 +1257,13 @@ impl SystemService {
 
         self.config.invalidate_all();
 
+        if seen_keys.contains(CONFIG_KEY_AUTOMATION) {
+            let restored_automation = self.settings.get_automation().await?;
+            self.settings
+                .sync_automation_schedules(&restored_automation)
+                .await?;
+        }
+
         tracing::info!(
             filename = %filename,
             settings_restored = count,

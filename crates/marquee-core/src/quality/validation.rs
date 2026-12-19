@@ -125,18 +125,19 @@ pub(super) fn validate_profile_input(
         ));
     }
 
-    if !is_cutoff_allowed(&input.qualities, &input.cutoff_quality)
-        && let Some(resolved) =
-            effective_cutoff_quality_name(&input.qualities, &input.cutoff_quality)
-                .map(str::to_string)
-    {
-        if input.mode == ProfileMode::Simple {
-            input.cutoff_quality = resolved;
-        } else {
-            return Err(CoreError::validation(
-                "cutoff_quality must match an allowed quality tier or group",
-                Some("cutoff_quality"),
-            ));
+    if !is_cutoff_allowed(&input.qualities, &input.cutoff_quality) {
+        match effective_cutoff_quality_name(&input.qualities, &input.cutoff_quality)
+            .map(str::to_string)
+        {
+            Some(resolved) if input.mode == ProfileMode::Simple => {
+                input.cutoff_quality = resolved;
+            }
+            _ => {
+                return Err(CoreError::validation(
+                    "cutoff_quality must match an allowed quality tier or group",
+                    Some("cutoff_quality"),
+                ));
+            }
         }
     }
 

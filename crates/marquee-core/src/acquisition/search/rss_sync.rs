@@ -2,11 +2,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use marquee_db::entities::{
     download_blocklist, download_clients, episodes, indexer_tags, indexers, media_aliases,
-    media_external_ids, media_file_episodes, media_files, media_items, version_target_episodes,
-    version_target_tags, version_targets,
+    media_external_ids, media_file_episodes, media_files, media_items, movie_details,
+    tracked_downloads, version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_domain::parser::{
     parse_release_name, release_matches_target_edition, release_matches_target_language,
@@ -19,7 +19,10 @@ use marquee_domain::quality::{
 use marquee_domain::{DownloadProtocol, FreeleechMode, IndexerId, TagId, VersionTargetId};
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::indexers::{IndexerClient, RawRelease};
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    Set,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::acquisition::grab::{GrabOutcome, GrabReleaseRequest};
@@ -28,6 +31,7 @@ use crate::error::CoreError;
 use crate::quality::profile_view_to_domain;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
+use super::auto_sweep::{is_episode_pre_air, is_movie_pre_air};
 use super::matching::{
     ExternalIdLookup, ItemExternalIds, UpgradeTargetContext, candidate_eval_for_upgrade,
     evaluate_upgrade_over_target, looks_like_tv_release, match_release_to_item_episodes,
@@ -40,10 +44,12 @@ use super::{
 };
 
 struct RssSyncState {
+    now: DateTime<Utc>,
     rss_indexers: Vec<indexers::Model>,
     tags_by_indexer: HashMap<i64, Vec<TagId>>,
     targets_by_item: HashMap<i64, Vec<version_targets::Model>>,
     items_by_id: HashMap<i64, media_items::Model>,
+    movie_details_by_item: HashMap<i64, movie_details::Model>,
     alias_map: HashMap<String, Vec<i64>>,
     ext_ids_by_item: HashMap<i64, ItemExternalIds>,
     ext_lookup: ExternalIdLookup,
@@ -54,6 +60,9 @@ struct RssSyncState {
     profiles_cache: HashMap<i64, QualityProfile>,
     bad_groups: Vec<String>,
     preferred_protocol: Option<DownloadProtocol>,
+    broadcast_pre_air_guard_enabled: bool,
+    max_auto_grabs_per_hour: usize,
+    initial_hourly_grabs: usize,
 }
 
 #[derive(Default)]
@@ -83,10 +92,19 @@ impl AcquisitionService {
 
         let mut lazy = RssLazyCache::default();
         let mut summary = RssSyncSummary::default();
+        let mut hourly_grabs = state.initial_hourly_grabs;
 
         for idx_row in &state.rss_indexers {
             if cancel.is_cancelled() {
                 return Err(CoreError::BadRequest("RSS sync cancelled".into()));
+            }
+            if state.max_auto_grabs_per_hour > 0 && hourly_grabs >= state.max_auto_grabs_per_hour {
+                tracing::info!(
+                    hourly_grabs,
+                    max_per_hour = state.max_auto_grabs_per_hour,
+                    "max_auto_grabs_per_hour cap reached mid-RSS sync; stopping"
+                );
+                break;
             }
             let Some((mut new_releases, top_watermark)) =
                 self.poll_rss_indexer(idx_row, &mut summary).await
@@ -111,8 +129,26 @@ impl AcquisitionService {
                 if cancel.is_cancelled() {
                     return Err(CoreError::BadRequest("RSS sync cancelled".into()));
                 }
-                self.process_rss_release(idx_row, fl_mode, &rel, &state, &mut lazy, &mut summary)
-                    .await?;
+                if state.max_auto_grabs_per_hour > 0
+                    && hourly_grabs >= state.max_auto_grabs_per_hour
+                {
+                    tracing::info!(
+                        hourly_grabs,
+                        max_per_hour = state.max_auto_grabs_per_hour,
+                        "max_auto_grabs_per_hour cap reached mid-RSS sync; stopping"
+                    );
+                    return Ok(summary);
+                }
+                self.process_rss_release(
+                    idx_row,
+                    fl_mode,
+                    &rel,
+                    &state,
+                    &mut lazy,
+                    &mut hourly_grabs,
+                    &mut summary,
+                )
+                .await?;
             }
 
             if let Some((top_guid, top_pub)) = top_watermark {
@@ -128,11 +164,25 @@ impl AcquisitionService {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Option<RssSyncState>, CoreError> {
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let max_auto_grabs_per_hour =
+            usize::try_from(auto_cfg.max_auto_grabs_per_hour.max(0)).unwrap_or(0);
+        let broadcast_pre_air_guard_enabled = auto_cfg.broadcast_pre_air_guard_enabled;
+
         let (
+            initial_hourly_grabs,
             rss_indexers,
             tags_by_indexer,
             targets,
             items_by_id,
+            movie_details_by_item,
             alias_map,
             ext_ids_by_item,
             ext_lookup,
@@ -141,6 +191,24 @@ impl AcquisitionService {
             block_hashes,
         ) = {
             let conn = self.db.read().conn();
+            let initial_hourly_grabs = if max_auto_grabs_per_hour > 0 {
+                let since = (now - Duration::hours(1)).fixed_offset();
+                let count = tracked_downloads::Entity::find()
+                    .filter(tracked_downloads::Column::GrabbedAt.gte(since))
+                    .count(conn)
+                    .await?;
+                usize::try_from(count).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            if max_auto_grabs_per_hour > 0 && initial_hourly_grabs >= max_auto_grabs_per_hour {
+                tracing::info!(
+                    hourly_grabs = initial_hourly_grabs,
+                    max_per_hour = max_auto_grabs_per_hour,
+                    "max_auto_grabs_per_hour cap reached; skipping RSS sync"
+                );
+                return Ok(None);
+            }
             let enabled_clients = download_clients::Entity::find()
                 .filter(download_clients::Column::Enabled.eq(true))
                 .all(conn)
@@ -313,11 +381,26 @@ impl AcquisitionService {
                 }
             }
 
+            let mut movie_details_by_item: HashMap<i64, movie_details::Model> = HashMap::new();
+            if broadcast_pre_air_guard_enabled {
+                for chunk in item_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                    for md in movie_details::Entity::find()
+                        .filter(movie_details::Column::MediaItemId.is_in(chunk.iter().copied()))
+                        .all(conn)
+                        .await?
+                    {
+                        movie_details_by_item.insert(md.media_item_id, md);
+                    }
+                }
+            }
+
             (
+                initial_hourly_grabs,
                 rss_indexers,
                 tags_by_indexer,
                 targets,
                 items_by_id,
+                movie_details_by_item,
                 alias_map,
                 ext_ids_by_item,
                 ext_lookup,
@@ -340,14 +423,6 @@ impl AcquisitionService {
             profiles_cache.insert(prof.id.as_i64(), effective);
         }
         let bad_groups = self.quality.active_bad_groups().await;
-        let auto_cfg: AutomationSettings = self
-            .config_store
-            .get_json(CONFIG_KEY_AUTOMATION)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, v)| v)
-            .unwrap_or_default();
         let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
         let mut rss_indexers = rss_indexers;
         if let Some(pref) = preferred_protocol {
@@ -355,10 +430,12 @@ impl AcquisitionService {
         }
 
         Ok(Some(RssSyncState {
+            now,
             rss_indexers,
             tags_by_indexer,
             targets_by_item,
             items_by_id,
+            movie_details_by_item,
             alias_map,
             ext_ids_by_item,
             ext_lookup,
@@ -369,6 +446,9 @@ impl AcquisitionService {
             profiles_cache,
             bad_groups,
             preferred_protocol,
+            broadcast_pre_air_guard_enabled,
+            max_auto_grabs_per_hour,
+            initial_hourly_grabs,
         }))
     }
 
@@ -441,6 +521,7 @@ impl AcquisitionService {
         Some((new_releases, top_watermark))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_rss_release(
         &self,
         idx_row: &indexers::Model,
@@ -448,6 +529,7 @@ impl AcquisitionService {
         rel: &RawRelease,
         state: &RssSyncState,
         lazy: &mut RssLazyCache,
+        hourly_grabs: &mut usize,
         summary: &mut RssSyncSummary,
     ) -> Result<(), CoreError> {
         if rel.protocol == DownloadProtocol::Torrent
@@ -525,6 +607,21 @@ impl AcquisitionService {
             }
 
             for target in item_targets {
+                if state.max_auto_grabs_per_hour > 0
+                    && *hourly_grabs >= state.max_auto_grabs_per_hour
+                {
+                    return Ok(());
+                }
+                if state.broadcast_pre_air_guard_enabled
+                    && item.media_type == "movie"
+                    && is_movie_pre_air(
+                        &target.minimum_availability,
+                        state.movie_details_by_item.get(&item.id),
+                        state.now.date_naive(),
+                    )
+                {
+                    continue;
+                }
                 let Some(pid) = target.quality_profile_id else {
                     continue;
                 };
@@ -573,6 +670,16 @@ impl AcquisitionService {
                             .and_then(|m| m.get(&eid.as_i64()).copied())
                             .unwrap_or(true)
                     }) {
+                        continue;
+                    }
+                    if state.broadcast_pre_air_guard_enabled
+                        && eps.iter().all(|eid| {
+                            item_eps
+                                .iter()
+                                .find(|e| e.id == eid.as_i64())
+                                .is_some_and(|e| is_episode_pre_air(e, state.now))
+                        })
+                    {
                         continue;
                     }
                     (eps, sp)
@@ -674,8 +781,14 @@ impl AcquisitionService {
                 };
 
                 match self.hold_or_grab_release(grab_req).await {
-                    Ok(GrabOutcome::Grabbed(_)) => summary.grabs_triggered += 1,
-                    Ok(GrabOutcome::Delayed(_)) => summary.delayed_grabs += 1,
+                    Ok(GrabOutcome::Grabbed(_)) => {
+                        summary.grabs_triggered += 1;
+                        *hourly_grabs = hourly_grabs.saturating_add(1);
+                    }
+                    Ok(GrabOutcome::Delayed(_)) => {
+                        summary.delayed_grabs += 1;
+                        *hourly_grabs = hourly_grabs.saturating_add(1);
+                    }
                     Err(CoreError::Conflict(_)) => {}
                     Err(e) => summary.errors.push(redact_urls_in_text(&e.to_string())),
                 }
@@ -765,10 +878,7 @@ impl AcquisitionService {
 }
 
 fn indexer_matches_preferred_protocol(protocol_str: &str, pref: DownloadProtocol) -> bool {
-    match pref {
-        DownloadProtocol::Usenet => protocol_str.eq_ignore_ascii_case("newznab"),
-        DownloadProtocol::Torrent => protocol_str.eq_ignore_ascii_case("torznab"),
-    }
+    indexer_download_protocol(protocol_str) == pref
 }
 
 fn sort_rss_indexers_by_protocol(indexers: &mut [indexers::Model], pref: DownloadProtocol) {
@@ -790,7 +900,9 @@ mod tests {
     fn indexer_protocol_preference_matcher_maps_newznab_and_torznab() {
         assert!(indexer_matches_preferred_protocol("newznab", DownloadProtocol::Usenet));
         assert!(!indexer_matches_preferred_protocol("torznab", DownloadProtocol::Usenet));
+        assert!(!indexer_matches_preferred_protocol("torrent_rss", DownloadProtocol::Usenet));
         assert!(indexer_matches_preferred_protocol("torznab", DownloadProtocol::Torrent));
+        assert!(indexer_matches_preferred_protocol("torrent_rss", DownloadProtocol::Torrent));
         assert!(!indexer_matches_preferred_protocol("newznab", DownloadProtocol::Torrent));
     }
 }

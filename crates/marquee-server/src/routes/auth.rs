@@ -325,10 +325,14 @@ async fn me(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Json<PrincipalResponse> {
+    let can_see_recycle_bin_path = principal.has_permission("library.delete")
+        || principal.has_permission("system.settings");
     let mut resp: PrincipalResponse = principal.into();
     if let Ok(cfg) = state.runtime.importer.get_media_management_config().await {
         resp.read_only_mode = cfg.read_only_mode;
-        resp.recycle_bin_path = cfg.recycle_bin_path;
+        if can_see_recycle_bin_path {
+            resp.recycle_bin_path = cfg.recycle_bin_path;
+        }
     }
     Json(resp)
 }

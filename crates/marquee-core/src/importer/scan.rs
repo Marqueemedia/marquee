@@ -251,8 +251,10 @@ impl ImportService {
             }
             let relative_path = path
                 .strip_prefix(folder)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| name.clone());
+                .unwrap_or_else(|| name.clone());
 
             let parsed = parse_release_name(&name);
             let quality = resolve_quality_name(&parsed);

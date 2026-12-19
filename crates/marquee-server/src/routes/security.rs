@@ -7,7 +7,7 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -23,6 +23,14 @@ use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState};
 use crate::proxy::RequestContext;
 
 const MAX_API_KEY_SCOPES: usize = 64;
+
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ApiKeyResponse {
@@ -59,9 +67,11 @@ pub struct CreateApiKeyBody {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateApiKeyBody {
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<Vec<String>>)]
     pub scopes: Option<Option<Vec<String>>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<DateTime<Utc>>)]
     pub expires_at: Option<Option<DateTime<Utc>>>,
 }
 

@@ -556,6 +556,7 @@ impl AcquisitionService {
         api_key: Option<String>,
         allow_insecure_tls: bool,
         additional_params: Option<String>,
+        use_proxy: Option<bool>,
     ) -> Result<IndexerCapabilities, CoreError> {
         let clean_url = validate_indexer_url(protocol, base_url)?;
         let clean_api_path = validate_api_path(api_path.as_deref())?;
@@ -635,7 +636,9 @@ impl AcquisitionService {
             },
         };
 
-        let proxy_url = if existing_row.as_ref().is_some_and(|r| r.use_proxy) {
+        let effective_use_proxy =
+            use_proxy.unwrap_or_else(|| existing_row.as_ref().is_some_and(|r| r.use_proxy));
+        let proxy_url = if effective_use_proxy {
             let Some(url) = configured_env_proxy_url() else {
                 return Err(CoreError::validation(
                     "Indexer requires proxy (use_proxy = true) but no outbound proxy URL is configured",

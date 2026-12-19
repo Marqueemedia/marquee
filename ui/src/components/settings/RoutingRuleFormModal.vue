@@ -169,6 +169,8 @@ watch(
       const rf = first?.root_folders.find((f) => f.is_default) ?? first?.root_folders[0];
       form.target_root_folder_id = rf ? String(rf.id) : '';
     }
+    const validProfileIds = new Set(matchingProfiles.value.map((p) => String(p.id)));
+    form.quality_profile_ids = form.quality_profile_ids.filter((id) => validProfileIds.has(id));
     if (form.media_type !== 'movie') {
       form.relocate_on_import = false;
     }

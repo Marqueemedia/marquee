@@ -30,6 +30,13 @@ const filteredProfiles = computed(() => {
     (p) => p.name.toLowerCase().includes(q) || p.source.toLowerCase().includes(q),
   );
 });
+
+function onSelectChange(ev: Event): void {
+  const el = ev.target as HTMLSelectElement;
+  const nextId = el.value;
+  el.value = props.selectedId;
+  emit('selectById', nextId);
+}
 </script>
 
 <template>
@@ -44,7 +51,7 @@ const filteredProfiles = computed(() => {
           :value="selectedId"
           aria-label="Select quality profile"
           class="field w-auto min-w-[190px] max-w-[280px] text-base sm:text-xs"
-          @change="emit('selectById', ($event.target as HTMLSelectElement).value)"
+          @change="onSelectChange"
         >
           <option v-for="p in profiles" :key="String(p.id)" :value="String(p.id)">
             {{ p.name }} ({{ p.media_type }})

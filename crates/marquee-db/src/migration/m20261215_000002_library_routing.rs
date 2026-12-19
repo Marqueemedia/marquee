@@ -1,4 +1,10 @@
-use sea_orm_migration::{prelude::*, sea_query::Expr};
+use sea_orm_migration::{
+    prelude::*,
+    sea_orm::DbBackend,
+    sea_query::Expr,
+};
+
+use super::sqlite_rebuild::run_sqlite_table_rebuild;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -17,6 +23,119 @@ fn col_ts<T: IntoIden>(col: T) -> ColumnDef {
         .timestamp_with_time_zone()
         .not_null()
         .take()
+}
+
+fn col_ts_null<T: IntoIden>(col: T) -> ColumnDef {
+    ColumnDef::new(col)
+        .timestamp_with_time_zone()
+        .null()
+        .take()
+}
+
+async fn rebuild_sqlite_version_targets_without_routing(
+    manager: &SchemaManager<'_>,
+) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+    manager
+        .create_table(
+            Table::create()
+                .table(Alias::new("version_targets_new"))
+                .col(pk_big_id(VersionTargets::Id))
+                .col(ColumnDef::new(VersionTargets::MediaItemId).big_integer().not_null())
+                .col(ColumnDef::new(VersionTargets::LibraryId).big_integer().not_null())
+                .col(ColumnDef::new(VersionTargets::RootFolderId).big_integer().not_null())
+                .col(ColumnDef::new(VersionTargets::Label).string_len(64).not_null())
+                .col(ColumnDef::new(VersionTargets::FolderPath).string_len(512).not_null())
+                .col(ColumnDef::new(VersionTargets::QualityProfileId).big_integer().null())
+                .col(ColumnDef::new(VersionTargets::Monitored).boolean().not_null().default(true))
+                .col(ColumnDef::new(VersionTargets::MonitorPreset).string_len(32).not_null().default("all"))
+                .col(ColumnDef::new(VersionTargets::Edition).string_len(128).null())
+                .col(ColumnDef::new(VersionTargets::MinimumAvailability).string_len(32).not_null().default("released"))
+                .col(ColumnDef::new(VersionTargets::UseSeasonFolders).boolean().not_null().default(true))
+                .col(ColumnDef::new(VersionTargets::SourceKind).string_len(32).not_null().default("manual"))
+                .col(ColumnDef::new(VersionTargets::FileCount).integer().not_null().default(0))
+                .col(ColumnDef::new(VersionTargets::TotalSizeBytes).big_integer().not_null().default(0))
+                .col(ColumnDef::new(VersionTargets::MonitoredEpisodeCount).integer().not_null().default(0))
+                .col(ColumnDef::new(VersionTargets::AvailableEpisodeCount).integer().not_null().default(0))
+                .col(ColumnDef::new(VersionTargets::MissingMonitoredCount).integer().not_null().default(0))
+                .col(ColumnDef::new(VersionTargets::BestResolution).string_len(32).null())
+                .col(ColumnDef::new(VersionTargets::BestHdr).string_len(32).null())
+                .col(ColumnDef::new(VersionTargets::CutoffMet).boolean().not_null().default(false))
+                .col(col_ts_null(VersionTargets::LastSearchedAt))
+                .col(col_ts(VersionTargets::CreatedAt))
+                .col(col_ts(VersionTargets::UpdatedAt))
+                .check(Expr::cust("minimum_availability IN ('announced', 'in_cinemas', 'released')"))
+                .check(Expr::cust("source_kind IN ('manual', 'scan', 'collection', 'arr_api')"))
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_vt_media_item")
+                        .from(Alias::new("version_targets_new"), VersionTargets::MediaItemId)
+                        .to(MediaItems::Table, MediaItems::Id)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_vt_library")
+                        .from(Alias::new("version_targets_new"), VersionTargets::LibraryId)
+                        .to(Libraries::Table, Libraries::Id)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_vt_root_folder")
+                        .from(Alias::new("version_targets_new"), VersionTargets::RootFolderId)
+                        .to(RootFolders::Table, RootFolders::Id)
+                        .on_delete(ForeignKeyAction::Restrict),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_vt_quality_profile")
+                        .from(Alias::new("version_targets_new"), VersionTargets::QualityProfileId)
+                        .to(QualityProfiles::Table, QualityProfiles::Id)
+                        .on_delete(ForeignKeyAction::SetNull),
+                )
+                .to_owned(),
+        )
+        .await?;
+
+    db.execute_unprepared(
+        r#"
+        INSERT INTO version_targets_new (
+            id, media_item_id, library_id, root_folder_id, label, folder_path,
+            quality_profile_id, monitored, monitor_preset, edition, minimum_availability,
+            use_season_folders, source_kind, file_count, total_size_bytes,
+            monitored_episode_count, available_episode_count, missing_monitored_count,
+            best_resolution, best_hdr, cutoff_met, last_searched_at,
+            created_at, updated_at
+        )
+        SELECT
+            id, media_item_id, library_id, root_folder_id, label, folder_path,
+            quality_profile_id, monitored, monitor_preset, edition, minimum_availability,
+            use_season_folders, source_kind, file_count, total_size_bytes,
+            monitored_episode_count, available_episode_count, missing_monitored_count,
+            best_resolution, best_hdr, cutoff_met, last_searched_at,
+            created_at, updated_at
+        FROM version_targets;
+        "#,
+    )
+    .await?;
+
+    db.execute_unprepared("DROP TABLE version_targets;").await?;
+    db.execute_unprepared("ALTER TABLE version_targets_new RENAME TO version_targets;")
+        .await?;
+
+    for idx_sql in [
+        "CREATE INDEX IF NOT EXISTS idx_vt_library_item ON version_targets (library_id, media_item_id);",
+        "CREATE INDEX IF NOT EXISTS idx_vt_media_item ON version_targets (media_item_id);",
+        "CREATE INDEX IF NOT EXISTS idx_vt_root_folder ON version_targets (root_folder_id);",
+        "CREATE INDEX IF NOT EXISTS idx_vt_quality_profile ON version_targets (quality_profile_id);",
+        "CREATE INDEX IF NOT EXISTS idx_vt_wanted_missing ON version_targets (monitored, missing_monitored_count);",
+        "CREATE INDEX IF NOT EXISTS idx_vt_wanted_cutoff ON version_targets (monitored, cutoff_met, file_count);",
+    ] {
+        db.execute_unprepared(idx_sql).await?;
+    }
+
+    Ok(())
 }
 
 async fn create_idx(
@@ -347,10 +466,20 @@ impl MigrationTrait for Migration {
             .await?;
 
         let conn = manager.get_connection();
-        conn.execute_unprepared("ALTER TABLE version_targets DROP COLUMN routed_by_rule_id")
-            .await?;
-        conn.execute_unprepared("ALTER TABLE version_targets DROP COLUMN routing_mode")
-            .await?;
+        match manager.get_database_backend() {
+            DbBackend::Sqlite => {
+                run_sqlite_table_rebuild(conn, &["version_targets"], || async {
+                    rebuild_sqlite_version_targets_without_routing(manager).await
+                })
+                .await?;
+            }
+            _ => {
+                conn.execute_unprepared("ALTER TABLE version_targets DROP COLUMN routed_by_rule_id")
+                    .await?;
+                conn.execute_unprepared("ALTER TABLE version_targets DROP COLUMN routing_mode")
+                    .await?;
+            }
+        }
 
         manager
             .drop_table(
@@ -431,8 +560,38 @@ enum LibraryRoutingRuleProfiles {
 }
 
 #[derive(DeriveIden)]
+enum MediaItems {
+    Table,
+    Id,
+}
+
+#[derive(DeriveIden)]
 enum VersionTargets {
     Table,
+    Id,
+    MediaItemId,
+    LibraryId,
+    RootFolderId,
+    Label,
+    FolderPath,
+    QualityProfileId,
+    Monitored,
+    MonitorPreset,
+    Edition,
+    MinimumAvailability,
+    UseSeasonFolders,
+    SourceKind,
+    FileCount,
+    TotalSizeBytes,
+    MonitoredEpisodeCount,
+    AvailableEpisodeCount,
+    MissingMonitoredCount,
+    BestResolution,
+    BestHdr,
+    CutoffMet,
+    LastSearchedAt,
+    CreatedAt,
+    UpdatedAt,
     RoutedByRuleId,
 }
 

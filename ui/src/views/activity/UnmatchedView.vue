@@ -24,6 +24,7 @@ import { useShellStore } from '@/stores/shell';
 const auth = useAuthStore();
 const shell = useShellStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canDeleteFile = computed(() => auth.hasPermission('library.delete') && auth.canWrite);
 const canManualImport = computed(
   () =>
     auth.hasPermission('queue.manage') &&
@@ -111,6 +112,7 @@ async function onItemResolved(msg: string): Promise<void> {
 }
 
 function requestDeleteFile(file: UnmatchedFileResponse): void {
+  if (!canDeleteFile.value) return;
   deleteFileError.value = null;
   deleteFileTarget.value = file;
 }
@@ -121,7 +123,7 @@ function closeDeleteFileModal(): void {
 }
 
 async function confirmDeleteFile(): Promise<void> {
-  if (!deleteFileTarget.value) return;
+  if (!deleteFileTarget.value || !canDeleteFile.value) return;
   deletingFile.value = true;
   deleteFileError.value = null;
   error.value = '';
@@ -213,6 +215,7 @@ onMounted(async () => {
       :files="unmatchedFiles"
       :loading="loading"
       :can-manage="canManage"
+      :can-delete-file="canDeleteFile"
       @assigned="onItemResolved"
       @delete-file="requestDeleteFile"
       @error="(msg) => (error = msg)"

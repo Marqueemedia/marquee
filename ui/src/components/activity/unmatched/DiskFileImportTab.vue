@@ -8,11 +8,19 @@ import { importFile } from '@/api/mediaManagement';
 import { browseFilesystem, type FsEntryResponse } from '@/api/system';
 import { ApiClientError } from '@/lib/api';
 import { episodeCode, formatBytes } from '@/lib/format';
+import { useAuthStore } from '@/stores/auth';
 
 const props = defineProps<{
   initialPath?: string;
   canManage: boolean;
+  canDelete?: boolean;
 }>();
+
+const auth = useAuthStore();
+const canDelete = computed(
+  () => props.canDelete ?? (auth.hasPermission('library.delete') && auth.canWrite),
+);
+const canImport = computed(() => props.canManage && canDelete.value);
 
 const emit = defineEmits<{
   imported: [message: string];
@@ -62,7 +70,7 @@ const filteredEpisodes = computed(() => {
 });
 
 const canSubmitImport = computed(() => {
-  if (!selectedFile.value || !selectedTarget.value || !props.canManage || importingFile.value) {
+  if (!selectedFile.value || !selectedTarget.value || !canImport.value || importingFile.value) {
     return false;
   }
   if (isEpisodicTarget.value && selectedEpisodeIds.value.length === 0) {
@@ -234,7 +242,7 @@ const confirmImportOpen = ref(false);
 const confirmImportError = ref<string | null>(null);
 
 function requestDirectImport(): void {
-  if (!selectedFile.value || !selectedTarget.value || !props.canManage) return;
+  if (!selectedFile.value || !selectedTarget.value || !canImport.value) return;
   if (isEpisodicTarget.value && selectedEpisodeIds.value.length === 0) {
     emit('error', 'Select at least one episode for series or anime imports.');
     return;
@@ -244,7 +252,7 @@ function requestDirectImport(): void {
 }
 
 async function handleDirectImport(): Promise<void> {
-  if (!selectedFile.value || !selectedTarget.value || !props.canManage) return;
+  if (!selectedFile.value || !selectedTarget.value || !canImport.value) return;
   if (isEpisodicTarget.value && selectedEpisodeIds.value.length === 0) {
     confirmImportError.value = 'Select at least one episode for series or anime imports.';
     return;
@@ -341,7 +349,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="selectedFile && canManage"
+      v-if="selectedFile && canManage && !canDelete"
+      class="border border-border bg-card rounded-ui p-3.5 text-xs font-mono text-muted"
+    >
+      Direct disk file import requires the <code>library.delete</code> permission.
+    </div>
+
+    <div
+      v-if="selectedFile && canImport"
       class="border border-border-strong bg-card rounded-ui p-3.5 space-y-3"
     >
       <div class="font-mono text-xs text-fg break-all">
