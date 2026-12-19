@@ -19,15 +19,6 @@ const { t } = useI18n();
 const auth = useAuthStore();
 const shell = useShellStore();
 
-const MONITORED_HEALTH_IDS = new Set([
-  'libraries',
-  'indexers',
-  'downloads',
-  'media-servers',
-  'metadata',
-  'system',
-]);
-
 function healthTooltip(prefixes: string[]): string {
   const issues = shell.healthIssuesForPrefix(prefixes);
   if (issues.length === 0) return '';
@@ -114,14 +105,6 @@ const filteredSettingsGroups = computed(() => {
             {{ shell.healthForPrefix(item.actionPrefixes)?.count }}
           </span>
         </UiTooltip>
-        <span
-          v-else-if="shell.telemetryInitialized && MONITORED_HEALTH_IDS.has(item.id)"
-          data-settings-healthy-dot
-          class="h-1.5 w-1.5 shrink-0 rounded-full"
-          :class="isActive(item.to) ? 'bg-accent-fg/70' : 'bg-ok/75'"
-          title="Healthy"
-          aria-hidden="true"
-        />
       </button>
     </div>
   </template>
