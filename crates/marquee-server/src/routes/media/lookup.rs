@@ -118,7 +118,11 @@ async fn lookup_media(
     AuthUser(principal): AuthUser,
     Query(q): Query<MediaLookupParams>,
 ) -> Result<Json<Vec<MediaLookupResult>>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        return Err(ApiError::Forbidden(
+            "Missing required permission: library.view or requests.create".to_string(),
+        ));
+    }
     validate_query_text_opt("term", q.term.as_deref(), MAX_QUERY_TEXT_CHARS)?;
     validate_query_text_opt("imdb_id", q.imdb_id.as_deref(), 64)?;
     validate_positive_id_opt("tmdb_id", q.tmdb_id)?;
@@ -166,7 +170,11 @@ async fn lookup_anime_mappings(
     AuthUser(principal): AuthUser,
     Query(q): Query<AnimeMappingQueryParams>,
 ) -> Result<Json<Vec<AnimeMappingResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        return Err(ApiError::Forbidden(
+            "Missing required permission: library.view or requests.create".to_string(),
+        ));
+    }
     validate_positive_id_opt("anilist_id", q.anilist_id)?;
     validate_positive_id_opt("anidb_id", q.anidb_id)?;
     validate_positive_id_opt("mal_id", q.mal_id)?;

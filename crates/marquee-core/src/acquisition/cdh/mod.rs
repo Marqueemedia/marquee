@@ -162,10 +162,84 @@ pub(super) fn path_is_within(remote_path: &str, base_dir: &str) -> bool {
     if norm_base.is_empty() {
         return false;
     }
-    norm_remote == norm_base
-        || norm_remote
-            .strip_prefix(&norm_base)
-            .is_some_and(|rest| rest.starts_with('/'))
+    let is_windows_drive = norm_base.len() >= 2
+        && norm_base.as_bytes()[0].is_ascii_alphabetic()
+        && norm_base.as_bytes()[1] == b':';
+    if is_windows_drive {
+        let rem_l = norm_remote.to_ascii_lowercase();
+        let base_l = norm_base.to_ascii_lowercase();
+        rem_l == base_l
+            || rem_l
+                .strip_prefix(&base_l)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        norm_remote == norm_base
+            || norm_remote
+                .strip_prefix(&norm_base)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Resolves a client's configured `seed_relocate_path`, optionally expanding a `{category}`
+/// placeholder with the torrent's sanitized category name (e.g. `/data/seeding/{category}`
+/// -> `/data/seeding/movies`). Without `{category}`, the trimmed path is returned unchanged.
+pub(super) fn resolve_relocate_target(template: &str, category: Option<&str>) -> String {
+    let trimmed = template.trim();
+    if !trimmed.contains("{category}") {
+        return trimmed.to_string();
+    }
+    let clean_cat: String = category
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let clean_cat = clean_cat.trim_matches('.');
+    if clean_cat.is_empty() {
+        trimmed
+            .replace("/{category}", "")
+            .replace("\\{category}", "")
+            .replace("{category}", "")
+            .trim()
+            .to_string()
+    } else {
+        trimmed.replace("{category}", clean_cat)
+    }
+}
+
+/// Strips any `{category}` placeholder from a `seed_relocate_path` template to obtain the
+/// base parent directory for manual-import allowlists and storage-topology checks.
+pub(crate) fn relocate_base_dir(template: &str) -> String {
+    let trimmed = template.trim();
+    if !trimmed.contains("{category}") {
+        return trimmed.to_string();
+    }
+    trimmed
+        .replace("/{category}", "")
+        .replace("\\{category}", "")
+        .replace("{category}", "")
+        .trim()
+        .to_string()
+}
+
+/// Computes the relocation timeout in minutes based on torrent size: 15-minute floor plus
+/// 1 minute per GiB (~17 MB/s sustained floor on busy arrays), capped at 180 minutes.
+pub(super) fn relocation_timeout_minutes(size_bytes: u64) -> i64 {
+    const MIN_TIMEOUT_MINS: i64 = 15;
+    const MAX_TIMEOUT_MINS: i64 = 180;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let gibs = i64::try_from(size_bytes / GIB).unwrap_or(MAX_TIMEOUT_MINS);
+    MIN_TIMEOUT_MINS
+        .saturating_add(gibs)
+        .clamp(MIN_TIMEOUT_MINS, MAX_TIMEOUT_MINS)
+}
+
+/// Upper ceiling when a client actively reports `status == "moving"`, guarding against
+/// an indefinitely wedged move while still allowing huge cross-pool transfers to finish.
+pub(super) fn relocation_moving_ceiling_minutes(size_bytes: u64) -> i64 {
+    relocation_timeout_minutes(size_bytes)
+        .saturating_mul(3)
+        .max(180)
 }
 
 fn is_unpack_marker_name(name: &str) -> bool {
@@ -588,5 +662,44 @@ mod tests {
             normalize_match_title("Amélie.2001.1080p.torrent"),
             normalize_match_title("Amelie.2001.1080p")
         );
+    }
+
+    #[test]
+    fn resolve_relocate_target_supports_optional_category_placeholder_and_windows_paths() {
+        assert_eq!(
+            resolve_relocate_target("/data/torrents/seeding", Some("movies")),
+            "/data/torrents/seeding"
+        );
+        assert_eq!(
+            resolve_relocate_target("/data/torrents/seeding/{category}", Some("movies")),
+            "/data/torrents/seeding/movies"
+        );
+        assert_eq!(
+            resolve_relocate_target("/data/torrents/seeding/{category}", Some("../evil/cat")),
+            "/data/torrents/seeding/evilcat"
+        );
+        assert_eq!(
+            resolve_relocate_target("/data/torrents/seeding/{category}", None),
+            "/data/torrents/seeding"
+        );
+        assert_eq!(
+            relocate_base_dir("/data/torrents/seeding/{category}"),
+            "/data/torrents/seeding"
+        );
+        assert!(path_is_within(
+            r"D:\Seeding\Movies\Matrix.mkv",
+            r"d:\seeding\movies"
+        ));
+    }
+
+    #[test]
+    fn relocation_timeout_scales_with_size_and_clamps_bounds() {
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(relocation_timeout_minutes(0), 15);
+        assert_eq!(relocation_timeout_minutes(500 * 1024 * 1024), 15);
+        assert_eq!(relocation_timeout_minutes(60 * gib), 75);
+        assert_eq!(relocation_timeout_minutes(250 * gib), 180);
+        assert_eq!(relocation_moving_ceiling_minutes(0), 180);
+        assert_eq!(relocation_moving_ceiling_minutes(100 * gib), 345);
     }
 }

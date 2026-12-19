@@ -166,7 +166,7 @@ export function cloneProfileToAdvanced(
     `/api/v1/quality/profiles/${encodeURIComponent(id)}/clone-advanced`,
     {
       method: 'POST',
-      body: JSON.stringify(name ? { name } : {}),
+      body: name ? { name } : {},
     },
   );
 }
@@ -250,7 +250,7 @@ export function listSyncSources(): Promise<SyncSourceWithPolicy[]> {
 export function createSyncSource(body: SaveSyncSourceWithPolicy): Promise<SyncSourceWithPolicy> {
   return apiFetch<SyncSourceWithPolicy>('/api/v1/quality/sync-sources', {
     method: 'POST',
-    body: JSON.stringify(body),
+    body,
   });
 }
 
@@ -262,7 +262,7 @@ export function updateSyncSource(
     `/api/v1/quality/sync-sources/${encodeURIComponent(id)}`,
     {
       method: 'PATCH',
-      body: JSON.stringify(body),
+      body,
     },
   );
 }
@@ -276,7 +276,7 @@ export function updateQualitySyncSettings(
 ): Promise<QualitySyncSettingsResponse> {
   return apiFetch<QualitySyncSettingsResponse>('/api/v1/quality/sync-settings', {
     method: 'PUT',
-    body: JSON.stringify(body),
+    body,
   });
 }
 

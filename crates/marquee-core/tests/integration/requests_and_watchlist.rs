@@ -1890,6 +1890,42 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
         .await;
     assert!(matches!(req_err, Err(marquee_core::CoreError::Forbidden(_))));
 
+    // Creating a Plex invite while Plex Auth is disabled must be rejected (prevents passwordless lockout).
+    let plex_disabled_err = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Should Fail".to_string()),
+                role_id: Some(req_role_id),
+                allow_local: false,
+                allow_plex: true,
+                profile_overrides: vec![],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: None,
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(
+        plex_disabled_err,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // Enable Plex Auth so Plex invites can be created and redeemed.
+    let mut auth_cfg = rt.settings.get_auth().await.unwrap().settings;
+    auth_cfg.plex.enabled = true;
+    rt.settings
+        .update_auth(marquee_core::UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
     // 1. Admin creates a single-use Local + Plex invite with 4K grant + 3-movie quota.
     let inv = rt
         .invites

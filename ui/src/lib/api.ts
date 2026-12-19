@@ -86,6 +86,13 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   unauthorizedHandler = handler;
 }
 
+/** Triggers the registered unauthorized handler (e.g. when SSE detects a revoked session). */
+export function notifyUnauthorized(path = '/api/v1/events'): boolean {
+  if (!unauthorizedHandler) return false;
+  unauthorizedHandler(401, path);
+  return true;
+}
+
 export function isApiClientError(err: unknown, status?: number): err is ApiClientError {
   return err instanceof ApiClientError && (status === undefined || err.status === status);
 }

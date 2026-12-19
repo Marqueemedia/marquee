@@ -262,7 +262,9 @@ impl RequestService {
         requested_seasons: &[i32],
     ) -> Result<(MediaItemId, VersionTargetId, RequestStatus), CoreError> {
         // 1. Resolve or create the catalog media item (TMDB fetches strictly outside write_tx).
-        let media_item_id = self
+        //    If the item already exists (e.g. an `anime` show requested via Discover/Plex as `series`),
+        //    use the catalog row's actual `media_type` so routing matches the item's library type.
+        let (media_item_id, effective_media_type) = self
             .ensure_catalog_item_for_request(req, media_type, requested_seasons)
             .await?;
 
@@ -287,7 +289,7 @@ impl RequestService {
 
         let target_id = if let Some(vt) = existing_target {
             let tid = VersionTargetId::new(vt.id);
-            match media_type {
+            match effective_media_type {
                 MediaType::Movie => {
                     if !vt.monitored && vt.file_count == 0 {
                         let _ = self
@@ -332,7 +334,7 @@ impl RequestService {
             let dest = self
                 .resolve_destination_for_request(
                     media_item_id,
-                    media_type,
+                    effective_media_type,
                     quality_profile_id,
                     req.target_library_id.map(LibraryId::new),
                 )
@@ -368,7 +370,7 @@ impl RequestService {
             // when `monitor_future_seasons` is enabled (so upcoming seasons auto-monitor on
             // metadata refresh) or `MonitorPreset::None` otherwise, then explicitly monitor the
             // requested seasons immediately.
-            let monitor_preset = match media_type {
+            let monitor_preset = match effective_media_type {
                 MediaType::Movie => MonitorPreset::All,
                 MediaType::Series | MediaType::Anime => {
                     if requested_seasons.is_empty() {
@@ -407,7 +409,7 @@ impl RequestService {
                 .await?;
 
             let tid = created.summary.id;
-            if matches!(media_type, MediaType::Series | MediaType::Anime) {
+            if matches!(effective_media_type, MediaType::Series | MediaType::Anime) {
                 for &sn in requested_seasons {
                     self.targets.set_season_monitoring(tid, sn, true).await?;
                 }
@@ -465,7 +467,7 @@ impl RequestService {
         req: &media_requests::Model,
         media_type: MediaType,
         requested_seasons: &[i32],
-    ) -> Result<MediaItemId, CoreError> {
+    ) -> Result<(MediaItemId, MediaType), CoreError> {
         let provider = tmdb_provider_for(media_type);
         let existing_id = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
@@ -475,7 +477,13 @@ impl RequestService {
             .map(|row| MediaItemId::new(row.media_item_id));
 
         if let Some(mid) = existing_id {
-            return Ok(mid);
+            let actual_media_type =
+                marquee_db::entities::media_items::Entity::find_by_id(mid.as_i64())
+                    .one(self.db.read().conn())
+                    .await?
+                    .and_then(|m| MediaType::from_str(&m.media_type).ok())
+                    .unwrap_or(media_type);
+            return Ok((mid, actual_media_type));
         }
 
         // Best-effort TMDB fetch outside any DB transaction.
@@ -543,7 +551,7 @@ impl RequestService {
                     }
                 };
                 let detail = self.catalog.upsert_movie(input).await?;
-                Ok(detail.id)
+                Ok((detail.id, MediaType::Movie))
             }
             MediaType::Series | MediaType::Anime => {
                 let (tmdb_tv, season_eps): (
@@ -700,7 +708,7 @@ impl RequestService {
                         .sync_seasons_and_episodes(detail.id, seasons_in, None)
                         .await;
                 }
-                Ok(detail.id)
+                Ok((detail.id, detail.media_type))
             }
         }
     }

@@ -120,8 +120,21 @@ pub async fn load_hygiene_policy(config_store: &ConfigStore) -> Result<HygienePo
 
 pub async fn save_hygiene_policy(
     config_store: &ConfigStore,
-    policy: HygienePolicy,
+    mut policy: HygienePolicy,
 ) -> Result<HygienePolicy, CoreError> {
+    policy.packed_archive_wait_mins = policy.packed_archive_wait_mins.clamp(0, 1_440);
+    policy.blocked_filename_patterns = policy
+        .blocked_filename_patterns
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .collect();
+    policy.allowed_patterns = policy
+        .allowed_patterns
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .collect();
     config_store
         .set_json(CONFIG_KEY_HYGIENE_POLICY, &policy, 1)
         .await?;

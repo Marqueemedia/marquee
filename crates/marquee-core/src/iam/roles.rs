@@ -399,7 +399,45 @@ impl IamService {
                         )?;
                     }
                     let role_name = existing.name.clone();
-                    roles::Entity::delete_by_id(id.as_i64()).exec(tx).await?;
+                    let now = Utc::now();
+                    let role_invites = marquee_db::entities::user_invites::Entity::find()
+                        .filter(marquee_db::entities::user_invites::Column::RoleId.eq(id.as_i64()))
+                        .all(tx)
+                        .await?;
+                    let has_active_invite = role_invites.iter().any(|inv| {
+                        inv.revoked_at.is_none()
+                            && inv
+                                .expires_at
+                                .is_none_or(|exp| exp.with_timezone(&Utc) > now)
+                            && inv.max_uses.is_none_or(|m| inv.uses_count < m)
+                    });
+                    if has_active_invite {
+                        return Err(CoreError::Conflict(
+                            "Cannot delete role while active invites reference it. Revoke those invites first."
+                                .to_string(),
+                        ));
+                    }
+                    if !role_invites.is_empty() {
+                        marquee_db::entities::user_invites::Entity::delete_many()
+                            .filter(
+                                marquee_db::entities::user_invites::Column::RoleId.eq(id.as_i64()),
+                            )
+                            .exec(tx)
+                            .await?;
+                    }
+                    roles::Entity::delete_by_id(id.as_i64())
+                        .exec(tx)
+                        .await
+                        .map_err(|e| {
+                            if crate::error::is_foreign_key_violation(&e) {
+                                CoreError::Conflict(
+                                    "Cannot delete role because it is still referenced by existing records"
+                                        .to_string(),
+                                )
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
                     record_audit_tx(
                         tx,
                         actor_str.as_deref(),

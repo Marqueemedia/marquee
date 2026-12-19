@@ -218,7 +218,17 @@ impl QualityService {
                         .await?;
                     let res = quality_profiles::Entity::delete_by_id(id.as_i64())
                         .exec(tx)
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            if crate::error::is_foreign_key_violation(&e) {
+                                CoreError::Conflict(
+                                    "Cannot delete quality profile because it is referenced by existing media requests"
+                                        .to_string(),
+                                )
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
                     if res.rows_affected == 0 {
                         return Err(CoreError::NotFound(format!(
                             "Quality profile {} not found",

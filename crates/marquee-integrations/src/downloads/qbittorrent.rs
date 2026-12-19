@@ -9,7 +9,8 @@ use marquee_domain::{DownloadClientType, DownloadProtocol};
 
 use crate::downloads::{
     AddDownloadRequest, ClientConnection, ClientTestResult, QueueItem, TorrentFileEntry,
-    extract_magnet_infohash, extract_torrent_infohash, normalize_client_tags,
+    extract_magnet_infohash, extract_torrent_infohash, is_fatal_tracker_error,
+    normalize_client_tags,
 };
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, cache_secret_digest,
@@ -21,6 +22,16 @@ struct QbitTorrentFile {
     name: String,
     #[serde(default)]
     size: u64,
+}
+
+#[derive(Deserialize)]
+struct QbitTracker {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    status: i32,
+    #[serde(default)]
+    msg: String,
 }
 
 #[derive(Deserialize)]
@@ -531,6 +542,48 @@ pub async fn fetch_torrent_files(
         .collect())
 }
 
+pub async fn fetch_fatal_tracker_error(
+    http: &reqwest::Client,
+    factory: &HttpClientFactory,
+    conn: &ClientConnection,
+    external_id: &str,
+) -> Result<Option<String>> {
+    let hash = validate_qbit_hash(external_id)?;
+    let url = format!("{}/api/v2/torrents/trackers", clean_base(conn));
+    let (res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(http.get(&url).query(&[("hash", hash)]), a)
+    })
+    .await
+    .context("qBittorrent torrents/trackers request failed")?;
+    if !res.status().is_success() {
+        bail!(
+            "qBittorrent torrents/trackers returned HTTP {}",
+            res.status()
+        );
+    }
+    let trackers: Vec<QbitTracker> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .context("Invalid qBittorrent trackers JSON")?;
+    // Ignore pseudo-trackers (`** [DHT] **`, `** [PeX] **`, `** [LSD] **`).
+    let real_trackers: Vec<&QbitTracker> = trackers
+        .iter()
+        .filter(|t| {
+            let u = t.url.trim();
+            !u.is_empty() && !u.starts_with("**")
+        })
+        .collect();
+    // If any real tracker is actively working (status == 2), do not fail the torrent.
+    if real_trackers.is_empty() || real_trackers.iter().any(|t| t.status == 2) {
+        return Ok(None);
+    }
+    for t in real_trackers {
+        if is_fatal_tracker_error(&t.msg) {
+            return Ok(Some(t.msg.trim().to_string()));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn relocate_download(
     http: &reqwest::Client,
     factory: &HttpClientFactory,
@@ -539,7 +592,36 @@ pub async fn relocate_download(
     destination_path: &str,
 ) -> Result<()> {
     let hash = validate_qbit_hash(external_id)?;
-    let url = format!("{}/api/v2/torrents/setLocation", clean_base(conn));
+    let base = clean_base(conn);
+
+    // Disable Auto Torrent Management (Auto-TMM) for this torrent first. When Auto-TMM is
+    // enabled in qBittorrent (global default or category rule), `setLocation` is silently
+    // ignored or rejected.
+    let auto_tmm_url = format!("{base}/api/v2/torrents/setAutoManagement");
+    let (tmm_res, _) = send_authed(http, factory, conn, |a| {
+        apply_auth(
+            http.post(&auto_tmm_url)
+                .form(&[("hashes", hash), ("enable", "false")]),
+            a,
+        )
+    })
+    .await
+    .context("qBittorrent setAutoManagement failed")?;
+    if !tmm_res.status().is_success() {
+        if tmm_res.status() == StatusCode::NOT_FOUND {
+            tracing::debug!(
+                hash,
+                "qBittorrent setAutoManagement returned 404; proceeding directly to setLocation"
+            );
+        } else {
+            bail!(
+                "qBittorrent setAutoManagement returned HTTP {}",
+                tmm_res.status()
+            );
+        }
+    }
+
+    let url = format!("{base}/api/v2/torrents/setLocation");
     let (res, _) = send_authed(http, factory, conn, |a| {
         apply_auth(
             http.post(&url)
@@ -843,5 +925,119 @@ mod tests {
         remove_download(&http, &factory, &conn, v2_full, true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relocate_download_disables_auto_tmm_before_set_location() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let call_order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let order_tmm = Arc::clone(&call_order);
+        let order_loc = Arc::clone(&call_order);
+
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setAutoManagement"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("enable=false"))
+            .respond_with(move |_req: &Request| {
+                order_tmm.lock().unwrap().push("setAutoManagement");
+                ResponseTemplate::new(200)
+            })
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/setLocation"))
+            .and(body_string_contains(format!("hashes={hash}")))
+            .and(body_string_contains("location=%2Fdata%2Fseeding%2Fmovies"))
+            .respond_with(move |_req: &Request| {
+                order_loc.lock().unwrap().push("setLocation");
+                ResponseTemplate::new(200)
+            })
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        relocate_download(&http, &factory, &conn, hash, "/data/seeding/movies")
+            .await
+            .unwrap();
+        assert_eq!(
+            *call_order.lock().unwrap(),
+            vec!["setAutoManagement", "setLocation"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_fatal_tracker_error_detects_unregistered_only_when_no_tracker_works() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let dead_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let healthy_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/trackers"))
+            .and(query_param("hash", dead_hash))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "url": "** [DHT] **", "status": 2, "msg": "" },
+                { "url": "https://tracker.example/announce", "status": 4, "msg": "Unregistered torrent" }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/trackers"))
+            .and(query_param("hash", healthy_hash))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "url": "https://dead.example/announce", "status": 4, "msg": "Unregistered torrent" },
+                { "url": "https://good.example/announce", "status": 2, "msg": "" }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let conn = ClientConnection {
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: srv.uri(),
+            username: None,
+            secret: None,
+            ignore_tls_errors: false,
+            completed_path: None,
+        };
+        let factory = HttpClientFactory::new_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        assert_eq!(
+            fetch_fatal_tracker_error(&http, &factory, &conn, dead_hash)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Unregistered torrent")
+        );
+        assert_eq!(
+            fetch_fatal_tracker_error(&http, &factory, &conn, healthy_hash)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

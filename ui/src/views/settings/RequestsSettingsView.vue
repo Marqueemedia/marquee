@@ -589,7 +589,7 @@ onMounted(() => void loadAll());
           </button>
 
           <button
-            v-if="canManageIamUsers"
+            v-if="canManageIamUsers && auth.hasPermission('system.settings')"
             type="button"
             class="btn btn-sm"
             @click="plexImportOpen = true"

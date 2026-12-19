@@ -258,7 +258,7 @@ fn rollback_disk_transfer_sync(
                     ));
                 }
             }
-            TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+            TransferOutcome::Copied | TransferOutcome::Reflinked | TransferOutcome::Hardlinked => {
                 if let Err(e) = std::fs::remove_file(&extra.dest_abs)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -309,7 +309,7 @@ fn rollback_disk_transfer_sync(
                 ));
             }
         }
-        TransferOutcome::Copied | TransferOutcome::Hardlinked => {
+        TransferOutcome::Copied | TransferOutcome::Reflinked | TransferOutcome::Hardlinked => {
             if let Err(e) = std::fs::remove_file(dest_abs)
                 && e.kind() != std::io::ErrorKind::NotFound
             {

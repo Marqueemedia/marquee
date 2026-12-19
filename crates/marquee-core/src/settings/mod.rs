@@ -104,6 +104,24 @@ fn validate_and_normalize_automation(input: &mut AutomationSettings) -> Result<(
             Some("max_metadata_mins"),
         ));
     }
+    if input.min_download_speed_kbps < 0 || input.min_download_speed_kbps > 1_000_000 {
+        return Err(CoreError::validation(
+            "min_download_speed_kbps must be between 0 and 1000000",
+            Some("min_download_speed_kbps"),
+        ));
+    }
+    if input.max_download_eta_hours < 0 || input.max_download_eta_hours > 720 {
+        return Err(CoreError::validation(
+            "max_download_eta_hours must be between 0 and 720",
+            Some("max_download_eta_hours"),
+        ));
+    }
+    if input.stalled_max_progress_pct < 0 || input.stalled_max_progress_pct > 100 {
+        return Err(CoreError::validation(
+            "stalled_max_progress_pct must be between 0 and 100",
+            Some("stalled_max_progress_pct"),
+        ));
+    }
     if input.sweep_batch_size < 1 || input.sweep_batch_size > 500 {
         return Err(CoreError::validation(
             "sweep_batch_size must be between 1 and 500",

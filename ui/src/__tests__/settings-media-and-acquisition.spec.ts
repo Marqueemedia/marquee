@@ -138,7 +138,14 @@ vi.mock('@/api/mediaManagement', () => ({
     chmod_folder: '755',
   }),
   putMediaManagementConfig: vi.fn().mockImplementation((b) => Promise.resolve(b)),
-  getHygienePolicy: vi.fn().mockResolvedValue({ block_no_video_torrents: true, blocked_extensions: ['.exe'] }),
+  getHygienePolicy: vi.fn().mockResolvedValue({
+    block_no_video_torrents: true,
+    blocked_extensions: ['.exe', '.iso'],
+    blocked_filename_patterns: ['*codec*setup*'],
+    allowed_patterns: [],
+    block_packed_archives: false,
+    packed_archive_wait_mins: 45,
+  }),
   putHygienePolicy: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   listImportExclusions: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100, has_more: false }),
   getNamingReference: vi.fn().mockResolvedValue({
@@ -1107,12 +1114,79 @@ describe('Settings — Media & Acquisition', () => {
     await handlingTab!.trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('DOWNLOAD HYGIENE POLICY');
+    expect(wrapper.text()).toContain('Min Speed Floor');
+    expect(wrapper.text()).toContain('Max ETA Ceiling');
+    expect(wrapper.text()).toContain('H&R Progress Guard');
+    expect(wrapper.text()).toContain('Blocked Filename Patterns');
+    expect(wrapper.text()).toContain('Allowed Exceptions');
+    expect(wrapper.text()).toContain('Packed Archive Unpack Wait');
     const saveHygieneBtn = wrapper
       .findAll('button[type="submit"]')
       .find((b) => b.text().includes('Save Hygiene Policy'));
     expect(saveHygieneBtn).toBeDefined();
     await saveHygieneBtn!.element.closest('form')!.dispatchEvent(new Event('submit'));
     await flushPromises();
-    expect(mmApi.putHygienePolicy).toHaveBeenCalled();
+    expect(mmApi.putHygienePolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        block_no_video_torrents: true,
+        blocked_extensions: ['.exe', '.iso'],
+        blocked_filename_patterns: ['*codec*setup*'],
+        allowed_patterns: [],
+        block_packed_archives: false,
+        packed_archive_wait_mins: 45,
+      }),
+    );
+  });
+
+  it('hides Seed Relocate Path on rTorrent, removes local Browse on remote clients, and routes StorageTopologyCheck to downloads', async () => {
+    const { default: DownloadClientFormModal } = await import(
+      '@/components/settings/DownloadClientFormModal.vue'
+    );
+    const { healthSourceToSettingsRoute } =
+      await vi.importActual<typeof import('@/api/system')>('@/api/system');
+    expect(healthSourceToSettingsRoute('StorageTopologyCheck')).toBe('/settings/downloads');
+
+    const wrapper = mount(DownloadClientFormModal, {
+      props: { open: true, editing: null, initialType: 'qbittorrent', tags: [] },
+      attachTo: document.body,
+      global: { plugins: [i18n] },
+    });
+    await flushPromises();
+
+    // Expand Advanced Behavior & Seeding
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const advBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Advanced Behavior'),
+    );
+    expect(advBtn).toBeDefined();
+    advBtn!.click();
+    await flushPromises();
+
+    // qBittorrent shows remote Seed Relocate Path without local Browse button
+    expect(dialog.textContent).toContain('Seed Relocate Path — Remote Client Path');
+    expect(dialog.textContent).toContain('Auto-TMM');
+    const browseButtonsQbit = Array.from(dialog.querySelectorAll('button')).filter(
+      (b) => b.textContent?.trim() === 'Browse',
+    );
+    expect(browseButtonsQbit.length).toBe(0);
+
+    // Switching to rTorrent hides Seed Relocate Path completely
+    const rtorrentBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('rTorrent'),
+    );
+    expect(rtorrentBtn).toBeDefined();
+    rtorrentBtn!.click();
+    await flushPromises();
+    expect(dialog.textContent).not.toContain('Seed Relocate Path');
+
+    // Switching to Torrent Blackhole shows local Completed Downloads Folder with Browse
+    const blackholeBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Torrent Blackhole'),
+    );
+    expect(blackholeBtn).toBeDefined();
+    blackholeBtn!.click();
+    await flushPromises();
+    expect(dialog.textContent).toContain('Completed Downloads Folder');
+    wrapper.unmount();
   });
 });

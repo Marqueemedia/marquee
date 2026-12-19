@@ -251,7 +251,12 @@ pub async fn fetch_queue(
                 .map(str::to_string);
             let status_num = t.get("status").and_then(Value::as_i64).unwrap_or(0);
             let pct = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
-            let status = if err_code >= 3 {
+            let is_fatal_tracker = err_code == 2
+                && pct < 1.0
+                && err_str
+                    .as_deref()
+                    .is_some_and(crate::downloads::is_fatal_tracker_error);
+            let status = if err_code >= 3 || is_fatal_tracker {
                 "failed"
             } else {
                 match status_num {
@@ -343,7 +348,15 @@ pub async fn fetch_queue(
                 seeder_count,
                 remote_output_path: download_dir,
                 mapped_output_path: None,
-                error_message: if status == "failed" { err_str } else { None },
+                error_message: if status == "failed" {
+                    if is_fatal_tracker {
+                        err_str.map(|m| format!("Tracker error: {m}"))
+                    } else {
+                        err_str
+                    }
+                } else {
+                    None
+                },
             }
         })
         .collect())

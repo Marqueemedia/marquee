@@ -1,6 +1,6 @@
 use axum::{
     http::{StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Redirect},
 };
 
 const DOCS_HTML: &str = r#"<!doctype html>
@@ -9,37 +9,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Marquee v2 API Docs</title>
-  <style>
-    :root { color-scheme: dark; --bg:#0b0f17; --card:#121826; --border:#233047; --text:#e5ecf6; --muted:#94a3b8; --accent:#60a5fa; }
-    * { box-sizing: border-box; }
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
-    header { position:sticky; top:0; z-index:10; background:rgba(11,15,23,.95); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:14px 20px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
-    h1 { margin:0; font-size:18px; }
-    .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-    input, button, select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 10px; font-size:13px; }
-    button { cursor:pointer; background:#1d4ed8; border-color:#2563eb; font-weight:600; }
-    button.secondary { background:var(--card); border-color:var(--border); font-weight:500; }
-    main { max-width:1200px; margin:0 auto; padding:20px; }
-    .meta { color:var(--muted); font-size:13px; margin-bottom:16px; display:flex; gap:16px; flex-wrap:wrap; }
-    .meta a { color:var(--accent); text-decoration:none; }
-    .tag-group { margin-bottom:24px; }
-    .tag-title { font-size:15px; font-weight:700; margin:0 0 10px; color:#cbd5e1; border-bottom:1px solid var(--border); padding-bottom:6px; }
-    .endpoint { background:var(--card); border:1px solid var(--border); border-radius:10px; margin-bottom:8px; overflow:hidden; }
-    .ep-head { display:flex; gap:10px; align-items:center; padding:10px 14px; cursor:pointer; }
-    .method { font-size:11px; font-weight:700; padding:3px 7px; border-radius:6px; min-width:56px; text-align:center; text-transform:uppercase; }
-    .m-get { background:#065f46; color:#a7f3d0; }
-    .m-post { background:#1e40af; color:#bfdbfe; }
-    .m-put { background:#92400e; color:#fde68a; }
-    .m-patch { background:#5b21b6; color:#ddd6fe; }
-    .m-delete { background:#991b1b; color:#fecaca; }
-    .ep-path { font-family: ui-monospace, SFMono-Regular, monospace; font-size:13px; word-break:break-all; }
-    .ep-desc { color:var(--muted); font-size:12px; margin-left:auto; }
-    .ep-body { display:none; border-top:1px solid var(--border); padding:14px; font-size:13px; }
-    .endpoint.open .ep-body { display:block; }
-    pre { background:#070a10; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:320px; font-size:12px; }
-    textarea { width:100%; min-height:84px; background:#070a10; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px; font-family: ui-monospace, monospace; font-size:12px; }
-    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
-  </style>
+  <link rel="stylesheet" href="docs/app.css" />
 </head>
 <body>
   <header>
@@ -124,16 +94,16 @@ const DOCS_JS: &str = r#"(() => {
         const hasBody = Boolean(item.op.requestBody);
         body.innerHTML = `${paramsHtml}
           <div class="row">
-            <input class="try-path" style="flex:1;min-width:260px" value="${esc(item.path)}" />
+            <input class="try-path" value="${esc(item.path)}" />
             <button type="button" class="try-btn">Send ${item.method.toUpperCase()}</button>
           </div>
           ${hasBody ? '<textarea class="try-body" placeholder="JSON request body">{}</textarea>' : ''}
-          <pre class="try-out" style="display:none"></pre>`;
+          <pre class="try-out hidden"></pre>`;
 
         head.addEventListener('click', () => card.classList.toggle('open'));
         body.querySelector('.try-btn').addEventListener('click', async () => {
           const out = body.querySelector('.try-out');
-          out.style.display = 'block';
+          out.classList.remove('hidden');
           out.textContent = 'Sending...';
           try {
             const targetPath = body.querySelector('.try-path').value.trim();
@@ -173,11 +143,56 @@ const DOCS_JS: &str = r#"(() => {
 })();
 "#;
 
+const DOCS_CSS: &str = r#":root { color-scheme: dark; --bg:#0b0f17; --card:#121826; --border:#233047; --text:#e5ecf6; --muted:#94a3b8; --accent:#60a5fa; }
+* { box-sizing: border-box; }
+body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); }
+header { position:sticky; top:0; z-index:10; background:rgba(11,15,23,.95); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:14px 20px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
+h1 { margin:0; font-size:18px; }
+.controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+input, button, select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 10px; font-size:13px; }
+button { cursor:pointer; background:#1d4ed8; border-color:#2563eb; font-weight:600; }
+button.secondary { background:var(--card); border-color:var(--border); font-weight:500; }
+main { max-width:1200px; margin:0 auto; padding:20px; }
+.meta { color:var(--muted); font-size:13px; margin-bottom:16px; display:flex; gap:16px; flex-wrap:wrap; }
+.meta a { color:var(--accent); text-decoration:none; }
+.tag-group { margin-bottom:24px; }
+.tag-title { font-size:15px; font-weight:700; margin:0 0 10px; color:#cbd5e1; border-bottom:1px solid var(--border); padding-bottom:6px; }
+.endpoint { background:var(--card); border:1px solid var(--border); border-radius:10px; margin-bottom:8px; overflow:hidden; }
+.ep-head { display:flex; gap:10px; align-items:center; padding:10px 14px; cursor:pointer; }
+.method { font-size:11px; font-weight:700; padding:3px 7px; border-radius:6px; min-width:56px; text-align:center; text-transform:uppercase; }
+.m-get { background:#065f46; color:#a7f3d0; }
+.m-post { background:#1e40af; color:#bfdbfe; }
+.m-put { background:#92400e; color:#fde68a; }
+.m-patch { background:#5b21b6; color:#ddd6fe; }
+.m-delete { background:#991b1b; color:#fecaca; }
+.ep-path { font-family: ui-monospace, SFMono-Regular, monospace; font-size:13px; word-break:break-all; }
+.ep-desc { color:var(--muted); font-size:12px; margin-left:auto; }
+.ep-body { display:none; border-top:1px solid var(--border); padding:14px; font-size:13px; }
+.endpoint.open .ep-body { display:block; }
+pre { background:#070a10; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:320px; font-size:12px; }
+textarea { width:100%; min-height:84px; background:#070a10; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px; font-family: ui-monospace, monospace; font-size:12px; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+.try-path { flex:1; min-width:260px; }
+.try-out.hidden { display:none; }
+"#;
+
 pub async fn api_docs_html() -> impl IntoResponse {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         DOCS_HTML,
+    )
+}
+
+pub async fn api_docs_trailing_slash_redirect() -> impl IntoResponse {
+    Redirect::permanent("../docs")
+}
+
+pub async fn api_docs_css() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        DOCS_CSS,
     )
 }
 

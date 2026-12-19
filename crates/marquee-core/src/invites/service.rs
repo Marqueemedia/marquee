@@ -248,6 +248,19 @@ impl InviteService {
                 Some("allow_local"),
             ));
         }
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        if input.allow_plex && !auth_cfg.plex.enabled {
+            return Err(CoreError::validation(
+                "Plex authentication must be enabled in Auth Settings before allowing Plex sign-up on invites",
+                Some("allow_plex"),
+            ));
+        }
+        if input.allow_local && !auth_cfg.local_auth_enabled {
+            return Err(CoreError::validation(
+                "Local password authentication is disabled in Auth Settings",
+                Some("allow_local"),
+            ));
+        }
         if let Some(max_u) = input.max_uses
             && max_u <= 0
         {
@@ -523,13 +536,17 @@ impl InviteService {
         let status = compute_invite_status(&row, Utc::now());
         let remaining_uses = row.max_uses.map(|m| (m - row.uses_count).max(0));
 
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        let allow_local = row.allow_local && auth_cfg.local_auth_enabled;
+        let allow_plex = row.allow_plex && auth_cfg.plex.enabled;
+
         Ok(PublicInvitePreview {
-            valid: status == InviteStatus::Active,
+            valid: status == InviteStatus::Active && (allow_local || allow_plex),
             status,
             label: row.label,
             role_name,
-            allow_local: row.allow_local,
-            allow_plex: row.allow_plex,
+            allow_local,
+            allow_plex,
             expires_at: row.expires_at.map(|dt| dt.with_timezone(&Utc)),
             remaining_uses,
         })
@@ -542,6 +559,12 @@ impl InviteService {
         input: AcceptLocalInviteInput,
         audit: AuditContext,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        if !auth_cfg.local_auth_enabled {
+            return Err(CoreError::Forbidden(
+                "Local password authentication is disabled".into(),
+            ));
+        }
         let code = raw_code.trim();
         if code.is_empty() || code.len() > 128 {
             return Err(CoreError::NotFound("Invite not found".into()));
@@ -663,6 +686,12 @@ impl InviteService {
         if code.is_empty() || code.len() > 128 {
             return Err(CoreError::NotFound("Invite not found".into()));
         }
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        if !auth_cfg.plex.enabled {
+            return Err(CoreError::Forbidden(
+                "Plex authentication is disabled".into(),
+            ));
+        }
         let hash = sha256_hex(code);
         let row = user_invites::Entity::find()
             .filter(user_invites::Column::CodeHash.eq(&hash))
@@ -734,6 +763,12 @@ impl InviteService {
         let code = raw_code.trim();
         if code.is_empty() || code.len() > 128 {
             return Err(CoreError::NotFound("Invite not found".into()));
+        }
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        if !auth_cfg.plex.enabled {
+            return Err(CoreError::Forbidden(
+                "Plex authentication is disabled".into(),
+            ));
         }
         let hash = sha256_hex(code);
         let Some(pending) = self.plex_invite_pins.get(&pin_id).await else {

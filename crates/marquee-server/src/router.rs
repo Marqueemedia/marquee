@@ -412,7 +412,11 @@ fn build_router_with_concurrency_semaphore(
         .route("/api", get(marquee_arr_v3::api_version_info))
         .route("/api/", get(marquee_arr_v3::api_version_info))
         .route("/api/docs", get(crate::docs_ui::api_docs_html))
-        .route("/api/docs/", get(crate::docs_ui::api_docs_html))
+        .route(
+            "/api/docs/",
+            get(crate::docs_ui::api_docs_trailing_slash_redirect),
+        )
+        .route("/api/docs/app.css", get(crate::docs_ui::api_docs_css))
         .route("/api/docs/app.js", get(crate::docs_ui::api_docs_js))
         .route("/radarr/api", get(marquee_arr_v3::api_version_info))
         .route("/radarr/api/", get(marquee_arr_v3::api_version_info))

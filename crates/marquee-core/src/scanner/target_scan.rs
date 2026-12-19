@@ -351,7 +351,8 @@ impl ScannerService {
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
 
-        self.db
+        let changed_requests = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     let Some(target_row) =
@@ -359,7 +360,7 @@ impl ScannerService {
                             .one(tx)
                             .await?
                     else {
-                        return Ok::<_, CoreError>(());
+                        return Ok::<_, CoreError>(Vec::new());
                     };
 
                     for chunk in pruned_ids.chunks(SCAN_DB_BATCH_CHUNK) {
@@ -406,7 +407,10 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    Ok(())
+                    let changed_requests =
+                        crate::requests::reconcile::reconcile_requests_for_target_tx(tx, target_id)
+                            .await?;
+                    Ok(changed_requests)
                 })
             })
             .await?;
@@ -415,6 +419,13 @@ impl ScannerService {
             media_item_id: MediaItemId::new(ctx.media_item.id),
             reason: "scan.target_pruned".to_string(),
         });
+        for (request_id, user_id, status) in changed_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
         Ok(())
     }
 
@@ -579,7 +590,8 @@ impl ScannerService {
         let profile_tx = profile.clone();
         let ruleset_tx = Arc::clone(ruleset);
 
-        self.db
+        let changed_requests = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     let Some(target_row) =
@@ -618,7 +630,10 @@ impl ScannerService {
                         Some(ruleset_tx.as_ref()),
                     )
                     .await?;
-                    Ok::<_, CoreError>(())
+                    let changed_requests =
+                        crate::requests::reconcile::reconcile_requests_for_target_tx(tx, target_id)
+                            .await?;
+                    Ok::<_, CoreError>(changed_requests)
                 })
             })
             .await?;
@@ -627,6 +642,13 @@ impl ScannerService {
             media_item_id: MediaItemId::new(media_item.id),
             reason: "scan.target_updated".to_string(),
         });
+        for (request_id, user_id, status) in changed_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
         Ok(())
     }
 }

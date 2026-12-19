@@ -23,8 +23,8 @@ use super::types::{
 };
 use super::validation::{
     SQL_IN_CHUNK_SIZE, clean_opt, dedup_tag_ids, ensure_tags_exist, model_to_client_view,
-    model_to_mapping_view, normalize_category, validate_client_url, validate_optional_path,
-    validate_required_local_path, validate_required_name, validate_required_remote_path,
+    model_to_mapping_view, normalize_category, validate_client_url, validate_required_local_path,
+    validate_required_name, validate_required_remote_path, validate_seed_relocate_path,
 };
 use super::{AcquisitionService, aad_download_client};
 
@@ -111,7 +111,8 @@ impl AcquisitionService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let seed_relocate = validate_optional_path(
+        let seed_relocate = validate_seed_relocate_path(
+            input.client_type,
             input.seed_relocate_path.as_deref(),
             self.data_dir.as_deref(),
         )?;
@@ -206,7 +207,8 @@ impl AcquisitionService {
                     .encrypt_with_aad(raw.trim(), &aad_download_client(id.as_i64()))?,
             )),
         };
-        let seed_relocate = validate_optional_path(
+        let seed_relocate = validate_seed_relocate_path(
+            input.client_type,
             input.seed_relocate_path.as_deref(),
             self.data_dir.as_deref(),
         )?;

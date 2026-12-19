@@ -73,6 +73,8 @@ const automationBase = ref<AutomationSettingsDto | null>(null);
 const savingHandling = ref(false);
 const hygiene = ref<HygienePolicy | null>(null);
 const blockedExtText = ref('');
+const blockedPatternsText = ref('');
+const allowedPatternsText = ref('');
 const savingHygiene = ref(false);
 const handling = reactive({
   cdh_interval_seconds: 60,
@@ -83,6 +85,9 @@ const handling = reactive({
   stalled_cleanup_enabled: false,
   max_stalled_mins: 180,
   max_metadata_mins: 60,
+  min_download_speed_kbps: 0,
+  max_download_eta_hours: 0,
+  stalled_max_progress_pct: 95,
 });
 
 const tabs = computed(() => [
@@ -106,8 +111,16 @@ async function loadAll(): Promise<void> {
     mappings.value = m;
     tags.value = tagList;
     if (hyg) {
-      hygiene.value = hyg;
+      hygiene.value = {
+        ...hyg,
+        blocked_filename_patterns: hyg.blocked_filename_patterns ?? [],
+        allowed_patterns: hyg.allowed_patterns ?? [],
+        block_packed_archives: hyg.block_packed_archives ?? false,
+        packed_archive_wait_mins: hyg.packed_archive_wait_mins ?? 45,
+      };
       blockedExtText.value = hyg.blocked_extensions.join(', ');
+      blockedPatternsText.value = (hyg.blocked_filename_patterns ?? []).join(', ');
+      allowedPatternsText.value = (hyg.allowed_patterns ?? []).join(', ');
     }
     if (auto) {
       automationBase.value = auto;
@@ -117,8 +130,11 @@ async function loadAll(): Promise<void> {
       handling.default_seed_time_limit_mins = auto.default_seed_time_limit_mins ?? null;
       handling.auto_blocklist_on_failure = auto.auto_blocklist_on_failure;
       handling.stalled_cleanup_enabled = auto.stalled_cleanup_enabled ?? false;
-      handling.max_stalled_mins = auto.max_stalled_mins ?? 120;
-      handling.max_metadata_mins = auto.max_metadata_mins ?? 15;
+      handling.max_stalled_mins = auto.max_stalled_mins ?? 180;
+      handling.max_metadata_mins = auto.max_metadata_mins ?? 60;
+      handling.min_download_speed_kbps = auto.min_download_speed_kbps ?? 0;
+      handling.max_download_eta_hours = auto.max_download_eta_hours ?? 0;
+      handling.stalled_max_progress_pct = auto.stalled_max_progress_pct ?? 95;
     }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load download clients.';
@@ -251,8 +267,17 @@ async function saveHandling(): Promise<void> {
           : null,
       auto_blocklist_on_failure: handling.auto_blocklist_on_failure,
       stalled_cleanup_enabled: handling.stalled_cleanup_enabled,
-      max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 120, { min: 1, max: 43200 }),
-      max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 15, { min: 1, max: 10080 }),
+      max_stalled_mins: toFiniteInt(handling.max_stalled_mins, 180, { min: 1, max: 43200 }),
+      max_metadata_mins: toFiniteInt(handling.max_metadata_mins, 60, { min: 1, max: 10080 }),
+      min_download_speed_kbps: toFiniteInt(handling.min_download_speed_kbps, 0, {
+        min: 0,
+        max: 1000000,
+      }),
+      max_download_eta_hours: toFiniteInt(handling.max_download_eta_hours, 0, { min: 0, max: 720 }),
+      stalled_max_progress_pct: toFiniteInt(handling.stalled_max_progress_pct, 95, {
+        min: 0,
+        max: 100,
+      }),
       cross_seed_api_key: null,
     });
     automationBase.value = saved;
@@ -276,8 +301,23 @@ async function saveHygiene(): Promise<void> {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
+      blocked_filename_patterns: blockedPatternsText.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      allowed_patterns: allowedPatternsText.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      block_packed_archives: Boolean(hygiene.value.block_packed_archives),
+      packed_archive_wait_mins: toFiniteInt(hygiene.value.packed_archive_wait_mins, 45, {
+        min: 0,
+        max: 1440,
+      }),
     });
     blockedExtText.value = hygiene.value.blocked_extensions.join(', ');
+    blockedPatternsText.value = (hygiene.value.blocked_filename_patterns ?? []).join(', ');
+    allowedPatternsText.value = (hygiene.value.allowed_patterns ?? []).join(', ');
     feedback.value = 'Download hygiene policy saved.';
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to save hygiene policy.';
@@ -551,7 +591,7 @@ onMounted(() => void loadAll());
             </label>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <label class="block space-y-1">
               <span class="micro-label">Max Stalled Time (min)</span>
               <input v-model.number="handling.max_stalled_mins" type="number" min="1" max="43200" class="field font-mono text-base sm:text-sm" />
@@ -560,7 +600,22 @@ onMounted(() => void loadAll());
               <span class="micro-label">Max Metadata Wait (min)</span>
               <input v-model.number="handling.max_metadata_mins" type="number" min="1" max="10080" class="field font-mono text-base sm:text-sm" />
             </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Min Speed Floor (KB/s)</span>
+              <input v-model.number="handling.min_download_speed_kbps" type="number" min="0" max="1000000" class="field font-mono text-base sm:text-sm" placeholder="0 = off" />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">Max ETA Ceiling (hrs)</span>
+              <input v-model.number="handling.max_download_eta_hours" type="number" min="0" max="720" class="field font-mono text-base sm:text-sm" placeholder="0 = off" />
+            </label>
+            <label class="block space-y-1">
+              <span class="micro-label">H&amp;R Progress Guard (%)</span>
+              <input v-model.number="handling.stalled_max_progress_pct" type="number" min="0" max="100" class="field font-mono text-base sm:text-sm" />
+            </label>
           </div>
+          <p class="text-[11px] text-muted">
+            Stalled &amp; slow eviction skips downloads at or above the H&amp;R Progress Guard (100% disables the cap) and requires sustained speed recovery before resetting timers. Fatal tracker errors (unregistered/deleted/banned) fail fast automatically.
+          </p>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-border">
             <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
@@ -585,6 +640,8 @@ onMounted(() => void loadAll());
       <FileHygieneTab
         v-if="hygiene"
         v-model:blocked-ext-text="blockedExtText"
+        v-model:blocked-patterns-text="blockedPatternsText"
+        v-model:allowed-patterns-text="allowedPatternsText"
         :hygiene="hygiene"
         :saving="savingHygiene"
         @save="saveHygiene"

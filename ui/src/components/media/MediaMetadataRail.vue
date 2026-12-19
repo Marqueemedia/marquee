@@ -17,10 +17,12 @@ const props = withDefaults(
     activeTarget: VersionTargetDetailResponse | null;
     recycleBinPath?: string | null;
     readOnlyMode?: boolean;
+    showStorage?: boolean;
   }>(),
   {
     recycleBinPath: null,
     readOnlyMode: false,
+    showStorage: true,
   },
 );
 
@@ -304,7 +306,7 @@ function formatMinAvailability(val: string | null | undefined): string {
     </section>
 
     <!-- Storage & Footprint -->
-    <section class="border border-border bg-card rounded-ui overflow-hidden">
+    <section v-if="showStorage" class="border border-border bg-card rounded-ui overflow-hidden">
       <header class="border-b border-border bg-obi px-3.5 py-2">
         <span class="micro-label">STORAGE &amp; FOOTPRINT</span>
       </header>

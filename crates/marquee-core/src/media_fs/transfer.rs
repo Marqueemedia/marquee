@@ -22,6 +22,7 @@ pub enum TransferMode {
 #[serde(rename_all = "snake_case")]
 pub enum TransferOutcome {
     Hardlinked,
+    Reflinked,
     Copied,
     Moved,
     AlreadyInPlace,
@@ -297,20 +298,30 @@ fn atomic_transfer_file_inner(
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                let actual = copy_to_tmp_and_rename(
+                let (actual, reflinked) = copy_to_tmp_and_rename(
                     src,
                     &tmp,
                     dest,
                     false,
                     allow_enametoolong_fallback,
                 )?;
-                (TransferOutcome::Copied, actual)
+                let outcome = if reflinked {
+                    TransferOutcome::Reflinked
+                } else {
+                    TransferOutcome::Copied
+                };
+                (outcome, actual)
             }
         },
         TransferMode::Copy => {
-            let actual =
+            let (actual, reflinked) =
                 copy_to_tmp_and_rename(src, &tmp, dest, false, allow_enametoolong_fallback)?;
-            (TransferOutcome::Copied, actual)
+            let outcome = if reflinked {
+                TransferOutcome::Reflinked
+            } else {
+                TransferOutcome::Copied
+            };
+            (outcome, actual)
         }
         TransferMode::Move => {
             let mut move_dest = dest.to_path_buf();
@@ -368,7 +379,29 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<u64, CoreError> {
+#[cfg(target_os = "linux")]
+fn try_ficlone(src_file: &std::fs::File, dest_file: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)` = 0x4004_9409 across Linux architectures).
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: Both descriptors are valid open files owned by the caller for the duration of this
+    // ioctl; `FICLONE` accepts `src_fd` by value as `c_int` and leaves both files valid on error.
+    let rc = unsafe {
+        libc::ioctl(
+            dest_file.as_raw_fd(),
+            FICLONE as _,
+            src_file.as_raw_fd() as libc::c_int,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_ficlone(_src_file: &std::fs::File, _dest_file: &std::fs::File) -> bool {
+    false
+}
+
+fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<(u64, bool), CoreError> {
     let expected_len = std::fs::metadata(src)
         .map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
@@ -393,16 +426,32 @@ fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<u64, 
                 tmp.display()
             ))
         })?;
-    // On Linux, `std::io::copy` between two `std::fs::File` handles specializes to
-    // `copy_file_range(2)`, preserving instant zero-space CoW reflinks on Btrfs, XFS,
-    // OpenZFS 2.2+, and NFSv4.2 while keeping `create_new(true)` symlink safety.
-    let copied = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed copying '{}' to temp '{}': {e}",
-            src.display(),
-            tmp.display()
-        ))
-    })?;
+    // Attempt an explicit zero-copy CoW reflink (`FICLONE`) first on Linux so Btrfs, XFS
+    // (`reflink=1`), and same-dataset OpenZFS 2.2+ report `TransferOutcome::Reflinked`.
+    // When `FICLONE` is unavailable or returns `EXDEV` (e.g. OpenZFS 2.2+ cross-dataset same-pool
+    // block cloning or NFSv4.2), fall back to `std::io::copy`, which specializes to
+    // `copy_file_range(2)` on Linux while preserving `create_new(true)` symlink safety.
+    let (copied, reflinked) = if expected_len > 0 && try_ficlone(&src_file, &tmp_file) {
+        let cloned_len = tmp_file
+            .metadata()
+            .map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!(
+                    "Failed reading cloned temp metadata '{}': {e}",
+                    tmp.display()
+                ))
+            })?
+            .len();
+        (cloned_len, true)
+    } else {
+        let n = std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!(
+                "Failed copying '{}' to temp '{}': {e}",
+                src.display(),
+                tmp.display()
+            ))
+        })?;
+        (n, false)
+    };
     verify_copied_length(src, expected_len, copied)?;
     if sync_file {
         tmp_file.sync_all().map_err(|e| {
@@ -412,7 +461,7 @@ fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<u64, 
             ))
         })?;
     }
-    Ok(copied)
+    Ok((copied, reflinked))
 }
 
 fn verify_copied_length(src: &Path, expected_len: u64, copied_len: u64) -> Result<(), CoreError> {
@@ -431,14 +480,15 @@ fn copy_to_tmp_and_rename(
     dest: &Path,
     sync_file: bool,
     allow_enametoolong_fallback: bool,
-) -> Result<PathBuf, CoreError> {
-    copy_to_tmp_verified(src, tmp, sync_file)?;
-    rename_with_retry_and_fallback(
+) -> Result<(PathBuf, bool), CoreError> {
+    let (_, reflinked) = copy_to_tmp_verified(src, tmp, sync_file)?;
+    let actual = rename_with_retry_and_fallback(
         tmp,
         dest,
         allow_enametoolong_fallback,
         "Failed renaming temp",
-    )
+    )?;
+    Ok((actual, reflinked))
 }
 
 fn cross_device_copy_and_unlink(
@@ -447,7 +497,7 @@ fn cross_device_copy_and_unlink(
     dest: &Path,
     allow_enametoolong_fallback: bool,
 ) -> Result<PathBuf, CoreError> {
-    let actual_dest =
+    let (actual_dest, _) =
         copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback)?;
     if let Err(rm_err) = std::fs::remove_file(src) {
         let _ = std::fs::remove_file(&actual_dest);
@@ -727,7 +777,10 @@ mod tests {
         std::os::unix::fs::symlink(&src, &dest).unwrap();
 
         let outcome = atomic_transfer_file(&src, &dest, TransferMode::Copy, None).unwrap();
-        assert_eq!(outcome, TransferOutcome::Copied);
+        assert!(matches!(
+            outcome,
+            TransferOutcome::Copied | TransferOutcome::Reflinked
+        ));
         assert!(!std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink());
     }
 
@@ -813,12 +866,20 @@ mod tests {
         assert_eq!(src_mode, 0o600, "hardlink must not mutate seeding source mode");
         assert_eq!(hl_mode, 0o600, "hardlink shares inode mode without chmod");
 
-        // Regular copy still applies requested file permissions.
+        // Regular copy (or CoW reflink with independent inode) still applies requested file permissions.
         let cp_outcome =
             atomic_transfer_file(&src, &dest_cp, TransferMode::Copy, Some(("755", "644"))).unwrap();
-        assert_eq!(cp_outcome, TransferOutcome::Copied);
+        assert!(matches!(
+            cp_outcome,
+            TransferOutcome::Copied | TransferOutcome::Reflinked
+        ));
         let cp_mode = std::fs::metadata(&dest_cp).unwrap().permissions().mode() & 0o777;
         assert_eq!(cp_mode, 0o644);
+        assert_eq!(
+            std::fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "copy/reflink must keep source inode permissions untouched"
+        );
     }
 
     #[test]
@@ -855,7 +916,10 @@ mod tests {
         let dest = tmp.path().join(&long_name);
         let (outcome, actual_dest) =
             atomic_transfer_file_with_fallback(&src, &dest, TransferMode::Copy, None).unwrap();
-        assert_eq!(outcome, TransferOutcome::Copied);
+        assert!(matches!(
+            outcome,
+            TransferOutcome::Copied | TransferOutcome::Reflinked
+        ));
         let actual_name = actual_dest.file_name().unwrap().to_str().unwrap();
         assert!(actual_name.len() <= ECRYPTFS_FALLBACK_MAX_BYTES);
         assert!(actual_name.ends_with(".mkv"));

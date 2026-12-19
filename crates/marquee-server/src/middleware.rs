@@ -645,8 +645,17 @@ pub async fn csrf_guard_middleware(
         let matches_effective = effective_origin
             .as_deref()
             .is_some_and(|e| e.eq_ignore_ascii_case(&origin));
+        // Allow zero-config TLS-terminating reverse proxies (where PUBLIC_URL and TRUSTED_PROXIES
+        // are not yet configured, so effective_origin is `http://<host>` while the browser sends
+        // `Origin: https://<host>`). Once PUBLIC_URL is configured, strict origin matching applies.
+        // Never allow an HTTPS -> HTTP downgrade or a different host.
+        let matches_https_upgrade = proxy.public_origin.is_none()
+            && effective_origin
+                .as_deref()
+                .and_then(|e| e.strip_prefix("http://"))
+                .is_some_and(|host| format!("https://{host}").eq_ignore_ascii_case(&origin));
 
-        if !matches_public && !matches_effective {
+        if !matches_public && !matches_effective && !matches_https_upgrade {
             return reject_csrf(
                 &state,
                 &method,

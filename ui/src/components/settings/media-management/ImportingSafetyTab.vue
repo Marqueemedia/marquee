@@ -144,7 +144,7 @@ const showRecycleBrowser = ref(false);
           <div class="min-w-0 space-y-0.5">
             <div class="text-xs font-semibold text-fg">Warn When Hardlink Falls Back to Copy</div>
             <p class="text-xs text-muted">
-              Surface a health warning when a completed download cannot be hardlinked across filesystems and must be copied instead.
+              Record a warning when a completed download cannot be hardlinked or zero-copy reflinked and must fall back to a full byte-for-byte copy.
             </p>
           </div>
         </label>

@@ -49,6 +49,46 @@ pub fn is_blackhole(client_type: DownloadClientType) -> bool {
     )
 }
 
+/// Returns true if the download client supports pre-import torrent relocation
+/// (`seed_relocate_path`) via its remote API.
+pub fn supports_relocate(client_type: DownloadClientType) -> bool {
+    matches!(
+        client_type,
+        DownloadClientType::Qbittorrent
+            | DownloadClientType::Transmission
+            | DownloadClientType::Deluge
+    )
+}
+
+/// Returns true if a tracker status/error message indicates a permanent, release-specific
+/// tracker rejection (e.g. unregistered, deleted, banned, trumped, nuked, or duplicate torrent).
+/// Deliberately ignores transient network/timeout/HTTP errors and passkey/auth issues so good
+/// releases are never blocklisted due to connectivity or account configuration problems.
+pub fn is_fatal_tracker_error(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const FATAL_PATTERNS: &[&str] = &[
+        "unregistered torrent",
+        "torrent not registered",
+        "torrent is not registered",
+        "torrent not found",
+        "info_hash not found",
+        "infohash not found",
+        "torrent has been deleted",
+        "torrent deleted",
+        "torrent has been banned",
+        "torrent banned",
+        "banned torrent",
+        "torrent trumped",
+        "release trumped",
+        "torrent nuked",
+        "duplicate torrent",
+    ];
+    FATAL_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 #[derive(Clone)]
 pub struct ClientConnection {
     pub client_type: DownloadClientType,
@@ -200,6 +240,11 @@ pub trait DownloadClient: Send + Sync {
     /// window (e.g. busy SABnzbd/NZBGet servers with >150 history entries).
     async fn lookup_missing_ids(&self, _external_ids: &[String]) -> Result<Vec<QueueItem>> {
         Ok(Vec::new())
+    }
+    /// Inspect tracker status for a stalled/incomplete torrent and return a fatal tracker error
+    /// message if all trackers rejected the release permanently (e.g. unregistered/deleted/banned).
+    async fn tracker_error(&self, _external_id: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 }
 
@@ -582,6 +627,22 @@ impl DownloadClient for HttpDownloadClient {
                 .await
             }
             _ => Ok(Vec::new()),
+        }
+    }
+
+    async fn tracker_error(&self, external_id: &str) -> Result<Option<String>> {
+        match self.conn.client_type {
+            DownloadClientType::Qbittorrent => {
+                let http = self.client()?;
+                qbittorrent::fetch_fatal_tracker_error(
+                    &http,
+                    &self.http_factory,
+                    &self.conn,
+                    external_id,
+                )
+                .await
+            }
+            _ => Ok(None),
         }
     }
 }

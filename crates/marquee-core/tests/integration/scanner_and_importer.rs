@@ -505,7 +505,7 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
     assert!(!res1.is_upgrade);
     assert!(matches!(
         res1.transfer_outcome,
-        TransferOutcome::Hardlinked | TransferOutcome::Copied
+        TransferOutcome::Hardlinked | TransferOutcome::Reflinked | TransferOutcome::Copied
     ));
     assert!(res1.destination_path.exists());
     assert!(res1.relative_path.contains("Blade Runner (1982)"));
@@ -542,7 +542,10 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
         .unwrap();
 
     assert!(res2.is_upgrade);
-    assert_eq!(res2.transfer_outcome, TransferOutcome::Copied);
+    assert!(matches!(
+        res2.transfer_outcome,
+        TransferOutcome::Copied | TransferOutcome::Reflinked
+    ));
     assert!(res2.destination_path.exists());
     assert_eq!(res2.replaced_files, vec![res1.relative_path.clone()]);
     assert_eq!(res2.recycled_paths.len(), 1);
@@ -3116,6 +3119,7 @@ async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
         .update_hygiene_policy(marquee_domain::hygiene::HygienePolicy {
             blocked_extensions: vec![],
             block_no_video_torrents: false,
+            ..marquee_domain::hygiene::HygienePolicy::default()
         })
         .await
         .unwrap();

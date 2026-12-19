@@ -147,14 +147,17 @@ export interface QueueTelemetrySummary {
 }
 
 /**
- * Maps a backend health-check `source` (see `marquee-core/src/system.rs`:
+ * Maps a backend health-check `source` (see `marquee-core/src/system/mod.rs`:
  * `RootFolderCheck`, `DownloadClientCheck`, `IndexerCheck`, `MediaServerCheck`,
- * `OutboxCheck`, `MetadataCheck`, `MediaInfoCheck`) to the settings page that fixes it.
+ * `OutboxCheck`, `MetadataCheck`, `MediaInfoCheck`, `StorageTopologyCheck`)
+ * to the settings page that fixes it.
  */
 export function healthSourceToSettingsRoute(source: string): string {
   const s = source.toLowerCase();
   if (s.includes('indexer')) return '/settings/indexers';
-  if (s.includes('downloadclient') || s.includes('download')) return '/settings/downloads';
+  if (s.includes('downloadclient') || s.includes('download') || s.includes('storagetopology')) {
+    return '/settings/downloads';
+  }
   if (s.includes('mediaserver')) return '/settings/media-servers';
   if (s.includes('notification') || s.includes('outbox')) return '/settings/notifications';
   if (s.includes('metadata') || s.includes('tmdb') || s.includes('tvdb') || s.includes('anime')) {

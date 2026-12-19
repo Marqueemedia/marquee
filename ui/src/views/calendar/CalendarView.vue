@@ -565,7 +565,7 @@ onMounted(() => void loadCalendar());
       title="Rotate iCal Feed Token"
       message="Rotating the iCal feed token will immediately invalidate all previously copied calendar subscription URLs. Existing calendar apps will need to re-subscribe with the new URL."
       confirm-label="Rotate Token"
-      tone="danger"
+      danger
       :busy="rotatingToken"
       :error="rotateError"
       @close="

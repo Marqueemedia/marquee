@@ -23,7 +23,7 @@ import {
   type QueueTelemetrySummary,
   type SystemHealthIssue,
 } from '@/api/system';
-import { ApiClientError, apiUrl } from '@/lib/api';
+import { ApiClientError, apiUrl, notifyUnauthorized } from '@/lib/api';
 import { useAuthStore } from './auth';
 import { useJobsStore } from './jobs';
 
@@ -193,7 +193,7 @@ export const useShellStore = defineStore('shell', () => {
 
   async function refreshLibraries(): Promise<void> {
     const auth = useAuthStore();
-    if (!auth.isAuthenticated) return;
+    if (!auth.isAuthenticated || !auth.hasPermission('library.view')) return;
     if (auth.demoPreview) {
       libraries.value = DEMO_LIBRARIES;
       virtualLibraries.value = DEMO_VIRTUAL_LIBRARIES;
@@ -309,7 +309,9 @@ export const useShellStore = defineStore('shell', () => {
       await getCurrentUser();
     } catch (err) {
       if (gen === telemetryGeneration && err instanceof ApiClientError && err.status === 401) {
-        useAuthStore().handleSessionExpired();
+        if (!notifyUnauthorized('/api/v1/events')) {
+          useAuthStore().handleSessionExpired();
+        }
       }
     } finally {
       verifyingAuthOnError = false;

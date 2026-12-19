@@ -1,13 +1,13 @@
 mod backups;
 mod logs;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -17,17 +17,23 @@ use marquee_db::{
     DbPools,
     entities::{
         download_clients, indexers, jobs, libraries, media_files, media_items, media_servers,
-        outbox_events, root_folders, sessions, tracked_downloads, version_targets,
+        outbox_events, remote_path_mappings, root_folders, sessions, tracked_downloads,
+        version_targets,
     },
 };
-use marquee_domain::{JobState, OutboxState};
+use marquee_domain::{DownloadClientType, DownloadProtocol, JobState, OutboxState};
+use marquee_integrations::downloads::{
+    RemotePathMappingRule, apply_remote_path_mappings, client_protocol, is_blackhole,
+    remote_path_mapping_matches_client, supports_relocate,
+};
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::mediainfo::ffprobe_available;
 
+use crate::acquisition::cdh::relocate_base_dir;
 use crate::config_store::ConfigStore;
 use crate::crypto::SecretKeySource;
 use crate::error::CoreError;
-use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
+use crate::media_fs::{OUTBOX_TOPIC_NOTIFICATION_DISPATCH, load_media_management_config};
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::SettingsService;
 
@@ -224,14 +230,15 @@ impl SystemService {
 
         // 1. Root folders accessibility
         let folders = root_folders::Entity::find().all(conn).await?;
-        if folders.is_empty() {
+        let root_folder_paths: Vec<String> = folders.iter().map(|rf| rf.path.clone()).collect();
+        if root_folder_paths.is_empty() {
             checks.push(HealthCheckItem {
                 source: "RootFolderCheck".to_string(),
                 severity: HealthSeverity::Warning,
                 message: "No root folders are configured yet.".to_string(),
             });
         } else {
-            let folder_paths: Vec<String> = folders.into_iter().map(|rf| rf.path).collect();
+            let folder_paths = root_folder_paths.clone();
             let missing_paths = tokio::task::spawn_blocking(move || {
                 folder_paths
                     .into_iter()
@@ -358,7 +365,111 @@ impl SystemService {
             });
         }
 
+        // 7. Non-destructive storage topology & hardlink-boundary diagnostics
+        let media_cfg = load_media_management_config(&self.config).await?;
+        let rpm_rows = remote_path_mappings::Entity::find()
+            .order_by_asc(remote_path_mappings::Column::Id)
+            .all(conn)
+            .await?;
+        let mapping_rules: Vec<RemotePathMappingRule> = rpm_rows
+            .into_iter()
+            .map(|r| RemotePathMappingRule {
+                host: r.host,
+                remote_path: r.remote_path,
+                local_path: r.local_path,
+            })
+            .collect();
+        let topology_checks = self
+            .run_storage_topology_checks(
+                &root_folder_paths,
+                &clients,
+                &mapping_rules,
+                media_cfg.use_hardlinks,
+            )
+            .await?;
+        checks.extend(topology_checks);
+
         Ok(checks)
+    }
+
+    async fn run_storage_topology_checks(
+        &self,
+        root_folder_paths: &[String],
+        clients: &[download_clients::Model],
+        mappings: &[RemotePathMappingRule],
+        use_hardlinks: bool,
+    ) -> Result<Vec<HealthCheckItem>, CoreError> {
+        let client_inputs: Vec<TopologyClientInput> = clients
+            .iter()
+            .filter_map(|c| {
+                let ctype = c.client_type.parse::<DownloadClientType>().ok()?;
+                let cid_str = c.id.to_string();
+                let seed_relocate_raw = c
+                    .seed_relocate_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mapped_relocate_path = seed_relocate_raw.as_deref().map(|raw| {
+                    let base = relocate_base_dir(raw);
+                    if is_blackhole(ctype) {
+                        base
+                    } else {
+                        apply_remote_path_mappings(&c.base_url, &cid_str, &base, mappings)
+                    }
+                });
+                let mapped_download_paths: Vec<String> = if is_blackhole(ctype) {
+                    vec![
+                        mapped_relocate_path
+                            .clone()
+                            .unwrap_or_else(|| c.base_url.trim().to_string()),
+                    ]
+                } else {
+                    mappings
+                        .iter()
+                        .filter(|m| {
+                            remote_path_mapping_matches_client(&m.host, &c.base_url, &cid_str)
+                        })
+                        .map(|m| m.local_path.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                };
+                Some(TopologyClientInput {
+                    name: c.name.clone(),
+                    client_type: ctype,
+                    seed_relocate_raw,
+                    mapped_relocate_path,
+                    mapped_download_paths,
+                })
+            })
+            .collect();
+
+        let mut paths_to_probe: BTreeSet<String> = BTreeSet::new();
+        for rf in root_folder_paths {
+            paths_to_probe.insert(rf.clone());
+        }
+        for c in &client_inputs {
+            if let Some(ref p) = c.mapped_relocate_path {
+                paths_to_probe.insert(p.clone());
+            }
+            for p in &c.mapped_download_paths {
+                paths_to_probe.insert(p.clone());
+            }
+        }
+
+        let probe_list: Vec<String> = paths_to_probe.into_iter().collect();
+        let dev_map = tokio::task::spawn_blocking(move || probe_path_devices(&probe_list))
+            .await
+            .map_err(|e| {
+                CoreError::Internal(anyhow::anyhow!("storage topology probe panicked: {e}"))
+            })?;
+
+        Ok(evaluate_storage_topology(
+            root_folder_paths,
+            &client_inputs,
+            &dev_map,
+            use_hardlinks,
+        ))
     }
 
     /// Evaluate system health and emit a deduplicated `health_issue` outbox notification when
@@ -652,6 +763,166 @@ impl SystemService {
     }
 }
 
+struct TopologyClientInput {
+    name: String,
+    client_type: DownloadClientType,
+    seed_relocate_raw: Option<String>,
+    mapped_relocate_path: Option<String>,
+    mapped_download_paths: Vec<String>,
+}
+
+fn probe_path_devices(paths: &[String]) -> BTreeMap<String, u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut out = BTreeMap::new();
+        for p in paths {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(trimmed) {
+                out.insert(p.clone(), meta.dev());
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        BTreeMap::new()
+    }
+}
+
+fn is_unraid_user_share(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    norm == "/mnt/user"
+        || norm.starts_with("/mnt/user/")
+        || norm == "/mnt/user0"
+        || norm.starts_with("/mnt/user0/")
+}
+
+fn is_unraid_disk_or_cache_share(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/");
+    if norm == "/mnt/cache" || norm.starts_with("/mnt/cache/") {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix("/mnt/disk") {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            return tail.is_empty() || tail.starts_with('/');
+        }
+    }
+    false
+}
+
+fn evaluate_storage_topology(
+    root_folder_paths: &[String],
+    clients: &[TopologyClientInput],
+    dev_map: &BTreeMap<String, u64>,
+    use_hardlinks: bool,
+) -> Vec<HealthCheckItem> {
+    let mut checks = Vec::new();
+
+    // 1. Flag legacy unsupported seed_relocate_path configurations on enabled clients.
+    for c in clients {
+        if c.seed_relocate_raw.is_some()
+            && !is_blackhole(c.client_type)
+            && !supports_relocate(c.client_type)
+        {
+            checks.push(HealthCheckItem {
+                source: "StorageTopologyCheck".to_string(),
+                severity: HealthSeverity::Warning,
+                message: format!(
+                    "Download client '{}' ({}) has seed_relocate_path configured, which is not supported by this client; clear it and use the client's native completed downloads folder instead.",
+                    c.name, c.client_type
+                ),
+            });
+        }
+    }
+
+    // 2. Detect Unraid user-share (/mnt/user) vs direct disk/cache-share (/mnt/cache, /mnt/diskN) mixing.
+    let mut all_paths: Vec<&str> = root_folder_paths.iter().map(String::as_str).collect();
+    for c in clients {
+        if let Some(ref p) = c.mapped_relocate_path {
+            all_paths.push(p.as_str());
+        }
+        for p in &c.mapped_download_paths {
+            all_paths.push(p.as_str());
+        }
+    }
+    let has_user_share = all_paths.iter().any(|p| is_unraid_user_share(p));
+    let has_disk_or_cache = all_paths.iter().any(|p| is_unraid_disk_or_cache_share(p));
+    if has_user_share && has_disk_or_cache {
+        checks.push(HealthCheckItem {
+            source: "StorageTopologyCheck".to_string(),
+            severity: HealthSeverity::Warning,
+            message: "Configured paths mix Unraid user shares (/mnt/user) with direct disk or cache pool paths (/mnt/cache or /mnt/disk*). Mixing these breaks hardlinks and risks data corruption — use a single unified share path (e.g. /mnt/user/data) or keep separate pools isolated.".to_string(),
+        });
+    }
+
+    // 3. Cross-filesystem (st_dev) boundary diagnostics when hardlinks are enabled.
+    if !use_hardlinks {
+        return checks;
+    }
+    let root_devs: BTreeSet<u64> = root_folder_paths
+        .iter()
+        .filter_map(|p| dev_map.get(p).copied())
+        .collect();
+    if root_devs.is_empty() {
+        return checks;
+    }
+
+    let mut warned_paths: BTreeSet<(String, String)> = BTreeSet::new();
+    for c in clients {
+        let is_torrent = client_protocol(c.client_type) == DownloadProtocol::Torrent;
+        if !is_torrent && !is_blackhole(c.client_type) {
+            continue;
+        }
+        if supports_relocate(c.client_type)
+            && let Some(ref mapped_reloc) = c.mapped_relocate_path
+        {
+            if let Some(reloc_dev) = dev_map.get(mapped_reloc) {
+                if !root_devs.contains(reloc_dev)
+                    && warned_paths.insert((c.name.clone(), mapped_reloc.clone()))
+                {
+                    checks.push(HealthCheckItem {
+                        source: "StorageTopologyCheck".to_string(),
+                        severity: HealthSeverity::Warning,
+                        message: format!(
+                            "Download client '{}' seed_relocate_path '{}' is on a different filesystem/mount than your library root folders. Hardlinks cannot cross mounts, Docker volumes, ZFS datasets, or Btrfs subvolumes — point seed_relocate_path onto the same shared mount/dataset as your library (or verify CoW reflinks / ZFS block cloning).",
+                            c.name, mapped_reloc
+                        ),
+                    });
+                }
+                // Either relocation lands on a library filesystem (valid cache->array setup)
+                // or we already warned specifically about seed_relocate_path.
+                continue;
+            }
+        }
+
+        for dl_path in &c.mapped_download_paths {
+            let Some(dl_dev) = dev_map.get(dl_path) else {
+                continue;
+            };
+            if !root_devs.contains(dl_dev) && warned_paths.insert((c.name.clone(), dl_path.clone()))
+            {
+                checks.push(HealthCheckItem {
+                    source: "StorageTopologyCheck".to_string(),
+                    severity: HealthSeverity::Warning,
+                    message: format!(
+                        "Download path '{}' for '{}' is on a different filesystem/mount than your library root folders. Hardlinks will fail and fall back to CoW reflink (Btrfs/XFS/OpenZFS 2.2+) or full copy (2x disk space). Mount a single shared parent volume (e.g. /data), keep downloads and media on the same ZFS dataset/Unraid share, or configure client-native incomplete→complete folders.",
+                        dl_path, c.name
+                    ),
+                });
+            }
+        }
+    }
+
+    checks
+}
+
 fn is_hidden_data_dir_file(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -878,5 +1149,89 @@ mod tests {
             assert!(!names.contains(&"escape_link"), "directory symlink must be skipped");
             assert!(!names.contains(&"file_link"), "file symlink must be skipped");
         }
+    }
+
+    #[test]
+    fn storage_topology_flags_unsupported_relocate_unraid_mix_and_cross_device_mounts() {
+        let roots = vec!["/mnt/user/data/media".to_string()];
+        let clients = vec![
+            TopologyClientInput {
+                name: "Legacy rTorrent".to_string(),
+                client_type: DownloadClientType::Rtorrent,
+                seed_relocate_raw: Some("/data/seeding".to_string()),
+                mapped_relocate_path: Some("/data/seeding".to_string()),
+                mapped_download_paths: vec![],
+            },
+            TopologyClientInput {
+                name: "qBit Split".to_string(),
+                client_type: DownloadClientType::Qbittorrent,
+                seed_relocate_raw: None,
+                mapped_relocate_path: None,
+                mapped_download_paths: vec!["/mnt/cache/downloads".to_string()],
+            },
+        ];
+        let mut devs = BTreeMap::new();
+        devs.insert("/mnt/user/data/media".to_string(), 100);
+        devs.insert("/mnt/cache/downloads".to_string(), 200);
+
+        let checks = evaluate_storage_topology(&roots, &clients, &devs, true);
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.source == "StorageTopologyCheck"
+                    && c.message.contains("Legacy rTorrent")
+                    && c.message.contains("not supported")),
+            "expected unsupported relocate warning, got {checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.source == "StorageTopologyCheck" && c.message.contains("Unraid")),
+            "expected Unraid user-share vs cache-share warning, got {checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.source == "StorageTopologyCheck"
+                    && c.message.contains("/mnt/cache/downloads")
+                    && c.message.contains("different filesystem")),
+            "expected cross-device hardlink warning, got {checks:?}"
+        );
+    }
+
+    #[test]
+    fn storage_topology_accepts_same_device_relocate_and_warns_when_relocate_still_cross_device() {
+        let roots = vec!["/data/media/movies".to_string()];
+
+        // Cache RPM is on dev 200, but seed_relocate_path is on dev 100 (same as library) -> no warning!
+        let good_client = vec![TopologyClientInput {
+            name: "qBit Tiered".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            seed_relocate_raw: Some("/data/torrents/seeding/{category}".to_string()),
+            mapped_relocate_path: Some("/data/torrents/seeding".to_string()),
+            mapped_download_paths: vec!["/nvme/downloads".to_string()],
+        }];
+        let mut good_devs = BTreeMap::new();
+        good_devs.insert("/data/media/movies".to_string(), 100);
+        good_devs.insert("/data/torrents/seeding".to_string(), 100);
+        good_devs.insert("/nvme/downloads".to_string(), 200);
+
+        let good_checks = evaluate_storage_topology(&roots, &good_client, &good_devs, true);
+        assert!(
+            good_checks.is_empty(),
+            "same-device relocate target should suppress cache mismatch warning: {good_checks:?}"
+        );
+
+        // Relocate target is STILL on dev 300 (different from library dev 100) -> explicit warning!
+        let mut bad_devs = good_devs;
+        bad_devs.insert("/data/torrents/seeding".to_string(), 300);
+        let bad_checks = evaluate_storage_topology(&roots, &good_client, &bad_devs, true);
+        assert_eq!(bad_checks.len(), 1);
+        assert!(bad_checks[0].message.contains("seed_relocate_path"));
+        assert!(bad_checks[0].message.contains("different filesystem"));
+
+        // When hardlinks are disabled, cross-device hardlink warnings are suppressed.
+        let disabled_checks = evaluate_storage_topology(&roots, &good_client, &bad_devs, false);
+        assert!(disabled_checks.is_empty());
     }
 }

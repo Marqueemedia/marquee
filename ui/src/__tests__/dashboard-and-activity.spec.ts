@@ -8,6 +8,9 @@ import QueueView from '@/views/activity/QueueView.vue';
 import WantedView from '@/views/activity/WantedView.vue';
 import { useAuthStore } from '@/stores/auth';
 import { useDashboardStore } from '@/stores/dashboard';
+import { useShellStore } from '@/stores/shell';
+import { listDownloadClients, listIndexers } from '@/api/acquisition';
+import { listMediaServers, listNotificationChannels } from '@/api/integrations';
 
 vi.mock('@/api/dashboard', () => ({
   getDashboard: vi.fn().mockResolvedValue({
@@ -184,6 +187,7 @@ describe('Dashboard & Activity views', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
+    vi.clearAllMocks();
   });
 
   it('renders Dashboard KPI strip, recent activity, upcoming, and supports preset switching', async () => {
@@ -202,6 +206,47 @@ describe('Dashboard & Activity views', () => {
     const dashStore = useDashboardStore();
     dashStore.applyPreset('complete');
     expect(dashStore.enabledWidgets.length).toBe(12);
+  });
+
+  it('omits Notifications from the dashboard setup checklist and hides it once the 5 setup items are complete', async () => {
+    const router = makeRouter();
+    await router.push('/');
+    await router.isReady();
+    seedAdmin();
+
+    const wrapper = mount(DashboardView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('SETUP CHECKLIST');
+    expect(wrapper.text()).toContain('TMDB Metadata');
+    expect(wrapper.text()).toContain('Libraries');
+    expect(wrapper.text()).toContain('Download Clients');
+    expect(wrapper.text()).toContain('Indexers');
+    expect(wrapper.text()).toContain('Media Servers');
+    expect(wrapper.text()).not.toContain('Notifications');
+    expect(listNotificationChannels).not.toHaveBeenCalled();
+
+    // Mark all 5 setup steps done; checklist should hide without needing notifications configured
+    const shell = useShellStore();
+    shell.libraries = [
+      {
+        id: '1',
+        name: 'Movies',
+        media_type: 'movie',
+        enabled: true,
+        sort_order: 0,
+        root_folders: [],
+      } as never,
+    ];
+    vi.mocked(listDownloadClients).mockResolvedValueOnce([{ id: '1' } as never]);
+    vi.mocked(listIndexers).mockResolvedValueOnce([{ id: '1' } as never]);
+    vi.mocked(listMediaServers).mockResolvedValueOnce([{ id: '1' } as never]);
+
+    const completedWrapper = mount(DashboardView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+
+    expect(completedWrapper.text()).not.toContain('SETUP CHECKLIST');
+    expect(listNotificationChannels).not.toHaveBeenCalled();
   });
 
   it('renders QueueView with live download progress and client telemetry', async () => {

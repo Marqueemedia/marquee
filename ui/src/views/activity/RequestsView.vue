@@ -79,7 +79,7 @@ const tabs = computed<PageTabItem[]>(() => {
       {
         id: 'mine',
         label: 'My Requests',
-        badge: summary.value?.my_total ?? null,
+        count: summary.value?.my_total ?? undefined,
       },
     ];
   }
@@ -87,18 +87,17 @@ const tabs = computed<PageTabItem[]>(() => {
     {
       id: 'pending',
       label: 'Pending Approval',
-      badge: summary.value?.pending || null,
-      tone: (summary.value?.pending ?? 0) > 0 ? 'warn' : 'muted',
+      count: summary.value?.pending || undefined,
     },
     {
       id: 'all',
       label: 'All Requests',
-      badge: summary.value?.total ?? null,
+      count: summary.value?.total ?? undefined,
     },
     {
       id: 'mine',
       label: 'My Requests',
-      badge: summary.value?.my_total ?? null,
+      count: summary.value?.my_total ?? undefined,
     },
   ];
 });
@@ -317,7 +316,7 @@ function formatDate(iso: string): string {
         />
       </template>
 
-      <template #right>
+      <template #actions>
         <div class="flex flex-wrap items-center gap-2">
           <UiSelect
             v-if="activeTab !== 'pending'"
@@ -666,9 +665,9 @@ function formatDate(iso: string): string {
           : `Cancel your pending request for '${deleteTarget?.title ?? ''}'? Your request quota slot will be restored immediately.`
       "
       :confirm-label="canManage ? 'Delete' : 'Cancel Request'"
-      tone="danger"
+      danger
       :busy="deleting"
-      @cancel="deleteTarget = null"
+      @close="deleteTarget = null"
       @confirm="confirmDeleteOrCancel"
     />
   </div>

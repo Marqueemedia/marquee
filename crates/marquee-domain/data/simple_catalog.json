@@ -194,6 +194,13 @@
       "target_stage": "1080p_web"
     },
     {
+      "id": "tv_daily",
+      "label": "Daily / Broadcast",
+      "desc": "SD / 720p HDTV → 1080p WEB",
+      "start_stage": "sd_tv",
+      "target_stage": "1080p_web"
+    },
+    {
       "id": "tv_1080p_stream",
       "label": "1080p Streaming",
       "desc": "1080p WEB only",
@@ -221,6 +228,7 @@
     { "name": "Watch ASAP (Movies)", "media": "movie", "preset": "movie_asap" },
     { "name": "4K Living Room", "media": "movie", "preset": "movie_4k_living" },
     { "name": "TV Air-Night", "media": "series", "preset": "tv_airnight" },
+    { "name": "TV Daily / Broadcast", "media": "series", "preset": "tv_daily" },
     { "name": "4K Prestige TV", "media": "series", "preset": "tv_4k_prestige" },
     { "name": "Anime Subbed Fast", "media": "anime", "preset": "subbed_fast" },
     { "name": "Anime Dual Audio", "media": "anime", "preset": "dual_audio" }

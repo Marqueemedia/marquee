@@ -364,7 +364,8 @@ pub async fn fetch_queue(
                 "total_seeds",
                 "save_path",
                 "label",
-                "message"
+                "message",
+                "tracker_status"
             ]
         ]),
     )
@@ -387,16 +388,36 @@ pub async fn fetch_queue(
             let total_size = t.get("total_size").and_then(Value::as_u64).unwrap_or(0);
             let remaining =
                 ((total_size as f64) * (1.0 - (progress / 100.0).clamp(0.0, 1.0))) as u64;
-            let status = match state {
-                "Error" => "failed",
-                "Moving" => "moving",
-                "Checking" => "verifying",
-                "Paused" if progress >= 100.0 => "completed",
-                "Paused" => "paused",
-                "Seeding" => "seeding",
-                "Queued" if progress >= 100.0 => "seeding",
-                "Queued" => "queued",
-                _ => "downloading",
+            let raw_msg = t
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_tracker_status = t
+                .get("tracker_status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fatal_tracker_msg = if progress < 100.0 {
+                raw_tracker_status
+                    .filter(|m| crate::downloads::is_fatal_tracker_error(m))
+                    .or_else(|| raw_msg.filter(|m| crate::downloads::is_fatal_tracker_error(m)))
+            } else {
+                None
+            };
+            let status = if state == "Error" || fatal_tracker_msg.is_some() {
+                "failed"
+            } else {
+                match state {
+                    "Moving" => "moving",
+                    "Checking" => "verifying",
+                    "Paused" if progress >= 100.0 => "completed",
+                    "Paused" => "paused",
+                    "Seeding" => "seeding",
+                    "Queued" if progress >= 100.0 => "seeding",
+                    "Queued" => "queued",
+                    _ => "downloading",
+                }
             };
             let save_path = t
                 .get("save_path")
@@ -404,10 +425,11 @@ pub async fn fetch_queue(
                 .filter(|s| !s.is_empty())
                 .map(|dir| format!("{}/{}", dir.trim_end_matches(['/', '\\']), name));
             let error_message = if status == "failed" {
-                t.get("message")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                if let Some(tmsg) = fatal_tracker_msg {
+                    Some(format!("Tracker error: {tmsg}"))
+                } else {
+                    raw_msg.map(str::to_string)
+                }
             } else {
                 None
             };

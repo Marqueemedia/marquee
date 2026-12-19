@@ -3973,9 +3973,13 @@ export interface components {
             /** Format: int32 */
             max_concurrent_downloads: number;
             /** Format: int32 */
+            max_download_eta_hours?: number;
+            /** Format: int32 */
             max_metadata_mins?: number;
             /** Format: int32 */
             max_stalled_mins?: number;
+            /** Format: int32 */
+            min_download_speed_kbps?: number;
             /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
             protocol_preference?: string;
@@ -3987,6 +3991,8 @@ export interface components {
             /** Format: int32 */
             seadex_preferred_bonus: number;
             stalled_cleanup_enabled?: boolean;
+            /** Format: int32 */
+            stalled_max_progress_pct?: number;
             /** Format: int32 */
             sweep_batch_size?: number;
             /** Format: int32 */
@@ -4890,8 +4896,20 @@ export interface components {
         /** @enum {string} */
         HealthSeverityDto: "ok" | "warning" | "error";
         HygienePolicy: {
+            /**
+             * @description Case-insensitive glob patterns exempting benign release extras (e.g. `*.iso`, `*.sh`)
+             *     from extension and filename-pattern blocks (never overrides NUL/BiDi/traversal/ADS checks).
+             * @default []
+             */
+            allowed_patterns: string[];
             /** @default true */
             block_no_video_torrents: boolean;
+            /**
+             * @description When true, packed-archive-only downloads (`.rar`/`.zip`/`.7z` with no video files) are
+             *     failed and blocklisted instead of waiting for an external unpacker (e.g. Unpackerr).
+             * @default false
+             */
+            block_packed_archives: boolean;
             /**
              * @default [
              *       ".lnk",
@@ -4930,11 +4948,30 @@ export interface components {
              *       ".vhd",
              *       ".vhdx",
              *       ".img",
+             *       ".iso",
              *       ".msix",
              *       ".appx"
              *     ]
              */
             blocked_extensions: string[];
+            /**
+             * @description Case-insensitive glob patterns matched against filenames (e.g. `*codec*setup*`, `*read_me_first*`).
+             * @default [
+             *       "*codec*setup*",
+             *       "*codec*install*",
+             *       "*read_me_first*",
+             *       "*if_you_want_to_watch*"
+             *     ]
+             */
+            blocked_filename_patterns: string[];
+            /**
+             * Format: int32
+             * @description Minutes to wait for an external unpacker (e.g. Unpackerr) to extract packed archives
+             *     before escalating to manual import (or failing when `block_packed_archives` is enabled).
+             *     Range `0..=1440`; `0` escalates immediately.
+             * @default 45
+             */
+            packed_archive_wait_mins: number;
         };
         /** @enum {string} */
         ImportConflictPolicy: "warn_keep_current" | "keep_both_disambiguate" | "replace_existing";
@@ -7568,9 +7605,13 @@ export interface components {
             /** Format: int32 */
             max_concurrent_downloads: number;
             /** Format: int32 */
+            max_download_eta_hours?: number;
+            /** Format: int32 */
             max_metadata_mins?: number;
             /** Format: int32 */
             max_stalled_mins?: number;
+            /** Format: int32 */
+            min_download_speed_kbps?: number;
             /** Format: int32 */
             missing_upgrade_sweep_interval_minutes: number;
             protocol_preference?: string;
@@ -7582,6 +7623,8 @@ export interface components {
             /** Format: int32 */
             seadex_preferred_bonus: number;
             stalled_cleanup_enabled?: boolean;
+            /** Format: int32 */
+            stalled_max_progress_pct?: number;
             /** Format: int32 */
             sweep_batch_size?: number;
             /** Format: int32 */

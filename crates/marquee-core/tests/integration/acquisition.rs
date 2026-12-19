@@ -1335,6 +1335,22 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
         .await
         .unwrap();
 
+    // Default packed_archive_wait_mins (45m) gives external unpackers (e.g. Unpackerr) time
+    // before escalating to NeedsManualImport.
+    let cdh_wait = rt
+        .acquisition
+        .process_completed_downloads(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(cdh_wait.needs_manual, 0);
+
+    // Setting packed_archive_wait_mins = 0 escalates packed-archive-only downloads immediately.
+    let mut hygiene_nowait = marquee_domain::HygienePolicy::default();
+    hygiene_nowait.packed_archive_wait_mins = 0;
+    marquee_core::media_fs::save_hygiene_policy(&rt.config_store, hygiene_nowait)
+        .await
+        .unwrap();
+
     let cdh3 = rt
         .acquisition
         .process_completed_downloads(CancellationToken::new())
@@ -3126,6 +3142,13 @@ async fn torrent_lifecycle_vanish_grace_relocation_unpack_retry_seed_limits_and_
     Mock::given(method("GET"))
         .and(path("/api/v2/torrents/files"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&qbit_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setAutoManagement"))
+        .and(wiremock::matchers::body_string_contains("enable=false"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
         .mount(&qbit_srv)
         .await;
     Mock::given(method("POST"))

@@ -13,7 +13,10 @@ pub mod routing;
 pub use download_state::{DownloadEvent, DownloadState};
 pub use enums::*;
 pub use error::{DomainError, InvalidTransitionError, ParseEnumError};
-pub use hygiene::{HygienePolicy, HygieneVerdict, default_blocked_extensions, inspect_file_paths, is_archive_extension};
+pub use hygiene::{
+    DEFAULT_PACKED_ARCHIVE_WAIT_MINS, HygienePolicy, HygieneVerdict, default_blocked_extensions,
+    default_blocked_filename_patterns, glob_match_ci, inspect_file_paths, is_archive_extension,
+};
 pub use ids::*;
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,

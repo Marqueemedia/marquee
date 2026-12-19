@@ -337,6 +337,16 @@ pub struct AutomationSettings {
     pub max_stalled_mins: i32,
     #[serde(default = "default_max_metadata_mins")]
     pub max_metadata_mins: i32,
+    /// Minimum download speed floor in KB/s (`0` = disabled, stalled 0 B/s only).
+    #[serde(default)]
+    pub min_download_speed_kbps: i32,
+    /// Maximum acceptable ETA in hours (`0` = disabled).
+    #[serde(default)]
+    pub max_download_eta_hours: i32,
+    /// Do not auto-evict stalled/slow downloads at or above this progress percentage (`0..=100`;
+    /// `100` disables the ceiling). Protects private-tracker H&R standing and nearly-complete files.
+    #[serde(default = "default_stalled_max_progress_pct")]
+    pub stalled_max_progress_pct: i32,
     #[serde(default = "default_sweep_batch_size")]
     pub sweep_batch_size: i32,
     #[serde(default = "default_sweep_cooldown_hours")]
@@ -381,6 +391,9 @@ fn default_max_stalled_mins() -> i32 {
 fn default_max_metadata_mins() -> i32 {
     60
 }
+fn default_stalled_max_progress_pct() -> i32 {
+    95
+}
 fn default_sweep_batch_size() -> i32 {
     25
 }
@@ -410,6 +423,9 @@ impl Default for AutomationSettings {
             stalled_cleanup_enabled: false,
             max_stalled_mins: default_max_stalled_mins(),
             max_metadata_mins: default_max_metadata_mins(),
+            min_download_speed_kbps: 0,
+            max_download_eta_hours: 0,
+            stalled_max_progress_pct: default_stalled_max_progress_pct(),
             sweep_batch_size: default_sweep_batch_size(),
             sweep_cooldown_hours: default_sweep_cooldown_hours(),
             max_auto_grabs_per_hour: default_max_auto_grabs_per_hour(),

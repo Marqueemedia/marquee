@@ -23,6 +23,10 @@ fn default_max_metadata_mins_dto() -> i32 {
     60
 }
 
+fn default_stalled_max_progress_pct_dto() -> i32 {
+    95
+}
+
 fn default_sweep_batch_size_dto() -> i32 {
     25
 }
@@ -57,6 +61,12 @@ pub struct AutomationSettingsDto {
     pub max_stalled_mins: i32,
     #[serde(default = "default_max_metadata_mins_dto")]
     pub max_metadata_mins: i32,
+    #[serde(default)]
+    pub min_download_speed_kbps: i32,
+    #[serde(default)]
+    pub max_download_eta_hours: i32,
+    #[serde(default = "default_stalled_max_progress_pct_dto")]
+    pub stalled_max_progress_pct: i32,
     #[serde(default = "default_sweep_batch_size_dto")]
     pub sweep_batch_size: i32,
     #[serde(default = "default_sweep_cooldown_hours_dto")]
@@ -97,6 +107,12 @@ pub struct UpdateAutomationSettingsBody {
     pub max_stalled_mins: i32,
     #[serde(default = "default_max_metadata_mins_dto")]
     pub max_metadata_mins: i32,
+    #[serde(default)]
+    pub min_download_speed_kbps: i32,
+    #[serde(default)]
+    pub max_download_eta_hours: i32,
+    #[serde(default = "default_stalled_max_progress_pct_dto")]
+    pub stalled_max_progress_pct: i32,
     #[serde(default = "default_sweep_batch_size_dto")]
     pub sweep_batch_size: i32,
     #[serde(default = "default_sweep_cooldown_hours_dto")]
@@ -155,6 +171,9 @@ impl From<AutomationSettingsView> for AutomationSettingsDto {
             stalled_cleanup_enabled: s.stalled_cleanup_enabled,
             max_stalled_mins: s.max_stalled_mins,
             max_metadata_mins: s.max_metadata_mins,
+            min_download_speed_kbps: s.min_download_speed_kbps,
+            max_download_eta_hours: s.max_download_eta_hours,
+            stalled_max_progress_pct: s.stalled_max_progress_pct,
             sweep_batch_size: s.sweep_batch_size,
             sweep_cooldown_hours: s.sweep_cooldown_hours,
             max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,
@@ -186,6 +205,9 @@ impl From<UpdateAutomationSettingsBody> for UpdateAutomationSettingsInput {
                 stalled_cleanup_enabled: s.stalled_cleanup_enabled,
                 max_stalled_mins: s.max_stalled_mins,
                 max_metadata_mins: s.max_metadata_mins,
+                min_download_speed_kbps: s.min_download_speed_kbps,
+                max_download_eta_hours: s.max_download_eta_hours,
+                stalled_max_progress_pct: s.stalled_max_progress_pct,
                 sweep_batch_size: s.sweep_batch_size,
                 sweep_cooldown_hours: s.sweep_cooldown_hours,
                 max_auto_grabs_per_hour: s.max_auto_grabs_per_hour,

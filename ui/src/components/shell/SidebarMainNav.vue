@@ -119,7 +119,7 @@ function activityIcon(icon: ActivityIconName) {
   </UiTooltip>
 
   <!-- Full-Page Search -->
-  <UiTooltip label="Search" :disabled="!isCollapsed">
+  <UiTooltip v-if="auth.hasPermission('library.view')" label="Search" :disabled="!isCollapsed">
     <button
       type="button"
       aria-label="Search"

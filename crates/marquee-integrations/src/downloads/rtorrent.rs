@@ -663,8 +663,9 @@ fn resolve_output_path(base_path: &str, directory: &str, name: &str) -> Option<S
     }
 }
 
-/// Returns true only for fatal local rTorrent errors (e.g. disk full / storage / hash errors),
-/// ignoring transient `Tracker:` announce warnings and already-completed torrents.
+/// Returns true for fatal local rTorrent errors (e.g. disk full / storage / hash errors)
+/// or permanent release-specific tracker rejections (e.g. unregistered/deleted/banned) while
+/// incomplete, while ignoring transient `Tracker:` network warnings and already-completed torrents.
 fn is_fatal_rtorrent_message(message: &str, complete: bool, is_active: bool) -> bool {
     let trimmed = message.trim();
     if trimmed.is_empty() || complete {
@@ -672,7 +673,7 @@ fn is_fatal_rtorrent_message(message: &str, complete: bool, is_active: bool) -> 
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("tracker:") {
-        return false;
+        return crate::downloads::is_fatal_tracker_error(trimmed);
     }
     !is_active
         && (lower.contains("storage error")
@@ -703,6 +704,16 @@ mod tests {
             "Storage error: [No space left on device]",
             false,
             false
+        ));
+        assert!(is_fatal_rtorrent_message(
+            "Tracker: [Unregistered torrent]",
+            false,
+            true
+        ));
+        assert!(!is_fatal_rtorrent_message(
+            "Tracker: [Unregistered torrent]",
+            true,
+            true
         ));
     }
 

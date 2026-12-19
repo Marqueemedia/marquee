@@ -10,11 +10,29 @@ pub fn default_blocked_extensions() -> Vec<String> {
         ".lnk", ".exe", ".scr", ".bat", ".cmd", ".com", ".pif", ".vbs", ".vbe", ".js", ".jse",
         ".msi", ".msp", ".ps1", ".hta", ".arj", ".zipx", ".url", ".wsf", ".wsh", ".reg", ".dll",
         ".jar", ".cpl", ".inf", ".dmg", ".pkg", ".chm", ".msc", ".sct", ".sh", ".command",
-        ".desktop", ".vhd", ".vhdx", ".img", ".msix", ".appx",
+        ".desktop", ".vhd", ".vhdx", ".img", ".iso", ".msix", ".appx",
     ]
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+pub fn default_blocked_filename_patterns() -> Vec<String> {
+    [
+        "*codec*setup*",
+        "*codec*install*",
+        "*read_me_first*",
+        "*if_you_want_to_watch*",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+pub const DEFAULT_PACKED_ARCHIVE_WAIT_MINS: i32 = 45;
+
+fn default_packed_archive_wait_mins() -> i32 {
+    DEFAULT_PACKED_ARCHIVE_WAIT_MINS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -22,6 +40,22 @@ pub fn default_blocked_extensions() -> Vec<String> {
 pub struct HygienePolicy {
     pub blocked_extensions: Vec<String>,
     pub block_no_video_torrents: bool,
+    /// Case-insensitive glob patterns matched against filenames (e.g. `*codec*setup*`, `*read_me_first*`).
+    #[serde(default = "default_blocked_filename_patterns")]
+    pub blocked_filename_patterns: Vec<String>,
+    /// Case-insensitive glob patterns exempting benign release extras (e.g. `*.iso`, `*.sh`)
+    /// from extension and filename-pattern blocks (never overrides NUL/BiDi/traversal/ADS checks).
+    #[serde(default)]
+    pub allowed_patterns: Vec<String>,
+    /// When true, packed-archive-only downloads (`.rar`/`.zip`/`.7z` with no video files) are
+    /// failed and blocklisted instead of waiting for an external unpacker (e.g. Unpackerr).
+    #[serde(default)]
+    pub block_packed_archives: bool,
+    /// Minutes to wait for an external unpacker (e.g. Unpackerr) to extract packed archives
+    /// before escalating to manual import (or failing when `block_packed_archives` is enabled).
+    /// Range `0..=1440`; `0` escalates immediately.
+    #[serde(default = "default_packed_archive_wait_mins")]
+    pub packed_archive_wait_mins: i32,
 }
 
 impl Default for HygienePolicy {
@@ -29,6 +63,10 @@ impl Default for HygienePolicy {
         Self {
             blocked_extensions: default_blocked_extensions(),
             block_no_video_torrents: true,
+            blocked_filename_patterns: default_blocked_filename_patterns(),
+            allowed_patterns: Vec::new(),
+            block_packed_archives: false,
+            packed_archive_wait_mins: default_packed_archive_wait_mins(),
         }
     }
 }
@@ -47,7 +85,11 @@ pub enum HygieneVerdict {
 #[derive(Debug, Clone)]
 pub struct CompiledHygienePolicy {
     blocked_exts_no_dot: Vec<String>,
+    blocked_filename_patterns: Vec<String>,
+    allowed_patterns: Vec<String>,
     block_no_video_torrents: bool,
+    block_packed_archives: bool,
+    packed_archive_wait_mins: i32,
 }
 
 impl CompiledHygienePolicy {
@@ -63,10 +105,34 @@ impl CompiledHygienePolicy {
                 blocked_exts_no_dot.push(clean);
             }
         }
+        let blocked_filename_patterns = normalize_glob_list(&policy.blocked_filename_patterns);
+        let allowed_patterns = normalize_glob_list(&policy.allowed_patterns);
         Self {
             blocked_exts_no_dot,
+            blocked_filename_patterns,
+            allowed_patterns,
             block_no_video_torrents: policy.block_no_video_torrents,
+            block_packed_archives: policy.block_packed_archives,
+            packed_archive_wait_mins: policy.packed_archive_wait_mins.clamp(0, 1_440),
         }
+    }
+
+    pub fn block_packed_archives(&self) -> bool {
+        self.block_packed_archives
+    }
+
+    pub fn packed_archive_wait_mins(&self) -> i32 {
+        self.packed_archive_wait_mins
+    }
+
+    fn is_allowed(&self, raw_path: &str, filename_trimmed: &str) -> bool {
+        if self.allowed_patterns.is_empty() {
+            return false;
+        }
+        let norm_path = raw_path.replace('\\', "/");
+        self.allowed_patterns
+            .iter()
+            .any(|pat| glob_match_ci(pat, filename_trimmed) || glob_match_ci(pat, &norm_path))
     }
 
     pub fn inspect(&self, paths: &[&str]) -> HygieneVerdict {
@@ -125,17 +191,28 @@ impl CompiledHygienePolicy {
                 }
             }
 
-            for cand in candidates.into_iter().flatten() {
-                if let Some(ext) = extract_filename_extension(cand)
-                    && self
-                        .blocked_exts_no_dot
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(ext))
-                {
-                    return HygieneVerdict::Blocked {
-                        reason: format!("blocked_file_extension:.{}", ext.to_ascii_lowercase()),
-                        offending_file: (*raw).to_string(),
-                    };
+            if !self.is_allowed(raw, filename_trimmed) {
+                for cand in candidates.into_iter().flatten() {
+                    if let Some(ext) = extract_filename_extension(cand)
+                        && self
+                            .blocked_exts_no_dot
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(ext))
+                    {
+                        return HygieneVerdict::Blocked {
+                            reason: format!("blocked_file_extension:.{}", ext.to_ascii_lowercase()),
+                            offending_file: (*raw).to_string(),
+                        };
+                    }
+                }
+
+                for pat in &self.blocked_filename_patterns {
+                    if glob_match_ci(pat, filename_trimmed) {
+                        return HygieneVerdict::Blocked {
+                            reason: format!("blocked_filename_pattern:{pat}"),
+                            offending_file: (*raw).to_string(),
+                        };
+                    }
                 }
             }
 
@@ -218,7 +295,6 @@ pub fn is_archive_extension(ext: &str) -> bool {
         || clean.eq_ignore_ascii_case("zip")
         || clean.eq_ignore_ascii_case("7z")
         || clean.eq_ignore_ascii_case("tar")
-        || clean.eq_ignore_ascii_case("iso")
         || clean.eq_ignore_ascii_case("001")
     {
         return true;
@@ -229,6 +305,48 @@ pub fn is_archive_extension(ext: &str) -> bool {
         && matches!(b[0], b'r' | b'R' | b's' | b'S')
         && b[1].is_ascii_digit()
         && b[2].is_ascii_digit()
+}
+
+fn normalize_glob_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let clean = entry.trim().to_ascii_lowercase();
+        if !clean.is_empty() && clean.len() <= 200 && !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Case-insensitive wildcard matcher supporting `*` (0+ chars) and `?` (1 char) in O(N*M)
+/// worst-case time without backtracking explosion.
+pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    let txt: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 #[cfg(test)]
@@ -333,6 +451,7 @@ mod tests {
         let policy = HygienePolicy {
             blocked_extensions: vec!["iso".to_string()],
             block_no_video_torrents: true,
+            ..HygienePolicy::default()
         };
         let verdict = inspect_file_paths(&["Movie.2026/disc.ISO"], &policy);
         assert_eq!(
@@ -343,7 +462,10 @@ mod tests {
             }
         );
 
-        let cr_verdict = inspect_file_paths(&["Movie.2026/Movie.mkv", "Movie.2026/Payload.exe\r"], &HygienePolicy::default());
+        let cr_verdict = inspect_file_paths(
+            &["Movie.2026/Movie.mkv", "Movie.2026/Payload.exe\r"],
+            &HygienePolicy::default(),
+        );
         assert_eq!(
             cr_verdict,
             HygieneVerdict::Blocked {
@@ -351,6 +473,59 @@ mod tests {
                 offending_file: "Movie.2026/Payload.exe\r".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn blocks_iso_and_filename_patterns_by_default_and_honors_allowlist_safely() {
+        let default_pol = HygienePolicy::default();
+
+        // .iso is blocked by default as a dangerous disc image, not treated as an archive.
+        assert!(!is_archive_extension("iso"));
+        assert!(matches!(
+            inspect_file_paths(&["Movie.2026/Movie.2026.iso"], &default_pol),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_file_extension:.iso"
+        ));
+
+        // Spam filename patterns are blocked case-insensitively.
+        assert!(matches!(
+            inspect_file_paths(
+                &["Movie.2026/Movie.mkv", "Movie.2026/Install_Codec_Setup_Guide.txt"],
+                &default_pol
+            ),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "blocked_filename_pattern:*codec*setup*"
+        ));
+
+        // Allowlist exempts benign pack extras (e.g. *.sh, *.iso) without weakening structural blocks.
+        let with_allow = HygienePolicy {
+            allowed_patterns: vec!["*.sh".to_string(), "*.iso".to_string()],
+            ..HygienePolicy::default()
+        };
+        assert_eq!(
+            inspect_file_paths(&["Anime.2026/Episode01.mkv", "Anime.2026/install_fonts.sh"], &with_allow),
+            HygieneVerdict::Clean
+        );
+        // Structural attacks (path traversal / BiDi / NUL / NTFS ADS) still block even if matching allowlist!
+        assert!(matches!(
+            inspect_file_paths(&["../evil.sh"], &with_allow),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:path_traversal"
+        ));
+        assert!(matches!(
+            inspect_file_paths(&["Movie/bad\u{202E}.sh"], &with_allow),
+            HygieneVerdict::Blocked { ref reason, .. } if reason == "invalid_file_path:bidi_override"
+        ));
+
+        // Legacy JSON missing new fields deserializes cleanly with defaults.
+        let legacy: HygienePolicy = serde_json::from_str(
+            r#"{"blocked_extensions":[".exe"],"block_no_video_torrents":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.blocked_filename_patterns,
+            default_blocked_filename_patterns()
+        );
+        assert!(legacy.allowed_patterns.is_empty());
+        assert!(!legacy.block_packed_archives);
+        assert_eq!(legacy.packed_archive_wait_mins, DEFAULT_PACKED_ARCHIVE_WAIT_MINS);
     }
 
     #[test]

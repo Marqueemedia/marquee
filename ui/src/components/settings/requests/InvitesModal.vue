@@ -11,6 +11,7 @@ import {
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
+import { getAuthProviders } from '@/api/auth';
 import type { QualityProfileResponse } from '@/api/quality';
 import {
   createInvite,
@@ -21,6 +22,8 @@ import {
   type UserProfileGrantOverrideSpec,
 } from '@/api/requests';
 import { errorMessage, resolveBasePath } from '@/lib/api';
+import { copyToClipboard } from '@/lib/clipboard';
+import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
 
 const props = defineProps<{
   open: boolean;
@@ -39,6 +42,8 @@ const revokingId = ref<string | null>(null);
 const modalError = ref('');
 const copiedId = ref<string | null>(null);
 const invites = ref<UserInviteResponse[]>([]);
+const plexAuthEnabled = ref(true);
+const localAuthEnabled = ref(true);
 
 const draft = reactive({
   label: '',
@@ -67,21 +72,29 @@ function parseOptionalInt(raw: string): number | null {
   return Number.isFinite(n) ? Math.trunc(n) : null;
 }
 
+const { publicOrigin } = useConnectionOrigin({ defaultMode: 'public' });
+
 function inviteUrl(code: string): string {
+  const origin = publicOrigin.value.replace(/\/+$/, '');
   const base = resolveBasePath().replace(/\/+$/, '');
-  return `${window.location.origin}${base}/invite/${encodeURIComponent(code)}`;
+  // If PUBLIC_URL already embeds the subpath, avoid duplicating it.
+  if (base && origin.endsWith(base)) {
+    return `${origin}/invite/${encodeURIComponent(code)}`;
+  }
+  return `${origin}${base}/invite/${encodeURIComponent(code)}`;
 }
 
 async function copyInvite(inv: UserInviteResponse): Promise<void> {
   if (!inv.code) return;
-  try {
-    await navigator.clipboard.writeText(inviteUrl(inv.code));
+  const url = inviteUrl(inv.code);
+  const ok = await copyToClipboard(url);
+  if (ok) {
     copiedId.value = String(inv.id);
     setTimeout(() => {
       if (copiedId.value === String(inv.id)) copiedId.value = null;
     }, 2000);
-  } catch {
-    modalError.value = `Copy failed — share this link manually: ${inviteUrl(inv.code)}`;
+  } else {
+    modalError.value = `Copy failed — share this link manually: ${url}`;
   }
 }
 
@@ -179,6 +192,16 @@ watch(
           props.rolePolicies.find((r) => r.role_name === 'Requester') ?? props.rolePolicies[0];
         if (reqRole) draft.roleId = String(reqRole.role_id);
       }
+      void getAuthProviders()
+        .then((p) => {
+          plexAuthEnabled.value = p.plex_enabled;
+          localAuthEnabled.value = p.local_enabled;
+          if (!p.plex_enabled) draft.allow_plex = false;
+          if (!p.local_enabled) draft.allow_local = false;
+        })
+        .catch(() => {
+          // non-fatal
+        });
       void loadInvites();
     }
   },
@@ -252,13 +275,31 @@ watch(
             </select>
           </div>
           <div class="col-span-2 flex flex-wrap items-end gap-4 pb-1.5">
-            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-              <input v-model="draft.allow_plex" type="checkbox" class="h-4 w-4 accent-accent" />
-              <span>Allow Plex</span>
+            <label
+              class="flex items-center gap-2 text-xs"
+              :class="plexAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+              :title="plexAuthEnabled ? undefined : 'Enable Plex Auth in Settings → Auth to allow Plex sign-up'"
+            >
+              <input
+                v-model="draft.allow_plex"
+                type="checkbox"
+                class="h-4 w-4 accent-accent"
+                :disabled="!plexAuthEnabled"
+              />
+              <span>Allow Plex{{ plexAuthEnabled ? '' : ' (Auth disabled)' }}</span>
             </label>
-            <label class="flex items-center gap-2 text-xs text-fg cursor-pointer">
-              <input v-model="draft.allow_local" type="checkbox" class="h-4 w-4 accent-accent" />
-              <span>Allow Local Password</span>
+            <label
+              class="flex items-center gap-2 text-xs"
+              :class="localAuthEnabled ? 'text-fg cursor-pointer' : 'text-muted cursor-not-allowed'"
+              :title="localAuthEnabled ? undefined : 'Local password auth is disabled in Settings → Auth'"
+            >
+              <input
+                v-model="draft.allow_local"
+                type="checkbox"
+                class="h-4 w-4 accent-accent"
+                :disabled="!localAuthEnabled"
+              />
+              <span>Allow Local Password{{ localAuthEnabled ? '' : ' (Auth disabled)' }}</span>
             </label>
           </div>
         </div>

@@ -104,7 +104,7 @@ const presets: Array<{ id: DashboardPresetId; label: string }> = [
         </button>
       </div>
     </header>
-    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-border">
+    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-border">
       <RouterLink
         v-for="step in checklist"
         :key="step.key"

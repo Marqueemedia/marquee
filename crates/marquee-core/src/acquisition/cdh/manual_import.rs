@@ -9,7 +9,8 @@ use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
-    QueueItem, blackhole, is_blackhole, remote_path_mapping_matches_client,
+    QueueItem, apply_remote_path_mappings, blackhole, is_blackhole,
+    remote_path_mapping_matches_client,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -21,7 +22,7 @@ use crate::importer::{ImportFileRequest, ImportFileResult, ImportMode};
 use crate::media_fs::{TransferOutcome, ensure_within_root, load_media_management_config};
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
-use super::{apply_mapped_path, is_seeding_finished};
+use super::{apply_mapped_path, is_seeding_finished, relocate_base_dir};
 
 impl AcquisitionService {
     pub async fn manual_import_tracked_download(
@@ -342,12 +343,15 @@ impl AcquisitionService {
         let mut matched_live_item: Option<QueueItem> = None;
         let mappings = self.load_remote_path_rules().await?;
         if let Some(c) = client_row {
+            let cid_str = c.id.to_string();
             if let Some(ref seed_path) = c.seed_relocate_path
                 && !seed_path.trim().is_empty()
             {
-                allowed_roots.push(PathBuf::from(seed_path.trim()));
+                let base_seed = relocate_base_dir(seed_path);
+                let mapped_seed =
+                    apply_remote_path_mappings(&c.base_url, &cid_str, &base_seed, &mappings);
+                allowed_roots.push(PathBuf::from(mapped_seed));
             }
-            let cid_str = c.id.to_string();
             for m in &mappings {
                 if remote_path_mapping_matches_client(&m.host, &c.base_url, &cid_str)
                     && !m.local_path.trim().is_empty()

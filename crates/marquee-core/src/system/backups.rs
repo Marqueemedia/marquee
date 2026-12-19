@@ -504,6 +504,24 @@ fn validate_automation_settings_backup(a: &AutomationSettings) -> Result<(), Cor
             Some("content"),
         ));
     }
+    if !(0..=1_000_000).contains(&a.min_download_speed_kbps) {
+        return Err(CoreError::validation(
+            "settings.automation.min_download_speed_kbps must be between 0 and 1000000",
+            Some("content"),
+        ));
+    }
+    if !(0..=720).contains(&a.max_download_eta_hours) {
+        return Err(CoreError::validation(
+            "settings.automation.max_download_eta_hours must be between 0 and 720",
+            Some("content"),
+        ));
+    }
+    if !(0..=100).contains(&a.stalled_max_progress_pct) {
+        return Err(CoreError::validation(
+            "settings.automation.stalled_max_progress_pct must be between 0 and 100",
+            Some("content"),
+        ));
+    }
     if !(1..=500).contains(&a.sweep_batch_size) {
         return Err(CoreError::validation(
             "settings.automation.sweep_batch_size must be between 1 and 500",

@@ -32,7 +32,7 @@ import {
   type DiscoverEntryResponse,
   type WantedItemResponse,
 } from '@/api/dashboard';
-import { listMediaServers, listNotificationChannels } from '@/api/integrations';
+import { listMediaServers } from '@/api/integrations';
 import { browseLibrary, scanAllLibraries, type BrowseTargetCardResponse } from '@/api/libraries';
 import type { MediaLookupResult } from '@/api/media';
 import {
@@ -237,12 +237,11 @@ function scheduleSseQueueRefresh(): void {
 
 async function loadChecklist(): Promise<void> {
   if (!canManageSystem.value || dashStore.checklistDismissed) return;
-  const [metaRes, clientRes, idxRes, srvRes, notifRes] = await Promise.allSettled([
+  const [metaRes, clientRes, idxRes, srvRes] = await Promise.allSettled([
     getMetadataSettings(),
     listDownloadClients(),
     listIndexers(),
     listMediaServers(),
-    listNotificationChannels(),
   ]);
   checklist.value = [
     { key: 'tmdb', label: 'TMDB Metadata', to: '/settings/metadata', done: metaRes.status === 'fulfilled' && metaRes.value.has_tmdb_api_key },
@@ -250,7 +249,6 @@ async function loadChecklist(): Promise<void> {
     { key: 'clients', label: 'Download Clients', to: '/settings/downloads', done: clientRes.status === 'fulfilled' && clientRes.value.length > 0 },
     { key: 'indexers', label: 'Indexers', to: '/settings/indexers', done: idxRes.status === 'fulfilled' && idxRes.value.length > 0 },
     { key: 'servers', label: 'Media Servers', to: '/settings/media-servers', done: srvRes.status === 'fulfilled' && srvRes.value.length > 0 },
-    { key: 'notifications', label: 'Notifications', to: '/settings/notifications', done: notifRes.status === 'fulfilled' && notifRes.value.length > 0 },
   ];
 }
 

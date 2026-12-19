@@ -686,8 +686,9 @@ function openRequestModal(seasonNumber: number | null = null): void {
             :media="media"
             :targets="targets"
             :active-target="activeTarget"
-            :recycle-bin-path="effectiveRecycleBinPath"
+            :recycle-bin-path="canManage ? effectiveRecycleBinPath : null"
             :read-only-mode="effectiveReadOnly"
+            :show-storage="canManage"
           />
         </div>
       </div>

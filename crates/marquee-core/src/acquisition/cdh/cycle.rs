@@ -13,7 +13,7 @@ use marquee_domain::{
     EpisodeId, MediaItemId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
-    QueueItem, RemotePathMappingRule, blackhole, is_blackhole,
+    QueueItem, RemotePathMappingRule, blackhole, is_blackhole, supports_relocate,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -35,7 +35,8 @@ use super::discovery::{discover_output_files, validate_output_path_safety};
 use super::{
     CdhCycleSummary, apply_mapped_path, category_matches, has_active_unpack_markers,
     is_ready_to_import, is_seeding_finished, load_tracked_episodes_map, normalize_match_title,
-    path_is_within,
+    path_is_within, relocation_moving_ceiling_minutes, relocation_timeout_minutes,
+    resolve_relocate_target,
 };
 
 struct PolledQueues {
@@ -53,6 +54,20 @@ const BLACKHOLE_VANISH_GRACE_SECS: i64 = 7 * 86_400;
 const UNPACK_WAIT_WINDOW_MINS: i64 = 45;
 const UNPACK_WAIT_STATUS_PREFIX: &str =
     "Download still unpacking or writing partial files (.part / .!qB / _UNPACK_ / .tmp / .!ut)";
+const PACKED_ARCHIVE_WAIT_STATUS_PREFIX: &str =
+    "Download contains packed archives awaiting extraction";
+/// Minimum sustained speed (16 KiB/s) required to clear an already-active `stalled_since`
+/// timer when `min_download_speed_kbps == 0`, preventing a dead torrent oscillating
+/// `0 B/s <-> 2 KB/s` from resetting the stalled timer indefinitely.
+const STALLED_RECOVERY_MIN_BPS: u64 = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlowOrStalledReason {
+    MetadataStuck,
+    StalledZeroSpeed,
+    SlowSpeed,
+    ExcessiveEta,
+}
 
 fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
     if client_type.is_some_and(is_blackhole) {
@@ -105,6 +120,78 @@ fn is_download_stalled(status: &str, live: &QueueItem) -> bool {
         && live.progress_pct < 100.0
         && live.download_speed_bps == 0
         && (live.is_stalled || live.seeder_count == Some(0))
+}
+
+fn classify_slow_or_stalled(
+    status: &str,
+    live: &QueueItem,
+    cfg: &AutomationSettings,
+) -> Option<SlowOrStalledReason> {
+    if live.is_metadata_stalled {
+        return Some(SlowOrStalledReason::MetadataStuck);
+    }
+    if !matches!(status, "downloading" | "stalled") || live.progress_pct >= 100.0 {
+        return None;
+    }
+    // Progress guard (private-tracker H&R & nearly-complete protection): skip stalled/slow
+    // eviction once download progress reaches the configured ceiling (unless 100%).
+    let max_prog = cfg.stalled_max_progress_pct.clamp(0, 100);
+    if max_prog < 100 && live.progress_pct >= f64::from(max_prog) {
+        return None;
+    }
+    if is_download_stalled(status, live) {
+        return Some(SlowOrStalledReason::StalledZeroSpeed);
+    }
+    let min_kbps = u64::try_from(cfg.min_download_speed_kbps.max(0)).unwrap_or(0);
+    if min_kbps > 0 && live.download_speed_bps < min_kbps.saturating_mul(1024) {
+        return Some(SlowOrStalledReason::SlowSpeed);
+    }
+    let max_eta_hrs = i64::from(cfg.max_download_eta_hours.max(0));
+    if max_eta_hrs > 0
+        && let Some(eta_secs) = live.eta_seconds
+        && eta_secs > max_eta_hrs.saturating_mul(3600)
+    {
+        return Some(SlowOrStalledReason::ExcessiveEta);
+    }
+    None
+}
+
+/// Returns true only when a previously stalled/slow download has genuinely recovered speed
+/// (above the hysteresis floor) or entered a non-downloading state / protected progress range,
+/// preventing tiny `1-2 KB/s` protocol/DHT blips from resetting `stalled_since` forever.
+fn has_recovered_from_stall(status: &str, live: &QueueItem, cfg: &AutomationSettings) -> bool {
+    if !matches!(status, "downloading" | "stalled") {
+        return true;
+    }
+    let max_prog = cfg.stalled_max_progress_pct.clamp(0, 100);
+    if max_prog < 100 && live.progress_pct >= f64::from(max_prog) {
+        return true;
+    }
+    let min_bps = u64::try_from(cfg.min_download_speed_kbps.max(0))
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let recovery_floor = min_bps.max(STALLED_RECOVERY_MIN_BPS);
+    let eta_ok = cfg.max_download_eta_hours <= 0
+        || live
+            .eta_seconds
+            .is_none_or(|e| e <= i64::from(cfg.max_download_eta_hours).saturating_mul(3600));
+    live.download_speed_bps >= recovery_floor && eta_ok
+}
+
+fn is_corrupt_media_import_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Validation {
+            message,
+            field: Some(f),
+        } if f == "source_path" => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("corrupt")
+                || lower.contains("no playable video stream")
+                || lower.contains("failed ffprobe media verification")
+                || lower.contains("0 bytes")
+        }
+        _ => false,
+    }
 }
 
 fn find_matching_external_id_candidates<'a>(
@@ -432,28 +519,49 @@ impl AcquisitionService {
 
             // Relocating state monitoring: wait for client move to finish before importing
             if cur_state == DownloadState::Relocating {
-                if status == "moving" {
-                    continue;
-                }
-                let reloc_target = if client_type.is_some_and(is_blackhole) {
-                    None
-                } else {
+                let reloc_size_bytes = live
+                    .size_bytes
+                    .max(u64::try_from(td.size_bytes.unwrap_or(0)).unwrap_or(0));
+                let reloc_target = if client_type.is_some_and(supports_relocate) {
                     client_row
                         .seed_relocate_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        .map(|tpl| resolve_relocate_target(tpl, live.category.as_deref()))
+                } else {
+                    None
                 };
-                let moved = match (reloc_target, live.remote_output_path.as_deref()) {
+                if status == "moving" {
+                    let ceiling_mins = relocation_moving_ceiling_minutes(reloc_size_bytes);
+                    if td.updated_at.with_timezone(&Utc)
+                        <= Utc::now() - Duration::minutes(ceiling_mins)
+                    {
+                        let msg = format!(
+                            "Torrent relocation to '{}' remained in moving state past {ceiling_mins} minutes (current path: '{}')",
+                            reloc_target.as_deref().unwrap_or(""),
+                            live.remote_output_path.as_deref().unwrap_or("unknown")
+                        );
+                        if self.record_import_retry(&td, cur_state, &msg).await? {
+                            summary.needs_manual += 1;
+                        }
+                        any_changed = true;
+                    }
+                    continue;
+                }
+                let moved = match (reloc_target.as_deref(), live.remote_output_path.as_deref()) {
                     (Some(target), Some(remote)) => path_is_within(remote, target),
                     (None, _) => true,
                     _ => false,
                 };
                 if !moved {
-                    if td.updated_at.with_timezone(&Utc) <= Utc::now() - Duration::minutes(10) {
+                    let timeout_mins = relocation_timeout_minutes(reloc_size_bytes);
+                    if td.updated_at.with_timezone(&Utc)
+                        <= Utc::now() - Duration::minutes(timeout_mins)
+                    {
                         let msg = format!(
-                            "Torrent relocation to '{}' did not complete within 10 minutes (current path: '{}')",
-                            reloc_target.unwrap_or(""),
+                            "Torrent relocation to '{}' did not complete within {timeout_mins} minutes (current path: '{}')",
+                            reloc_target.as_deref().unwrap_or(""),
                             live.remote_output_path.as_deref().unwrap_or("unknown")
                         );
                         if self.record_import_retry(&td, cur_state, &msg).await? {
@@ -498,83 +606,148 @@ impl AcquisitionService {
                     any_changed = true;
                 }
 
+                let exempt = indexer_opt.is_some_and(|i| i.skip_stalled_strikes);
+
+                // Fast-fail permanent release-specific tracker rejections (e.g. unregistered,
+                // deleted, banned, trumped) when a torrent is stalled/0 B/s so dead grabs do not
+                // sit through the full stalled window. Protects private-tracker H&R standing by
+                // skipping exempt indexers once >= 5% has been downloaded.
+                if protocol == DownloadProtocol::Torrent
+                    && matches!(
+                        effective_state,
+                        DownloadState::Queued | DownloadState::Downloading
+                    )
+                    && live.progress_pct < 100.0
+                    && (live.is_metadata_stalled || live.is_stalled || live.download_speed_bps == 0)
+                    && (!exempt || live.progress_pct < 5.0)
+                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                    && let Ok(Some(tracker_err)) = adapter.tracker_error(&ext_id).await
+                    && let Ok(next_state) = effective_state.transition(DownloadEvent::DownloadFailed)
+                {
+                    let msg = format!("Fatal tracker error: {tracker_err}");
+                    if self
+                        .fail_and_blocklist_tracked(
+                            &td,
+                            effective_state,
+                            client_row,
+                            next_state,
+                            &msg,
+                            ActivityEventType::Failed,
+                            auto_cfg.auto_blocklist_on_failure,
+                        )
+                        .await?
+                    {
+                        any_changed = true;
+                        summary.failed += 1;
+                        if !media_cfg.read_only_mode
+                            && client_row.remove_failed
+                            && !self
+                                .has_non_terminal_sibling_for_external_id(
+                                    td.id,
+                                    client_row.id,
+                                    &ext_id,
+                                )
+                                .await
+                                .unwrap_or(true)
+                        {
+                            let _ = adapter.remove(&live.external_id, true).await;
+                        }
+                        self.try_trigger_fallback_search(&td, td_eps).await;
+                    }
+                    continue;
+                }
+
                 if auto_cfg.stalled_cleanup_enabled
                     && matches!(
                         effective_state,
                         DownloadState::Queued | DownloadState::Downloading
                     )
                 {
-                    let exempt = indexer_opt.is_some_and(|i| i.skip_stalled_strikes);
                     if exempt {
                         if td.stalled_since.is_some() {
                             let _ = self.set_stalled_since(td.id, None).await;
                         }
-                    } else {
-                        let is_meta_stuck = live.is_metadata_stalled;
-                        let is_dl_stalled = is_download_stalled(&status, live);
-                        if is_meta_stuck || is_dl_stalled {
-                            let now_utc = Utc::now();
-                            if let Some(since) = td.stalled_since {
-                                let elapsed_mins =
-                                    (now_utc - since.with_timezone(&Utc)).num_minutes();
-                                let threshold_mins = if is_meta_stuck {
+                    } else if let Some(reason) =
+                        classify_slow_or_stalled(&status, live, &auto_cfg)
+                    {
+                        let now_utc = Utc::now();
+                        if let Some(since) = td.stalled_since {
+                            let elapsed_mins =
+                                (now_utc - since.with_timezone(&Utc)).num_minutes();
+                            let threshold_mins = match reason {
+                                SlowOrStalledReason::MetadataStuck => {
                                     i64::from(auto_cfg.max_metadata_mins.max(1))
-                                } else {
-                                    i64::from(auto_cfg.max_stalled_mins.max(1))
-                                };
-                                if elapsed_mins >= threshold_mins
-                                    && let Ok(next_state) =
-                                        effective_state.transition(DownloadEvent::DownloadFailed)
-                                {
-                                    let msg = if is_meta_stuck {
-                                        format!(
-                                            "Stuck fetching torrent metadata for {elapsed_mins}m (limit {}m)",
-                                            auto_cfg.max_metadata_mins.max(1)
-                                        )
-                                    } else {
-                                        format!(
-                                            "Download stalled with 0 B/s for {elapsed_mins}m (limit {}m)",
-                                            auto_cfg.max_stalled_mins.max(1)
-                                        )
-                                    };
-                                    if self
-                                        .fail_and_blocklist_tracked(
-                                            &td,
-                                            effective_state,
-                                            client_row,
-                                            next_state,
-                                            &msg,
-                                            ActivityEventType::Failed,
-                                            auto_cfg.auto_blocklist_on_failure,
-                                        )
-                                        .await?
-                                    {
-                                        any_changed = true;
-                                        summary.failed += 1;
-                                        if !media_cfg.read_only_mode
-                                            && client_row.remove_failed
-                                            && !self
-                                                .has_non_terminal_sibling_for_external_id(
-                                                    td.id,
-                                                    client_row.id,
-                                                    &ext_id,
-                                                )
-                                                .await
-                                                .unwrap_or(true)
-                                            && let Ok(adapter) =
-                                                self.build_client_adapter(client_row)
-                                        {
-                                            let _ = adapter.remove(&live.external_id, true).await;
-                                        }
-                                        self.try_trigger_fallback_search(&td, td_eps).await;
-                                    }
                                 }
-                            } else {
-                                let _ = self.set_stalled_since(td.id, Some(now_utc)).await;
+                                SlowOrStalledReason::StalledZeroSpeed
+                                | SlowOrStalledReason::SlowSpeed
+                                | SlowOrStalledReason::ExcessiveEta => {
+                                    i64::from(auto_cfg.max_stalled_mins.max(1))
+                                }
+                            };
+                            if elapsed_mins >= threshold_mins
+                                && let Ok(next_state) =
+                                    effective_state.transition(DownloadEvent::DownloadFailed)
+                            {
+                                let msg = match reason {
+                                    SlowOrStalledReason::MetadataStuck => format!(
+                                        "Stuck fetching torrent metadata for {elapsed_mins}m (limit {}m)",
+                                        auto_cfg.max_metadata_mins.max(1)
+                                    ),
+                                    SlowOrStalledReason::StalledZeroSpeed => format!(
+                                        "Download stalled with 0 B/s for {elapsed_mins}m (limit {}m)",
+                                        auto_cfg.max_stalled_mins.max(1)
+                                    ),
+                                    SlowOrStalledReason::SlowSpeed => format!(
+                                        "Download speed ({} KB/s) stayed below {} KB/s for {elapsed_mins}m (limit {}m)",
+                                        live.download_speed_bps / 1024,
+                                        auto_cfg.min_download_speed_kbps,
+                                        auto_cfg.max_stalled_mins.max(1)
+                                    ),
+                                    SlowOrStalledReason::ExcessiveEta => format!(
+                                        "Download ETA ({}h) exceeded {}h ceiling for {elapsed_mins}m (limit {}m)",
+                                        live.eta_seconds.unwrap_or(0) / 3600,
+                                        auto_cfg.max_download_eta_hours,
+                                        auto_cfg.max_stalled_mins.max(1)
+                                    ),
+                                };
+                                if self
+                                    .fail_and_blocklist_tracked(
+                                        &td,
+                                        effective_state,
+                                        client_row,
+                                        next_state,
+                                        &msg,
+                                        ActivityEventType::Failed,
+                                        auto_cfg.auto_blocklist_on_failure,
+                                    )
+                                    .await?
+                                {
+                                    any_changed = true;
+                                    summary.failed += 1;
+                                    if !media_cfg.read_only_mode
+                                        && client_row.remove_failed
+                                        && !self
+                                            .has_non_terminal_sibling_for_external_id(
+                                                td.id,
+                                                client_row.id,
+                                                &ext_id,
+                                            )
+                                            .await
+                                            .unwrap_or(true)
+                                        && let Ok(adapter) = self.build_client_adapter(client_row)
+                                    {
+                                        let _ = adapter.remove(&live.external_id, true).await;
+                                    }
+                                    self.try_trigger_fallback_search(&td, td_eps).await;
+                                }
                             }
-                        } else if td.stalled_since.is_some() {
-                            let _ = self.set_stalled_since(td.id, None).await;
+                        } else {
+                            let _ = self.set_stalled_since(td.id, Some(now_utc)).await;
                         }
+                    } else if td.stalled_since.is_some()
+                        && has_recovered_from_stall(&status, live, &auto_cfg)
+                    {
+                        let _ = self.set_stalled_since(td.id, None).await;
                     }
                 } else if td.stalled_since.is_some() {
                     let _ = self.set_stalled_since(td.id, None).await;
@@ -838,6 +1011,48 @@ impl AcquisitionService {
 
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         match compiled_hygiene.inspect(&paths) {
+            HygieneVerdict::PackedArchiveOnly
+                if compiled_hygiene.block_packed_archives()
+                    && compiled_hygiene.packed_archive_wait_mins() == 0 =>
+            {
+                if let Ok(next_state) = cur_state.transition(DownloadEvent::DownloadFailed) {
+                    let offending = paths.first().copied().unwrap_or("archive");
+                    let msg = format!(
+                        "Blocked by download hygiene policy: packed_archive_only ({offending})"
+                    );
+                    if self
+                        .fail_and_blocklist_tracked(
+                            td,
+                            cur_state,
+                            client_row,
+                            next_state,
+                            &msg,
+                            ActivityEventType::ImportFailed,
+                            auto_blocklist_on_failure,
+                        )
+                        .await?
+                    {
+                        *any_changed = true;
+                        summary.failed += 1;
+                        if !read_only_mode
+                            && client_row.remove_failed
+                            && !self
+                                .has_non_terminal_sibling_for_external_id(
+                                    td.id,
+                                    client_row.id,
+                                    ext_id,
+                                )
+                                .await
+                                .unwrap_or(true)
+                            && let Ok(adapter) = self.build_client_adapter(client_row)
+                        {
+                            let _ = adapter.remove(ext_id, true).await;
+                        }
+                        return Ok(EarlyHygieneResult::BlockedAndRemoved);
+                    }
+                }
+                Ok(EarlyHygieneResult::Continue)
+            }
             HygieneVerdict::Clean | HygieneVerdict::PackedArchiveOnly => {
                 let td_id = td.id;
                 let _ = self
@@ -930,23 +1145,24 @@ impl AcquisitionService {
             return Ok(());
         }
 
-        // Opt-in pre-import torrent relocation (non-Blackhole torrent clients only)
+        // Opt-in pre-import torrent relocation (relocation-capable torrent clients only)
         if cur_state != DownloadState::Relocating
             && protocol == DownloadProtocol::Torrent
-            && !client_type.is_some_and(is_blackhole)
-            && let Some(reloc_path) = client_row
+            && client_type.is_some_and(supports_relocate)
+            && let Some(raw_reloc_path) = client_row
                 .seed_relocate_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
+            let reloc_path = resolve_relocate_target(raw_reloc_path, live.category.as_deref());
             let already_relocated = live
                 .remote_output_path
                 .as_deref()
-                .is_some_and(|r| path_is_within(r, reloc_path));
+                .is_some_and(|r| path_is_within(r, &reloc_path));
             if !already_relocated {
                 match self.build_client_adapter(client_row) {
-                    Ok(adapter) => match adapter.relocate(ext_id, reloc_path).await {
+                    Ok(adapter) => match adapter.relocate(ext_id, &reloc_path).await {
                         Ok(()) => {
                             if let Ok(next_state) =
                                 cur_state.transition(DownloadEvent::RelocationStarted)
@@ -1132,6 +1348,39 @@ impl AcquisitionService {
             }
         };
 
+        let all_str: Vec<String> = disc
+            .all_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let all_refs: Vec<&str> = all_str.iter().map(String::as_str).collect();
+        let disk_verdict = compiled_hygiene.inspect(&all_refs);
+
+        // Give external unpackers (e.g. Unpackerr) the configured wait window before leaving
+        // `cur_state`, or fail/blocklist immediately when `block_packed_archives` + wait=0.
+        if matches!(disk_verdict, HygieneVerdict::PackedArchiveOnly) {
+            let wait_mins = i64::from(compiled_hygiene.packed_archive_wait_mins());
+            if self
+                .handle_packed_archive_only(
+                    td,
+                    cur_state,
+                    client_row,
+                    ext_id,
+                    live,
+                    td_eps,
+                    media_cfg,
+                    auto_cfg,
+                    compiled_hygiene.block_packed_archives(),
+                    wait_mins,
+                    summary,
+                )
+                .await?
+            {
+                *any_changed = true;
+            }
+            return Ok(());
+        }
+
         let Ok(importing_state) = cur_state.transition(DownloadEvent::ImportStarted) else {
             return Ok(());
         };
@@ -1143,24 +1392,8 @@ impl AcquisitionService {
         }
         *any_changed = true;
 
-        let all_str: Vec<String> = disc
-            .all_paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        let all_refs: Vec<&str> = all_str.iter().map(String::as_str).collect();
-        match compiled_hygiene.inspect(&all_refs) {
-            HygieneVerdict::Clean => {}
-            HygieneVerdict::PackedArchiveOnly => {
-                self.mark_needs_manual(
-                    td.id,
-                    importing_state,
-                    "Download contains packed archives awaiting extraction",
-                    summary,
-                )
-                .await?;
-                return Ok(());
-            }
+        match disk_verdict {
+            HygieneVerdict::Clean | HygieneVerdict::PackedArchiveOnly => {}
             HygieneVerdict::Blocked {
                 reason,
                 offending_file,
@@ -1231,6 +1464,8 @@ impl AcquisitionService {
         };
 
         let mut import_errors = Vec::new();
+        let mut imported_count = 0usize;
+        let mut all_corrupt_media_errors = true;
         let mut any_already_in_place = false;
         for (video_path, file_eps) in import_plan {
             let mode = if protocol == DownloadProtocol::Torrent {
@@ -1259,6 +1494,7 @@ impl AcquisitionService {
                 .await
             {
                 Ok(res) => {
+                    imported_count += 1;
                     if res.transfer_outcome == TransferOutcome::AlreadyInPlace {
                         any_already_in_place = true;
                     }
@@ -1308,6 +1544,9 @@ impl AcquisitionService {
                         .await;
                 }
                 Err(e) => {
+                    if !is_corrupt_media_import_error(&e) {
+                        all_corrupt_media_errors = false;
+                    }
                     let name = video_path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -1340,6 +1579,45 @@ impl AcquisitionService {
         }
 
         if !import_errors.is_empty() {
+            if imported_count == 0 && all_corrupt_media_errors {
+                let failed = importing_state
+                    .transition(DownloadEvent::DownloadFailed)
+                    .unwrap_or(DownloadState::Failed);
+                let msg = format!(
+                    "Rejected corrupt or unplayable media file: {}",
+                    import_errors.join("; ")
+                );
+                tracing::warn!(
+                    tracked_download_id = td.id,
+                    release_title = %td.release_title,
+                    errors = %import_errors.join("; "),
+                    "CDH auto-failing corrupt/unplayable download for blocklist and fallback search"
+                );
+                let _ = self
+                    .fail_and_blocklist_tracked(
+                        td,
+                        importing_state,
+                        client_row,
+                        failed,
+                        &msg,
+                        ActivityEventType::ImportFailed,
+                        auto_cfg.auto_blocklist_on_failure,
+                    )
+                    .await?;
+                summary.failed += 1;
+                if !media_cfg.read_only_mode
+                    && client_row.remove_failed
+                    && !self
+                        .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                        .await
+                        .unwrap_or(true)
+                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                {
+                    let _ = adapter.remove(&live.external_id, true).await;
+                }
+                self.try_trigger_fallback_search(td, td_eps).await;
+                return Ok(());
+            }
             tracing::warn!(
                 tracked_download_id = td.id,
                 release_title = %td.release_title,
@@ -1784,6 +2062,121 @@ impl AcquisitionService {
         Ok(transitioned)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_packed_archive_only(
+        &self,
+        td: &tracked_downloads::Model,
+        cur_state: DownloadState,
+        client_row: &download_clients::Model,
+        ext_id: &str,
+        live: &QueueItem,
+        td_eps: &[EpisodeId],
+        media_cfg: &MediaManagementConfig,
+        auto_cfg: &AutomationSettings,
+        block_packed_archives: bool,
+        wait_mins: i64,
+        summary: &mut CdhCycleSummary,
+    ) -> Result<bool, CoreError> {
+        if wait_mins > 0 {
+            let already_waiting = td
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with(PACKED_ARCHIVE_WAIT_STATUS_PREFIX));
+            if !already_waiting {
+                let td_id = td.id;
+                let now = Utc::now().fixed_offset();
+                let wait_msg = format!(
+                    "{PACKED_ARCHIVE_WAIT_STATUS_PREFIX} (waiting up to {wait_mins}m for unpacker)"
+                );
+                let updated = self
+                    .db
+                    .write_tx(|tx| {
+                        let wait_msg = wait_msg.clone();
+                        Box::pin(async move {
+                            let res = tracked_downloads::Entity::update_many()
+                                .col_expr(
+                                    tracked_downloads::Column::StatusMessage,
+                                    sea_orm::sea_query::Expr::value(wait_msg),
+                                )
+                                .col_expr(
+                                    tracked_downloads::Column::UpdatedAt,
+                                    sea_orm::sea_query::Expr::value(now),
+                                )
+                                .filter(tracked_downloads::Column::Id.eq(td_id))
+                                .filter(tracked_downloads::Column::State.eq(cur_state.as_str()))
+                                .exec(tx)
+                                .await?;
+                            Ok::<_, CoreError>(res.rows_affected > 0)
+                        })
+                    })
+                    .await?;
+                return Ok(updated);
+            }
+
+            let elapsed = Utc::now() - td.updated_at.with_timezone(&Utc);
+            if elapsed < Duration::minutes(wait_mins) {
+                return Ok(false);
+            }
+        }
+
+        if block_packed_archives {
+            let failed = cur_state
+                .transition(DownloadEvent::DownloadFailed)
+                .unwrap_or(DownloadState::Failed);
+            let msg = if wait_mins > 0 {
+                format!(
+                    "Blocked by download hygiene policy: packed archives remained unextracted after {wait_mins}m"
+                )
+            } else {
+                "Blocked by download hygiene policy: packed archives are disallowed".to_string()
+            };
+            let transitioned = self
+                .fail_and_blocklist_tracked(
+                    td,
+                    cur_state,
+                    client_row,
+                    failed,
+                    &msg,
+                    ActivityEventType::ImportFailed,
+                    auto_cfg.auto_blocklist_on_failure,
+                )
+                .await?;
+            if transitioned {
+                summary.failed += 1;
+                if !media_cfg.read_only_mode
+                    && client_row.remove_failed
+                    && !self
+                        .has_non_terminal_sibling_for_external_id(td.id, client_row.id, ext_id)
+                        .await
+                        .unwrap_or(true)
+                    && let Ok(adapter) = self.build_client_adapter(client_row)
+                {
+                    let _ = adapter.remove(&live.external_id, true).await;
+                }
+                self.try_trigger_fallback_search(td, td_eps).await;
+            }
+            return Ok(transitioned);
+        }
+
+        let Ok(next_state) = cur_state.transition(DownloadEvent::ImportNeedsManual) else {
+            return Ok(false);
+        };
+        let timeout_msg = if wait_mins > 0 {
+            format!(
+                "Download contains packed archives that remained unextracted after {wait_mins}m (verify Unpackerr or archive password)"
+            )
+        } else {
+            "Download contains packed archives awaiting extraction".to_string()
+        };
+        let transitioned = self
+            .transition_simple(td.id, cur_state, next_state, Some(&timeout_msg), None)
+            .await?;
+        if transitioned {
+            summary.needs_manual += 1;
+        }
+        Ok(transitioned)
+    }
+
     async fn record_import_retry(
         &self,
         td: &tracked_downloads::Model,
@@ -2066,8 +2459,9 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::{
-        BLACKHOLE_VANISH_GRACE_SECS, DEFAULT_VANISH_GRACE_SECS,
-        find_matching_external_id_candidates, find_live_item, is_download_stalled,
+        BLACKHOLE_VANISH_GRACE_SECS, DEFAULT_VANISH_GRACE_SECS, SlowOrStalledReason,
+        classify_slow_or_stalled, find_live_item, find_matching_external_id_candidates,
+        has_recovered_from_stall, is_corrupt_media_import_error, is_download_stalled,
         vanish_grace_seconds,
     };
     use crate::media_fs::{
@@ -2150,6 +2544,79 @@ mod tests {
 
         dl_zero_seeds.download_speed_bps = 1024;
         assert!(!is_download_stalled("downloading", &dl_zero_seeds));
+    }
+
+    #[test]
+    fn slow_stalled_classifier_hysteresis_eta_and_progress_guard() {
+        let mut cfg = crate::settings::AutomationSettings::default();
+        cfg.stalled_cleanup_enabled = true;
+        cfg.min_download_speed_kbps = 50; // 50 KiB/s
+        cfg.max_download_eta_hours = 24;
+        cfg.stalled_max_progress_pct = 90;
+
+        let mut item = make_queue_item(
+            "1",
+            DownloadClientType::Qbittorrent,
+            "hash_slow",
+            "Slow.Movie.2026",
+            "downloading",
+        );
+        item.progress_pct = 20.0;
+        item.seeder_count = Some(3);
+
+        // Below speed floor -> SlowSpeed
+        item.download_speed_bps = 10 * 1024;
+        assert_eq!(
+            classify_slow_or_stalled("downloading", &item, &cfg),
+            Some(SlowOrStalledReason::SlowSpeed)
+        );
+        assert!(!has_recovered_from_stall("downloading", &item, &cfg));
+
+        // Above speed floor, but ETA > 24h -> ExcessiveEta
+        item.download_speed_bps = 80 * 1024;
+        item.eta_seconds = Some(30 * 3600);
+        assert_eq!(
+            classify_slow_or_stalled("downloading", &item, &cfg),
+            Some(SlowOrStalledReason::ExcessiveEta)
+        );
+        assert!(!has_recovered_from_stall("downloading", &item, &cfg));
+
+        // Healthy speed + ETA -> recovered
+        item.eta_seconds = Some(2 * 3600);
+        assert_eq!(classify_slow_or_stalled("downloading", &item, &cfg), None);
+        assert!(has_recovered_from_stall("downloading", &item, &cfg));
+
+        // Hysteresis when min_download_speed_kbps == 0: 2 KB/s blip does NOT clear stall timer,
+        // while 32 KB/s genuine recovery DOES clear it.
+        cfg.min_download_speed_kbps = 0;
+        cfg.max_download_eta_hours = 0;
+        item.download_speed_bps = 2 * 1024;
+        assert!(!has_recovered_from_stall("downloading", &item, &cfg));
+        item.download_speed_bps = 32 * 1024;
+        assert!(has_recovered_from_stall("downloading", &item, &cfg));
+
+        // Progress guard (>= 90%): protects nearly-complete / private-tracker H&R torrents.
+        item.download_speed_bps = 0;
+        item.is_stalled = true;
+        item.progress_pct = 92.0;
+        assert_eq!(classify_slow_or_stalled("downloading", &item, &cfg), None);
+        assert!(has_recovered_from_stall("downloading", &item, &cfg));
+    }
+
+    #[test]
+    fn corrupt_media_error_classifier_targets_ffprobe_and_zero_byte_rejections_only() {
+        assert!(is_corrupt_media_import_error(&crate::CoreError::validation(
+            "Source file '/dl/fake.mkv': failed ffprobe media verification (corrupt, truncated, or unplayable video)",
+            Some("source_path")
+        )));
+        assert!(is_corrupt_media_import_error(&crate::CoreError::validation(
+            "Source file '/dl/empty.mkv' is 0 bytes",
+            Some("source_path")
+        )));
+        assert!(!is_corrupt_media_import_error(&crate::CoreError::validation(
+            "Insufficient free disk space on destination",
+            Some("destination")
+        )));
     }
 
     #[test]

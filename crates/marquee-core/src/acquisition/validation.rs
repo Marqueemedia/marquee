@@ -10,7 +10,7 @@ use marquee_domain::{
     DownloadProtocol, EpisodeId, FreeleechMode, IndexerId, IndexerProtocol, MediaItemId,
     RemotePathMappingId, TagId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{client_protocol, is_blackhole};
+use marquee_integrations::downloads::{client_protocol, is_blackhole, supports_relocate};
 use marquee_integrations::http::{
     redact_additional_params, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
 };
@@ -334,14 +334,74 @@ pub(crate) fn validate_client_url(
     validate_http_url_no_creds(trimmed, "base_url")
 }
 
-pub(crate) fn validate_optional_path(
+fn validate_remote_relocate_path(
+    raw: &str,
+    field: &str,
+    data_dir: Option<&Path>,
+) -> Result<String, CoreError> {
+    let trimmed = validate_required_remote_path(raw, field)?;
+    if is_windows_drive_root_str(&trimmed) {
+        return Err(CoreError::validation(
+            format!("{field} cannot be a filesystem root"),
+            Some(field),
+        ));
+    }
+    // Check POSIX root & protected Unix system directories without probing the local host
+    // filesystem (the relocate target lives on the download client's host/container).
+    if trimmed.starts_with('/') {
+        let norm = lexical_normalize_abs(Path::new(&trimmed));
+        if norm.parent().is_none() {
+            return Err(CoreError::validation(
+                format!("{field} cannot be a filesystem root"),
+                Some(field),
+            ));
+        }
+        if is_forbidden_system_dir(&norm) {
+            return Err(CoreError::validation(
+                format!("{field} cannot target a protected system directory"),
+                Some(field),
+            ));
+        }
+        if let Some(dd) = data_dir {
+            let dd_norm = lexical_normalize_abs(dd);
+            if norm == dd_norm || norm.starts_with(&dd_norm) || dd_norm.starts_with(&norm) {
+                return Err(CoreError::validation(
+                    format!(
+                        "{field} cannot equal, be inside, or be an ancestor of Marquee's data directory"
+                    ),
+                    Some(field),
+                ));
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_seed_relocate_path(
+    client_type: DownloadClientType,
     raw: Option<&str>,
     data_dir: Option<&Path>,
 ) -> Result<Option<String>, CoreError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    validate_safe_local_dir(s, "seed_relocate_path", data_dir).map(Some)
+    if is_blackhole(client_type) {
+        // Blackhole clients store their local completed-downloads folder in `seed_relocate_path`.
+        return validate_safe_local_dir(s, "seed_relocate_path", data_dir).map(Some);
+    }
+    if !supports_relocate(client_type) {
+        let detail = match client_type {
+            DownloadClientType::Rtorrent => {
+                "seed_relocate_path is not supported for rTorrent clients (XML-RPC relocation is unavailable); configure your client's completed downloads folder instead"
+            }
+            DownloadClientType::Sabnzbd | DownloadClientType::Nzbget => {
+                "seed_relocate_path is not supported for Usenet clients; configure your client's native Temporary and Completed Download Folders instead"
+            }
+            _ => "seed_relocate_path is not supported for this download client type",
+        };
+        return Err(CoreError::validation(detail, Some("seed_relocate_path")));
+    }
+    validate_remote_relocate_path(s, "seed_relocate_path", data_dir).map(Some)
 }
 
 pub(crate) fn validate_required_remote_path(raw: &str, field: &str) -> Result<String, CoreError> {
@@ -679,7 +739,20 @@ mod tests {
             .is_ok()
         );
         assert!(
-            validate_optional_path(Some(valid_dir.to_str().unwrap()), Some(&data_dir)).is_ok()
+            validate_seed_relocate_path(
+                DownloadClientType::TorrentBlackhole,
+                Some(valid_dir.to_str().unwrap()),
+                Some(&data_dir),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_seed_relocate_path(
+                DownloadClientType::Qbittorrent,
+                Some(valid_dir.to_str().unwrap()),
+                Some(&data_dir),
+            )
+            .is_ok()
         );
         assert!(
             validate_required_local_path(
@@ -715,8 +788,22 @@ mod tests {
                 "blackhole must reject {bad}"
             );
             assert!(
-                validate_optional_path(Some(bad), Some(&data_dir)).is_err(),
-                "seed_relocate_path must reject {bad}"
+                validate_seed_relocate_path(
+                    DownloadClientType::TorrentBlackhole,
+                    Some(bad),
+                    Some(&data_dir),
+                )
+                .is_err(),
+                "blackhole seed_relocate_path must reject {bad}"
+            );
+            assert!(
+                validate_seed_relocate_path(
+                    DownloadClientType::Qbittorrent,
+                    Some(bad),
+                    Some(&data_dir),
+                )
+                .is_err(),
+                "remote seed_relocate_path must reject {bad}"
             );
             assert!(
                 validate_required_local_path(bad, "local_path", Some(&data_dir)).is_err(),
@@ -735,7 +822,20 @@ mod tests {
             .is_err()
         );
         assert!(
-            validate_optional_path(Some(inside_data.to_str().unwrap()), Some(&data_dir)).is_err()
+            validate_seed_relocate_path(
+                DownloadClientType::TorrentBlackhole,
+                Some(inside_data.to_str().unwrap()),
+                Some(&data_dir),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_seed_relocate_path(
+                DownloadClientType::Qbittorrent,
+                Some(inside_data.to_str().unwrap()),
+                Some(&data_dir),
+            )
+            .is_err()
         );
         assert!(
             validate_required_local_path(
@@ -746,7 +846,56 @@ mod tests {
             .is_err()
         );
 
-        // Direct symlink and ancestor symlink are rejected.
+        // Unsupported clients reject non-empty seed_relocate_path with clear errors.
+        for unsupported in [
+            DownloadClientType::Rtorrent,
+            DownloadClientType::Sabnzbd,
+            DownloadClientType::Nzbget,
+        ] {
+            assert!(
+                validate_seed_relocate_path(
+                    unsupported,
+                    Some("/data/seeding"),
+                    Some(&data_dir),
+                )
+                .is_err(),
+                "{unsupported:?} must reject non-empty seed_relocate_path"
+            );
+            assert!(
+                validate_seed_relocate_path(unsupported, None, Some(&data_dir)).is_ok(),
+                "{unsupported:?} must allow empty seed_relocate_path"
+            );
+        }
+
+        // Supported remote clients accept remote paths (including Windows paths & {category})
+        // without probing local host symlinks or existence.
+        for supported in [
+            DownloadClientType::Qbittorrent,
+            DownloadClientType::Transmission,
+            DownloadClientType::Deluge,
+        ] {
+            assert_eq!(
+                validate_seed_relocate_path(
+                    supported,
+                    Some("/data/torrents/seeding/{category}"),
+                    Some(&data_dir),
+                )
+                .unwrap(),
+                Some("/data/torrents/seeding/{category}".to_string())
+            );
+            assert_eq!(
+                validate_seed_relocate_path(
+                    supported,
+                    Some(r"D:\Seeding\{category}"),
+                    Some(&data_dir),
+                )
+                .unwrap(),
+                Some(r"D:\Seeding\{category}".to_string())
+            );
+        }
+
+        // Direct symlink and ancestor symlink are rejected for local paths (blackhole/RPM),
+        // but remote torrent seed_relocate_path does not probe local host symlinks.
         #[cfg(unix)]
         {
             let link_path = tmp.path().join("link_to_downloads");
@@ -758,6 +907,22 @@ mod tests {
                     Some(&data_dir),
                 )
                 .is_err()
+            );
+            assert!(
+                validate_seed_relocate_path(
+                    DownloadClientType::TorrentBlackhole,
+                    Some(link_path.to_str().unwrap()),
+                    Some(&data_dir),
+                )
+                .is_err()
+            );
+            assert!(
+                validate_seed_relocate_path(
+                    DownloadClientType::Qbittorrent,
+                    Some(link_path.to_str().unwrap()),
+                    Some(&data_dir),
+                )
+                .is_ok()
             );
             let child_under_link = link_path.join("subdir");
             assert!(

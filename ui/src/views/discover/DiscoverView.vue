@@ -254,9 +254,27 @@ async function loadAll(): Promise<void> {
       tmdbConfigured.value = null;
     }
   }
-  const toLoad = ALL_SHELVES.filter((s) => enabledShelves.value.includes(s.id));
+  const toLoad = ALL_SHELVES.filter((s) => {
+    if (!enabledShelves.value.includes(s.id)) return false;
+    if (tmdbConfigured.value === false && s.id !== 'watchlist') return false;
+    return true;
+  });
   await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
   if (seq === loadSeq) {
+    // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
+    const tmdbShelfIds = toLoad.map((s) => s.id).filter((id) => id !== 'watchlist');
+    if (
+      tmdbConfigured.value === null &&
+      tmdbShelfIds.length > 0 &&
+      tmdbShelfIds.every((id) =>
+        (shelfErrors.value[id] ?? '').toLowerCase().includes('tmdb'),
+      )
+    ) {
+      tmdbConfigured.value = false;
+      for (const id of tmdbShelfIds) {
+        delete shelfErrors.value[id];
+      }
+    }
     loading.value = false;
   }
 }
@@ -541,9 +559,19 @@ watch(
     >
       <div class="flex items-start gap-2 text-xs">
         <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
-        <span>TMDB API key is not configured. Add a TMDB key in Settings to enable Discover shelves.</span>
+        <span>
+          {{
+            auth.hasPermission('system.settings')
+              ? 'TMDB API key is not configured. Add a TMDB key in Settings to enable Discover shelves.'
+              : 'Discover shelves are unavailable until an administrator configures a TMDB API key.'
+          }}
+        </span>
       </div>
-      <RouterLink to="/settings/metadata" class="btn btn-sm shrink-0">
+      <RouterLink
+        v-if="auth.hasPermission('system.settings')"
+        to="/settings/metadata"
+        class="btn btn-sm shrink-0"
+      >
         Open Metadata Settings →
       </RouterLink>
     </div>

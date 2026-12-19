@@ -55,8 +55,6 @@ struct PlexContainerEnvelope {
 struct PlexWatchlistContainer {
     #[serde(rename = "totalSize", default)]
     total_size: Option<usize>,
-    #[serde(default)]
-    size: Option<usize>,
     #[serde(rename = "Metadata", default)]
     metadata: Vec<PlexMetadataItem>,
 }
@@ -173,7 +171,7 @@ impl PlexWatchlistClient {
                 break;
             };
             let page_count = container.metadata.len();
-            let total_size = container.total_size.or(container.size).unwrap_or(0);
+            let total_size = container.total_size.unwrap_or(0);
 
             for item in container.metadata {
                 if let Some(parsed) = parse_watchlist_item(item) {

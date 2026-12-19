@@ -71,7 +71,6 @@ const PRESETS: Record<DownloadClientType, ClientPresetInfo> = {
     needsSecret: true,
     defaultUser: '',
     secretLabel: 'HTTP Password (optional)',
-    supportsRelocate: true,
   },
   torrent_blackhole: {
     label: 'Torrent Blackhole',
@@ -200,7 +199,11 @@ function selectClientType(kind: DownloadClientType): void {
   if (!form.username.trim() || form.username === prevPreset.defaultUser) {
     form.username = nextPreset.defaultUser;
   }
+  if (!nextPreset.supportsRelocate && !nextPreset.isBlackhole) {
+    form.seed_relocate_path = '';
+  }
   showBlackholeBrowser.value = false;
+  showRelocateBrowser.value = false;
   testNotice.value = '';
   error.value = '';
 }
@@ -311,7 +314,10 @@ async function submit(): Promise<void> {
     remove_failed: form.remove_failed,
     add_paused: form.add_paused,
     ignore_tls_errors: form.ignore_tls_errors,
-    seed_relocate_path: form.seed_relocate_path.trim() || null,
+    seed_relocate_path:
+      activePreset.value.supportsRelocate || isBlackhole.value
+        ? form.seed_relocate_path.trim() || null
+        : null,
     tag_ids: form.tag_ids,
   };
   try {
@@ -575,13 +581,13 @@ async function submit(): Promise<void> {
             </label>
           </div>
 
-          <div v-if="activePreset.supportsRelocate" class="space-y-1.5">
-            <span class="micro-label block">Seed Relocate Path (optional)</span>
+          <div v-if="isBlackhole" class="space-y-1.5">
+            <span class="micro-label block">Completed Downloads Folder (optional)</span>
             <div class="flex gap-2">
               <input
                 v-model="form.seed_relocate_path"
                 type="text"
-                placeholder="/data/torrents/seeding"
+                placeholder="/downloads/blackhole/completed"
                 class="field flex-1 font-mono text-base sm:text-xs"
               />
               <button
@@ -593,12 +599,34 @@ async function submit(): Promise<void> {
                 <span>Browse</span>
               </button>
             </div>
+            <p class="text-[11px] text-muted">
+              Local folder on the Marquee host where completed Blackhole downloads appear for import.
+            </p>
             <FolderBrowser
               v-if="showRelocateBrowser"
               :initial-path="form.seed_relocate_path || '/'"
               @select="(p) => { form.seed_relocate_path = p; showRelocateBrowser = false; }"
               @cancel="showRelocateBrowser = false"
             />
+          </div>
+
+          <div v-else-if="activePreset.supportsRelocate" class="space-y-1.5">
+            <span class="micro-label block">Seed Relocate Path — Remote Client Path (optional)</span>
+            <input
+              v-model="form.seed_relocate_path"
+              type="text"
+              placeholder="/data/torrents/seeding/{category}"
+              class="field w-full font-mono text-base sm:text-xs"
+            />
+            <p class="text-[11px] text-muted leading-relaxed">
+              Path as seen by the download client (supports <code class="font-mono">{category}</code>).
+              Only use this when moving completed torrents from a separate cache pool onto your media
+              array before hardlinking. Leave blank on Unraid unified <code class="font-mono">/mnt/user/data</code>
+              shares (use Unraid Mover instead) or when using your client's native incomplete→complete folder.
+              <template v-if="form.client_type === 'qbittorrent'">
+                Marquee automatically disables Auto-TMM on relocated torrents before moving.
+              </template>
+            </p>
           </div>
         </div>
       </div>

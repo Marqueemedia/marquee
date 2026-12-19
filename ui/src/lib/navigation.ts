@@ -91,7 +91,7 @@ export const ACTIVITY_NAV_ITEMS: ActivityNavItem[] = [
     to: '/discover',
     labelKey: 'nav.items.discover',
     icon: 'discover',
-    permission: 'library.view',
+    permissions: ['library.view', 'requests.create'],
   },
 ];
 

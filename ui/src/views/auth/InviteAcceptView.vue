@@ -111,8 +111,13 @@ async function beginPlexAccept(): Promise<void> {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
+    let skipTicks = 0;
     plexTimer = setInterval(async () => {
       if (plexPollInFlight) return;
+      if (skipTicks > 0) {
+        skipTicks -= 1;
+        return;
+      }
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         actionError.value = 'Plex sign-in timed out. Please try again.';
@@ -126,13 +131,17 @@ async function beginPlexAccept(): Promise<void> {
           await finishOnboarding(res.principal);
         }
       } catch (err) {
+        if (err instanceof ApiClientError && err.status === 429) {
+          skipTicks = 2;
+          return;
+        }
         stopPlexPolling();
         actionError.value =
           err instanceof ApiClientError ? err.message : 'Plex sign-up failed.';
       } finally {
         plexPollInFlight = false;
       }
-    }, 2000);
+    }, 3500);
   } catch (err) {
     stopPlexPolling();
     actionError.value =

@@ -240,6 +240,7 @@ impl From<ImportFileResult> for ImportFileResultResponse {
     fn from(v: ImportFileResult) -> Self {
         let outcome = match v.transfer_outcome {
             TransferOutcome::Hardlinked => "hardlinked",
+            TransferOutcome::Reflinked => "reflinked",
             TransferOutcome::Copied => "copied",
             TransferOutcome::Moved => "moved",
             TransferOutcome::AlreadyInPlace => "already_in_place",
