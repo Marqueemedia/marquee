@@ -882,24 +882,23 @@ fn evaluate_storage_topology(
         }
         if supports_relocate(c.client_type)
             && let Some(ref mapped_reloc) = c.mapped_relocate_path
+            && let Some(reloc_dev) = dev_map.get(mapped_reloc)
         {
-            if let Some(reloc_dev) = dev_map.get(mapped_reloc) {
-                if !root_devs.contains(reloc_dev)
-                    && warned_paths.insert((c.name.clone(), mapped_reloc.clone()))
-                {
-                    checks.push(HealthCheckItem {
-                        source: "StorageTopologyCheck".to_string(),
-                        severity: HealthSeverity::Warning,
-                        message: format!(
-                            "Download client '{}' seed_relocate_path '{}' is on a different filesystem/mount than your library root folders. Hardlinks cannot cross mounts, Docker volumes, ZFS datasets, or Btrfs subvolumes — point seed_relocate_path onto the same shared mount/dataset as your library (or verify CoW reflinks / ZFS block cloning).",
-                            c.name, mapped_reloc
-                        ),
-                    });
-                }
-                // Either relocation lands on a library filesystem (valid cache->array setup)
-                // or we already warned specifically about seed_relocate_path.
-                continue;
+            if !root_devs.contains(reloc_dev)
+                && warned_paths.insert((c.name.clone(), mapped_reloc.clone()))
+            {
+                checks.push(HealthCheckItem {
+                    source: "StorageTopologyCheck".to_string(),
+                    severity: HealthSeverity::Warning,
+                    message: format!(
+                        "Download client '{}' seed_relocate_path '{}' is on a different filesystem/mount than your library root folders. Hardlinks cannot cross mounts, Docker volumes, ZFS datasets, or Btrfs subvolumes — point seed_relocate_path onto the same shared mount/dataset as your library (or verify CoW reflinks / ZFS block cloning).",
+                        c.name, mapped_reloc
+                    ),
+                });
             }
+            // Either relocation lands on a library filesystem (valid cache->array setup)
+            // or we already warned specifically about seed_relocate_path.
+            continue;
         }
 
         for dl_path in &c.mapped_download_paths {

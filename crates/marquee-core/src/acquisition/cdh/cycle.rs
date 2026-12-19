@@ -2548,11 +2548,13 @@ mod tests {
 
     #[test]
     fn slow_stalled_classifier_hysteresis_eta_and_progress_guard() {
-        let mut cfg = crate::settings::AutomationSettings::default();
-        cfg.stalled_cleanup_enabled = true;
-        cfg.min_download_speed_kbps = 50; // 50 KiB/s
-        cfg.max_download_eta_hours = 24;
-        cfg.stalled_max_progress_pct = 90;
+        let mut cfg = crate::settings::AutomationSettings {
+            stalled_cleanup_enabled: true,
+            min_download_speed_kbps: 50, // 50 KiB/s
+            max_download_eta_hours: 24,
+            stalled_max_progress_pct: 90,
+            ..Default::default()
+        };
 
         let mut item = make_queue_item(
             "1",

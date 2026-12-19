@@ -1345,8 +1345,10 @@ async fn completed_download_handling_state_machine_hygiene_remote_mapping_and_ma
     assert_eq!(cdh_wait.needs_manual, 0);
 
     // Setting packed_archive_wait_mins = 0 escalates packed-archive-only downloads immediately.
-    let mut hygiene_nowait = marquee_domain::HygienePolicy::default();
-    hygiene_nowait.packed_archive_wait_mins = 0;
+    let hygiene_nowait = marquee_domain::HygienePolicy {
+        packed_archive_wait_mins: 0,
+        ..Default::default()
+    };
     marquee_core::media_fs::save_hygiene_policy(&rt.config_store, hygiene_nowait)
         .await
         .unwrap();
