@@ -128,22 +128,29 @@ fn export_openapi(output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 async fn run_server() -> Result<()> {
-    let config_dir = std::env::var("CONFIG_DIR")
+    let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./config"));
+        .unwrap_or_else(|| PathBuf::from("./config"));
     let log_dir = config_dir.join("logs");
     let _log_guard = marquee_server::logging::init_file_logging(&log_dir, "info")?;
 
-    let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+    let database_url = non_empty_env("DATABASE_URL").unwrap_or_else(|| {
         let db_path = config_dir.join("marquee.sqlite");
         marquee_db::pools::sqlite_url_for_path(&db_path)
     });
-    let bind_addr: SocketAddr = std::env::var("MARQUEE_BIND")
-        .unwrap_or_else(|_| "0.0.0.0:9898".to_string())
+    let bind_addr: SocketAddr = non_empty_env("MARQUEE_BIND")
+        .unwrap_or_else(|| "0.0.0.0:9898".to_string())
         .parse()
         .context("Invalid MARQUEE_BIND socket address")?;
-    let secret_env = std::env::var("MARQUEE_SECRET_KEY").ok();
+    let secret_env = non_empty_env("MARQUEE_SECRET_KEY");
 
     let secret_key = Arc::new(SecretKey::load_or_create(secret_env.as_deref(), &config_dir)?);
     let db = DbPools::connect_and_migrate(&database_url).await?;

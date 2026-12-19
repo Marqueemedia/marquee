@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{
-    Json,
-    extract::{Query, State},
-};
-use serde::Deserialize;
+use axum::{Json, extract::State};
 use serde_json::{Value, json};
 
 use marquee_core::{AppRuntime, LookupResultView, TargetListFilter};
@@ -20,15 +16,6 @@ use super::{
 use crate::{ArrError, ArrPrincipal, ArrScope, ArrScopeExt};
 
 const LOOKUP_TMDB_DETAIL_TIMEOUT_SECS: u64 = 5;
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LookupQuery {
-    pub term: Option<String>,
-    pub tmdb_id: Option<i32>,
-    pub imdb_id: Option<String>,
-    pub tvdb_id: Option<i32>,
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedLookupTerm {
@@ -168,16 +155,16 @@ pub async fn lookup_movies(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<LookupQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let parsed = parse_lookup_term(q.term.as_deref());
+    let parsed = parse_lookup_term(q.get_str("term"));
     let hits = runtime
         .read_models
         .lookup_movies(
             parsed.term.as_deref(),
-            q.tmdb_id.filter(|v| *v > 0).or(parsed.tmdb_id),
-            q.imdb_id.as_deref().or(parsed.imdb_id.as_deref()),
+            q.get_i32("tmdbId").filter(|v| *v > 0).or(parsed.tmdb_id),
+            q.get_non_empty_str("imdbId").or(parsed.imdb_id.as_deref()),
         )
         .await?;
 
@@ -206,11 +193,11 @@ pub async fn lookup_movie_by_tmdb(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<LookupQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let tid = q
-        .tmdb_id
+        .get_i32("tmdbId")
         .filter(|v| *v > 0)
         .ok_or_else(|| ArrError::bad_request("Missing or invalid tmdbId query parameter"))?;
     let hits = runtime
@@ -242,14 +229,11 @@ pub async fn lookup_movie_by_imdb(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<LookupQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     let imdb = q
-        .imdb_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .get_non_empty_str("imdbId")
         .ok_or_else(|| ArrError::bad_request("Missing imdbId query parameter"))?;
     let hits = runtime
         .read_models
@@ -280,13 +264,13 @@ pub async fn lookup_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<LookupQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
-    let parsed = parse_lookup_term(q.term.as_deref());
-    let req_tvdb = q.tvdb_id.filter(|v| *v > 0).or(parsed.tvdb_id);
-    let req_tmdb = q.tmdb_id.filter(|v| *v > 0).or(parsed.tmdb_id);
-    let req_imdb = q.imdb_id.as_deref().or(parsed.imdb_id.as_deref());
+    let parsed = parse_lookup_term(q.get_str("term"));
+    let req_tvdb = q.get_i32("tvdbId").filter(|v| *v > 0).or(parsed.tvdb_id);
+    let req_tmdb = q.get_i32("tmdbId").filter(|v| *v > 0).or(parsed.tmdb_id);
+    let req_imdb = q.get_non_empty_str("imdbId").or(parsed.imdb_id.as_deref());
     let is_id_lookup = req_tvdb.is_some() || req_tmdb.is_some() || req_imdb.is_some();
 
     let hits = runtime

@@ -191,6 +191,7 @@ pub struct ImportService {
     pub(super) prober: MediaInfoProber,
     pub(super) routing: Option<RoutingService>,
     pub(super) data_dir: Option<PathBuf>,
+    pub(super) target_locks: Arc<crate::targets::TargetLockRegistry>,
 }
 
 impl ImportService {
@@ -209,6 +210,7 @@ impl ImportService {
             prober: MediaInfoProber::with_semaphore(ffprobe_semaphore),
             routing: None,
             data_dir: None,
+            target_locks: Arc::new(crate::targets::TargetLockRegistry::new()),
         }
     }
 
@@ -219,6 +221,14 @@ impl ImportService {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
+        self
+    }
+
+    pub fn with_target_locks(
+        mut self,
+        target_locks: Arc<crate::targets::TargetLockRegistry>,
+    ) -> Self {
+        self.target_locks = target_locks;
         self
     }
 

@@ -319,6 +319,17 @@ pub(super) async fn merge_media_items_in_tx(
         }
     }
 
+    marquee_db::entities::media_requests::Entity::update_many()
+        .col_expr(
+            marquee_db::entities::media_requests::Column::MediaItemId,
+            Expr::value(Some(dest_id.as_i64())),
+        )
+        .filter(
+            marquee_db::entities::media_requests::Column::MediaItemId.eq(source_id.as_i64()),
+        )
+        .exec(tx)
+        .await?;
+
     // Remove the now-empty source media item (cascades remaining child metadata rows).
     media_items::Entity::delete_by_id(source_id.as_i64())
         .exec(tx)

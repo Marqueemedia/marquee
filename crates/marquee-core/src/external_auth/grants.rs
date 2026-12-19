@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,9 +19,12 @@ use marquee_integrations::media_servers::{
     },
 };
 
-use crate::auth::{AuditContext, record_audit_tx};
+use crate::auth::{AuditContext, ensure_not_last_admin, load_principal_conn, record_audit_tx};
 use crate::crypto::SecretKey;
 use crate::error::{CoreError, is_unique_violation};
+use crate::iam::users::{
+    ensure_perms_subset, load_roles_effective_permissions_conn, resolve_actor_permissions_tx,
+};
 use crate::media_servers::decrypt_media_server_token;
 
 use super::identity::{
@@ -533,6 +536,8 @@ impl ExternalAuthService {
                 let actor_str = actor_str.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    let actor_perms = resolve_actor_permissions_tx(tx, actor_id, None).await?;
+
                     let existing_ident = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
                         .filter(user_identities::Column::ProviderSubject.eq(&external_id))
@@ -556,6 +561,14 @@ impl ExternalAuthService {
                                 Some("marquee_user_id"),
                             ));
                         }
+                        if let Some(ref actor_p) = actor_perms {
+                            let target_perms = load_principal_conn(tx, &user).await?.permissions;
+                            ensure_perms_subset(
+                                actor_p,
+                                &target_perms,
+                                "Cannot link an external identity to a user with permissions you do not hold",
+                            )?;
+                        }
                         user
                     } else if mode == "create" {
                         if existing_ident.is_some() {
@@ -574,6 +587,15 @@ impl ExternalAuthService {
                                     Some("role"),
                                 )
                             })?;
+                        if let Some(ref actor_p) = actor_perms {
+                            let role_perms =
+                                load_roles_effective_permissions_conn(tx, &[role_row.id]).await?;
+                            ensure_perms_subset(
+                                actor_p,
+                                &role_perms,
+                                "Cannot create an external user with a role holding permissions you do not hold",
+                            )?;
+                        }
 
                         let candidate =
                             allocate_unique_username(tx, &external_username, provider).await?;
@@ -617,6 +639,34 @@ impl ExternalAuthService {
                     let mut reassigned_from: Option<String> = None;
                     let ident_created_at = if let Some(existing_ident) = existing_ident {
                         if existing_ident.user_id != target_user.id {
+                            if let Some(prev_user) = users::Entity::find_by_id(&existing_ident.user_id)
+                                .one(tx)
+                                .await?
+                            {
+                                if let Some(ref actor_p) = actor_perms {
+                                    let prev_perms =
+                                        load_principal_conn(tx, &prev_user).await?.permissions;
+                                    ensure_perms_subset(
+                                        actor_p,
+                                        &prev_perms,
+                                        "Cannot reassign an external identity from a user with permissions you do not hold",
+                                    )?;
+                                }
+                                if prev_user.password_hash.is_none() {
+                                    let ident_count = user_identities::Entity::find()
+                                        .filter(
+                                            user_identities::Column::UserId
+                                                .eq(&existing_ident.user_id),
+                                        )
+                                        .count(tx)
+                                        .await?;
+                                    if ident_count <= 1
+                                        && let Ok(prev_uid) = existing_ident.user_id.parse::<UserId>()
+                                    {
+                                        ensure_not_last_admin(tx, prev_uid).await?;
+                                    }
+                                }
+                            }
                             sessions::Entity::delete_many()
                                 .filter(sessions::Column::UserId.eq(&existing_ident.user_id))
                                 .exec(tx)
@@ -727,6 +777,7 @@ impl ExternalAuthService {
                 let actor_str = actor_str.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    let actor_perms = resolve_actor_permissions_tx(tx, actor_id, None).await?;
                     let Some(existing) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
                         .filter(user_identities::Column::ProviderSubject.eq(&subject))
@@ -738,6 +789,28 @@ impl ExternalAuthService {
                         )));
                     };
                     let uid = existing.user_id.clone();
+                    if let Some(target_user) = users::Entity::find_by_id(&uid).one(tx).await? {
+                        if let Some(ref actor_p) = actor_perms {
+                            let target_perms =
+                                load_principal_conn(tx, &target_user).await?.permissions;
+                            ensure_perms_subset(
+                                actor_p,
+                                &target_perms,
+                                "Cannot revoke an external identity for a user with permissions you do not hold",
+                            )?;
+                        }
+                        if target_user.password_hash.is_none() {
+                            let ident_count = user_identities::Entity::find()
+                                .filter(user_identities::Column::UserId.eq(&uid))
+                                .count(tx)
+                                .await?;
+                            if ident_count <= 1
+                                && let Ok(parsed_uid) = uid.parse::<UserId>()
+                            {
+                                ensure_not_last_admin(tx, parsed_uid).await?;
+                            }
+                        }
+                    }
                     user_identities::Entity::delete_by_id(existing.id)
                         .exec(tx)
                         .await?;

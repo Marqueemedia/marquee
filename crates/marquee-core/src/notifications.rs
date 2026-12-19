@@ -1037,12 +1037,28 @@ impl OutboxHandler for NotificationOutboxHandler {
                 .filter(|d| !d.permanent)
                 .map(|d| d.outcome.channel_id.as_i64())
                 .collect();
-            if !transient_failed_ids.is_empty() {
+            let permanent_failed: Vec<(i64, String)> = failed
+                .iter()
+                .filter(|d| d.permanent)
+                .map(|d| {
+                    (
+                        d.outcome.channel_id.as_i64(),
+                        marquee_integrations::http::redact_secrets_in_text(&format!(
+                            "{}: {}",
+                            d.outcome.channel_name,
+                            d.outcome.error.as_deref().unwrap_or("delivery failed")
+                        )),
+                    )
+                })
+                .collect();
+            if !transient_failed_ids.is_empty() || !permanent_failed.is_empty() {
                 let base_payload = payload.clone();
+                let now = Utc::now().fixed_offset();
                 self.service
                     .db
                     .write_tx(|tx| {
                         let failed_ids = transient_failed_ids.clone();
+                        let perm_failed = permanent_failed.clone();
                         let base_payload = base_payload.clone();
                         Box::pin(async move {
                             for cid in failed_ids {
@@ -1058,6 +1074,30 @@ impl OutboxHandler for NotificationOutboxHandler {
                                         payload: targeted,
                                     },
                                 )
+                                .await?;
+                            }
+                            for (cid, err_msg) in perm_failed {
+                                let mut targeted = base_payload.clone();
+                                if let Some(obj) = targeted.as_object_mut() {
+                                    obj.insert("channel_id".to_string(), Value::from(cid));
+                                }
+                                let payload_json = serde_json::to_string(&targeted)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                marquee_db::entities::outbox_events::ActiveModel {
+                                    topic: Set(OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string()),
+                                    dedup_key: Set(None),
+                                    payload_json: Set(payload_json),
+                                    state: Set(marquee_domain::OutboxState::Dead
+                                        .as_str()
+                                        .to_string()),
+                                    attempts: Set(1),
+                                    next_attempt_at: Set(now),
+                                    leased_until: Set(None),
+                                    last_error: Set(Some(err_msg)),
+                                    created_at: Set(now),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
                                 .await?;
                             }
                             Ok::<(), CoreError>(())

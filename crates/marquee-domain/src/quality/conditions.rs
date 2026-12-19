@@ -277,6 +277,35 @@ fn evaluate_condition(
             };
             if cond.condition.negate { !matched } else { matched }
         }
+        ConditionKind::LanguageExcept => {
+            let pat_low = cond.condition.pattern.trim().to_ascii_lowercase();
+            let matched = if pat_low == "any" || pat_low == "-1" {
+                false
+            } else if pat_low == "original" || pat_low == "-2" {
+                let expected_lang = match ctx.original_language.map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(raw) => normalize_language_code_or_name(raw).unwrap_or(raw),
+                    None => "English",
+                };
+                parsed.languages.iter().any(|l| {
+                    let is_orig = l.eq_ignore_ascii_case(expected_lang)
+                        || normalize_language_code_or_name(l)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(expected_lang));
+                    !is_orig
+                })
+            } else if !cond.compiled_pattern.is_valid() {
+                return false;
+            } else if parsed.languages.is_empty() {
+                false
+            } else {
+                parsed.languages.iter().any(|l| {
+                    cond.compiled_pattern
+                        .is_match_checked(l)
+                        .is_some_and(|hit| !hit)
+                })
+            };
+            if cond.condition.negate { !matched } else { matched }
+        }
         ConditionKind::Other(_) => false,
         kind => {
             if !cond.compiled_pattern.is_valid() {
@@ -294,6 +323,7 @@ fn evaluate_condition(
                 ConditionKind::VideoCodec => parsed.video_codec.as_deref(),
                 ConditionKind::Edition => parsed.edition.as_deref(),
                 ConditionKind::Language
+                | ConditionKind::LanguageExcept
                 | ConditionKind::Size
                 | ConditionKind::IndexerFlag
                 | ConditionKind::Other(_) => {

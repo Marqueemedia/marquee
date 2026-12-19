@@ -215,6 +215,34 @@ pub fn atomic_transfer_file_with_fallback(
     atomic_transfer_file_inner(src, dest, mode, perms, true)
 }
 
+/// Returns `true` when `a` and `b` refer to the same file path (including case-only aliases on
+/// case-insensitive mounts such as Linux SMB/CIFS, NTFS-3G, exFAT, or casefold ext4, where
+/// `std::fs::canonicalize` may preserve the requested casing instead of normalizing it).
+///
+/// Distinct hardlinks at different filenames return `false`.
+pub fn is_case_only_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn atomic_transfer_file_inner(
     src: &Path,
     dest: &Path,
@@ -242,10 +270,7 @@ fn atomic_transfer_file_inner(
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
 
-    if !dest_is_symlink
-        && let (Ok(src_c), Ok(dest_c)) = (std::fs::canonicalize(src), std::fs::canonicalize(dest))
-        && src_c == dest_c
-    {
+    if !dest_is_symlink && is_case_only_same_file(src, dest) {
         let same_parent = matches!(
             (
                 src.parent().and_then(|p| std::fs::canonicalize(p).ok()),
@@ -253,7 +278,7 @@ fn atomic_transfer_file_inner(
             ),
             (Some(sp), Some(dp)) if sp == dp
         );
-        let casing_matches = src_c.file_name() == dest.file_name();
+        let casing_matches = src.file_name() == dest.file_name();
         if mode != TransferMode::Move || (same_parent && casing_matches) {
             return Ok((TransferOutcome::AlreadyInPlace, dest.to_path_buf()));
         }

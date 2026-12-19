@@ -31,8 +31,8 @@ pub(crate) use transfer::create_dir_all_with_perms;
 pub use transfer::{
     RecycleBinCleanupSummary, TransferMode, TransferOutcome, atomic_transfer_file,
     atomic_transfer_file_with_fallback, cleanup_expired_recycle_bin,
-    cleanup_expired_recycle_bin_with_data_dir, move_to_recycle_bin, move_to_recycle_bin_as,
-    prune_empty_dirs_up_to,
+    cleanup_expired_recycle_bin_with_data_dir, is_case_only_same_file, move_to_recycle_bin,
+    move_to_recycle_bin_as, prune_empty_dirs_up_to,
 };
 
 use transfer::parse_safe_unix_mode;

@@ -139,7 +139,11 @@ pub struct MoveTargetRequest {
     pub dest_folder_path: Option<String>,
     #[serde(default)]
     pub new_label: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub new_edition: Option<Option<String>>,
     #[serde(default)]
     pub new_tag_ids: Option<Vec<TagId>>,
@@ -149,8 +153,20 @@ pub struct MoveTargetRequest {
     pub collision_action: MoveCollisionAction,
     #[serde(default)]
     pub routing_mode: Option<RoutingMode>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub routed_by_rule_id: Option<Option<RoutingRuleId>>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn default_true_bool() -> bool {

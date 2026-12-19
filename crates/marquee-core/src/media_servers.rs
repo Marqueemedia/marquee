@@ -1017,20 +1017,35 @@ impl OutboxHandler for MediaServerOutboxHandler {
             return Ok(());
         }
 
-        // On partial failure, enqueue targeted per-server retries only for transiently failed
-        // servers so already-succeeded servers are not re-refreshed on backoff retry.
+        // On partial failure, enqueue targeted per-server retries for transiently failed
+        // servers and record dead-letter rows for permanently failed servers so nothing is dropped.
         if succeeded > 0 {
             let transient_failed_ids: Vec<i64> = failed
                 .iter()
                 .filter(|d| !d.permanent)
                 .map(|d| d.outcome.server_id.as_i64())
                 .collect();
-            if !transient_failed_ids.is_empty() {
+            let permanent_failed: Vec<(i64, String)> = failed
+                .iter()
+                .filter(|d| d.permanent)
+                .map(|d| {
+                    (
+                        d.outcome.server_id.as_i64(),
+                        marquee_integrations::http::redact_secrets_in_text(&format!(
+                            "{}: {}",
+                            d.outcome.server_name, d.outcome.message
+                        )),
+                    )
+                })
+                .collect();
+            if !transient_failed_ids.is_empty() || !permanent_failed.is_empty() {
                 let base_payload = payload.clone();
+                let now = Utc::now().fixed_offset();
                 self.service
                     .db
                     .write_tx(|tx| {
                         let failed_ids = transient_failed_ids.clone();
+                        let perm_failed = permanent_failed.clone();
                         let base_payload = base_payload.clone();
                         Box::pin(async move {
                             for sid in failed_ids {
@@ -1046,6 +1061,30 @@ impl OutboxHandler for MediaServerOutboxHandler {
                                         payload: targeted,
                                     },
                                 )
+                                .await?;
+                            }
+                            for (sid, err_msg) in perm_failed {
+                                let mut targeted = base_payload.clone();
+                                if let Some(obj) = targeted.as_object_mut() {
+                                    obj.insert("server_id".to_string(), Value::from(sid));
+                                }
+                                let payload_json = serde_json::to_string(&targeted)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                marquee_db::entities::outbox_events::ActiveModel {
+                                    topic: Set(OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string()),
+                                    dedup_key: Set(None),
+                                    payload_json: Set(payload_json),
+                                    state: Set(marquee_domain::OutboxState::Dead
+                                        .as_str()
+                                        .to_string()),
+                                    attempts: Set(1),
+                                    next_attempt_at: Set(now),
+                                    leased_until: Set(None),
+                                    last_error: Set(Some(err_msg)),
+                                    created_at: Set(now),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
                                 .await?;
                             }
                             Ok::<(), CoreError>(())

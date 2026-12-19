@@ -255,11 +255,20 @@ impl OutboxDispatcher {
                 .await?
         {
             let existing_id = existing.id;
-            let mut active: outbox_events::ActiveModel = existing.into();
-            active.payload_json = Set(payload_json);
-            active.created_at = Set(now);
-            active.update(tx).await?;
-            return Ok(OutboxEventId::new(existing_id));
+            let res = outbox_events::Entity::update_many()
+                .col_expr(
+                    outbox_events::Column::PayloadJson,
+                    Expr::value(payload_json.clone()),
+                )
+                .col_expr(outbox_events::Column::CreatedAt, Expr::value(now))
+                .filter(outbox_events::Column::Id.eq(existing_id))
+                .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
+                .filter(outbox_events::Column::Attempts.eq(0))
+                .exec(tx)
+                .await?;
+            if res.rows_affected > 0 {
+                return Ok(OutboxEventId::new(existing_id));
+            }
         }
 
         let row = outbox_events::ActiveModel {
@@ -308,12 +317,23 @@ impl OutboxDispatcher {
                 .await?
         {
             let existing_id = existing.id;
-            let mut active: outbox_events::ActiveModel = existing.into();
-            active.payload_json = Set(payload_json);
-            active.next_attempt_at = Set(next_attempt_at);
-            active.created_at = Set(now);
-            active.update(tx).await?;
-            return Ok(OutboxEventId::new(existing_id));
+            let res = outbox_events::Entity::update_many()
+                .col_expr(
+                    outbox_events::Column::PayloadJson,
+                    Expr::value(payload_json.clone()),
+                )
+                .col_expr(
+                    outbox_events::Column::NextAttemptAt,
+                    Expr::value(next_attempt_at),
+                )
+                .col_expr(outbox_events::Column::CreatedAt, Expr::value(now))
+                .filter(outbox_events::Column::Id.eq(existing_id))
+                .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
+                .exec(tx)
+                .await?;
+            if res.rows_affected > 0 {
+                return Ok(OutboxEventId::new(existing_id));
+            }
         }
 
         let row = outbox_events::ActiveModel {
@@ -871,6 +891,53 @@ impl OutboxDispatcher {
                     }
                 }
                 Err(err) => {
+                    if !lease_lost.load(std::sync::atomic::Ordering::Acquire)
+                        && shutdown.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        let release_now = Utc::now().fixed_offset();
+                        let _ = self
+                            .db
+                            .write_tx(|tx| {
+                                Box::pin(async move {
+                                    let _ = outbox_events::Entity::update_many()
+                                        .col_expr(
+                                            outbox_events::Column::State,
+                                            Expr::value(OutboxState::Pending.as_str()),
+                                        )
+                                        .col_expr(
+                                            outbox_events::Column::LeasedUntil,
+                                            Expr::value(
+                                                Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                            ),
+                                        )
+                                        .col_expr(
+                                            outbox_events::Column::NextAttemptAt,
+                                            Expr::value(release_now),
+                                        )
+                                        .filter(outbox_events::Column::Id.eq(row_id))
+                                        .filter(
+                                            outbox_events::Column::State
+                                                .eq(OutboxState::Processing.as_str()),
+                                        )
+                                        .filter(
+                                            outbox_events::Column::Attempts.eq(expected_attempts),
+                                        )
+                                        .filter(
+                                            outbox_events::Column::LeasedUntil.eq(expected_lease),
+                                        )
+                                        .exec(tx)
+                                        .await?;
+                                    Ok::<(), CoreError>(())
+                                })
+                            })
+                            .await;
+                        span.in_scope(|| {
+                            tracing::debug!(
+                                "outbox event released cleanly due to graceful shutdown"
+                            );
+                        });
+                        continue;
+                    }
                     let (is_permanent, retry_after) = classify_outbox_error(&err);
                     let is_dead = is_permanent || next_attempts >= MAX_OUTBOX_ATTEMPTS;
                     let err_str = redact_secrets_in_text(&err.to_string());

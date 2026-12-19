@@ -23,6 +23,8 @@ pub struct ScoreContext<'a> {
     pub original_language: Option<&'a str>,
     pub community_bad_groups: &'a [String],
     pub seadex_match: Option<&'a SeaDexMatch>,
+    pub seadex_best_bonus: Option<i32>,
+    pub seadex_preferred_bonus: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
@@ -73,6 +75,8 @@ pub fn score_release_with_bad_groups(
         original_language: None,
         community_bad_groups,
         seadex_match: None,
+        seadex_best_bonus: None,
+        seadex_preferred_bonus: None,
     };
     score_release_with_context(raw_title, profile, ruleset, &ctx)
 }
@@ -142,14 +146,19 @@ pub fn score_release_with_context(
     let mut matched_formats = Vec::new();
     let mut custom_format_score = 0;
 
+    let seadex_best_bonus = ctx.seadex_best_bonus.unwrap_or(3000);
+    let seadex_preferred_bonus = ctx.seadex_preferred_bonus.unwrap_or(1500);
+
     if let Some(simple_cfg) = profile.simple_config.as_ref().filter(|c| c.enabled) {
-        let (s_score, s_matched, s_rejections) = super::simple::evaluate_simple_rules(
+        let (s_score, s_matched, s_rejections) = super::simple::evaluate_simple_rules_with_bonuses(
             raw_title,
             &parsed,
             simple_cfg,
             ctx.community_bad_groups,
             ctx.original_language,
             ctx.seadex_match,
+            seadex_best_bonus,
+            seadex_preferred_bonus,
         );
         custom_format_score = s_score;
         matched_formats = s_matched;
@@ -164,6 +173,29 @@ pub fn score_release_with_context(
                     id: cf.id.to_string(),
                     name: cf.name.clone(),
                     score,
+                });
+            }
+        }
+        if let Some(sd) = ctx.seadex_match {
+            let bonus = if sd.is_best {
+                seadex_best_bonus
+            } else {
+                seadex_preferred_bonus
+            };
+            if bonus != 0 {
+                custom_format_score = custom_format_score.saturating_add(bonus);
+                matched_formats.push(MatchedFormat {
+                    id: if sd.is_best {
+                        "seadex:best".to_string()
+                    } else {
+                        "seadex:alt".to_string()
+                    },
+                    name: if sd.is_best {
+                        "SeaDex Best".to_string()
+                    } else {
+                        "SeaDex Alt".to_string()
+                    },
+                    score: bonus,
                 });
             }
         }
@@ -532,8 +564,7 @@ mod tests {
             runtime_mins: Some(120),
             indexer_flags: &flags,
             original_language: Some("ja"),
-            community_bad_groups: &[],
-            seadex_match: None,
+            ..Default::default()
         };
         let eval_match = score_release_with_context(
             "Spirited.Away.2001.JAPANESE.1080p.BluRay.x264-GROUP",
@@ -546,10 +577,8 @@ mod tests {
         let ctx_miss = ScoreContext {
             size_bytes: Some(1024 * 1024 * 1024),
             runtime_mins: Some(120),
-            indexer_flags: &[],
             original_language: Some("ja"),
-            community_bad_groups: &[],
-            seadex_match: None,
+            ..Default::default()
         };
         let eval_miss = score_release_with_context(
             "Spirited.Away.2001.1080p.BluRay.x264-GROUP",

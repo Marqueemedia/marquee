@@ -407,6 +407,7 @@ pub fn simulate_profile_with_ruleset(
                 original_language: sample.original_language,
                 community_bad_groups,
                 seadex_match: sample.seadex_match.as_ref(),
+                ..Default::default()
             };
             let eval = score_release_with_context(&sample.title, &effective, ruleset, &ctx);
             let seadex_active = sample.seadex_match.is_some();

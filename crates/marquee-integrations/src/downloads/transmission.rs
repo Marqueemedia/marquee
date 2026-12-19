@@ -238,11 +238,12 @@ pub async fn fetch_queue(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let name = t
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown")
-                .to_string();
+            let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = if raw_name.trim().is_empty() {
+                "Unknown".to_string()
+            } else {
+                raw_name.to_string()
+            };
             let err_code = t.get("error").and_then(Value::as_i64).unwrap_or(0);
             let err_str = t
                 .get("errorString")
@@ -285,8 +286,7 @@ pub async fn fetch_queue(
             let download_dir = t
                 .get("downloadDir")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|dir| format!("{}/{}", dir.trim_end_matches(['/', '\\']), name));
+                .and_then(|dir| resolve_output_path(dir, raw_name));
             let eta = t.get("eta").and_then(Value::as_i64).filter(|&e| e >= 0);
 
             let rate_dl = t.get("rateDownload").and_then(Value::as_u64).unwrap_or(0);
@@ -468,6 +468,34 @@ pub async fn set_seed_limits(
     Ok(())
 }
 
+fn resolve_output_path(download_dir: &str, name: &str) -> Option<String> {
+    let dir = download_dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let leaf = name.trim();
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+    {
+        return None;
+    }
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean_dir = dir.trim_end_matches(['/', '\\']);
+    if clean_dir.is_empty() {
+        Some(format!("{sep}{leaf}"))
+    } else {
+        Some(format!("{clean_dir}{sep}{leaf}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +648,26 @@ mod tests {
         );
         assert_eq!(items[1].status, "seeding");
         assert_eq!(items[1].error_message, None);
+    }
+
+    #[test]
+    fn resolve_output_path_joins_safe_names_and_rejects_unsafe_ones() {
+        assert_eq!(
+            resolve_output_path("/downloads/", "Movie.2025.1080p.mkv").as_deref(),
+            Some("/downloads/Movie.2025.1080p.mkv")
+        );
+        assert_eq!(
+            resolve_output_path(r"C:\downloads\", "Movie.2025.1080p.mkv").as_deref(),
+            Some(r"C:\downloads\Movie.2025.1080p.mkv")
+        );
+        assert_eq!(resolve_output_path("/downloads", ""), None);
+        assert_eq!(resolve_output_path("/downloads", "   "), None);
+        assert_eq!(resolve_output_path("/downloads", "."), None);
+        assert_eq!(resolve_output_path("/downloads", ".."), None);
+        assert_eq!(resolve_output_path("/downloads", "../escape"), None);
+        assert_eq!(resolve_output_path("/downloads", "sub/file.mkv"), None);
+        assert_eq!(resolve_output_path("/downloads", r"sub\file.mkv"), None);
+        assert_eq!(resolve_output_path("/downloads", "bad\0name"), None);
+        assert_eq!(resolve_output_path("", "Movie.mkv"), None);
     }
 }

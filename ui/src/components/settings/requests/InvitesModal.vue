@@ -53,10 +53,10 @@ const draft = reactive({
   max_uses: '1',
   expires_in_hours: '168',
   profileOverrides: [] as UserProfileGrantOverrideSpec[],
-  movie_limit: '',
-  movie_window_days: '',
-  tv_limit: '',
-  tv_window_days: '',
+  movie_limit: '' as string | number,
+  movie_window_days: '' as string | number,
+  tv_limit: '' as string | number,
+  tv_window_days: '' as string | number,
   plex_auto_request_movies: false,
   plex_auto_request_tv: false,
 });
@@ -65,8 +65,8 @@ const selectedRole = computed(() =>
   props.rolePolicies.find((r) => String(r.role_id) === draft.roleId) ?? null,
 );
 
-function parseOptionalInt(raw: string): number | null {
-  const trimmed = raw.trim();
+function parseOptionalInt(raw: string | number | null | undefined): number | null {
+  const trimmed = String(raw ?? '').trim();
   if (!trimmed) return null;
   const n = Number(trimmed);
   return Number.isFinite(n) ? Math.trunc(n) : null;

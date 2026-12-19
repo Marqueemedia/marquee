@@ -14,7 +14,10 @@ use serde::Serialize;
 
 use crate::acquisition::search::match_release_to_item_episodes;
 use crate::error::CoreError;
-use crate::media_fs::{is_ignored_dir_name, load_hygiene_policy};
+use crate::media_fs::{
+    is_forbidden_system_path, is_ignored_dir_name, is_within_data_dir, load_hygiene_policy,
+    reject_ancestor_symlinks_for_field,
+};
 
 use super::ImportService;
 
@@ -63,15 +66,21 @@ fn normalize_title_keys(raw: &str) -> Vec<String> {
 
 fn collect_video_files(root: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
     let mut out = Vec::new();
-    if root.is_file() {
-        let meta = std::fs::metadata(root)?;
+    let root_meta = std::fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Symlink scan roots are not permitted",
+        ));
+    }
+    if root_meta.is_file() {
         if is_video_file(root)
             && root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_none_or(|n| !is_anime_extra_filename(n))
         {
-            out.push((root.to_path_buf(), meta.len()));
+            out.push((root.to_path_buf(), root_meta.len()));
         }
         return Ok(out);
     }
@@ -140,24 +149,52 @@ impl ImportService {
         }
 
         let scan_root = folder.to_path_buf();
-        let files = tokio::task::spawn_blocking(move || {
-            if !scan_root.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Folder or file does not exist",
+        let check_data_dir = self.data_dir.clone();
+        let files = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, u64)>, CoreError> {
+            if is_forbidden_system_path(&scan_root) {
+                return Err(CoreError::validation(
+                    format!(
+                        "Scanning protected system path '{}' is not permitted",
+                        scan_root.display()
+                    ),
+                    Some("folder"),
                 ));
             }
-            collect_video_files(&scan_root)
+            reject_ancestor_symlinks_for_field(&scan_root, "folder")?;
+            if let Some(ref dd) = check_data_dir
+                && is_within_data_dir(&scan_root, dd)
+            {
+                return Err(CoreError::validation(
+                    format!(
+                        "Scanning Marquee's data directory '{}' is not permitted",
+                        scan_root.display()
+                    ),
+                    Some("folder"),
+                ));
+            }
+            let meta = std::fs::symlink_metadata(&scan_root).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CoreError::NotFound(format!("Path '{}' does not exist", scan_root.display()))
+                } else {
+                    CoreError::BadRequest(format!("Failed to read '{}': {e}", scan_root.display()))
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::validation(
+                    format!("Symlink path '{}' is not permitted", scan_root.display()),
+                    Some("folder"),
+                ));
+            }
+            collect_video_files(&scan_root).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CoreError::NotFound(format!("Path '{}' does not exist", scan_root.display()))
+                } else {
+                    CoreError::BadRequest(format!("Failed to read '{}': {e}", scan_root.display()))
+                }
+            })
         })
         .await
-        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Manual import scan panicked: {e}")))?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CoreError::NotFound(format!("Path '{}' does not exist", folder.display()))
-            } else {
-                CoreError::BadRequest(format!("Failed to read '{}': {e}", folder.display()))
-            }
-        })?;
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("Manual import scan panicked: {e}")))??;
 
         if files.is_empty() {
             return Ok(Vec::new());

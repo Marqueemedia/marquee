@@ -4,7 +4,7 @@ use std::time::Duration as StdDuration;
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -516,7 +516,9 @@ pub async fn run_command(
                     .enqueue(EnqueueJobRequest {
                         kind: JOB_ORGANIZE_APPLY.to_string(),
                         queue_class: QueueClass::DiskIo,
-                        dedup_key: Some(format!("organize:target:{first_tid}")),
+                        dedup_key: Some(marquee_core::jobs::organize_apply_dedup_key(
+                            VersionTargetId::new(first_tid),
+                        )),
                         priority: 5,
                         payload,
                         max_attempts: 1,
@@ -992,22 +994,9 @@ pub async fn get_command(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ArrQueueDeleteQuery {
-    #[serde(default = "default_true")]
-    pub remove_from_client: bool,
-    #[serde(default)]
-    pub blocklist: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ArrQueueBulkDeleteBody {
     #[serde(default)]
     pub ids: Vec<i64>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn synthetic_queue_id(client_id: &str, external_id: &str) -> i64 {
@@ -1211,8 +1200,8 @@ fn queue_entry_to_arr(
     let est_completion = entry
         .item
         .eta_seconds
-        .filter(|&s| s >= 0)
-        .map(|s| Utc::now() + Duration::seconds(s));
+        .filter(|&s| (0..8_640_000).contains(&s))
+        .and_then(|s| Duration::try_seconds(s).and_then(|d| Utc::now().checked_add_signed(d)));
 
     let mut obj = json!({
         "id": id,
@@ -1362,9 +1351,11 @@ pub async fn delete_queue_item(
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
-    Query(q): Query<ArrQueueDeleteQuery>,
+    q: ArrQuery,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("queue.manage")?;
+    let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
+    let blocklist = q.get_bool("blocklist").unwrap_or(false);
     let all = runtime.acquisition.list_queue().await?;
     let target_map = load_target_scope_map_for_queue(&runtime, &all).await?;
     let scoped = filter_queue_for_scope(&all, &target_map, scope, false);
@@ -1385,9 +1376,9 @@ pub async fn delete_queue_item(
         .remove_queue_item_with_client_control(
             td.client_id,
             &entry.item.external_id,
-            q.remove_from_client,
-            q.remove_from_client,
-            q.blocklist,
+            remove_from_client,
+            remove_from_client,
+            blocklist,
         )
         .await?;
     Ok(StatusCode::OK)
@@ -1397,10 +1388,12 @@ pub async fn delete_queue_bulk(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<ArrQueueDeleteQuery>,
+    q: ArrQuery,
     Json(body): Json<ArrQueueBulkDeleteBody>,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("queue.manage")?;
+    let remove_from_client = q.get_bool("removeFromClient").unwrap_or(true);
+    let blocklist = q.get_bool("blocklist").unwrap_or(false);
     if body.ids.len() > 200 {
         return Err(ArrError::bad_request("ids cannot exceed 200 entries"));
     }
@@ -1423,9 +1416,9 @@ pub async fn delete_queue_bulk(
                 .remove_queue_item_with_client_control(
                     td.client_id,
                     &entry.item.external_id,
-                    q.remove_from_client,
-                    q.remove_from_client,
-                    q.blocklist,
+                    remove_from_client,
+                    remove_from_client,
+                    blocklist,
                 )
                 .await?;
         }
@@ -2801,6 +2794,13 @@ pub async fn manual_import_scan(
     let folder = query
         .get_non_empty_str("folder")
         .ok_or_else(|| ArrError::bad_request("Query parameter 'folder' is required"))?;
+    runtime
+        .ensure_path_within_configured_roots(
+            &principal,
+            std::path::Path::new(folder),
+            "Scanning paths outside configured library root folders or remote path mappings requires system.settings permission",
+        )
+        .await?;
     let movie_id = query.get_i64("movieId").filter(|&id| id > 0);
     let series_id = query.get_i64("seriesId").filter(|&id| id > 0);
     let target_id = if let Some(mid) = movie_id {
@@ -2833,12 +2833,13 @@ pub async fn manual_import_scan(
         .scan_manual_import(std::path::Path::new(folder), target_id, filter_existing)
         .await?;
 
+    let target_map = load_target_scope_map_for_ids(
+        &runtime,
+        candidates.iter().filter_map(|c| c.version_target_id),
+    )
+    .await?;
+
     if scope != ArrScope::Unified {
-        let target_map = load_target_scope_map_for_ids(
-            &runtime,
-            candidates.iter().filter_map(|c| c.version_target_id),
-        )
-        .await?;
         candidates.retain(|c| match c.version_target_id {
             Some(tid) => target_map
                 .get(&tid.as_i64())
@@ -2856,14 +2857,27 @@ pub async fn manual_import_scan(
                 .into_iter()
                 .map(|r| json!({ "reason": r, "type": "permanent" }))
                 .collect();
+            let media_type = c
+                .version_target_id
+                .and_then(|tid| target_map.get(&tid.as_i64()).map(|&(_, mt)| mt));
+            let movie_id = match media_type {
+                Some(marquee_domain::MediaType::Movie) => c.version_target_id.map(|t| t.as_i64()),
+                _ => None,
+            };
+            let series_id = match media_type {
+                Some(marquee_domain::MediaType::Series | marquee_domain::MediaType::Anime) => {
+                    c.version_target_id.map(|t| t.as_i64())
+                }
+                _ => None,
+            };
             json!({
                 "id": (idx as i64) + 1,
                 "path": c.path,
                 "relativePath": c.relative_path,
                 "name": c.name,
                 "size": c.size_bytes,
-                "movieId": c.version_target_id.map(|t| t.as_i64()),
-                "seriesId": c.version_target_id.map(|t| t.as_i64()),
+                "movieId": movie_id,
+                "seriesId": series_id,
                 "seasonNumber": c.parsed.season,
                 "episodes": c.episode_ids.iter().map(|e| json!({ "id": e.as_i64() })).collect::<Vec<_>>(),
                 "quality": arr_quality_payload(Some(&c.quality)),
@@ -2916,12 +2930,35 @@ pub async fn manual_import_execute(
             .get("seriesId")
             .and_then(Value::as_i64)
             .filter(|&id| id > 0);
-        let (target_id, is_movie) = if let Some(mid) = movie_id {
-            (mid, true)
-        } else if let Some(sid) = series_id {
-            (sid, false)
-        } else {
-            return Err(ArrError::bad_request("movieId or seriesId is required"));
+        let (target_id, is_movie) = match (movie_id, series_id) {
+            (Some(mid), Some(sid)) => {
+                if mid != sid {
+                    return Err(ArrError::bad_request(
+                        "Conflicting movieId and seriesId in manual import item",
+                    ));
+                }
+                let expect_movie = match scope {
+                    ArrScope::Radarr => true,
+                    ArrScope::Sonarr => false,
+                    _ => {
+                        let scope_map = load_target_scope_map_for_ids(
+                            &runtime,
+                            std::iter::once(VersionTargetId::new(mid)),
+                        )
+                        .await?;
+                        scope_map
+                            .get(&mid)
+                            .map(|&(_, mt)| mt == marquee_domain::MediaType::Movie)
+                            .unwrap_or(true)
+                    }
+                };
+                (mid, expect_movie)
+            }
+            (Some(mid), None) => (mid, true),
+            (None, Some(sid)) => (sid, false),
+            (None, None) => {
+                return Err(ArrError::bad_request("movieId or seriesId is required"));
+            }
         };
         let _ = load_scoped_target_and_item(
             &runtime,
@@ -2957,8 +2994,19 @@ pub async fn manual_import_execute(
             .get("replaceExisting")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        if replace_existing || matches!(mode, ImportMode::Move | ImportMode::Auto) {
+            principal.require_permission("library.delete")?;
+        }
+        runtime
+            .ensure_path_within_configured_roots(
+                &principal,
+                std::path::Path::new(path),
+                "Importing files outside configured library root folders or remote path mappings requires system.settings permission",
+            )
+            .await?;
         validated_requests.push((
             target_id,
+            is_movie,
             ImportFileRequest {
                 source_path: std::path::PathBuf::from(path),
                 version_target_id: VersionTargetId::new(target_id),
@@ -2978,13 +3026,13 @@ pub async fn manual_import_execute(
     }
 
     let mut results = Vec::with_capacity(validated_requests.len());
-    for (target_id, req) in validated_requests {
+    for (target_id, is_movie, req) in validated_requests {
         let res = runtime.importer.import_file(req).await?;
         results.push(json!({
             "path": res.destination_path.to_string_lossy(),
             "relativePath": res.relative_path,
-            "movieId": target_id,
-            "seriesId": target_id,
+            "movieId": if is_movie { Some(target_id) } else { None },
+            "seriesId": if is_movie { None } else { Some(target_id) },
             "mediaFileId": res.media_file.id.as_i64(),
         }));
     }

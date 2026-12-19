@@ -87,6 +87,7 @@ impl ImportService {
         let hygiene = load_hygiene_policy(&self.config_store).await?;
 
         let size_bytes = validate_source_file(&req.source_path, self.data_dir.as_deref()).await?;
+        let _target_lock = self.target_locks.lock_target(req.version_target_id).await;
         let ctx = self.load_target_context(req.version_target_id).await?;
         let compiled_hygiene = CompiledHygienePolicy::compile(&hygiene);
         let src_file_name = self

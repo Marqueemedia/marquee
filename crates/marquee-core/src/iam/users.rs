@@ -59,7 +59,7 @@ async fn ensure_roles_exist_tx(
 /// When `actor_id` is `Some`, reloads the actor's live DB permissions (rejecting missing or
 /// disabled actors) and intersects with `actor_permissions_cap` when provided (e.g. scoped API
 /// keys). Returns `Ok(None)` only for system/CLI operations where both are `None`.
-pub(super) async fn resolve_actor_permissions_tx(
+pub(crate) async fn resolve_actor_permissions_tx(
     tx: &DatabaseTransaction,
     actor_id: Option<UserId>,
     actor_permissions_cap: Option<&BTreeSet<String>>,
@@ -83,7 +83,7 @@ pub(super) async fn resolve_actor_permissions_tx(
     }
 }
 
-pub(super) fn ensure_perms_subset(
+pub(crate) fn ensure_perms_subset(
     actor_perms: &BTreeSet<String>,
     required: &BTreeSet<String>,
     message: &str,
@@ -94,8 +94,8 @@ pub(super) fn ensure_perms_subset(
     Ok(())
 }
 
-async fn load_role_policies_tx(
-    tx: &DatabaseTransaction,
+async fn load_role_policies_conn<C: sea_orm::ConnectionTrait>(
+    conn: &C,
     role_ids: &[i64],
 ) -> Result<Vec<RolePolicy>, CoreError> {
     if role_ids.is_empty() {
@@ -103,11 +103,11 @@ async fn load_role_policies_tx(
     }
     let role_rows = roles::Entity::find()
         .filter(roles::Column::Id.is_in(role_ids.to_vec()))
-        .all(tx)
+        .all(conn)
         .await?;
     let perm_rows = role_permissions::Entity::find()
         .filter(role_permissions::Column::RoleId.is_in(role_ids.to_vec()))
-        .all(tx)
+        .all(conn)
         .await?;
     let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
     for rp in perm_rows {
@@ -126,12 +126,26 @@ async fn load_role_policies_tx(
         .collect())
 }
 
+async fn load_role_policies_tx(
+    tx: &DatabaseTransaction,
+    role_ids: &[i64],
+) -> Result<Vec<RolePolicy>, CoreError> {
+    load_role_policies_conn(tx, role_ids).await
+}
+
+pub(crate) async fn load_roles_effective_permissions_conn<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    role_ids: &[i64],
+) -> Result<BTreeSet<String>, CoreError> {
+    let policies = load_role_policies_conn(conn, role_ids).await?;
+    Ok(compute_effective_permissions(&policies, &[]))
+}
+
 async fn load_roles_effective_permissions_tx(
     tx: &DatabaseTransaction,
     role_ids: &[i64],
 ) -> Result<BTreeSet<String>, CoreError> {
-    let policies = load_role_policies_tx(tx, role_ids).await?;
-    Ok(compute_effective_permissions(&policies, &[]))
+    load_roles_effective_permissions_conn(tx, role_ids).await
 }
 
 impl IamService {

@@ -406,6 +406,17 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('renders AuthSettingsView and persists jellyfin.server_url + forward-auth warning in SSO modal', async () => {
+    const { useAuthStore } = await import('@/stores/auth');
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.users'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -453,6 +464,17 @@ describe('Settings — Integrations, Access & System', () => {
   });
 
   it('adds OIDC and Forward-Auth providers via SsoProviderModal and renders configured cards', async () => {
+    const { useAuthStore } = await import('@/stores/auth');
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.settings', 'system.users'],
+      read_only_mode: false,
+      recycle_bin_path: null,
+    };
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [

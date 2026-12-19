@@ -2,12 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{
-    Json,
-    extract::{Query, State},
-    http::StatusCode,
-};
-use serde::Deserialize;
+use axum::{Json, extract::State, http::StatusCode};
 use serde_json::{Value, json};
 
 use marquee_core::jobs::target_search_dedup_key;
@@ -21,7 +16,7 @@ use marquee_domain::{
 };
 
 use super::{
-    DeleteMediaQuery, derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
+    derive_root_and_folder_from_path, ext_id_int, list_scoped_targets,
     list_targets_with_filter, load_scoped_target_and_item, resolve_exact_scoped_root_folder,
     resolve_routed_target_placement, root_folder_path_map, series_to_arr_json,
 };
@@ -30,17 +25,11 @@ use crate::{ArrError, ArrId, ArrPrincipal, ArrScope, ArrScopeExt};
 const MAX_EDITOR_IDS: usize = 200;
 const METADATA_SYNC_TIMEOUT_SECS: u64 = 10;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeriesListQuery {
-    pub tvdb_id: Option<i32>,
-}
-
 pub async fn list_series(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
-    Query(q): Query<SeriesListQuery>,
+    q: crate::ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.view")?;
     if !scope.allows_media_type(MediaType::Series) {
@@ -61,7 +50,7 @@ pub async fn list_series(
     }
 
     // Fast path when ?tvdbId= is supplied: indexed lookup instead of scanning all targets.
-    if let Some(tvdb) = q.tvdb_id {
+    if let Some(tvdb) = q.get_i32("tvdbId") {
         if tvdb <= 0 {
             return Ok(Json(Value::Array(Vec::new())));
         }
@@ -182,11 +171,23 @@ pub async fn add_series(
         "daily" => SeriesType::Daily,
         _ => SeriesType::Standard,
     };
-    let media_type = if series_type == SeriesType::Anime {
+    let requested_media_type = if series_type == SeriesType::Anime {
         MediaType::Anime
     } else {
         MediaType::Series
     };
+    let req_root_pre = body.get("rootFolderPath").and_then(Value::as_str);
+    let (pre_lib_id, _, _) =
+        super::resolve_scoped_root_folder(&runtime, scope, requested_media_type, req_root_pre)
+            .await?;
+    let media_type = runtime
+        .libraries
+        .list()
+        .await?
+        .into_iter()
+        .find(|l| l.id == pre_lib_id)
+        .map(|l| l.media_type)
+        .unwrap_or(requested_media_type);
 
     let tvdb_id = body
         .get("tvdbId")
@@ -587,18 +588,20 @@ pub async fn delete_series(
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
-    Query(q): Query<DeleteMediaQuery>,
+    q: crate::ArrQuery,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("library.delete")?;
     let _ =
         load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(id), false, "Series")
             .await?;
-    let add_excl = q.add_import_exclusion || q.add_import_list_exclusion;
+    let delete_files = q.get_bool("deleteFiles").unwrap_or(false);
+    let add_excl = q.get_bool("addImportExclusion").unwrap_or(false)
+        || q.get_bool("addImportListExclusion").unwrap_or(false);
     // Delegate disk deletion to `TargetService::delete_target` so Read-Only Safe Mode,
     // Recycle Bin, empty-folder pruning, and spawn_blocking I/O are always enforced.
     runtime
         .targets
-        .delete_target(VersionTargetId::new(id), q.delete_files, add_excl)
+        .delete_target(VersionTargetId::new(id), delete_files, add_excl)
         .await?;
     Ok(StatusCode::OK)
 }

@@ -304,12 +304,46 @@ pub async fn update_indexer(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("system.settings")?;
-    let input = parse_arr_indexer_input(&body)?;
+    let existing = runtime.acquisition.get_indexer(IndexerId::new(id)).await?;
+    let mut input = parse_arr_indexer_input(&body)?;
+    // Preserve Marquee-specific indexer settings not represented in the Arr v3 payload.
+    input.rate_limit_per_min = existing.rate_limit_per_min;
+    input.use_proxy = existing.use_proxy;
+    input.retention_days = existing.retention_days;
+    input.allow_insecure_tls = existing.allow_insecure_tls;
+    input.freeleech_mode = existing.freeleech_mode;
+    input.skip_stalled_strikes = existing.skip_stalled_strikes;
+    if let Some(obj) = body.as_object() {
+        if !has_arr_field(obj, "additionalParameters") {
+            input.additional_params = existing.additional_params;
+        }
+        if !has_arr_field(obj, "seedCriteria.seedRatio") {
+            input.seed_ratio_limit = existing.seed_ratio_limit;
+        }
+        if !has_arr_field(obj, "seedCriteria.seedTime") {
+            input.seed_time_limit_mins = existing.seed_time_limit_mins;
+        }
+        if !has_arr_field(obj, "seedCriteria.seasonPackSeedTime") {
+            input.season_pack_seed_time_mins = existing.season_pack_seed_time_mins;
+        }
+    }
     let saved = runtime
         .acquisition
         .update_indexer(IndexerId::new(id), input)
         .await?;
     Ok(Json(indexer_to_arr_json(&saved)))
+}
+
+fn has_arr_field(obj: &serde_json::Map<String, Value>, field_name: &str) -> bool {
+    obj.get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|f| {
+                f.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(field_name))
+            })
+        })
 }
 
 pub async fn delete_indexer(
@@ -376,7 +410,12 @@ pub async fn indexer_schema(
                 arr_field("apiPath", json!("/api")),
                 arr_field("apiKey", json!("")),
                 arr_field("categories", json!([2000, 5000])),
-                arr_field("minimumSeeders", json!(1))
+                arr_field("animeCategories", json!([])),
+                arr_field("additionalParameters", json!("")),
+                arr_field("minimumSeeders", json!(1)),
+                arr_field("seedCriteria.seedRatio", json!(null)),
+                arr_field("seedCriteria.seedTime", json!(null)),
+                arr_field("seedCriteria.seasonPackSeedTime", json!(null))
             ]
         },
         {
@@ -390,7 +429,9 @@ pub async fn indexer_schema(
                 arr_field("baseUrl", json!("")),
                 arr_field("apiPath", json!("/api")),
                 arr_field("apiKey", json!("")),
-                arr_field("categories", json!([2000, 5000]))
+                arr_field("categories", json!([2000, 5000])),
+                arr_field("animeCategories", json!([])),
+                arr_field("additionalParameters", json!(""))
             ]
         }
     ])))

@@ -335,6 +335,7 @@ async function confirmRevokeUser(): Promise<void> {
 }
 
 async function save(): Promise<boolean> {
+  if (!canManageUsers.value) return false;
   saving.value = true;
   error.value = '';
   feedback.value = '';
@@ -401,12 +402,14 @@ async function save(): Promise<boolean> {
 }
 
 function openAddSsoModal(): void {
+  if (!canManageUsers.value) return;
   ssoModalMode.value = 'add';
   ssoModalKind.value = null;
   ssoModalOpen.value = true;
 }
 
 function openEditSsoModal(kind: SsoProviderKind): void {
+  if (!canManageUsers.value) return;
   ssoModalMode.value = 'edit';
   ssoModalKind.value = kind;
   ssoModalOpen.value = true;
@@ -436,6 +439,7 @@ async function handleSaveForward(payload: SaveForwardPayload): Promise<void> {
 const removeSsoError = ref<string | null>(null);
 
 function requestRemoveSso(kind: SsoProviderKind): void {
+  if (!canManageUsers.value) return;
   removeSsoError.value = null;
   pendingRemoveSso.value = kind;
 }
@@ -446,6 +450,7 @@ function closeRemoveSsoModal(): void {
 }
 
 async function handleToggleSso(kind: SsoProviderKind): Promise<void> {
+  if (!canManageUsers.value) return;
   const prevOidcEnabled = form.oidc.enabled;
   const prevForwardEnabled = form.forward_auth.enabled;
   const prevForwardConfigured = forwardSessionConfigured.value;
@@ -564,7 +569,7 @@ onMounted(() => void load());
           :forward-configured="forwardConfigured"
           :has-oidc-secret="hasOidcSecret"
           :trusted-proxies-configured="trustedProxiesConfigured"
-          :busy="saving"
+          :busy="saving || !canManageUsers"
           @add="openAddSsoModal"
           @edit="openEditSsoModal"
           @toggle="handleToggleSso"
@@ -614,9 +619,13 @@ onMounted(() => void load());
           <span>Discard</span>
         </button>
         <div v-else class="text-[11px] font-mono text-muted">
-          Changes apply immediately after saving.
+          {{
+            canManageUsers
+              ? 'Changes apply immediately after saving.'
+              : 'Read-only: requires system.users permission to modify authentication settings.'
+          }}
         </div>
-        <button type="submit" class="btn btn-primary" :disabled="saving">
+        <button type="submit" class="btn btn-primary" :disabled="saving || !canManageUsers">
           <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
           <Save v-else class="h-3.5 w-3.5" />
           <span>Save Auth Settings</span>

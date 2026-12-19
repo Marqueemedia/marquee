@@ -113,7 +113,7 @@ pub struct PlexAuthConfig {
     pub auto_provision: bool,
     #[serde(default = "default_auto_role")]
     pub default_role: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_server_access: bool,
     #[serde(default)]
     pub allowed_machine_ids: Vec<String>,

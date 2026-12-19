@@ -308,8 +308,8 @@ describe('Phase 1 AppShell, GlobalSearch & AppearanceSettings', () => {
     await flushPromises();
     expect(shellWrapper.find('[data-mobile-search-bar]').exists()).toBe(true);
 
-    // Settings sidebar renders warning badge for Metadata and healthy dots for clean operational pages
+    // Settings sidebar renders warning badge for Metadata and omits green healthy dots on clean pages
     expect(shellWrapper.find('[data-settings-health-badge]').exists()).toBe(true);
-    expect(shellWrapper.find('[data-settings-healthy-dot]').exists()).toBe(true);
+    expect(shellWrapper.find('[data-settings-healthy-dot]').exists()).toBe(false);
   });
 });

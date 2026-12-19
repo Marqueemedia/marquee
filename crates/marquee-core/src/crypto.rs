@@ -51,7 +51,7 @@ impl std::fmt::Debug for SecretKey {
 
 impl SecretKey {
     pub fn load_or_create(env_value: Option<&str>, config_dir: &Path) -> Result<Self> {
-        if let Some(raw) = env_value {
+        if let Some(raw) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
             let bytes = decode_key_material(raw)
                 .context("Invalid MARQUEE_SECRET_KEY (expected 32-byte base64 or 64-char hex)")?;
             return Ok(Self {

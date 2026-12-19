@@ -353,22 +353,47 @@ impl JobEngine {
                         return Err(CoreError::NotFound(format!("Job {} not found", id.as_i64())));
                     };
                     if row.state == JobState::Queued.as_str() {
-                        let payload_json = row.payload_json.clone();
-                        let mut active: jobs::ActiveModel = row.into();
-                        active.state = Set(JobState::Cancelled.as_str().to_string());
-                        active.finished_at = Set(Some(now));
-                        active.leased_until = Set(None);
-                        active.error_message = Set(Some("Job cancelled".to_string()));
-                        let updated_row = active.update(tx).await?;
-                        advance_schedule_from_payload_in_tx(
-                            tx,
-                            &payload_json,
-                            now,
-                            "cancelled",
-                            Some("Job cancelled".to_string()),
-                        )
-                        .await?;
-                        Ok((updated_row, true))
+                        let res = jobs::Entity::update_many()
+                            .col_expr(
+                                jobs::Column::State,
+                                sea_orm::sea_query::Expr::value(JobState::Cancelled.as_str()),
+                            )
+                            .col_expr(
+                                jobs::Column::FinishedAt,
+                                sea_orm::sea_query::Expr::value(Some(now)),
+                            )
+                            .col_expr(
+                                jobs::Column::LeasedUntil,
+                                sea_orm::sea_query::Expr::value(
+                                    Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                ),
+                            )
+                            .col_expr(
+                                jobs::Column::ErrorMessage,
+                                sea_orm::sea_query::Expr::value(Some("Job cancelled".to_string())),
+                            )
+                            .filter(jobs::Column::Id.eq(id.as_i64()))
+                            .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
+                            .exec(tx)
+                            .await?;
+                        let updated_row = jobs::Entity::find_by_id(id.as_i64())
+                            .one(tx)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!("Job {} not found", id.as_i64()))
+                            })?;
+                        if res.rows_affected == 1 {
+                            advance_schedule_from_payload_in_tx(
+                                tx,
+                                &updated_row.payload_json,
+                                now,
+                                "cancelled",
+                                Some("Job cancelled".to_string()),
+                            )
+                            .await?;
+                            return Ok((updated_row, true));
+                        }
+                        Ok((updated_row, false))
                     } else {
                         Ok((row, false))
                     }

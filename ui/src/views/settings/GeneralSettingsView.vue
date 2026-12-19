@@ -337,7 +337,6 @@ async function saveInstance(): Promise<void> {
   feedback.value = '';
   try {
     const saved = await putGeneralSettings({
-      ...savedGeneral.value,
       instance_name: instanceForm.instance_name.trim(),
       timezone: instanceForm.timezone.trim(),
       language: instanceForm.language.trim(),

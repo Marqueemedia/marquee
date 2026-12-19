@@ -305,8 +305,23 @@ impl TargetService {
 
         let ruleset = self.quality.compiled_ruleset().await?;
 
+        let target_id_for_lock = {
+            let conn = self.db.read().conn();
+            let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
+                .one(conn)
+                .await?
+            else {
+                return Err(CoreError::NotFound(format!(
+                    "Media file {} not found",
+                    file_id.as_i64()
+                )));
+            };
+            VersionTargetId::new(row.version_target_id)
+        };
+        let _target_lock = self.target_locks.lock_target(target_id_for_lock).await;
+
         // Resolve disk path outside the write transaction (never hold write_tx across disk I/O).
-        let disk_deletion = {
+        let (disk_deletion, refresh_path_precomputed) = {
             let conn = self.db.read().conn();
             let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
                 .one(conn)
@@ -325,19 +340,29 @@ impl TargetService {
                     .await?
             {
                 let root_path = PathBuf::from(&rf.path);
-                if tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
-                    let (target_dir, _) = resolve_target_base_dir(&root_path, &target.folder_path)?;
-                    let file_path = target_dir.join(&row.relative_path);
-                    Some(DiskFileDeletion {
-                        root_path,
-                        target_dir,
-                        file_path,
-                    })
+                let resolved_refresh = resolve_target_base_dir(&root_path, &target.folder_path)
+                    .ok()
+                    .map(|(target_dir, _)| {
+                        let file_path = target_dir.join(&row.relative_path);
+                        (target_dir, file_path)
+                    });
+                if let Some((target_dir, file_path)) = resolved_refresh {
+                    let refresh_str = file_path.to_string_lossy().to_string();
+                    let del = if tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
+                        Some(DiskFileDeletion {
+                            root_path,
+                            target_dir,
+                            file_path,
+                        })
+                    } else {
+                        None
+                    };
+                    (del, Some(refresh_str))
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             }
         };
 
@@ -349,6 +374,7 @@ impl TargetService {
             .db
             .write_tx(|tx| {
                 let ruleset = Arc::clone(&ruleset);
+                let refresh_path = refresh_path_precomputed.clone();
                 Box::pin(async move {
                     let Some(row) = media_files::Entity::find_by_id(file_id.as_i64())
                         .one(tx)
@@ -375,23 +401,6 @@ impl TargetService {
                                 .await?
                         }
                         None => None,
-                    };
-                    let refresh_path = if let Some(ref t) = target
-                        && let Some(rf) = root_folders::Entity::find_by_id(t.root_folder_id)
-                            .one(tx)
-                            .await?
-                    {
-                        let root_path = PathBuf::from(&rf.path);
-                        resolve_target_base_dir(&root_path, &t.folder_path)
-                            .ok()
-                            .map(|(target_dir, _)| {
-                                target_dir
-                                    .join(&row.relative_path)
-                                    .to_string_lossy()
-                                    .to_string()
-                            })
-                    } else {
-                        None
                     };
                     let media_title = if let Some(ref t) = target {
                         media_items::Entity::find_by_id(t.media_item_id)

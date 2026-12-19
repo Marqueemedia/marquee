@@ -61,6 +61,9 @@ struct RssSyncState {
     bad_groups: Vec<String>,
     preferred_protocol: Option<DownloadProtocol>,
     broadcast_pre_air_guard_enabled: bool,
+    seadex_enabled: bool,
+    seadex_best_bonus: i32,
+    seadex_preferred_bonus: i32,
     max_auto_grabs_per_hour: usize,
     initial_hourly_grabs: usize,
 }
@@ -71,6 +74,7 @@ struct RssLazyCache {
     existing_by_target: HashMap<i64, Vec<media_files::Model>>,
     file_ep_by_target: HashMap<i64, HashMap<i64, Vec<i64>>>,
     ep_mon_by_target: HashMap<i64, HashMap<i64, bool>>,
+    seadex_by_item: HashMap<i64, Option<marquee_integrations::quality_sync::SeaDexEntry>>,
 }
 
 type RssWatermark = (String, Option<DateTime<FixedOffset>>);
@@ -447,6 +451,9 @@ impl AcquisitionService {
             bad_groups,
             preferred_protocol,
             broadcast_pre_air_guard_enabled,
+            seadex_enabled: auto_cfg.seadex_enabled,
+            seadex_best_bonus: auto_cfg.seadex_best_bonus,
+            seadex_preferred_bonus: auto_cfg.seadex_preferred_bonus,
             max_auto_grabs_per_hour,
             initial_hourly_grabs,
         }))
@@ -704,6 +711,27 @@ impl AcquisitionService {
                     continue;
                 }
 
+                let seadex_match = if state.seadex_enabled && item.media_type == "anime" {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        lazy.seadex_by_item.entry(item.id)
+                    {
+                        let fetched = self.resolve_seadex_entry_for_item(item, None).await;
+                        e.insert(fetched);
+                    }
+                    lazy.seadex_by_item
+                        .get(&item.id)
+                        .and_then(|opt| opt.as_ref())
+                        .and_then(|entry| {
+                            marquee_integrations::quality_sync::match_release_to_seadex(
+                                entry,
+                                rel.info_hash.as_deref(),
+                                &parsed,
+                            )
+                        })
+                } else {
+                    None
+                };
+
                 let eff_profile = effective_profile_for_target_language(
                     profile,
                     target.preferred_language.as_deref(),
@@ -715,7 +743,9 @@ impl AcquisitionService {
                     indexer_flags: &rel.flags,
                     original_language: item.original_language.as_deref(),
                     community_bad_groups: &state.bad_groups,
-                    seadex_match: None,
+                    seadex_match: seadex_match.as_ref(),
+                    seadex_best_bonus: Some(state.seadex_best_bonus),
+                    seadex_preferred_bonus: Some(state.seadex_preferred_bonus),
                 };
                 let eval =
                     score_release_with_context(&rel.title, eff_profile.as_ref(), &state.ruleset, &ctx);
@@ -740,6 +770,9 @@ impl AcquisitionService {
                     item.runtime_mins,
                     item.original_language.as_deref(),
                     &state.bad_groups,
+                    seadex_match.as_ref(),
+                    Some(state.seadex_best_bonus),
+                    Some(state.seadex_preferred_bonus),
                     eff_profile.as_ref(),
                     &state.ruleset,
                 );

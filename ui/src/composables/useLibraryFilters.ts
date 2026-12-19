@@ -231,8 +231,11 @@ export function useLibraryFilters(opts: {
     }
   }
 
+  let debounceGen = 0;
+
   function hydrateFiltersFromRoute(): void {
     const seq = ++hydratingSeq;
+    debounceGen++;
     hydratingFromRoute = true;
     const q = queryStr('q');
     searchText.value = q;
@@ -266,6 +269,7 @@ export function useLibraryFilters(opts: {
   }
 
   function resetFilters(): void {
+    debounceGen++;
     searchText.value = '';
     debouncedSearch.value = '';
     quickStatus.value = 'all';
@@ -287,29 +291,32 @@ export function useLibraryFilters(opts: {
     startsWith.value = null;
   }
 
-  const scheduleSearch = useDebounceFn((val: string) => {
+  const scheduleSearch = useDebounceFn((val: string, gen: number) => {
+    if (gen !== debounceGen) return;
     debouncedSearch.value = val;
   }, 140);
 
-  const scheduleYearMin = useDebounceFn((val: string) => {
+  const scheduleYearMin = useDebounceFn((val: string, gen: number) => {
+    if (gen !== debounceGen) return;
     debouncedYearMin.value = val;
   }, 250);
 
-  const scheduleYearMax = useDebounceFn((val: string) => {
+  const scheduleYearMax = useDebounceFn((val: string, gen: number) => {
+    if (gen !== debounceGen) return;
     debouncedYearMax.value = val;
   }, 250);
 
   watch(searchText, (val) => {
     if (hydratingFromRoute) return;
-    scheduleSearch(val);
+    scheduleSearch(val, debounceGen);
   });
   watch(filterYearMin, (val) => {
     if (hydratingFromRoute) return;
-    scheduleYearMin(val);
+    scheduleYearMin(val, debounceGen);
   });
   watch(filterYearMax, (val) => {
     if (hydratingFromRoute) return;
-    scheduleYearMax(val);
+    scheduleYearMax(val, debounceGen);
   });
 
   watch(sortBy, (next) => {

@@ -68,6 +68,9 @@ struct TargetEvalEnv<'a> {
     ep_by_id: HashMap<i64, &'a episodes::Model>,
     prefer_freeleech_map: HashMap<i64, FreeleechMode>,
     bad_groups: Vec<String>,
+    seadex_entry: Option<marquee_integrations::quality_sync::SeaDexEntry>,
+    seadex_best_bonus: Option<i32>,
+    seadex_preferred_bonus: Option<i32>,
     season: Option<i32>,
     episode: Option<i32>,
     interactive: bool,
@@ -192,6 +195,22 @@ impl AcquisitionService {
             })
             .collect();
 
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let seadex_entry = if auto_cfg.seadex_enabled {
+            self.resolve_seadex_entry_for_item(&ctx.item, Some(&ctx.ext_ids))
+                .await
+        } else {
+            None
+        };
+
         let eval_env = TargetEvalEnv {
             ctx: &ctx,
             profile: profile.as_ref(),
@@ -211,21 +230,14 @@ impl AcquisitionService {
             ep_by_id: ctx.item_episodes.iter().map(|e| (e.id, e)).collect(),
             prefer_freeleech_map: prefer_freeleech_map.clone(),
             bad_groups: self.quality.active_bad_groups().await,
+            seadex_entry,
+            seadex_best_bonus: Some(auto_cfg.seadex_best_bonus),
+            seadex_preferred_bonus: Some(auto_cfg.seadex_preferred_bonus),
             season,
             episode,
             interactive,
             is_custom_query: custom_query.is_some(),
         };
-
-        let auto_cfg: AutomationSettings = self
-            .config_store
-            .get_json(CONFIG_KEY_AUTOMATION)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, v)| v)
-            .unwrap_or_default();
-        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
 
         let mut evaluated = Vec::with_capacity(raw_hits.len());
         let mut seen_hits: HashSet<(i64, String)> = HashSet::with_capacity(raw_hits.len());
@@ -738,6 +750,14 @@ impl AcquisitionService {
 
         let normalized_size = normalize_candidate_size_bytes(rel.size_bytes, matched_eps.len());
 
+        let seadex_match = env.seadex_entry.as_ref().and_then(|entry| {
+            marquee_integrations::quality_sync::match_release_to_seadex(
+                entry,
+                rel.info_hash.as_deref(),
+                &pre_parsed,
+            )
+        });
+
         let (eval, mut reasons) = if let Some(prof) = env.profile {
             let ctx = ScoreContext {
                 size_bytes: normalized_size,
@@ -745,7 +765,9 @@ impl AcquisitionService {
                 indexer_flags: &rel.flags,
                 original_language: env.ctx.item.original_language.as_deref(),
                 community_bad_groups: &env.bad_groups,
-                seadex_match: None,
+                seadex_match: seadex_match.as_ref(),
+                seadex_best_bonus: env.seadex_best_bonus,
+                seadex_preferred_bonus: env.seadex_preferred_bonus,
             };
             let mut e = score_release_with_context(&rel.title, prof, env.ruleset, &ctx);
             let r = std::mem::take(&mut e.rejection_reasons);
@@ -852,6 +874,9 @@ impl AcquisitionService {
                     env.ctx.item.runtime_mins,
                     env.ctx.item.original_language.as_deref(),
                     &env.bad_groups,
+                    seadex_match.as_ref(),
+                    env.seadex_best_bonus,
+                    env.seadex_preferred_bonus,
                     prof,
                     env.ruleset,
                 );

@@ -41,6 +41,7 @@ fn evaluate_candidates_sync(
                 original_language: cand.original_language.as_deref(),
                 community_bad_groups,
                 seadex_match: cand.seadex_match.as_ref(),
+                ..Default::default()
             };
             score_release_with_context(&cand.raw_title, profile, ruleset, &ctx)
         })

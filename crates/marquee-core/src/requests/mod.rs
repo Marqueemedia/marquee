@@ -6,8 +6,8 @@ mod types;
 
 pub use policy::CONFIG_KEY_REQUESTS_SETTINGS;
 pub(crate) use policy::{
-    resolve_principal_profile_grants_conn, validate_and_dedup_user_overrides,
-    validate_quota_override,
+    resolve_principal_profile_grants_conn, sync_plex_watchlist_schedule,
+    validate_and_dedup_user_overrides, validate_quota_override,
 };
 pub use types::{
     ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
