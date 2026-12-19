@@ -17,6 +17,9 @@ import {
 import { useOverlayStack } from '@/composables/useOverlayStack';
 import { useDashboardStore } from '@/stores/dashboard';
 import { usePreferencesStore } from '@/stores/preferences';
+import { isQuietCompletionJobKind, useJobsStore } from '@/stores/jobs';
+import { useShellStore } from '@/stores/shell';
+import { useToastStore } from '@/stores/toasts';
 
 describe('navigation security & RBAC helpers', () => {
   it('sanitizes post-login redirect paths strictly to in-app relative routes', () => {
@@ -221,5 +224,46 @@ describe('formUtils helpers', () => {
     );
     expect(resolvePublicOrigin('  ')).toBe(window.location.origin);
     expect(resolvePublicOrigin(null)).toBe(window.location.origin);
+  });
+});
+
+describe('jobs store completion toasts', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it('suppresses success toasts for frequent scheduled jobs but keeps failure toasts', () => {
+    expect(isQuietCompletionJobKind('completed_download_handling')).toBe(true);
+    expect(isQuietCompletionJobKind('process_delayed_grabs')).toBe(true);
+    expect(isQuietCompletionJobKind('library_scan')).toBe(false);
+
+    const shell = useShellStore();
+    const handlers: Record<string, (e: never) => void> = {};
+    vi.spyOn(shell, 'onEvent').mockImplementation(((name: string, handler: (e: never) => void) => {
+      handlers[name] = handler;
+      return () => {};
+    }) as typeof shell.onEvent);
+    const jobs = useJobsStore();
+    const toasts = useToastStore();
+    const success = vi.spyOn(toasts, 'success');
+    const error = vi.spyOn(toasts, 'error');
+    jobs.wire();
+
+    const fire = (name: string, payload: Record<string, unknown>) =>
+      handlers[name]!(payload as never);
+
+    fire('job.started', { job_id: '1', kind: 'completed_download_handling', library_id: null });
+    fire('job.completed', { job_id: '1', kind: 'completed_download_handling' });
+    fire('job.started', { job_id: '2', kind: 'process_delayed_grabs', library_id: null });
+    fire('job.completed', { job_id: '2', kind: 'process_delayed_grabs' });
+    expect(success).not.toHaveBeenCalled();
+
+    fire('job.started', { job_id: '3', kind: 'library_scan', library_id: '1' });
+    fire('job.completed', { job_id: '3', kind: 'library_scan' });
+    expect(success).toHaveBeenCalledTimes(1);
+
+    fire('job.started', { job_id: '4', kind: 'completed_download_handling', library_id: null });
+    fire('job.failed', { job_id: '4', kind: 'completed_download_handling', error: 'boom' });
+    expect(error).toHaveBeenCalledTimes(1);
   });
 });

@@ -52,6 +52,19 @@ export function formatJobKind(kind: string): string {
 }
 
 /**
+ * Frequent scheduled background jobs that should not raise a "completed" toast every cycle.
+ * Failure toasts are still shown for these kinds.
+ */
+const QUIET_COMPLETION_JOB_KINDS = new Set<string>([
+  'completed_download_handling',
+  'process_delayed_grabs',
+]);
+
+export function isQuietCompletionJobKind(kind: string): boolean {
+  return QUIET_COMPLETION_JOB_KINDS.has(kind);
+}
+
+/**
  * Live job telemetry fed by SSE `job.*` events. Used for inline scan progress
  * strips (Library command bar, Dashboard) and for tracking `202 Accepted`
  * async jobs (organize/apply, scans, backups) to completion.
@@ -128,7 +141,7 @@ export const useJobsStore = defineStore('jobs', () => {
       const wasRunning = jobs.value[e.job_id]?.state === 'running';
       upsert(e.job_id, { kind: e.kind, state: 'completed' });
       prune();
-      if (wasRunning) {
+      if (wasRunning && !isQuietCompletionJobKind(e.kind)) {
         useToastStore().success(`${formatJobKind(e.kind)} completed`);
       }
     });
