@@ -505,6 +505,12 @@ pub async fn csrf_guard_middleware(
             | "/api/v1/auth/oidc/callback"
             | "/auth/forward"
             | "/api/v1/auth/forward"
+            | "/account/plex"
+            | "/api/v1/account/plex"
+            | "/account/plex/start"
+            | "/api/v1/account/plex/start"
+            | "/account/plex/poll"
+            | "/api/v1/account/plex/poll"
     ) || path.starts_with("/auth/invites/")
         || path.starts_with("/api/v1/auth/invites/");
 

@@ -911,9 +911,13 @@ pub fn is_video_file(path: &Path) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
+    let is_scene_sample_group = tokens.len() >= 3
+        && tokens[tokens.len() - 2] == "sample"
+        && !tokens[tokens.len() - 1].chars().all(|c| c.is_ascii_digit());
     let is_sample = lower == "sample"
         || tokens.first() == Some(&"sample")
-        || tokens.last() == Some(&"sample");
+        || tokens.last() == Some(&"sample")
+        || is_scene_sample_group;
     let is_trailer = lower.ends_with("-trailer") || lower.contains(".trailer");
     let is_unambiguous_extra = tokens.iter().any(|t| {
         *t == "ncop"

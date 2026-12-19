@@ -404,6 +404,26 @@ mod tests {
     }
 
     #[test]
+    fn scene_rar_with_root_sample_group_stays_packed_archive_only() {
+        let policy = HygienePolicy::default();
+        let verdict = inspect_file_paths(
+            &[
+                "Movie.2025.1080p.WEB-DL.SAMPLE-GROUP.mkv",
+                "Movie.2025.1080p.WEB-DL-GROUP.rar",
+                "Movie.2025.1080p.WEB-DL-GROUP.r00",
+            ],
+            &policy,
+        );
+        assert_eq!(verdict, HygieneVerdict::PackedArchiveOnly);
+
+        // Legitimate titles ending with a year after "Sample" are still recognized as video.
+        assert_eq!(
+            inspect_file_paths(&["The Sample (2025).mkv"], &policy),
+            HygieneVerdict::Clean
+        );
+    }
+
+    #[test]
     fn blocks_no_video_torrents_when_enabled() {
         let policy = HygienePolicy::default();
         let verdict = inspect_file_paths(&["Readme.txt", "Poster.jpg"], &policy);

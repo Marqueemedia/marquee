@@ -282,7 +282,26 @@ async fn settings_and_system_backups_and_logs() {
         .expect("browse_fs");
     assert!(!browse.entries.is_empty());
 
-    // 3. Backups create/list/restore/delete
+    // 3. Backups create/list/restore/delete (including requests.settings and encrypted quality github token)
+    runtime
+        .config_store
+        .set_json(
+            marquee_core::CONFIG_KEY_REQUESTS_SETTINGS,
+            &marquee_core::RequestSettings::default(),
+            1,
+        )
+        .await
+        .expect("save requests.settings");
+    runtime
+        .config_store
+        .set_secret(
+            "settings.quality.github_token",
+            &secrecy::SecretString::from("ghp_test_backup_token_12345".to_string()),
+            1,
+        )
+        .await
+        .expect("save quality github token");
+
     let backup = runtime
         .system
         .create_backup(Some("pre-upgrade"))

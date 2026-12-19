@@ -673,4 +673,40 @@ async fn requests_and_watchlist_http_rbac_csrf_quotas_and_discover_shelf() {
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Account Plex linking mutations must reject API keys (403 Forbidden) to prevent
+    // scoped/read-only API key privilege escalation via Plex account binding.
+    let (st, _, _, key_res) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &admin_hdrs,
+        Some(json!({
+            "name": "Read-Only Widget Key",
+            "scopes": ["library.view"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let scoped_api_key = key_res["raw_key"].as_str().expect("scoped api key").to_string();
+    let api_key_hdrs = [
+        ("X-Api-Key", scoped_api_key.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+    for (method, path, body) in [
+        (Method::POST, "/api/v1/account/plex/start", None),
+        (
+            Method::POST,
+            "/api/v1/account/plex/poll",
+            Some(json!({ "pin_id": 12345 })),
+        ),
+        (Method::DELETE, "/api/v1/account/plex", None),
+    ] {
+        let (st, _, _, _) = send(&app, method.clone(), path, &api_key_hdrs, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "API key must be forbidden on {method} {path}"
+        );
+    }
 }

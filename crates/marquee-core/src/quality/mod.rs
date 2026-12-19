@@ -8,6 +8,8 @@ mod sync;
 mod types;
 mod validation;
 
+pub use sync::CONFIG_KEY_QUALITY_GITHUB_TOKEN;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};

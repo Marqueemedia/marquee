@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-beta.1"
+    "version": "2.0.0-beta.2"
   },
   "paths": {
     "/api/v1/account/plex": {
@@ -48,17 +48,21 @@
         "responses": {
           "204": {
             "description": "Plex account unlinked / watchlist token cleared"
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -111,7 +115,7 @@
             }
           },
           "403": {
-            "description": "PIN belongs to another user",
+            "description": "Interactive session required or PIN belongs to another user",
             "content": {
               "application/json": {
                 "schema": {
@@ -134,12 +138,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -161,6 +159,16 @@
               }
             }
           },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "502": {
             "description": "Plex API error",
             "content": {
@@ -175,12 +183,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -1305,7 +1307,7 @@
             }
           },
           "403": {
-            "description": "Missing library.view permission",
+            "description": "Missing calendar.view permission",
             "content": {
               "application/json": {
                 "schema": {

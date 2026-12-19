@@ -477,7 +477,11 @@ impl DbPools {
 }
 
 fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if input
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&input[prefix.len()..])
     } else {
         None
@@ -1102,5 +1106,24 @@ mod tests {
         assert_eq!(chk_attempts.load(Ordering::SeqCst), 1);
 
         pools.close_gracefully().await;
+    }
+
+    #[test]
+    fn strip_ascii_prefix_handles_non_ascii_database_urls_without_panicking() {
+        assert_eq!(
+            super::strip_ascii_prefix("sqlite:日本語/marquee.db", "sqlite://"),
+            None
+        );
+        assert_eq!(
+            super::strip_ascii_prefix("sqlite:日本語/marquee.db", "sqlite:"),
+            Some("日本語/marquee.db")
+        );
+        assert_eq!(
+            super::strip_ascii_prefix("日本語/marquee.db", "sqlite://"),
+            None
+        );
+        let (norm, is_mem, _) = normalize_sqlite_url("sqlite:日本語/marquee.db");
+        assert!(!is_mem);
+        assert!(norm.contains("日本語/marquee.db"));
     }
 }

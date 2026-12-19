@@ -72,7 +72,7 @@ function parseOptionalInt(raw: string): number | null {
   return Number.isFinite(n) ? Math.trunc(n) : null;
 }
 
-const { publicOrigin } = useConnectionOrigin({ defaultMode: 'public' });
+const { publicOrigin, loadPublicUrl } = useConnectionOrigin({ defaultMode: 'public' });
 
 function inviteUrl(code: string): string {
   const origin = publicOrigin.value.replace(/\/+$/, '');
@@ -202,6 +202,7 @@ watch(
         .catch(() => {
           // non-fatal
         });
+      void loadPublicUrl();
       void loadInvites();
     }
   },

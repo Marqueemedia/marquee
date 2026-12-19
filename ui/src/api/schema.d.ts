@@ -8176,6 +8176,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     poll_account_plex_link: {
@@ -8218,7 +8227,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description PIN belongs to another user */
+            /** @description Interactive session required or PIN belongs to another user */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -8254,6 +8263,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexLinkPinResponse"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Plex API error */
@@ -9170,7 +9188,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing library.view permission */
+            /** @description Missing calendar.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;

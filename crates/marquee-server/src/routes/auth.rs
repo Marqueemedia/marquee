@@ -537,7 +537,12 @@ async fn oidc_start(
                     .to_string(),
             )
         })?;
-    if !redirect_origin.eq_ignore_ascii_case(&expected) {
+    let matches_https_upgrade = proxy.public_origin.is_none()
+        && proxy.trusted_proxies.is_empty()
+        && expected
+            .strip_prefix("http://")
+            .is_some_and(|rest| redirect_origin.eq_ignore_ascii_case(&format!("https://{rest}")));
+    if !redirect_origin.eq_ignore_ascii_case(&expected) && !matches_https_upgrade {
         return Err(ApiError::BadRequest(
             "OIDC redirect_uri origin does not match server origin".to_string(),
         ));

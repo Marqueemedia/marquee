@@ -26,6 +26,8 @@ use crate::media_fs::{
     ensure_recycle_bin_disjoint_from_root_async, is_read_only_env_locked, is_valid_safe_unix_mode,
     validate_non_root_non_system_path, validate_recycle_bin_path, validate_recycle_bin_path_async,
 };
+use crate::quality::CONFIG_KEY_QUALITY_GITHUB_TOKEN;
+use crate::requests::{CONFIG_KEY_REQUESTS_SETTINGS, RequestSettings};
 use crate::routing::{CONFIG_KEY_VERSIONS_SETTINGS, VersionsSettings};
 use crate::settings::{
     AuthSecrets, AuthSettings, AutomationSecrets, AutomationSettings, CONFIG_KEY_AUTH,
@@ -70,6 +72,8 @@ const ALLOWED_SETTING_KEYS: &[&str] = &[
     CONFIG_KEY_MEDIA_MANAGEMENT,
     CONFIG_KEY_HYGIENE_POLICY,
     CONFIG_KEY_VERSIONS_SETTINGS,
+    CONFIG_KEY_REQUESTS_SETTINGS,
+    CONFIG_KEY_QUALITY_GITHUB_TOKEN,
     KEY_PROWLARR_CONFIG,
     KEY_PROWLARR_API_KEY,
     KEY_BAD_GROUPS_FEED,
@@ -135,6 +139,7 @@ fn is_secret_setting_key(key: &str) -> bool {
     key.ends_with(".secrets")
         || key == KEY_PROWLARR_API_KEY
         || key == CONFIG_KEY_CALENDAR_FEED_TOKEN
+        || key == CONFIG_KEY_QUALITY_GITHUB_TOKEN
 }
 
 fn is_allowed_setting_key(key: &str) -> bool {
@@ -800,6 +805,22 @@ fn validate_known_setting_json(key: &str, json_text: &str) -> Result<(), CoreErr
             {
                 return Err(CoreError::validation(
                     "auth.calendar_feed_token in backup is invalid",
+                    Some("content"),
+                ));
+            }
+        }
+        CONFIG_KEY_REQUESTS_SETTINGS => {
+            let _: RequestSettings = serde_json::from_str(json_text).map_err(|e| {
+                CoreError::validation(
+                    format!("Invalid requests.settings payload in backup: {e}"),
+                    Some("content"),
+                )
+            })?;
+        }
+        CONFIG_KEY_QUALITY_GITHUB_TOKEN => {
+            if json_text.chars().any(char::is_control) || json_text.len() > 512 {
+                return Err(CoreError::validation(
+                    "settings.quality.github_token in backup is invalid",
                     Some("content"),
                 ));
             }

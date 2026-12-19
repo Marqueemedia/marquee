@@ -12,7 +12,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AddWatchlistItemInput, ApproveRequestInput, CreateInviteInput, CreateRequestInput,
+    AddWatchlistItemInput, ApproveRequestInput, AuthMethod, CreateInviteInput, CreateRequestInput,
     DeclineRequestInput, DomainEvent, EnqueueJobRequest, GrantedProfileOption, InviteStatus,
     JOB_PLEX_WATCHLIST_SYNC, MediaRequestView, PageRequest, Paginated, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, QuotaBucketUsage, RequestFilter,
@@ -1659,9 +1659,10 @@ async fn get_account_plex_status(
     post,
     path = "/account/plex/start",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Plex PIN created for account linking", body = PlexLinkPinResponse),
+        (status = 403, description = "Interactive session required", body = ErrorEnvelope),
         (status = 502, description = "Plex API error", body = ErrorEnvelope)
     )
 )]
@@ -1669,6 +1670,11 @@ async fn start_account_plex_link(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<PlexLinkPinResponse>, ApiError> {
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Linking a Plex account requires an interactive session login".to_string(),
+        ));
+    }
     let pin = state
         .runtime
         .external_auth
@@ -1682,12 +1688,12 @@ async fn start_account_plex_link(
     path = "/account/plex/poll",
     tag = "Account",
     request_body = PlexLinkPollBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Plex account link poll result", body = PlexAccountLinkPollResponseDto),
         (status = 400, description = "Invalid PIN", body = ErrorEnvelope),
         (status = 401, description = "PIN unknown or expired", body = ErrorEnvelope),
-        (status = 403, description = "PIN belongs to another user", body = ErrorEnvelope),
+        (status = 403, description = "Interactive session required or PIN belongs to another user", body = ErrorEnvelope),
         (status = 409, description = "Plex account already linked to another user", body = ErrorEnvelope)
     )
 )]
@@ -1697,6 +1703,11 @@ async fn poll_account_plex_link(
     AuthUser(principal): AuthUser,
     Json(body): Json<PlexLinkPollBody>,
 ) -> Result<Json<PlexAccountLinkPollResponseDto>, ApiError> {
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Linking a Plex account requires an interactive session login".to_string(),
+        ));
+    }
     if body.pin_id <= 0 {
         return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
     }
@@ -1712,9 +1723,10 @@ async fn poll_account_plex_link(
     delete,
     path = "/account/plex",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
-        (status = 204, description = "Plex account unlinked / watchlist token cleared")
+        (status = 204, description = "Plex account unlinked / watchlist token cleared"),
+        (status = 403, description = "Interactive session required", body = ErrorEnvelope)
     )
 )]
 async fn unlink_account_plex(
@@ -1722,6 +1734,11 @@ async fn unlink_account_plex(
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
 ) -> Result<StatusCode, ApiError> {
+    if principal.auth_method != AuthMethod::Session {
+        return Err(ApiError::Forbidden(
+            "Unlinking a Plex account requires an interactive session login".to_string(),
+        ));
+    }
     let changed = state
         .runtime
         .external_auth

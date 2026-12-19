@@ -374,6 +374,25 @@ impl AcquisitionService {
                     .error_message
                     .clone()
                     .unwrap_or_else(|| "Download failed in client".to_string());
+                let exempt = indexer_opt.is_some_and(|i| i.skip_stalled_strikes);
+                if protocol == DownloadProtocol::Torrent
+                    && cur_state != DownloadState::ImportedSeeding
+                    && exempt
+                    && live.progress_pct >= 5.0
+                    && live
+                        .error_message
+                        .as_deref()
+                        .is_some_and(marquee_integrations::downloads::is_fatal_tracker_error)
+                {
+                    tracing::warn!(
+                        tracked_download_id = td.id,
+                        external_id = %ext_id,
+                        progress_pct = live.progress_pct,
+                        error = %redact_urls_in_text(&msg),
+                        "Skipping auto-eviction for tracker error on skip_stalled_strikes indexer (>= 5% progress) to protect private-tracker H&R standing"
+                    );
+                    continue;
+                }
                 if cur_state == DownloadState::ImportedSeeding {
                     // Release is already imported; finalize without blocklisting so the row never wedges.
                     if let Ok(next_state) = cur_state.transition(DownloadEvent::SeedingFailed)

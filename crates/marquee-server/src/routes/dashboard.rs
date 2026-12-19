@@ -1020,14 +1020,14 @@ async fn get_calendar(
     responses(
         (status = 200, description = "Dedicated calendar iCal feed token", body = CalendarFeedTokenResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing library.view permission", body = ErrorEnvelope)
+        (status = 403, description = "Missing calendar.view permission", body = ErrorEnvelope)
     )
 )]
 async fn get_calendar_feed_token(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("calendar.view")?;
     let token = state
         .runtime
         .settings
