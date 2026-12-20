@@ -351,7 +351,11 @@ async function handleSignOut(): Promise<void> {
       </div>
 
       <!-- Main Workspace Canvas -->
-      <main id="main-content" tabindex="-1" class="flex-1 min-w-0 p-4 pb-20 sm:p-6 sm:pb-20 md:pb-6 outline-none">
+      <main
+        id="main-content"
+        tabindex="-1"
+        class="flex-1 min-w-0 px-4 pt-4 sm:px-6 sm:pt-6 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-6 outline-none"
+      >
         <slot />
       </main>
     </div>

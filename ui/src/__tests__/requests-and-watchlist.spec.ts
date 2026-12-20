@@ -472,6 +472,112 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     );
   });
 
+  it('RequestsSettingsView hides Admin users, prevents role changes in Edit Access, and uses friendly quota controls', async () => {
+    setRolePermissions(['Admin'], ['system.settings', 'system.users', 'requests.manage']);
+    mockGetRequestSettings.mockResolvedValue({
+      enabled: true,
+      movie_limit: 5,
+      movie_window_days: 7,
+      tv_limit: 3,
+      tv_window_days: 7,
+      tv_quota_mode: 'season',
+      allow_requester_note: true,
+      auto_search_on_approve: true,
+      plex_watchlist_sync_enabled: false,
+      plex_watchlist_sync_interval_secs: 1800,
+    });
+    mockListQualityProfiles.mockResolvedValue([
+      { id: '1', name: 'HD 1080p', media_type: 'movie' },
+    ]);
+    mockListRoleRequestPolicies.mockResolvedValue([
+      {
+        role_id: '1',
+        role_name: 'Admin',
+        is_system: true,
+        permissions: ['system.settings', 'system.users', 'requests.create', 'requests.manage'],
+        profile_grants: [],
+        quota: { movie_limit: null, movie_window_days: null, tv_limit: null, tv_window_days: null },
+      },
+      {
+        role_id: '4',
+        role_name: 'Requester',
+        is_system: false,
+        permissions: ['library.view', 'requests.create'],
+        profile_grants: [{ media_type: 'movie', quality_profile_id: '1', auto_approve: false }],
+        quota: { movie_limit: 3, movie_window_days: 7, tv_limit: null, tv_window_days: null },
+      },
+    ]);
+    mockListUserRequestPolicies.mockResolvedValue([
+      {
+        user_id: '00000000-0000-0000-0000-000000000001',
+        username: 'boss_admin',
+        email: 'admin@example.test',
+        disabled: false,
+        role_ids: ['1'],
+        roles: ['Admin'],
+        auth_providers: ['local'],
+        plex_watchlist_connected: false,
+        plex_token_stale: false,
+        profile_overrides: [],
+        quota_override: { movie_limit: null, movie_window_days: null, tv_limit: null, tv_window_days: null },
+        quota_usage: {
+          movie: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+          tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+          tv_quota_mode: 'season',
+        },
+        plex_auto_request_movies: false,
+        plex_auto_request_tv: false,
+      },
+      {
+        user_id: '00000000-0000-0000-0000-000000000042',
+        username: 'alice',
+        email: 'alice@example.test',
+        disabled: false,
+        role_ids: ['4'],
+        roles: ['Requester'],
+        auth_providers: ['plex'],
+        plex_watchlist_connected: true,
+        plex_token_stale: false,
+        profile_overrides: [],
+        quota_override: { movie_limit: null, movie_window_days: null, tv_limit: null, tv_window_days: null },
+        quota_usage: {
+          movie: { limit: 3, window_days: 7, used: 1, remaining: 2, unlimited: false, resets_at: null },
+          tv: { limit: 0, window_days: 7, used: 0, remaining: null, unlimited: true, resets_at: null },
+          tv_quota_mode: 'season',
+        },
+        plex_auto_request_movies: false,
+        plex_auto_request_tv: false,
+      },
+    ]);
+    mockListInvites.mockResolvedValue([]);
+
+    const wrapper = mount(RequestsSettingsView, {
+      global: {
+        plugins: [i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, teleport: true },
+      },
+    });
+    await flushPromises();
+
+    // Admin account is excluded from requester roster; requester user is visible
+    expect(wrapper.text()).toContain('alice');
+    expect(wrapper.text()).not.toContain('boss_admin');
+    expect(wrapper.text()).toContain('1 admin / staff account is managed separately');
+
+    // Open Edit Access for alice — must NOT have a role <select> and must NOT show "Movie Days"
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('Edit Access'));
+    expect(editBtn).toBeTruthy();
+    await editBtn!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.findAll('select').length).toBe(0);
+    expect(wrapper.text()).toContain('Manage roles in IAM');
+    expect(wrapper.text()).toContain('Movie Requests');
+    expect(wrapper.text()).toContain('TV Requests');
+    expect(wrapper.text()).not.toContain('Movie Days');
+    expect(wrapper.text()).not.toContain('TV Days');
+  });
+
   it('ProfileGrantsPicker ticks profiles, toggles auto-approve, and computes deny/grant overrides', async () => {
     const wrapper = mount(ProfileGrantsPicker, {
       props: {

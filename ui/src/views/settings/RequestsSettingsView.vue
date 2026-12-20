@@ -22,7 +22,8 @@ import PageTabs from '@/components/primitives/PageTabs.vue';
 import BulkPlexImportModal from '@/components/settings/requests/BulkPlexImportModal.vue';
 import InvitesModal from '@/components/settings/requests/InvitesModal.vue';
 import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
-import { createUser, updateUser } from '@/api/iam';
+import QuotaLimitEditor from '@/components/settings/requests/QuotaLimitEditor.vue';
+import { createUser } from '@/api/iam';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import {
   getRequestSettings,
@@ -117,9 +118,6 @@ const editingUser = ref<UserRequestPolicyResponse | null>(null);
 const savingUser = ref(false);
 const userModalError = ref('');
 const userDraft = reactive({
-  roleId: '',
-  originalRoleId: '',
-  hasMultipleRoles: false,
   profileOverrides: [] as UserProfileGrantOverrideSpec[],
   movie_limit: '' as string | number,
   movie_window_days: '' as string | number,
@@ -129,9 +127,58 @@ const userDraft = reactive({
   plex_auto_request_tv: false,
 });
 
+const PRIVILEGED_PERMISSIONS = new Set([
+  'system.settings',
+  'system.users',
+  'system.audit',
+  'library.manage',
+  'library.delete',
+  'queue.manage',
+  'requests.manage',
+]);
+
+function isPrivilegedRole(rp: RoleRequestPolicyResponse): boolean {
+  if (rp.role_name === 'Admin') return true;
+  return rp.permissions.some((p) => PRIVILEGED_PERMISSIONS.has(p));
+}
+
+const requesterRolePolicies = computed(() =>
+  rolePolicies.value.filter(
+    (rp) => !isPrivilegedRole(rp) && rp.permissions.includes('requests.create'),
+  ),
+);
+
+const privilegedRoleIds = computed(() => {
+  const s = new Set<string>();
+  for (const rp of rolePolicies.value) {
+    if (isPrivilegedRole(rp)) s.add(String(rp.role_id));
+  }
+  return s;
+});
+
+const privilegedRoleNames = computed(() => {
+  const s = new Set<string>(['Admin', 'Moderator']);
+  for (const rp of rolePolicies.value) {
+    if (isPrivilegedRole(rp)) s.add(rp.role_name);
+  }
+  return s;
+});
+
+const requesterUsers = computed(() =>
+  userPolicies.value.filter(
+    (u) =>
+      !u.role_ids.some((id) => privilegedRoleIds.value.has(String(id))) &&
+      !u.roles.some((r) => privilegedRoleNames.value.has(r)),
+  ),
+);
+
+const hiddenStaffCount = computed(() =>
+  Math.max(0, userPolicies.value.length - requesterUsers.value.length),
+);
+
 const tabs = computed(() => [
-  { id: 'users', label: 'Users', count: userPolicies.value.length || undefined },
-  { id: 'defaults', label: 'Defaults & Roles', count: rolePolicies.value.length || undefined },
+  { id: 'users', label: 'Requester Users', count: requesterUsers.value.length || undefined },
+  { id: 'defaults', label: 'Defaults & Roles', count: requesterRolePolicies.value.length || undefined },
 ]);
 
 const profileNameMap = computed(() => {
@@ -152,8 +199,8 @@ const rolePolicyById = computed(() => {
 
 const filteredUsers = computed(() => {
   const q = userSearch.value.trim().toLowerCase();
-  if (!q) return userPolicies.value;
-  return userPolicies.value.filter(
+  if (!q) return requesterUsers.value;
+  return requesterUsers.value.filter(
     (u) =>
       u.username.toLowerCase().includes(q) ||
       (u.email ?? '').toLowerCase().includes(q) ||
@@ -163,23 +210,25 @@ const filteredUsers = computed(() => {
 });
 
 const addUserSelectedRole = computed(() =>
-  rolePolicyById.value.get(addUserDraft.roleId) ?? null,
+  rolePolicyById.value.get(addUserDraft.roleId) ?? requesterRolePolicies.value[0] ?? null,
 );
 
 const editingUserInheritedGrants = computed<RoleProfileGrantSpec[]>(() => {
   if (!editingUser.value) return [];
-  if (userDraft.roleId && !userDraft.hasMultipleRoles) {
-    return rolePolicyById.value.get(userDraft.roleId)?.profile_grants ?? [];
-  }
   return mergeRoleGrants(editingUser.value.role_ids.map(String));
 });
 
 const editingUserRoleLabel = computed(() => {
   if (!editingUser.value) return 'Role';
-  if (userDraft.roleId && !userDraft.hasMultipleRoles) {
-    return rolePolicyById.value.get(userDraft.roleId)?.role_name ?? 'Role';
-  }
   return editingUser.value.roles.join(' / ') || 'Role';
+});
+
+const plexSyncIntervalMinutes = computed({
+  get: () => Math.max(5, Math.round((Number(generalForm.plex_watchlist_sync_interval_secs) || 1800) / 60)),
+  set: (mins: number) => {
+    const clamped = Math.max(5, Math.min(1440, Math.trunc(Number(mins) || 30)));
+    generalForm.plex_watchlist_sync_interval_secs = clamped * 60;
+  },
 });
 
 function mergeRoleGrants(roleIds: string[]): RoleProfileGrantSpec[] {
@@ -356,7 +405,8 @@ function openAddUserModal(): void {
   addUserDraft.email = '';
   addUserDraft.password = '';
   const reqRole =
-    rolePolicies.value.find((r) => r.role_name === 'Requester') ?? rolePolicies.value[0];
+    requesterRolePolicies.value.find((r) => r.role_name === 'Requester') ??
+    requesterRolePolicies.value[0];
   addUserDraft.roleId = reqRole ? String(reqRole.role_id) : '';
   addUserDraft.profileOverrides = [];
   addUserDraft.movie_limit = '';
@@ -454,9 +504,6 @@ async function saveRolePolicy(): Promise<void> {
 function openUserEditor(u: UserRequestPolicyResponse): void {
   editingUser.value = u;
   userModalError.value = '';
-  userDraft.hasMultipleRoles = u.role_ids.length > 1;
-  userDraft.roleId = u.role_ids[0] ? String(u.role_ids[0]) : '';
-  userDraft.originalRoleId = userDraft.roleId;
   userDraft.profileOverrides = u.profile_overrides.map((ov) => ({ ...ov }));
   userDraft.movie_limit =
     u.quota_override.movie_limit != null ? String(u.quota_override.movie_limit) : '';
@@ -469,18 +516,6 @@ function openUserEditor(u: UserRequestPolicyResponse): void {
   userDraft.plex_auto_request_tv = u.plex_auto_request_tv;
 }
 
-function setUserQuotasUnlimited(): void {
-  userDraft.movie_limit = '0';
-  userDraft.tv_limit = '0';
-}
-
-function resetUserQuotasToInherit(): void {
-  userDraft.movie_limit = '';
-  userDraft.movie_window_days = '';
-  userDraft.tv_limit = '';
-  userDraft.tv_window_days = '';
-}
-
 async function saveUserPolicy(): Promise<void> {
   if (!editingUser.value || savingUser.value) return;
   savingUser.value = true;
@@ -488,14 +523,6 @@ async function saveUserPolicy(): Promise<void> {
   feedback.value = '';
   try {
     const uid = String(editingUser.value.user_id);
-    if (
-      canManageIamUsers.value &&
-      !userDraft.hasMultipleRoles &&
-      userDraft.roleId &&
-      userDraft.roleId !== userDraft.originalRoleId
-    ) {
-      await updateUser(uid, { role_ids: [userDraft.roleId] });
-    }
 
     await putUserRequestPolicy(uid, {
       profile_overrides: userDraft.profileOverrides,
@@ -620,7 +647,11 @@ onMounted(() => void loadAll());
         v-if="filteredUsers.length === 0"
         class="rounded-ui border border-dashed border-border bg-card p-8 text-center text-xs text-muted"
       >
-        No users match your search.
+        {{
+          userSearch.trim()
+            ? 'No requester users match your search.'
+            : 'No requester users yet. Add a requester, import friends from Plex, or create an invite link.'
+        }}
       </div>
 
       <div v-else class="divide-y divide-border rounded-ui border border-border bg-card">
@@ -728,6 +759,19 @@ onMounted(() => void loadAll());
           </button>
         </div>
       </div>
+
+      <p
+        v-if="hiddenStaffCount > 0"
+        class="text-[11px] text-muted flex flex-wrap items-center gap-1"
+      >
+        <span>
+          {{ hiddenStaffCount }} admin / staff {{ hiddenStaffCount === 1 ? 'account is' : 'accounts are' }} managed separately in
+        </span>
+        <RouterLink to="/settings/iam" class="text-accent hover:underline">
+          Settings → IAM
+        </RouterLink>
+        <span>.</span>
+      </p>
     </section>
 
     <!-- Tab 2: Defaults & Roles -->
@@ -775,74 +819,51 @@ onMounted(() => void loadAll());
           </label>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-2 border-t border-border">
-          <div class="space-y-1">
-            <label for="req-movie-limit" class="text-xs font-medium text-fg">
-              Default Movie Quota <span class="text-muted">(0 = unlimited)</span>
-            </label>
-            <input
-              id="req-movie-limit"
-              v-model.number="generalForm.movie_limit"
-              type="number"
-              min="0"
-              class="field w-full text-base sm:text-sm"
-            />
+        <div class="space-y-3 pt-2 border-t border-border">
+          <div class="space-y-0.5">
+            <div class="micro-label">DEFAULT REQUEST LIMITS</div>
+            <p class="text-[11px] text-muted">
+              Rolling limits control how many requests a user can submit within a sliding window of days.
+            </p>
           </div>
-          <div class="space-y-1">
-            <label for="req-movie-window" class="text-xs font-medium text-fg">Movie Rolling Window (days)</label>
-            <input
-              id="req-movie-window"
-              v-model.number="generalForm.movie_window_days"
-              type="number"
-              min="1"
-              max="365"
-              class="field w-full text-base sm:text-sm"
-            />
-          </div>
-          <div class="space-y-1">
-            <label for="req-tv-mode" class="text-xs font-medium text-fg">TV Quota Accounting Mode</label>
-            <select
-              id="req-tv-mode"
-              v-model="generalForm.tv_quota_mode"
-              class="field w-full text-base sm:text-sm"
-            >
-              <option value="series">1 slot per Series request</option>
-              <option value="season">1 slot per Requested Season</option>
-            </select>
-          </div>
-          <div class="space-y-1">
-            <label for="req-tv-limit" class="text-xs font-medium text-fg">
-              Default TV Quota <span class="text-muted">(0 = unlimited)</span>
-            </label>
-            <input
-              id="req-tv-limit"
-              v-model.number="generalForm.tv_limit"
-              type="number"
-              min="0"
-              class="field w-full text-base sm:text-sm"
-            />
-          </div>
-          <div class="space-y-1">
-            <label for="req-tv-window" class="text-xs font-medium text-fg">TV Rolling Window (days)</label>
-            <input
-              id="req-tv-window"
-              v-model.number="generalForm.tv_window_days"
-              type="number"
-              min="1"
-              max="365"
-              class="field w-full text-base sm:text-sm"
-            />
-          </div>
-          <div class="space-y-1">
-            <label for="req-plex-interval" class="text-xs font-medium text-fg">Plex Sync Interval (seconds)</label>
-            <input
-              id="req-plex-interval"
-              v-model.number="generalForm.plex_watchlist_sync_interval_secs"
-              type="number"
-              min="300"
-              max="86400"
-              class="field w-full text-base sm:text-sm"
-            />
+
+          <QuotaLimitEditor
+            v-model:movie-limit="generalForm.movie_limit"
+            v-model:movie-window-days="generalForm.movie_window_days"
+            v-model:tv-limit="generalForm.tv_limit"
+            v-model:tv-window-days="generalForm.tv_window_days"
+            :tv-quota-mode="generalForm.tv_quota_mode"
+            :allow-inherit="false"
+            :disabled="!canEditSettings"
+          />
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
+            <div class="space-y-1">
+              <label for="req-tv-mode" class="text-xs font-medium text-fg">How TV Limits Are Counted</label>
+              <select
+                id="req-tv-mode"
+                v-model="generalForm.tv_quota_mode"
+                :disabled="!canEditSettings"
+                class="field w-full text-base sm:text-sm"
+              >
+                <option value="series">1 slot per TV show requested</option>
+                <option value="season">1 slot per individual season requested</option>
+              </select>
+            </div>
+            <div class="space-y-1">
+              <label for="req-plex-interval" class="text-xs font-medium text-fg">
+                Plex Watchlist Sync Frequency <span class="text-muted">(minutes)</span>
+              </label>
+              <input
+                id="req-plex-interval"
+                v-model.number="plexSyncIntervalMinutes"
+                type="number"
+                min="5"
+                max="1440"
+                :disabled="!canEditSettings"
+                class="field w-full text-base sm:text-sm"
+              />
+            </div>
           </div>
         </div>
 
@@ -859,12 +880,12 @@ onMounted(() => void loadAll());
         </div>
       </form>
 
-      <!-- Role Policy Templates -->
+      <!-- Requester Role Policy Templates -->
       <section class="space-y-2.5">
-        <div class="micro-label">ROLE TEMPLATES</div>
+        <div class="micro-label">REQUESTER ROLE TEMPLATES</div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div
-            v-for="rp in rolePolicies"
+            v-for="rp in requesterRolePolicies"
             :key="String(rp.role_id)"
             class="rounded-ui border border-border bg-card p-4 space-y-2.5"
           >
@@ -973,12 +994,22 @@ onMounted(() => void loadAll());
             />
           </div>
           <div class="space-y-1">
-            <label class="text-xs font-medium text-fg">Role</label>
-            <select v-model="addUserDraft.roleId" class="field w-full text-base sm:text-sm">
-              <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
+            <label class="text-xs font-medium text-fg">Requester Role</label>
+            <select
+              v-if="requesterRolePolicies.length > 1"
+              v-model="addUserDraft.roleId"
+              class="field w-full text-base sm:text-sm"
+            >
+              <option v-for="r in requesterRolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
                 {{ r.role_name }}
               </option>
             </select>
+            <div
+              v-else
+              class="field w-full text-base sm:text-sm bg-obi text-fg flex items-center"
+            >
+              {{ addUserSelectedRole?.role_name ?? 'Requester' }}
+            </div>
           </div>
         </div>
 
@@ -989,31 +1020,21 @@ onMounted(() => void loadAll());
             :profiles="profiles"
             :inherited-grants="addUserSelectedRole?.profile_grants ?? []"
             :user-overrides="addUserDraft.profileOverrides"
-            :role-label="addUserSelectedRole?.role_name ?? 'Role'"
+            :role-label="addUserSelectedRole?.role_name ?? 'Requester'"
             @update:user-overrides="addUserDraft.profileOverrides = $event"
           />
         </div>
 
         <div class="space-y-2 pt-2 border-t border-border">
-          <div class="micro-label">QUOTA OVERRIDE (BLANK = INHERIT, 0 = UNLIMITED)</div>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Cap</label>
-              <input v-model="addUserDraft.movie_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Days</label>
-              <input v-model="addUserDraft.movie_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Cap</label>
-              <input v-model="addUserDraft.tv_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Days</label>
-              <input v-model="addUserDraft.tv_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-          </div>
+          <div class="micro-label">REQUEST LIMITS</div>
+          <QuotaLimitEditor
+            v-model:movie-limit="addUserDraft.movie_limit"
+            v-model:movie-window-days="addUserDraft.movie_window_days"
+            v-model:tv-limit="addUserDraft.tv_limit"
+            v-model:tv-window-days="addUserDraft.tv_window_days"
+            :tv-quota-mode="generalForm.tv_quota_mode"
+            inherit-label="Uses role / global default"
+          />
         </div>
       </form>
 
@@ -1063,25 +1084,15 @@ onMounted(() => void loadAll());
         </div>
 
         <div class="pt-2 border-t border-border space-y-2">
-          <div class="micro-label">ROLE QUOTA OVERRIDE (BLANK = INHERIT GLOBAL, 0 = UNLIMITED)</div>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Cap</label>
-              <input v-model="roleDraft.movie_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Days</label>
-              <input v-model="roleDraft.movie_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Cap</label>
-              <input v-model="roleDraft.tv_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Days</label>
-              <input v-model="roleDraft.tv_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-          </div>
+          <div class="micro-label">ROLE REQUEST LIMITS</div>
+          <QuotaLimitEditor
+            v-model:movie-limit="roleDraft.movie_limit"
+            v-model:movie-window-days="roleDraft.movie_window_days"
+            v-model:tv-limit="roleDraft.tv_limit"
+            v-model:tv-window-days="roleDraft.tv_window_days"
+            :tv-quota-mode="generalForm.tv_quota_mode"
+            inherit-label="Uses global default"
+          />
         </div>
       </div>
 
@@ -1114,34 +1125,24 @@ onMounted(() => void loadAll());
           {{ userModalError }}
         </div>
 
-        <!-- Role Selector -->
-        <div class="space-y-1.5">
-          <label class="text-xs font-medium text-fg">Role</label>
-          <select
-            v-if="canManageIamUsers && !userDraft.hasMultipleRoles"
-            v-model="userDraft.roleId"
-            class="field w-full sm:w-64 text-base sm:text-sm"
-          >
-            <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
-              {{ r.role_name }}
-            </option>
-          </select>
-          <div v-else class="flex flex-wrap items-center gap-2 text-xs text-muted">
+        <!-- Read-only Role Display (role changes belong in Settings -> IAM) -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-muted">Role:</span>
             <span
               v-for="r in editingUser?.roles ?? []"
               :key="r"
-              class="rounded-chip border border-border bg-bg px-2 py-0.5 font-mono text-[11px] text-fg"
+              class="rounded-chip border border-accent/30 bg-accent-soft px-2 py-0.5 font-mono text-[11px] font-medium text-accent"
             >
               {{ r }}
             </span>
-            <RouterLink
-              v-if="userDraft.hasMultipleRoles"
-              to="/settings/iam"
-              class="text-accent hover:underline"
-            >
-              Manage multi-role assignments in IAM →
-            </RouterLink>
           </div>
+          <RouterLink
+            to="/settings/iam"
+            class="text-[11px] text-accent hover:underline shrink-0"
+          >
+            Manage roles in IAM →
+          </RouterLink>
         </div>
 
         <!-- Allowed Profiles Multi-Select Dropdown -->
@@ -1160,44 +1161,15 @@ onMounted(() => void loadAll());
 
         <!-- Quotas -->
         <div class="pt-2 border-t border-border space-y-2">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="micro-label">QUOTA OVERRIDE (BLANK = INHERIT, 0 = UNLIMITED)</div>
-            <div class="flex items-center gap-2 font-mono text-[11px]">
-              <button
-                type="button"
-                class="text-accent hover:underline cursor-pointer"
-                @click="setUserQuotasUnlimited"
-              >
-                Set Unlimited
-              </button>
-              <span class="text-muted">·</span>
-              <button
-                type="button"
-                class="text-muted hover:text-fg cursor-pointer"
-                @click="resetUserQuotasToInherit"
-              >
-                Inherit Role
-              </button>
-            </div>
-          </div>
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Cap</label>
-              <input v-model="userDraft.movie_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">Movie Days</label>
-              <input v-model="userDraft.movie_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Cap</label>
-              <input v-model="userDraft.tv_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-muted">TV Days</label>
-              <input v-model="userDraft.tv_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-            </div>
-          </div>
+          <div class="micro-label">REQUEST LIMITS</div>
+          <QuotaLimitEditor
+            v-model:movie-limit="userDraft.movie_limit"
+            v-model:movie-window-days="userDraft.movie_window_days"
+            v-model:tv-limit="userDraft.tv_limit"
+            v-model:tv-window-days="userDraft.tv_window_days"
+            :tv-quota-mode="generalForm.tv_quota_mode"
+            :inherit-label="`Uses ${editingUserRoleLabel} / global default`"
+          />
         </div>
 
         <!-- Plex Watchlist Auto-Request -->
@@ -1232,7 +1204,8 @@ onMounted(() => void loadAll());
     <BulkPlexImportModal
       :open="plexImportOpen"
       :profiles="profiles"
-      :role-policies="rolePolicies"
+      :role-policies="requesterRolePolicies"
+      :tv-quota-mode="generalForm.tv_quota_mode"
       @close="plexImportOpen = false"
       @imported="onPlexUsersImported"
     />
@@ -1240,7 +1213,8 @@ onMounted(() => void loadAll());
     <InvitesModal
       :open="invitesOpen"
       :profiles="profiles"
-      :role-policies="rolePolicies"
+      :role-policies="requesterRolePolicies"
+      :tv-quota-mode="generalForm.tv_quota_mode"
       @close="invitesOpen = false"
       @changed="(cnt) => (activeInvitesCount = cnt)"
     />
