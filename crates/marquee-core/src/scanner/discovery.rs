@@ -154,13 +154,13 @@ pub(super) fn group_discovered_candidates(
         // are indexed cleanly as distinct items or distinct version targets.
         let mut title_counts: HashMap<(String, Option<i32>), usize> = HashMap::new();
         for f in &files {
-            let key = super::library_scan::normalize_match_title(&f.parsed_title);
+            let key = super::tmdb_match::normalize_match_title(&f.parsed_title);
             if !key.is_empty() {
                 *title_counts.entry((key, f.parsed_year)).or_insert(0) += 1;
             }
         }
         for uf in files {
-            let title_key = super::library_scan::normalize_match_title(&uf.parsed_title);
+            let title_key = super::tmdb_match::normalize_match_title(&uf.parsed_title);
             let is_sibling = title_counts
                 .get(&(title_key, uf.parsed_year))
                 .copied()

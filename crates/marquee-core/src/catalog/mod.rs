@@ -8,6 +8,7 @@ mod episodes;
 mod jobs;
 mod mdblist_ratings;
 mod media_items;
+mod media_queries;
 mod merge;
 mod refresh;
 mod types;

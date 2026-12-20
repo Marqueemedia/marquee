@@ -1,7 +1,9 @@
 mod discovery;
 mod jobs;
 mod library_scan;
+mod scan_indexing;
 mod target_scan;
+mod tmdb_match;
 mod types;
 
 pub use jobs::LibraryScanJobHandler;

@@ -33,7 +33,8 @@ This is **not** a mechanical file-splitting exercise. Every stage follows a slow
 | **Stage 3** | Acquisition CDH (`cdh/cycle.rs`) | `[x]` Done | **4 fixed** | Split `cdh/cycle.rs` (4,037 L) into 5 prod modules (284–664 L) + `cycle_tests.rs`; unified 8× duplicated failed-download client removal, optimized `has_non_terminal_sibling_for_external_id` to `select_only`, reduced `record_client_poll_status` from 2 queries to 1, eliminated duplicate client adapter builds |
 | **Stage 4** | Search, Target CRUD & Relocation | `[x]` Done | **7 fixed** | Split `target_search.rs` (+ `query_and_rank.rs`), `targets/crud.rs` (+ `bulk.rs`, `delete.rs`), and `targets/relocation.rs` (+ `relocation_disk.rs`); fixed Stage 1 spiderweb bug (`DomainEvent::RequestUpdated` on `ReplaceExisting`), batched N×M tag ops & deduped events in `bulk_update_targets`, eliminated double routing eval in `update_target`, replaced N+1 `find_by_id`+`update` in `commit_move_tx`, deduplicated fallback searches & disk rollback/backup staging |
 | **Stage 5** | Arr v3 Activity Bridge (`marquee-arr-v3/src/activity.rs`) | `[x]` Done | **5 fixed** | Split `activity.rs` (3,216 L) into 8 modules under `activity/`; decomposed 607 L `run_command` by command family; fixed `scoped_library_id` bypass in 6 search/refresh commands, `rename_preview` `movieId=0` parsing bug, Radarr `episodeIds` 20-page history scan, O(N×M) `delete_queue_bulk` lookup, and 8× duplicated command enqueue boilerplate |
-| **Stage 6** | Catalog Refresh, Library Scanner & Browse Read Models | `[ ]` Not started | — | 1,100 L `refresh_or_rematch_inner`, 761 L `browse` |
+| **Stage 6A** | Catalog Refresh, Media Items & `routes/media/catalog.rs` | `[x]` Done | **5 fixed** | Split `catalog/refresh.rs` (1,684 L, 1,100 L fn) into 4 files under `refresh/`; split `media_items.rs` (+ `media_queries.rs`) and `routes/media/catalog.rs` into 4 files; fixed `request_media` wrong-media-type & `is_default` library fallback + blank `folder_path`, batched N+1 `apply_imdb_ratings` & `list_imdb_rating_targets`, replaced per-row `collection_parts` updates with `update_many`, unified rematch merge & media field updates |
+| **Stage 6B** | Library Scanner (`scanner/library_scan.rs`) & Browse Read Models (`read_models/browse.rs`) | `[x]` Done | **5 optimized / hardened** | Split `read_models/browse.rs` (1,534 L, 761 L `browse`) into `browse/{mod,filters,facets}.rs`; split `scanner/library_scan.rs` (2,343 L) into `library_scan.rs` + `scan_indexing.rs` + `tmdb_match.rs`; parallelized 7 facet queries via `tokio::try_join!`, parallelized TMDB season episode fetching (6-way semaphore), hoisted `default_episode_ordering` into scan context, converted 6 full-model scanner queries to `select_only`, and deduplicated browse filter normalization/intersection |
 | **Stage 7** | Integrations Monoliths (TMDB, Quality Sync, Anime, Indexers, Downloads) | `[ ]` Not started | — | 5 files between 1,439–2,562 L |
 | **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `Dashboard`) | `[ ]` Not started | — | 6–9 edits each, 790–990 L |
 | **Stage 9** | Oversized Integration Test Suites | `[ ]` Not started | — | 6 Rust test files (2.6k–6.3k L) + 2 UI specs |
@@ -271,23 +272,59 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 
 ---
 
-### Stage 6 — Catalog Refresh, Library Scanner & Browse Read Models
+### Stage 6A — Catalog Refresh, Media Items & `routes/media/catalog.rs` — ✅ Completed
+**Completed Changes:**
+- Replaced `crates/marquee-core/src/catalog/refresh.rs` (1,684 L; 1,100 L `refresh_or_rematch_inner`) with 4 focused submodules under `crates/marquee-core/src/catalog/refresh/`:
+  - `mod.rs` (881 L — shared helpers, TMDB ID resolution, pre-fetch rematch conflict/merge, orchestration, and 320 L of unit tests)
+  - `movie.rs` (282 L — movie TMDB fetch, anime movie ID enrichment, atomic `write_tx`, post-commit collection sync)
+  - `series.rs` (397 L — series/anime TMDB fetch, atomic `write_tx` metadata + episode sync + anime correlation)
+  - `enrich.rs` (403 L — TMDB aired seasons, Episode Group / TVDB Aired ordering fetch, TVMaze enrichment, TheXEM + AniList cour enrichment)
+- Split `crates/marquee-core/src/catalog/media_items.rs` (1,581 L → 912 L incl. 216 L of tests) by extracting `crates/marquee-core/src/catalog/media_queries.rs` (715 L — `get_item`, `find_by_external_id`, `list_items`, `list_genres`, `list_imdb_rating_targets`, `apply_imdb_ratings`, `hydrate_media_item_detail`).
+- Replaced `crates/marquee-server/src/routes/media/catalog.rs` (1,501 L) with 4 submodules under `crates/marquee-server/src/routes/media/catalog/`:
+  - `mod.rs` (29 L — router wiring + DTO re-exports)
+  - `dto.rs` (620 L — all `utoipa` OpenAPI schemas and query params)
+  - `handlers.rs` (629 L — media/genre/episode CRUD & sync handlers)
+  - `request_media.rs` (300 L — `/media/request` atomic media+target creation handler)
+- Verified `AGENTS.md` invariant: **zero** external HTTP calls inside any DB write transaction in `catalog/refresh/`.
+
+**Bugs & Performance Issues Fixed:**
+- [x] **Wrong-media-type fallback & ignored `is_default` in `request_media` (`routes/media/catalog/request_media.rs`):** Previously fell back to `libs.first()` (which could pick a Series library for a Movie) and ignored `l.is_default`. Now prefers `media_type && enabled && is_default` → `media_type && enabled` → `media_type`, returning a clear `400 Bad Request` if no library for that `media_type` exists; also trims blank `folder_path` inputs so they fall back cleanly to `{title} ({year})`.
+- [x] **N+1 `find_by_id` + `update` loop in `apply_imdb_ratings` (`catalog/media_queries.rs`):** Replaced up to 500 queries per 250-item chunk with 1 `select_only` `is_in` tuple query + `update_many` only for rows whose rating/votes actually changed.
+- [x] **Full-model loads in `list_imdb_rating_targets` (`catalog/media_queries.rs`):** Switched to `select_only` tuple queries for `media_external_ids` and `media_items.imdb_rating IS NULL` checks.
+- [x] **Per-row `collection_parts` update loops (`refresh/movie.rs`, `catalog/media_items.rs`):** Replaced per-part `ActiveModel::update` loops with a single `collection_parts::Entity::update_many` + single `select_only` query for the lowest `collection_id`.
+- [x] **Deduplicated refresh/upsert boilerplate (`refresh/mod.rs`, `routes/media/catalog/handlers.rs`):** Extracted `maybe_merge_rematch_owner_in_tx`, `apply_refreshed_media_item_fields`, `collect_tmdb_aliases`, and `validate_upsert_media_common`.
+- [x] **Verification:** **19/19** `catalog::` unit tests passed, **16/16** `catalog_quality_targets` integration tests passed, **3/3** `api_v1_and_openapi` integration tests passed, and `cargo clippy -p marquee-core -p marquee-server --tests -- -D warnings` passed with 0 warnings.
+
+#### Stage 6A Spiderweb Follow-Up Notes
+- **`crates/marquee-server/src/routes/media/catalog/request_media.rs`:** Still orchestrates `upsert_movie`/`upsert_series` + routing evaluation + `create_target_with_routing` + optional `JOB_TARGET_SEARCH` enqueue in the route layer. It delegates cleanly to core services, though moving that orchestration into a `CatalogService` or `TargetService` facade method would make it reusable from other entry points if needed later.
+
+---
+
+### Stage 6B — Library Scanner & Browse Read Models *(Completed)*
 **Target Files:**
-- `crates/marquee-core/src/catalog/refresh.rs` (1,684 L — 1,100 L `refresh_or_rematch_inner`)
 - `crates/marquee-core/src/read_models/browse.rs` (1,534 L — 761 L `browse`)
 - `crates/marquee-core/src/scanner/library_scan.rs` (2,343 L)
-- `crates/marquee-core/src/catalog/media_items.rs` (1,581 L)
-- `crates/marquee-server/src/routes/media/catalog.rs` (1,501 L)
 
-**Planned Structure:**
-- Break `refresh_or_rematch_inner` (1,100 L) into distinct, testable phases: metadata fetch, movie/series/season/episode diff & upsert, artwork/alias sync, post-refresh hooks.
-- Break `browse` (761 L) into filter SQL builder, sort/pagination, facet aggregation, and DTO projection.
-- Split `library_scan.rs` into filesystem discovery, match resolution, and DB reconciliation/cleanup.
+**Delivered Structure:**
+- Replaced `crates/marquee-core/src/read_models/browse.rs` (1,534 L → deleted) with 3 cohesive modules under `crates/marquee-core/src/read_models/browse/`:
+  - `mod.rs` (461 L): `browse` orchestrator, `query_browse_totals`, `query_browse_page`, `BrowsePageRow`, `list_genres`, `empty_browse_response`, and LIKE helper re-exports.
+  - `filters.rs` (803 L): `BrowseFilterScope`, `BrowseSqlFilters`, `resolve_browse_filters` (deduplicated `clean_lower` + `intersect_opt`), LIKE/SQL helpers, and unit tests.
+  - `facets.rs` (259 L): `query_browse_facets`, `query_monitored_counts`, `query_facet_buckets`, `query_browse_scrubber`, `scrubber_letter`, and `build_scrubber_buckets`.
+- Split `crates/marquee-core/src/scanner/library_scan.rs` (2,343 L → 731 L) into 3 focused modules:
+  - `library_scan.rs` (731 L): `LibraryScanContext`, library scan orchestrator, mass-prune circuit breaker, `maybe_rematch_existing_target`, and `discover_library_candidates`.
+  - `scan_indexing.rs` (959 L): `index_discovered_candidate`, `assign_best_match_simple_profile`, `refine_newly_scanned_target_label`, `pick_target_label`, `match_and_upsert_discovered_{item,movie,series}`, `parse_candidate_hints`, and `merge_target_scan_report`.
+  - `tmdb_match.rs` (727 L): TMDB title normalization, query variant generation, hit scoring/selection, and `tmdb_matching_tests` (updated `scanner/discovery.rs` import).
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Verify `refresh_or_rematch_inner` never holds a DB write transaction while fetching external metadata/artwork.
-- [ ] Check SQLite + PostgreSQL query parity and index usage in `browse.rs` (avoid N+1 queries or full-table scans on facets).
-- [ ] Audit `routes/media/catalog.rs` (`request_media` is 253 L) to ensure business logic lives in `marquee-core`, not the HTTP handler.
+**Deep Review, Performance & Hardening Results:**
+- [x] **Parallelized 7 independent browse facet queries (`read_models/browse/facets.rs`):** Replaced sequential `await` calls for the 6 facet buckets + monitored/unmonitored counts with `tokio::try_join!`, leveraging the 8-connection `ReadDb` pool concurrently.
+- [x] **SQLite + PostgreSQL parity verified (`read_models/browse/filters.rs`):** Confirmed `Expr::cust("1")` in `SUBSTR` keeps Postgres `SELECT`/`GROUP BY` ASTs identical, and deduplicated filter string normalization (`clean_lower`) and set intersection (`intersect_opt`).
+- [x] **Parallelized TMDB season episode fetching (`scanner/scan_indexing.rs`):** Replaced sequential per-season `get_tv_season` loop during series discovery with a bounded 6-way `tokio::sync::Semaphore` + `join_all` fan-out.
+- [x] **Eliminated redundant DB reads & full-row loads in library scan (`scanner/library_scan.rs`, `scanner/scan_indexing.rs`):** Hoisted `default_episode_ordering` into `LibraryScanContext` (read once per scan instead of per discovered series) and converted 6 full-entity queries (`root_folders`, `version_targets`, `import_exclusions.tmdb_id`, `load_tmdb_matched_item_ids`, existing target check, and label/edition queries) to `select_only` tuples.
+- [x] **TX boundary audit:** Confirmed `library_scan.rs` and `scan_indexing.rs` never hold a DB write transaction across filesystem walking, `ffprobe`, or TMDB HTTP calls.
+- [x] **Verification:** **9/9** `read_models::` unit tests, **9/9** `scanner::` unit tests, **15/15** `services_and_read_models` integration tests, **19/19** `scanner_and_importer` integration tests passed, and `cargo clippy -p marquee-core --tests -- -D warnings` passed with 0 warnings.
+
+#### Stage 6B Spiderweb Follow-Up Notes
+- Stage 1 spiderweb notes on `read_models/discover_lookup.rs` and `scanner/target_scan.rs` remain logged for the final spiderweb sweep (kept out of Stage 6B scope to avoid scope creep).
 
 ---
 
