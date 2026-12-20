@@ -41,6 +41,7 @@ use super::{
 const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
 const PLEX_DISCOVERY_TOKEN_AAD: &[u8] = b"settings:auth.plex.discovery_token_enc";
 const PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY: &str = "auth.plex.discovery_machine_id";
+const PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY: &str = "auth.plex.discovery_client_id";
 
 #[derive(Debug, Deserialize)]
 struct JellyfinRemoteUser {
@@ -200,22 +201,25 @@ impl ExternalAuthService {
     ) -> Result<ExternalAuthUsersView, CoreError> {
         let ctx = self.load_provider_identity_context("plex").await?;
 
-        let configured_machine_id = self
+        let configured_machine_ids: Vec<String> = self
             .settings
             .get_auth()
             .await
             .ok()
-            .and_then(|res| {
+            .map(|res| {
                 res.settings
                     .plex
                     .allowed_machine_ids
                     .into_iter()
                     .map(|s| s.trim().to_string())
-                    .find(|s| !s.is_empty())
-            });
-        let preferred_machine_id = non_empty_trimmed(machine_id)
-            .map(str::to_string)
-            .or(configured_machine_id);
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let explicit_machine_id = non_empty_trimmed(machine_id).map(str::to_string);
+        let preferred_machine_id = explicit_machine_id
+            .clone()
+            .or_else(|| configured_machine_ids.first().cloned());
 
         let discovered: Vec<DiscoveredPlexUser> = if let Some(dt) =
             non_empty_trimmed(discovery_token)
@@ -254,10 +258,16 @@ impl ExternalAuthService {
                 Vec::new()
             };
 
-            // Persist the verified Plex owner discovery token (encrypted at rest) so Auth,
-            // Requests, and IAM pages automatically load Plex users without requiring re-login.
+            // Persist the verified Plex owner discovery token (encrypted at rest),
+            // selected machine ID, and the exact X-Plex-Client-Identifier that minted
+            // the PIN token so Auth, Requests, and IAM pages automatically load all
+            // Plex server users on refresh without requiring re-login.
             if let Err(err) = self
-                .persist_plex_discovery_credentials(&auth_token, resolved_machine_id.as_deref())
+                .persist_plex_discovery_credentials(
+                    &auth_token,
+                    resolved_machine_id.as_deref(),
+                    Some(&client_identifier),
+                )
                 .await
             {
                 tracing::warn!(
@@ -270,7 +280,8 @@ impl ExternalAuthService {
         } else {
             self.discover_plex_users_from_stored_connections(
                 caller_user_id,
-                preferred_machine_id.as_deref(),
+                explicit_machine_id.as_deref(),
+                &configured_machine_ids,
             )
             .await
         };
@@ -306,6 +317,7 @@ impl ExternalAuthService {
         &self,
         auth_token: &str,
         machine_id: Option<&str>,
+        client_id: Option<&str>,
     ) -> Result<(), CoreError> {
         let trimmed_tok = auth_token.trim();
         if trimmed_tok.is_empty() {
@@ -318,12 +330,17 @@ impl ExternalAuthService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let client_id_owned = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let now = Utc::now().fixed_offset();
 
         self.db
             .write_tx(|tx| {
                 let enc = enc.clone();
                 let machine_id_owned = machine_id_owned.clone();
+                let client_id_owned = client_id_owned.clone();
                 Box::pin(async move {
                     settings_entity::Entity::insert(settings_entity::ActiveModel {
                         key: Set(PLEX_DISCOVERY_TOKEN_SETTING_KEY.to_string()),
@@ -364,13 +381,36 @@ impl ExternalAuthService {
                         .exec(tx)
                         .await?;
                     }
+
+                    if let Some(cid) = client_id_owned {
+                        settings_entity::Entity::insert(settings_entity::ActiveModel {
+                            key: Set(PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY.to_string()),
+                            schema_version: Set(1),
+                            value_text: Set(cid),
+                            encrypted: Set(false),
+                            updated_at: Set(now),
+                        })
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
+                                .update_columns([
+                                    settings_entity::Column::ValueText,
+                                    settings_entity::Column::Encrypted,
+                                    settings_entity::Column::UpdatedAt,
+                                ])
+                                .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
+                    }
                     Ok::<(), CoreError>(())
                 })
             })
             .await
     }
 
-    async fn load_persisted_plex_discovery_credentials(&self) -> (Option<String>, Option<String>) {
+    async fn load_persisted_plex_discovery_credentials(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let conn = self.db.read().conn();
         let token = match settings_entity::Entity::find_by_id(PLEX_DISCOVERY_TOKEN_SETTING_KEY)
             .one(conn)
@@ -399,7 +439,22 @@ impl ExternalAuthService {
                 }
                 _ => None,
             };
-        (token, machine_id)
+        let client_id =
+            match settings_entity::Entity::find_by_id(PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY)
+                .one(conn)
+                .await
+            {
+                Ok(Some(row)) => {
+                    let t = row.value_text.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                _ => None,
+            };
+        (token, machine_id, client_id)
     }
 
     /// Best-effort discovery of Plex server users using stored Plex Auth credentials only:
@@ -412,20 +467,18 @@ impl ExternalAuthService {
     async fn discover_plex_users_from_stored_connections(
         &self,
         caller_user_id: &str,
-        preferred_machine_id: Option<&str>,
+        explicit_machine_id: Option<&str>,
+        configured_machine_ids: &[String],
     ) -> Vec<DiscoveredPlexUser> {
-        let mut candidates: Vec<(&'static str, String)> = Vec::new();
+        let mut candidates: Vec<(&'static str, String, Option<String>)> = Vec::new();
         let conn = self.db.read().conn();
 
         // 0. Persisted encrypted Plex owner discovery token from Settings -> Auth / Requests.
-        let (persisted_token, persisted_machine_id) =
+        let (persisted_token, persisted_machine_id, persisted_client_id) =
             self.load_persisted_plex_discovery_credentials().await;
         if let Some(tok) = persisted_token {
-            candidates.push(("persisted_plex_discovery", tok));
+            candidates.push(("persisted_plex_discovery", tok, persisted_client_id));
         }
-        let effective_preferred_machine_id = preferred_machine_id
-            .map(str::to_string)
-            .or(persisted_machine_id);
 
         // 1. Caller's stored Plex OAuth token (from Plex Auth login or Account Plex link).
         if let Ok(Some(ident)) = user_identities::Entity::find()
@@ -450,8 +503,9 @@ impl ExternalAuthService {
                 let aad = plex_identity_token_aad(ident.id);
                 if let Ok(tok) = self.secret_key.decrypt_with_aad(enc, aad.as_bytes()) {
                     let raw = tok.expose_secret().trim().to_string();
-                    if !raw.is_empty() && !candidates.iter().any(|(_, existing)| existing == &raw) {
-                        candidates.push(("user_plex_auth", raw));
+                    if !raw.is_empty() && !candidates.iter().any(|(_, existing, _)| existing == &raw)
+                    {
+                        candidates.push(("user_plex_auth", raw, None));
                     }
                 }
             }
@@ -461,63 +515,104 @@ impl ExternalAuthService {
             return Vec::new();
         }
 
-        let Ok(client_identifier) = self.instance_client_id().await else {
+        let Ok(instance_client_id) = self.instance_client_id().await else {
             return Vec::new();
         };
         let api_base = self.plex_api_base.as_str();
 
+        // Build ordered, deduplicated machine IDs to try:
+        // 1. Explicit machine_id passed by caller
+        // 2. Persisted discovery machine_id (saved when the admin picked a Plex server)
+        // 3. Configured allowed_machine_ids from Auth settings
+        let mut base_machine_ids: Vec<String> = Vec::new();
+        let mut push_unique_mid = |mid: &str| {
+            let trimmed = mid.trim();
+            if !trimmed.is_empty()
+                && !base_machine_ids
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(trimmed))
+            {
+                base_machine_ids.push(trimmed.to_string());
+            }
+        };
+        if let Some(mid) = explicit_machine_id {
+            push_unique_mid(mid);
+        }
+        if let Some(ref mid) = persisted_machine_id {
+            push_unique_mid(mid);
+        }
+        for mid in configured_machine_ids {
+            push_unique_mid(mid);
+        }
+
         let mut best: Vec<DiscoveredPlexUser> = Vec::new();
-        for (source, token) in candidates {
-            let resolved_machine_id = match effective_preferred_machine_id.as_deref() {
-                Some(mid) => Some(mid.to_string()),
-                None => match discover_plex_owned_machine_id(
+        for (source, token, candidate_client_id) in candidates {
+            let client_identifier = candidate_client_id
+                .as_deref()
+                .unwrap_or(&instance_client_id);
+
+            let mut machine_ids_to_try = base_machine_ids.clone();
+            if machine_ids_to_try.is_empty()
+                && let Ok(Some(discovered_mid)) = discover_plex_owned_machine_id(
                     &self.http,
                     api_base,
-                    &client_identifier,
+                    client_identifier,
                     &token,
                 )
                 .await
+            {
+                machine_ids_to_try.push(discovered_mid);
+            }
+
+            let mut tried_owned_discovery = base_machine_ids.is_empty();
+            let mut idx = 0;
+            while idx < machine_ids_to_try.len() {
+                let mid = &machine_ids_to_try[idx];
+                idx += 1;
+
+                match fetch_plex_server_users_with_token(
+                    &self.http,
+                    api_base,
+                    client_identifier,
+                    &token,
+                    mid,
+                )
+                .await
                 {
-                    Ok(mid) => mid,
+                    Ok(users) => {
+                        if users.len() > best.len() {
+                            best = users;
+                        }
+                        if best.len() > 1 {
+                            return best;
+                        }
+                    }
                     Err(e) => {
                         tracing::debug!(
                             source,
                             error = %e,
-                            "Stored Plex token failed machine_id discovery"
+                            "Stored Plex token could not list server users; trying next machine/source"
                         );
-                        None
-                    }
-                },
-            };
-
-            let Some(mid) = resolved_machine_id else {
-                continue;
-            };
-
-            match fetch_plex_server_users_with_token(
-                &self.http,
-                api_base,
-                &client_identifier,
-                &token,
-                &mid,
-            )
-            .await
-            {
-                Ok(users) => {
-                    if users.len() > best.len() {
-                        best = users;
-                    }
-                    // If we found the owner + at least one shared user, we're done.
-                    if best.len() > 1 {
-                        break;
                     }
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        source,
-                        error = %e,
-                        "Stored Plex token could not list server users; trying next source"
-                    );
+
+                // If none of the saved/configured machine IDs returned shared users,
+                // fall back to discovering the owned server's machine_id from Plex.
+                if idx == machine_ids_to_try.len() && !tried_owned_discovery {
+                    tried_owned_discovery = true;
+                    if let Ok(Some(discovered_mid)) = discover_plex_owned_machine_id(
+                        &self.http,
+                        api_base,
+                        client_identifier,
+                        &token,
+                    )
+                    .await
+                        && !machine_ids_to_try
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(&discovered_mid))
+                    {
+                        machine_ids_to_try.push(discovered_mid);
+                    }
                 }
             }
         }

@@ -7,6 +7,10 @@ import PageTabs from '@/components/primitives/PageTabs.vue';
 import type { PageTabItem } from '@/components/primitives/types';
 import JellyfinAuthTab from '@/components/settings/auth/JellyfinAuthTab.vue';
 import LocalAuthTab from '@/components/settings/auth/LocalAuthTab.vue';
+import PlexAuthModal, {
+  type PlexAuthModalMode,
+  type SavePlexAuthPayload,
+} from '@/components/settings/auth/PlexAuthModal.vue';
 import PlexAuthTab from '@/components/settings/auth/PlexAuthTab.vue';
 import SsoAuthTab from '@/components/settings/auth/SsoAuthTab.vue';
 import SsoProviderModal, {
@@ -50,13 +54,20 @@ const confirmDisableLocal = ref(false);
 const loadedRoleNames = ref<string[]>([...DEFAULT_ROLE_NAMES]);
 const configuredPublicUrl = ref<string | null>(null);
 const mediaServers = ref<MediaServerResponse[]>([]);
-const initialPlexMachineId = ref('');
 const initialJellyfinServerId = ref('');
 
 const pendingRevokeUser = ref<{ provider: 'plex' | 'jellyfin'; externalId: string; label: string } | null>(null);
 const busyRevokeId = ref<string | null>(null);
 const plexTabRef = ref<InstanceType<typeof PlexAuthTab> | null>(null);
+const plexModalRef = ref<InstanceType<typeof PlexAuthModal> | null>(null);
 const jellyfinTabRef = ref<InstanceType<typeof JellyfinAuthTab> | null>(null);
+
+const plexModalOpen = ref(false);
+const plexModalMode = ref<PlexAuthModalMode>('add');
+const plexModalMachineId = ref<string | null>(null);
+const plexServerNames = reactive<Record<string, string>>({});
+const pendingRemovePlexMachineId = ref<string | null>(null);
+const removePlexError = ref<string | null>(null);
 
 const ssoModalOpen = ref(false);
 const ssoModalMode = ref<'add' | 'edit'>('add');
@@ -214,9 +225,6 @@ function applyAuthResponse(a: AuthSettingsResponse): void {
   form.plex.default_role = normalizeRole(a.plex.default_role);
   form.plex.require_server_access = a.plex.require_server_access ?? true;
   form.plex.allowed_machine_ids_text = (a.plex.allowed_machine_ids ?? []).join(', ');
-  if (a.plex.allowed_machine_ids?.[0]) {
-    initialPlexMachineId.value = a.plex.allowed_machine_ids[0];
-  }
 
   form.jellyfin.enabled = Boolean(a.jellyfin.enabled);
   form.jellyfin.server_url = a.jellyfin.server_url || '';
@@ -324,8 +332,16 @@ async function confirmRevokeUser(): Promise<void> {
     await revokeExternalAuthUser(provider, externalId);
     closeRevokeModal();
     feedback.value = `Revoked Marquee access for ${label}.`;
-    if (provider === 'plex') await plexTabRef.value?.reloadUsers();
-    else await jellyfinTabRef.value?.reloadUsers();
+    if (provider === 'plex') {
+      await Promise.all([
+        plexTabRef.value?.reloadUsers(),
+        plexModalOpen.value && plexModalMode.value === 'users'
+          ? plexModalRef.value?.reloadUsers()
+          : Promise.resolve(),
+      ]);
+    } else {
+      await jellyfinTabRef.value?.reloadUsers();
+    }
   } catch (err) {
     revokeUserError.value =
       err instanceof ApiClientError ? err.message : `Failed to revoke access for ${label}.`;
@@ -521,6 +537,112 @@ async function confirmRemoveSso(): Promise<void> {
   }
 }
 
+function openAddPlexModal(): void {
+  if (!canManageUsers.value) return;
+  plexModalMode.value = 'add';
+  plexModalMachineId.value = null;
+  plexModalOpen.value = true;
+}
+
+function openEditPlexModal(machineId: string | null): void {
+  if (!canManageUsers.value) return;
+  plexModalMode.value = 'edit';
+  plexModalMachineId.value = machineId;
+  plexModalOpen.value = true;
+}
+
+function openPlexUsersModal(machineId: string | null): void {
+  if (!canManageUsers.value) return;
+  plexModalMode.value = 'users';
+  plexModalMachineId.value = machineId;
+  plexModalOpen.value = true;
+}
+
+function handlePlexServerDiscovered(machineId: string, name: string): void {
+  if (machineId && name) {
+    plexServerNames[machineId] = name;
+  }
+}
+
+async function handleSavePlex(payload: SavePlexAuthPayload): Promise<void> {
+  if (!canManageUsers.value) return;
+  const prevPlex = { ...form.plex };
+  const ids = form.plex.allowed_machine_ids_text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (payload.machineId) {
+    if (payload.serverName) {
+      plexServerNames[payload.machineId] = payload.serverName;
+    }
+    if (payload.mode === 'edit' && payload.previousMachineId) {
+      const idx = ids.indexOf(payload.previousMachineId);
+      if (idx >= 0) {
+        ids[idx] = payload.machineId;
+      } else if (!ids.includes(payload.machineId)) {
+        ids.push(payload.machineId);
+      }
+    } else if (!ids.includes(payload.machineId)) {
+      ids.push(payload.machineId);
+    }
+  }
+
+  form.plex.enabled = payload.enabled;
+  form.plex.default_role = payload.default_role;
+  form.plex.require_server_access = payload.require_server_access;
+  form.plex.auto_provision = payload.auto_provision;
+  form.plex.allowed_machine_ids_text = Array.from(new Set(ids)).join(', ');
+
+  const ok = await save();
+  if (ok) {
+    plexModalOpen.value = false;
+    await plexTabRef.value?.reloadUsers();
+  } else {
+    Object.assign(form.plex, prevPlex);
+  }
+}
+
+async function handleTogglePlex(): Promise<void> {
+  if (!canManageUsers.value) return;
+  const prevEnabled = form.plex.enabled;
+  form.plex.enabled = !form.plex.enabled;
+  const ok = await save();
+  if (!ok) {
+    form.plex.enabled = prevEnabled;
+  }
+}
+
+function requestRemovePlexServer(machineId: string): void {
+  if (!canManageUsers.value) return;
+  removePlexError.value = null;
+  pendingRemovePlexMachineId.value = machineId;
+}
+
+function closeRemovePlexModal(): void {
+  pendingRemovePlexMachineId.value = null;
+  removePlexError.value = null;
+}
+
+async function confirmRemovePlexServer(): Promise<void> {
+  const targetMid = pendingRemovePlexMachineId.value;
+  if (!targetMid) return;
+  removePlexError.value = null;
+  const prevPlex = { ...form.plex };
+  const remaining = form.plex.allowed_machine_ids_text
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== targetMid);
+  form.plex.allowed_machine_ids_text = remaining.join(', ');
+  const ok = await save();
+  if (ok) {
+    closeRemovePlexModal();
+  } else {
+    Object.assign(form.plex, prevPlex);
+    removePlexError.value = error.value || 'Failed to remove Plex server.';
+  }
+}
+
 onMounted(() => void load());
 </script>
 
@@ -580,12 +702,15 @@ onMounted(() => void load());
           v-else-if="activeTab === 'plex'"
           ref="plexTabRef"
           :form="form"
-          :role-options="roleOptions"
           :can-manage-users="canManageUsers"
-          :initial-machine-id="initialPlexMachineId"
+          :busy="saving || !canManageUsers"
           :busy-revoke-id="busyRevokeId"
-          @feedback="feedback = $event"
-          @error="error = $event"
+          :server-names="plexServerNames"
+          @add="openAddPlexModal"
+          @edit="openEditPlexModal"
+          @view-users="openPlexUsersModal"
+          @toggle="handleTogglePlex"
+          @remove="requestRemovePlexServer"
           @revoke="(extId, label) => requestRevokeUser('plex', extId, label)"
         />
 
@@ -605,7 +730,7 @@ onMounted(() => void load());
       </div>
 
       <footer
-        v-if="activeTab !== 'sso' || isDirty"
+        v-if="(activeTab !== 'sso' && activeTab !== 'plex') || isDirty"
         class="border-t border-border bg-obi px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
       >
         <button
@@ -648,6 +773,40 @@ onMounted(() => void load());
       @close="ssoModalOpen = false"
       @save-oidc="handleSaveOidc"
       @save-forward="handleSaveForward"
+    />
+
+    <PlexAuthModal
+      ref="plexModalRef"
+      :open="plexModalOpen"
+      :mode="plexModalMode"
+      :target-machine-id="plexModalMachineId"
+      :target-server-name="plexModalMachineId ? plexServerNames[plexModalMachineId] ?? null : null"
+      :form="form"
+      :role-options="roleOptions"
+      :can-manage-users="canManageUsers"
+      :saving="saving"
+      :busy-revoke-id="busyRevokeId"
+      @close="plexModalOpen = false"
+      @save="handleSavePlex"
+      @revoke="(extId, label) => requestRevokeUser('plex', extId, label)"
+      @users-changed="plexTabRef?.reloadUsers()"
+      @server-discovered="handlePlexServerDiscovered"
+    />
+
+    <ConfirmModal
+      :open="Boolean(pendingRemovePlexMachineId)"
+      title="Remove Plex Auth Server?"
+      :message="
+        pendingRemovePlexMachineId
+          ? `Remove Plex server '${plexServerNames[pendingRemovePlexMachineId] || pendingRemovePlexMachineId}' from allowed Plex authentication servers?`
+          : null
+      "
+      confirm-label="Remove Server"
+      danger
+      :busy="saving"
+      :error="removePlexError"
+      @close="closeRemovePlexModal"
+      @confirm="confirmRemovePlexServer"
     />
 
     <ConfirmModal
