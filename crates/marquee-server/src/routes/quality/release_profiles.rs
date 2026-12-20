@@ -76,7 +76,7 @@ async fn list_release_profiles(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<ReleaseProfileResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rows = state.runtime.quality.list_release_profiles().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -126,7 +126,7 @@ async fn get_release_profile(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<ReleaseProfileResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rp = state
         .runtime
         .quality

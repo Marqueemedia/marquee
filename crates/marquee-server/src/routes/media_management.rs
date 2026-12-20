@@ -878,7 +878,9 @@ async fn list_exclusions(
     AuthUser(principal): AuthUser,
     Query(page): Query<PageRequest>,
 ) -> Result<Json<Paginated<ImportExclusionResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
+        principal.require_permission("library.manage")?;
+    }
     let rows = state.runtime.targets.list_import_exclusions(page).await?;
     Ok(Json(Paginated {
         items: rows.items.into_iter().map(Into::into).collect(),

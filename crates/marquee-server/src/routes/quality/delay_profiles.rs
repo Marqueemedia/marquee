@@ -129,7 +129,7 @@ async fn list_delay_profiles(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<DelayProfileResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rows = state.runtime.quality.list_delay_profiles().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -183,7 +183,7 @@ async fn get_delay_profile(
     AuthUser(principal): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Json<DelayProfileResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let dp = state
         .runtime
         .quality
