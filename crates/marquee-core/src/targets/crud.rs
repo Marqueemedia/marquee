@@ -1,3 +1,11 @@
+//! Single-target CRUD, routing evaluation, and quality-profile cutoff recomputation.
+//!
+//! Owns `create_target_with_routing`, `get_target`, `update_target`, `list_targets_for_media`,
+//! and `recompute_cutoffs_for_profile`. Does *not* own bulk target edits (`targets::bulk`),
+//! target/media deletion (`targets::delete`), or folder relocation (`targets::relocation`).
+//! Invariants: target mutations acquire per-target locks; `update_target` avoids double routing
+//! evaluation by sharing `get_target_inner`.
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

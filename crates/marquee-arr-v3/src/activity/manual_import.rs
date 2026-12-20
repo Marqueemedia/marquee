@@ -1,3 +1,9 @@
+//! Arr v3 `/manualimport` preview handler delegating to `AcquisitionService`.
+//!
+//! Owns mapping Arr manual-import folder/downloadId requests into Marquee's manual-import candidate
+//! inspection DTOs. Does *not* perform filesystem transfers or DB imports directly (`marquee-core`).
+//! Invariant: pure DTO translation; zero direct SeaORM queries.
+
 use std::sync::Arc;
 
 use axum::extract::State;

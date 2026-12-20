@@ -1,3 +1,9 @@
+//! Admin HTTP handlers for request settings, role defaults, user policy overrides, and Plex bulk import.
+//!
+//! Owns `/api/v1/requests/settings`, `/api/v1/requests/roles/*`, `/api/v1/requests/users/*`,
+//! and Plex discovery/grant endpoints. Does *not* own requester-facing request CRUD (`handlers`).
+//! Invariant: requires `requests.manage` (and `users.manage` where creating/modifying users).
+
 use std::sync::Arc;
 
 use axum::{

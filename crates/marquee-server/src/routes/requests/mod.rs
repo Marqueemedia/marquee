@@ -1,3 +1,9 @@
+//! Axum `/api/v1` router assembly for requests, request policies, invites, watchlists, and account links.
+//!
+//! Owns mounting the request-ecosystem route modules and re-exporting OpenAPI handlers/DTOs.
+//! Does *not* contain business logic or DB queries (delegates to `marquee-core` services).
+//! Invariant: all handlers carry `utoipa::path` annotations and RBAC permission checks.
+
 mod account_links;
 mod dto;
 mod handlers;

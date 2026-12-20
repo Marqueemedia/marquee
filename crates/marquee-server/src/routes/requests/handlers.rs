@@ -1,3 +1,9 @@
+//! HTTP handlers for `/api/v1/requests/*` (create, list, options, summary, approve, decline, cancel, retry).
+//!
+//! Owns Axum request extraction, RBAC permission gating, and DTO mapping onto `RequestService`.
+//! Does *not* own policy/quota admin routes (`policies`), invites (`invites`), or watchlists (`watchlist`).
+//! Invariant: `GET` routes hit `ReadDb`-only service methods; mutations are protected by CSRF middleware.
+
 use std::sync::Arc;
 
 use axum::{

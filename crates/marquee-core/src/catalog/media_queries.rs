@@ -1,3 +1,10 @@
+//! Read-only catalog query service methods (`list_items`, `get_item_detail`, season/episode views).
+//!
+//! Owns hydrated read projections for `media_items`, external IDs, genres, seasons, episodes,
+//! and associated `version_targets`. Does *not* mutate catalog rows (`catalog::media_items`) or
+//! run library browse/facet queries (`read_models::browse`).
+//! Invariant: reads exclusively from `ReadDb`; zero DB writes.
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;

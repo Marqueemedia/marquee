@@ -1,3 +1,11 @@
+//! Filesystem transfer, backup staging, and rollback primitives for target relocation.
+//!
+//! Owns `transfer_target_files_on_disk`, cross-device copy-then-delete fallback, destination backup
+//! staging (`try_stage_replaced_backup`), and rollback error wrapping (`fail_with_rollback`).
+//! Does *not* own DB state updates or target locking (`targets::relocation`).
+//! Invariant: all paths are confined within configured root folders; runs on blocking threads
+//! strictly outside any DB transaction.
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

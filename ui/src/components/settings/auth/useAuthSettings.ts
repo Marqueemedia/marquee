@@ -1,3 +1,7 @@
+/**
+ * Composable owning authentication settings state, tab navigation, dirty tracking,
+ * OIDC/Plex/Jellyfin/Forward-Auth provider saves (with failed-save rollback), and test actions.
+ */
 import { computed, reactive, ref, type Ref } from 'vue';
 import type { PageTabItem } from '@/components/primitives/types';
 import type {

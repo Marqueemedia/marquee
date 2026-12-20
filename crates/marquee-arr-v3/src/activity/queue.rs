@@ -1,3 +1,10 @@
+//! Arr v3 `/queue`, `/queue/status`, `/queue/details`, and `/queue/bulk` handlers.
+//!
+//! Owns projecting live `AcquisitionService::list_queue` entries into Radarr/Sonarr queue DTOs
+//! and mapping single/bulk queue removals (`removeFromClient`, `blocklist`). Does *not* own
+//! CDH polling or download state transitions (`marquee-core::acquisition::cdh`).
+//! Invariant: respects `scoped_library_id` filtering and O(N+M) bulk lookup without SeaORM access.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

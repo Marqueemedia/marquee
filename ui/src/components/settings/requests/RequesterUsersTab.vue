@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Requests Settings tab listing Marquee users with effective request quotas, granted
+ * profiles, and quick actions to edit overrides or bulk-import Plex users.
+ */
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import {

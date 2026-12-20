@@ -1,3 +1,9 @@
+//! Arr v3 `/release` interactive search and grab handlers.
+//!
+//! Owns translating Radarr/Sonarr `/release` GET/POST calls to `AcquisitionService` target search
+//! and release grab entry points. Does *not* own indexer querying or ranking (`marquee-core`).
+//! Invariant: enforces `scoped_library_id` access checks; zero direct SeaORM queries.
+
 use std::sync::Arc;
 
 use axum::extract::State;

@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Modal for editing per-user request policy overrides (custom quotas, Plex auto-request
+ * flags, and profile grant allow/deny overrides) over inherited role defaults.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Loader2 } from 'lucide-vue-next';

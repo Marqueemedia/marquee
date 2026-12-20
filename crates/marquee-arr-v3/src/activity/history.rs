@@ -1,3 +1,9 @@
+//! Arr v3 `/history` and `/history/since` DTO bridge delegating to `AcquisitionService`.
+//!
+//! Owns translating Arr history query filters (`movieId`, `seriesId`, `episodeId`, `eventType`)
+//! and pagination into `marquee-core` history views. Does *not* query SeaORM directly.
+//! Invariant: short-circuits inapplicable episode queries on Radarr profiles before paginating.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

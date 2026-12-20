@@ -1,3 +1,10 @@
+//! Arr v3 `/command` and `/rename` handlers dispatching background jobs to `marquee-core`.
+//!
+//! Owns command routing (`MoviesSearch`, `SeriesSearch`, `SeasonSearch`, `EpisodeSearch`,
+//! `RefreshMovie`/`RescanMovie`, `RefreshSeries`/`RescanSeries`, `RenameFiles`, RSS/health sync)
+//! and rename preview translation. Does *not* query SeaORM directly.
+//! Invariant: all search/refresh commands enforce `ctx.scoped_library_id` before enqueueing jobs.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;

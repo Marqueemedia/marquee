@@ -1,3 +1,11 @@
+//! Request policy, role/user profile grants, and rolling quota calculation.
+//!
+//! Owns effective profile grant resolution, rolling 7-day movie/TV quota computation, and
+//! admin CRUD for role defaults and per-user overrides. Does *not* own request lifecycle
+//! mutations (`requests::service`) or invite provisioning (`invites::service`).
+//! Invariant: read helpers accept `&DatabaseConnection` (`ReadDb`) so both `GET` views and
+//! write-tx pre-checks share identical precedence rules.
+
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 

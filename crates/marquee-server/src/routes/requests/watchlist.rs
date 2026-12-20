@@ -1,3 +1,9 @@
+//! HTTP handlers for user watchlist CRUD and manual Plex/MDBList watchlist sync triggers.
+//!
+//! Owns `/api/v1/watchlist/*` routes delegating to `WatchlistService` and enqueueing sync jobs
+//! (`202 Accepted`). Does *not* own account linking (`account_links`) or sync logic (`marquee-core`).
+//! Invariant: scoped strictly to the authenticated principal's `UserId`.
+
 use std::sync::Arc;
 
 use axum::{

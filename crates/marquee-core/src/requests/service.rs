@@ -1,3 +1,11 @@
+//! Core media request lifecycle service (`create`, `approve`, `decline`, `cancel`, `retry`, `list`).
+//!
+//! Owns user/admin request state transitions, duplicate/quota checks, and summary aggregations.
+//! Does *not* own fulfillment target provisioning (`requests::fulfill`), availability reconciliation
+//! (`requests::reconcile`), or options projection (`requests::options`).
+//! Invariants: holds per-request/user checks inside short write transactions and publishes
+//! `DomainEvent::RequestUpdated` + outbox notifications only after DB commit.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 

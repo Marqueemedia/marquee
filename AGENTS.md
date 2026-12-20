@@ -53,6 +53,26 @@ marquee-domain ──▶ marquee-db ──────────────�
 
 ---
 
-## 3. Git & Remote Policy
+## 3. Module Ownership & Code Documentation Standard
+
+Keep modules cohesive and self-documenting so features are never "tacked on" to unrelated files:
+
+1. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
+   - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
+   - **Orchestrators coordinate; adapters own quirks:** Keep provider/client-specific logic (API versions, auth handshakes, payload quirks, capability differences) inside each integration adapter rather than branching on client/provider types inside `marquee-core` orchestrators.
+   - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
+2. **File/Module Headers (Required on All New & Refactored Files):**
+   - **Rust:** Start every module (`mod.rs` and feature files) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks).
+   - **TypeScript / Vue:** Add a concise top-of-file `/** ... */` JSDoc block on composables, helpers, and views/components describing its role, state ownership, and key props/RBAC expectations.
+3. **Public Contract Docs (`///`):**
+   - Document public types/enums in `marquee-domain`, trait contracts and adapter quirks in `marquee-integrations`, and primary service/orchestrator entry points in `marquee-core`—focusing on **invariants, side effects (outbox/events/jobs), and error conditions** rather than restating function names.
+   - Skip redundant prose comments on mechanical SeaORM entity fields or self-explanatory `utoipa` DTO structs.
+4. **Inline Comments & Rustdoc Hygiene:**
+   - Use inline `//` comments only to explain *why* non-obvious logic exists (dialect quirks, lock ordering, protocol workarounds).
+   - Keep rustdoc intra-doc links valid (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
+
+---
+
+## 4. Git & Remote Policy
 
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.

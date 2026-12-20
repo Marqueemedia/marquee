@@ -1,3 +1,10 @@
+//! Completed Download Handling (CDH) poll-cycle orchestrator.
+//!
+//! Owns `run_cdh_cycle`, coordinating client polling (`polling`), untracked-download adoption
+//! (`discovery`), completed-download importing (`import_exec`), and state transitions
+//! (`transitions`). Does *not* own manual import (`manual_import`) or queue CRUD (`queue`).
+//! Invariant: never holds DB write transactions across download-client HTTP calls or file I/O.
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};

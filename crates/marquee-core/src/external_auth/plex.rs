@@ -1,3 +1,12 @@
+//! Plex OAuth PIN authentication, account linking, and shared Plex.tv PIN/user HTTP helpers.
+//!
+//! Owns `plex_start`/`plex_poll` login flows, `plex_link_start`/`plex_link_poll` account linking,
+//! and crate-internal `create_plex_pin` / `poll_plex_pin` / `fetch_plex_user` helpers reused by
+//! `invites::redeem`. Does *not* own Plex server friend discovery (`external_auth::discovery`) or
+//! bulk Plex user provisioning (`external_auth::grants`).
+//! Invariants: all Plex.tv calls validate against cloud-metadata SSRF, bound response sizes, and
+//! encrypt stored `X-Plex-Token` values with per-identity ChaCha20-Poly1305 AAD.
+
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::Deserialize;
@@ -6,7 +15,8 @@ use serde_json::{Map, Value};
 use marquee_db::entities::{user_identities, user_watchlist_items, users};
 use marquee_domain::{UserId, WatchlistSource};
 use marquee_integrations::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_urls_in_text,
+    reject_cloud_metadata_url,
 };
 
 use crate::auth::{AuditContext, record_audit_tx};
@@ -105,11 +115,17 @@ struct PlexResource {
 }
 
 #[derive(Deserialize)]
-struct PlexUser {
-    id: i64,
-    username: Option<String>,
-    title: Option<String>,
-    email: Option<String>,
+pub(crate) struct PlexUserProfile {
+    pub(crate) id: i64,
+    pub(crate) username: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) email: Option<String>,
+}
+
+pub(crate) struct PlexPinCreated {
+    pub(crate) id: i64,
+    pub(crate) code: String,
+    pub(crate) auth_url: String,
 }
 
 fn with_plex_headers(
@@ -128,6 +144,113 @@ fn with_plex_headers(
     }
 }
 
+/// Creates a strong Plex OAuth PIN and returns the PIN metadata + `app.plex.tv` auth URL.
+/// Shared across Plex login, account linking, and Plex invite redemption.
+pub(crate) async fn create_plex_pin(
+    http: &HttpClientFactory,
+    base_url: &str,
+    client_identifier: &str,
+) -> Result<PlexPinCreated, CoreError> {
+    reject_cloud_metadata_url(base_url).map_err(|e| CoreError::External(e.to_string()))?;
+    let client = http
+        .get_or_build_no_redirects(false, None)
+        .await
+        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+    let url = format!("{base_url}/api/v2/pins?strong=true");
+    let res = with_plex_headers(client.post(&url), client_identifier, None)
+        .send()
+        .await
+        .map_err(|e| {
+            CoreError::External(format!("Plex PIN request failed: {}", e.without_url()))
+        })?;
+    if !res.status().is_success() {
+        return Err(CoreError::External(format!(
+            "Plex PIN creation failed (HTTP {})",
+            res.status()
+        )));
+    }
+    let pin: PlexPinResponseBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| CoreError::External(format!("Invalid Plex PIN JSON: {e}")))?;
+
+    let mut qs = url::form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("clientID", client_identifier)
+        .append_pair("code", &pin.code)
+        .append_pair("context[device][product]", "Marquee");
+    let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
+
+    Ok(PlexPinCreated {
+        id: pin.id,
+        code: pin.code,
+        auth_url,
+    })
+}
+
+/// Polls a pending Plex OAuth PIN and returns `Some(auth_token)` once authorized.
+pub(crate) async fn poll_plex_pin(
+    http: &HttpClientFactory,
+    base_url: &str,
+    client_identifier: &str,
+    pin_id: i64,
+    code: &str,
+) -> Result<Option<String>, CoreError> {
+    let client = http
+        .get_or_build_no_redirects(false, None)
+        .await
+        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+    let pin_url = format!("{base_url}/api/v2/pins/{pin_id}");
+    let res = with_plex_headers(
+        client.get(&pin_url).query(&[("code", code)]),
+        client_identifier,
+        None,
+    )
+    .send()
+    .await
+    .map_err(|e| CoreError::External(format!("Plex PIN poll failed: {}", e.without_url())))?;
+    if !res.status().is_success() {
+        return Err(CoreError::External(format!(
+            "Plex PIN poll returned HTTP {}",
+            res.status()
+        )));
+    }
+    let poll: PlexPinPollBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| CoreError::External(format!("Invalid Plex PIN poll JSON: {e}")))?;
+    Ok(non_empty_trimmed(poll.auth_token.as_deref()).map(str::to_string))
+}
+
+/// Fetches the authenticated Plex account profile from `/api/v2/user`.
+pub(crate) async fn fetch_plex_user(
+    http: &HttpClientFactory,
+    base_url: &str,
+    client_identifier: &str,
+    auth_token: &str,
+) -> Result<PlexUserProfile, CoreError> {
+    let client = http
+        .get_or_build_no_redirects(false, None)
+        .await
+        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+    let user_url = format!("{base_url}/api/v2/user");
+    let ures = with_plex_headers(client.get(&user_url), client_identifier, Some(auth_token))
+        .send()
+        .await
+        .map_err(|e| {
+            CoreError::External(format!("Plex user lookup failed: {}", e.without_url()))
+        })?;
+    if !ures.status().is_success() {
+        return Err(CoreError::Unauthorized(format!(
+            "Plex user endpoint returned HTTP {}",
+            ures.status()
+        )));
+    }
+    read_limited_json(ures, DEFAULT_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| CoreError::External(format!("Invalid Plex user JSON: {e}")))
+}
+
 impl ExternalAuthService {
     pub async fn plex_start(&self) -> Result<PlexLoginPinResponse, CoreError> {
         let cfg = self.settings.get_auth().await?.settings;
@@ -137,53 +260,24 @@ impl ExternalAuthService {
             ));
         }
         let base = self.plex_api_base.clone();
-        reject_cloud_metadata_url(&base).map_err(|e| CoreError::External(e.to_string()))?;
-
         let client_identifier = self.instance_client_id().await?;
-        let client = self
-            .http
-            .get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let url = format!("{base}/api/v2/pins?strong=true");
-        let res = with_plex_headers(client.post(&url), &client_identifier, None)
-            .send()
-            .await
-            .map_err(|e| {
-                CoreError::External(format!("Plex PIN request failed: {}", e.without_url()))
-            })?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "Plex PIN creation failed (HTTP {})",
-                res.status()
-            )));
-        }
-        let pin: PlexPinResponseBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex PIN JSON: {e}")))?;
+        let pin = create_plex_pin(&self.http, &base, &client_identifier).await?;
 
         self.plex_pins
             .insert(
                 pin.id,
                 PendingPlexLoginPin {
                     code: pin.code.clone(),
-                    client_identifier: client_identifier.clone(),
+                    client_identifier,
                     api_base_url: base,
                 },
             )
             .await;
 
-        let mut qs = url::form_urlencoded::Serializer::new(String::new());
-        qs.append_pair("clientID", &client_identifier)
-            .append_pair("code", &pin.code)
-            .append_pair("context[device][product]", "Marquee");
-        let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
-
         Ok(PlexLoginPinResponse {
             pin_id: pin.id,
             code: pin.code,
-            auth_url,
+            auth_url: pin.auth_url,
         })
     }
 
@@ -203,34 +297,14 @@ impl ExternalAuthService {
                 "Plex login PIN is unknown or expired".into(),
             ));
         };
-        let client = self
-            .http
-            .get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let pin_url = format!("{}/api/v2/pins/{pin_id}", pending.api_base_url);
-        let res = with_plex_headers(
-            client
-                .get(&pin_url)
-                .query(&[("code", pending.code.as_str())]),
+        let Some(auth_token) = poll_plex_pin(
+            &self.http,
+            &pending.api_base_url,
             &pending.client_identifier,
-            None,
+            pin_id,
+            &pending.code,
         )
-        .send()
-        .await
-        .map_err(|e| CoreError::External(format!("Plex PIN poll failed: {}", e.without_url())))?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "Plex PIN poll returned HTTP {}",
-                res.status()
-            )));
-        }
-        let poll: PlexPinPollBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex PIN poll JSON: {e}")))?;
-
-        let Some(auth_token) = non_empty_trimmed(poll.auth_token.as_deref()).map(str::to_string)
+        .await?
         else {
             return Ok((
                 PlexLoginPollResponse {
@@ -247,6 +321,12 @@ impl ExternalAuthService {
                 "Plex login PIN has already been consumed or expired".into(),
             ));
         }
+
+        let client = self
+            .http
+            .get_or_build_no_redirects(false, None)
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
 
         let allowed_machine_ids: Vec<&str> = cfg
             .plex
@@ -321,28 +401,23 @@ impl ExternalAuthService {
             }
         }
 
-        let user_url = format!("{}/api/v2/user", pending.api_base_url);
-        let ures = with_plex_headers(
-            client.get(&user_url),
+        let plex_user = match fetch_plex_user(
+            &self.http,
+            &pending.api_base_url,
             &pending.client_identifier,
-            Some(&auth_token),
+            &auth_token,
         )
-        .send()
         .await
-        .map_err(|e| {
-            CoreError::External(format!("Plex user lookup failed: {}", e.without_url()))
-        })?;
-        if !ures.status().is_success() {
-            self.record_login_failure("plex", None, &audit, "user_endpoint_rejected")
-                .await;
-            return Err(CoreError::Unauthorized(format!(
-                "Plex user endpoint returned HTTP {}",
-                ures.status()
-            )));
-        }
-        let plex_user: PlexUser = read_limited_json(ures, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex user JSON: {e}")))?;
+        {
+            Ok(user) => user,
+            Err(err) => {
+                if matches!(err, CoreError::Unauthorized(_)) {
+                    self.record_login_failure("plex", None, &audit, "user_endpoint_rejected")
+                        .await;
+                }
+                return Err(err);
+            }
+        };
 
         let username = non_empty_trimmed(plex_user.username.as_deref())
             .or_else(|| non_empty_trimmed(plex_user.title.as_deref()))
@@ -518,31 +593,8 @@ impl ExternalAuthService {
         user_id: UserId,
     ) -> Result<PlexLoginPinResponse, CoreError> {
         let base = self.plex_api_base.clone();
-        reject_cloud_metadata_url(&base).map_err(|e| CoreError::External(e.to_string()))?;
-
         let client_identifier = self.instance_client_id().await?;
-        let client = self
-            .http
-            .get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let url = format!("{base}/api/v2/pins?strong=true");
-        let res = with_plex_headers(client.post(&url), &client_identifier, None)
-            .send()
-            .await
-            .map_err(|e| {
-                CoreError::External(format!("Plex PIN request failed: {}", e.without_url()))
-            })?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "Plex PIN creation failed (HTTP {})",
-                res.status()
-            )));
-        }
-        let pin: PlexPinResponseBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex PIN JSON: {e}")))?;
+        let pin = create_plex_pin(&self.http, &base, &client_identifier).await?;
 
         self.plex_link_pins
             .insert(
@@ -550,22 +602,16 @@ impl ExternalAuthService {
                 PendingPlexLinkPin {
                     user_id,
                     code: pin.code.clone(),
-                    client_identifier: client_identifier.clone(),
+                    client_identifier,
                     api_base_url: base,
                 },
             )
             .await;
 
-        let mut qs = url::form_urlencoded::Serializer::new(String::new());
-        qs.append_pair("clientID", &client_identifier)
-            .append_pair("code", &pin.code)
-            .append_pair("context[device][product]", "Marquee");
-        let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
-
         Ok(PlexLoginPinResponse {
             pin_id: pin.id,
             code: pin.code,
-            auth_url,
+            auth_url: pin.auth_url,
         })
     }
 
@@ -588,34 +634,14 @@ impl ExternalAuthService {
             ));
         }
 
-        let client = self
-            .http
-            .get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let pin_url = format!("{}/api/v2/pins/{pin_id}", pending.api_base_url);
-        let res = with_plex_headers(
-            client
-                .get(&pin_url)
-                .query(&[("code", pending.code.as_str())]),
+        let Some(auth_token) = poll_plex_pin(
+            &self.http,
+            &pending.api_base_url,
             &pending.client_identifier,
-            None,
+            pin_id,
+            &pending.code,
         )
-        .send()
-        .await
-        .map_err(|e| CoreError::External(format!("Plex PIN poll failed: {}", e.without_url())))?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "Plex PIN poll returned HTTP {}",
-                res.status()
-            )));
-        }
-        let poll: PlexPinPollBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex PIN poll JSON: {e}")))?;
-
-        let Some(auth_token) = non_empty_trimmed(poll.auth_token.as_deref()).map(str::to_string)
+        .await?
         else {
             return Ok(PlexAccountLinkPollResponse {
                 authorized: false,
@@ -629,26 +655,13 @@ impl ExternalAuthService {
             ));
         }
 
-        let user_url = format!("{}/api/v2/user", pending.api_base_url);
-        let ures = with_plex_headers(
-            client.get(&user_url),
+        let plex_user = fetch_plex_user(
+            &self.http,
+            &pending.api_base_url,
             &pending.client_identifier,
-            Some(&auth_token),
+            &auth_token,
         )
-        .send()
-        .await
-        .map_err(|e| {
-            CoreError::External(format!("Plex user lookup failed: {}", e.without_url()))
-        })?;
-        if !ures.status().is_success() {
-            return Err(CoreError::Unauthorized(format!(
-                "Plex user endpoint returned HTTP {}",
-                ures.status()
-            )));
-        }
-        let plex_user: PlexUser = read_limited_json(ures, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid Plex user JSON: {e}")))?;
+        .await?;
 
         let subject = validate_subject(&plex_user.id.to_string(), "subject")?;
         let plex_username = non_empty_trimmed(plex_user.username.as_deref())

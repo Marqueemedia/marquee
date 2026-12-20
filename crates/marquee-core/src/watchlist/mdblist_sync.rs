@@ -1,3 +1,11 @@
+//! Per-user MDBList account linking and watchlist sync + auto-request job handler.
+//!
+//! Owns encrypted MDBList API key storage on `user_identities`, paginated watchlist sync into
+//! `user_watchlist_items`, and batched auto-request creation. Does *not* own Plex watchlist sync
+//! (`watchlist::plex_sync`) or local bookmark CRUD (`watchlist::mod`).
+//! Invariants: MDBList HTTP calls run outside DB write transactions; auto-request pre-checks
+//! batch `media_external_ids` and `media_requests` lookups to avoid N+1 queries.
+
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -12,7 +20,7 @@ use marquee_domain::{
 use marquee_integrations::MdbListApiError;
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -312,6 +320,9 @@ impl WatchlistService {
         Ok(batch)
     }
 
+    /// Syncs a user's linked MDBList watchlist into `user_watchlist_items` and optionally
+    /// creates auto-requests for unowned items (skipping items already in catalog or previously
+    /// requested). Marks `token_stale` on 401 and publishes `DomainEvent::WatchlistUpdated`.
     pub async fn sync_mdblist_watchlist_for_user(
         &self,
         user_id: UserId,
@@ -486,63 +497,106 @@ impl WatchlistService {
                 let tv_profile_id = self
                     .default_granted_profile_id(&principal, MediaType::Series)
                     .await;
-                for (_, mt, tmdb_id, item) in &resolved {
-                    if cancel.is_cancelled() {
-                        break;
+                if movie_profile_id.is_some() || tv_profile_id.is_some() {
+                    let uid_str = user_id.to_string();
+                    let tmdb_strings: Vec<String> = resolved
+                        .iter()
+                        .map(|(_, _, tmdb_id, _)| tmdb_id.to_string())
+                        .collect();
+                    let tmdb_ints: Vec<i32> =
+                        resolved.iter().map(|(_, _, tmdb_id, _)| *tmdb_id).collect();
+
+                    let mut catalog_keys: HashSet<(String, String)> = HashSet::new();
+                    for chunk in tmdb_strings.chunks(500) {
+                        let rows: Vec<(String, String)> = media_external_ids::Entity::find()
+                            .select_only()
+                            .column(media_external_ids::Column::Provider)
+                            .column(media_external_ids::Column::ExternalId)
+                            .filter(media_external_ids::Column::Provider.is_in([
+                                ExternalIdProvider::TmdbMovie.as_str(),
+                                ExternalIdProvider::TmdbTv.as_str(),
+                            ]))
+                            .filter(media_external_ids::Column::ExternalId.is_in(chunk.to_vec()))
+                            .into_tuple()
+                            .all(conn)
+                            .await
+                            .unwrap_or_default();
+                        catalog_keys.extend(rows);
                     }
-                    let profile_id = match mt {
-                        MediaType::Movie => movie_profile_id,
-                        MediaType::Series | MediaType::Anime => tv_profile_id,
-                    };
-                    let Some(profile_id) = profile_id else {
-                        continue;
-                    };
-                    // Skip if already in library or already requested by user.
-                    let in_lib = media_external_ids::Entity::find()
-                        .filter(
-                            media_external_ids::Column::Provider
-                                .eq(tmdb_provider_for(*mt).as_str()),
-                        )
-                        .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
-                        .one(self.db.read().conn())
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    if in_lib {
-                        continue;
+
+                    let mut prior_user_reqs: HashSet<(MediaType, i32)> = HashSet::new();
+                    for chunk in tmdb_ints.chunks(500) {
+                        let rows: Vec<(String, i32)> = media_requests::Entity::find()
+                            .select_only()
+                            .column(media_requests::Column::MediaType)
+                            .column(media_requests::Column::TmdbId)
+                            .filter(media_requests::Column::UserId.eq(&uid_str))
+                            .filter(media_requests::Column::TmdbId.is_in(chunk.to_vec()))
+                            .into_tuple()
+                            .all(conn)
+                            .await
+                            .unwrap_or_default();
+                        for (mt_raw, tid) in rows {
+                            if let Ok(mt) = MediaType::from_str(&mt_raw) {
+                                prior_user_reqs.insert((mt, tid));
+                            }
+                        }
                     }
-                    let already_req = media_requests::Entity::find()
-                        .filter(media_requests::Column::UserId.eq(user_id.to_string()))
-                        .filter(media_requests::Column::MediaType.eq(mt.as_str()))
-                        .filter(media_requests::Column::TmdbId.eq(*tmdb_id))
-                        .one(self.db.read().conn())
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    if already_req {
-                        continue;
-                    }
-                    let is_tv = matches!(mt, MediaType::Series | MediaType::Anime);
-                    let req_input = CreateRequestInput {
-                        media_type: *mt,
-                        tmdb_id: *tmdb_id,
-                        tvdb_id: item.tvdb_id,
-                        imdb_id: item.imdb_id.clone(),
-                        title: Some(item.title.clone()),
-                        year: item.year,
-                        poster_url: item.poster_url.clone(),
-                        quality_profile_id: profile_id,
-                        target_library_id: None,
-                        seasons: Vec::new(),
-                        all_seasons: is_tv,
-                        monitor_future_seasons: is_tv,
-                        note: Some("Auto-requested from MDBList Watchlist".to_string()),
-                        source: RequestSource::MdbListWatchlist,
-                    };
-                    if self.requests.create_request(&principal, req_input).await.is_ok() {
-                        requests_created += 1;
+
+                    let mut movie_quota_exhausted = false;
+                    let mut tv_quota_exhausted = false;
+
+                    for (_, mt, tmdb_id, item) in &resolved {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let (profile_id, quota_exhausted) = match mt {
+                            MediaType::Movie => (movie_profile_id, &mut movie_quota_exhausted),
+                            MediaType::Series | MediaType::Anime => {
+                                (tv_profile_id, &mut tv_quota_exhausted)
+                            }
+                        };
+                        let Some(profile_id) = profile_id else {
+                            continue;
+                        };
+                        if *quota_exhausted {
+                            continue;
+                        }
+                        if catalog_keys
+                            .contains(&(tmdb_provider_for(*mt).as_str().to_string(), tmdb_id.to_string()))
+                        {
+                            continue;
+                        }
+                        if prior_user_reqs.contains(&(*mt, *tmdb_id)) {
+                            continue;
+                        }
+                        let is_tv = matches!(mt, MediaType::Series | MediaType::Anime);
+                        let req_input = CreateRequestInput {
+                            media_type: *mt,
+                            tmdb_id: *tmdb_id,
+                            tvdb_id: item.tvdb_id,
+                            imdb_id: item.imdb_id.clone(),
+                            title: Some(item.title.clone()),
+                            year: item.year,
+                            poster_url: item.poster_url.clone(),
+                            quality_profile_id: profile_id,
+                            target_library_id: None,
+                            seasons: Vec::new(),
+                            all_seasons: is_tv,
+                            monitor_future_seasons: is_tv,
+                            note: Some("Auto-requested from MDBList Watchlist".to_string()),
+                            source: RequestSource::MdbListWatchlist,
+                        };
+                        match self.requests.create_request(&principal, req_input).await {
+                            Ok(_) => {
+                                requests_created += 1;
+                                prior_user_reqs.insert((*mt, *tmdb_id));
+                            }
+                            Err(CoreError::TooManyRequests(_)) => {
+                                *quota_exhausted = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }

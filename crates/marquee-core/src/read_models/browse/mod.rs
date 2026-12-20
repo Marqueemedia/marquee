@@ -1,3 +1,10 @@
+//! Library browse read-model orchestrator (`ReadModelService::browse` and `list_genres`).
+//!
+//! Owns paginated SQL browse queries, aggregate totals (`total`, `total_size_bytes`, `missing_count`),
+//! and DTO projection. Does *not* own filter SQL compilation (`browse::filters`) or disjunctive
+//! facet/scrubber aggregation (`browse::facets`).
+//! Invariant: reads exclusively from `ReadDb` with SQLite + PostgreSQL query parity.
+
 mod facets;
 mod filters;
 
@@ -26,6 +33,10 @@ use self::filters::{
 pub(super) use self::filters::{escape_like_contains, sql_flexible_text_match};
 
 impl ReadModelService {
+    /// Executes a filtered, sorted, paginated library browse query against `ReadDb`.
+    ///
+    /// Optionally computes disjunctive facet buckets (concurrently via `tokio::try_join!`)
+    /// and alphabetical scrubber offsets when requested. Never performs DB writes.
     pub async fn browse(
         &self,
         query: LibraryBrowseQuery,

@@ -1,3 +1,9 @@
+//! Arr v3 activity bridge (`/api/v3/command`, `queue`, `history`, `calendar`, `wanted`, `release`, `blocklist`, `manualimport`).
+//!
+//! Owns shared pagination (`arr_page_response`) and re-exports of the activity submodules.
+//! Does *not* contain business rules or direct SeaORM queries — every submodule delegates
+//! exclusively to `marquee-core` services while enforcing `scoped_library_id` boundaries.
+
 mod blocklist;
 mod calendar_wanted;
 mod commands;

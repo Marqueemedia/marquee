@@ -1,3 +1,11 @@
+//! Completed download import execution, unpack-wait handling, and post-import cleanup.
+//!
+//! Owns `import_completed_tracked_download`: resolving video files inside completed download paths,
+//! verifying unpack/hygiene readiness, invoking `ImportService::import_file`, and handling seeding
+//! retention or client removal. Does *not* own manual-import path validation (`manual_import`).
+//! Invariant: file probing/copying runs outside DB write transactions; per-episode claims are
+//! heartbeated so long multi-file imports are never reaped as stuck.
+
 use std::path::PathBuf;
 
 use chrono::Utc;

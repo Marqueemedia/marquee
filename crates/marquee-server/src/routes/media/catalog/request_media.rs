@@ -1,3 +1,9 @@
+//! HTTP handler for `POST /api/v1/media/request` (admin quick-add + routing + target creation).
+//!
+//! Owns resolving target libraries/root folders (honoring `media_type` and `is_default`),
+//! upserting the catalog item, creating its `version_target`, and optionally enqueueing a search job.
+//! Does *not* own user media requests (`routes/requests`) or core catalog persistence (`marquee-core`).
+
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State, http::StatusCode};

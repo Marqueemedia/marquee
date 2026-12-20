@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Admin Requests Settings view orchestrating global defaults, role policies, per-user
+ * requester overrides, shareable invites, and bulk Plex user import modals.
+ * Requires `requests.manage` (and `users.manage` for user creation/editing).
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { AlertCircle, CheckCircle2, Loader2, Shield } from 'lucide-vue-next';

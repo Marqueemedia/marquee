@@ -1,3 +1,11 @@
+//! Tracked-download state transitions, failure blocklisting, and client cleanup helpers.
+//!
+//! Owns `transition_simple`, `fail_and_blocklist_tracked`, `try_remove_failed_from_client`,
+//! `has_non_terminal_sibling_for_external_id`, and `heartbeat_and_release_claims`.
+//! Does *not* own poll orchestration (`cycle`) or file import logic (`import_exec`).
+//! Invariants: state updates use optimistic compare-and-swap on `tracked_downloads.state`;
+//! failed-download client removal respects `read_only_mode`, `remove_failed`, and sibling downloads.
+
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};

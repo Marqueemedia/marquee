@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Authentication & External Auth settings view (Local, OIDC, Plex, Jellyfin, Forward-Auth).
+ * Delegates form state, dirty tracking, and rollback-safe saves to `useAuthSettings`.
+ * Requires `settings.write` to mutate authentication provider configurations.
+ */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { onBeforeRouteLeave } from 'vue-router';
 import { CheckCircle2, Loader2, RotateCcw, Save } from 'lucide-vue-next';

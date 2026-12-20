@@ -1,3 +1,11 @@
+//! Interactive and automatic indexer search orchestration for `version_targets`.
+//!
+//! Owns `search_target_with_query`, delay-profile/season-pack coordination, and automatic grab
+//! selection. Does *not* own query text sanitization, fallback search execution, or candidate
+//! quality/custom-format ranking (`acquisition::search::query_and_rank`).
+//! Invariant: all indexer HTTP calls run outside DB write transactions; grabbed releases record
+//! active download claims atomically before client submission.
+
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -93,6 +101,9 @@ impl AcquisitionService {
             .await
     }
 
+    /// Queries enabled indexers for `target_id` (optionally scoped to a season, episode, or
+    /// custom query string), ranks candidates against the target's quality profile and custom
+    /// formats, and returns scored release candidates without mutating DB state.
     pub async fn search_target_with_query(
         &self,
         target_id: VersionTargetId,

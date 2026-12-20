@@ -1,3 +1,10 @@
+//! SQL filter resolution and portable LIKE/title-matching predicates for library browse.
+//!
+//! Owns `BrowseFilterScope`, `BrowseSqlFilters`, `resolve_browse_filters`, and dialect-safe
+//! `SUBSTR`/`LIKE` helpers shared by totals, page, facet, and scrubber queries. Does *not*
+//! execute queries (`browse::mod`, `browse::facets`).
+//! Invariant: SQL expressions (including `SUBSTR(..., 1, 1)`) maintain SQLite + PostgreSQL parity.
+
 use marquee_db::entities::{
     media_item_credits, media_item_genres, media_items, version_target_tags, version_targets,
 };

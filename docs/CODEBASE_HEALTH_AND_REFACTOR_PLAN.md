@@ -35,7 +35,10 @@ This is **not** a mechanical file-splitting exercise. Every stage follows a slow
 | **Stage 5** | Arr v3 Activity Bridge (`marquee-arr-v3/src/activity.rs`) | `[x]` Done | **5 fixed** | Split `activity.rs` (3,216 L) into 8 modules under `activity/`; decomposed 607 L `run_command` by command family; fixed `scoped_library_id` bypass in 6 search/refresh commands, `rename_preview` `movieId=0` parsing bug, Radarr `episodeIds` 20-page history scan, O(N×M) `delete_queue_bulk` lookup, and 8× duplicated command enqueue boilerplate |
 | **Stage 6A** | Catalog Refresh, Media Items & `routes/media/catalog.rs` | `[x]` Done | **5 fixed** | Split `catalog/refresh.rs` (1,684 L, 1,100 L fn) into 4 files under `refresh/`; split `media_items.rs` (+ `media_queries.rs`) and `routes/media/catalog.rs` into 4 files; fixed `request_media` wrong-media-type & `is_default` library fallback + blank `folder_path`, batched N+1 `apply_imdb_ratings` & `list_imdb_rating_targets`, replaced per-row `collection_parts` updates with `update_many`, unified rematch merge & media field updates |
 | **Stage 6B** | Library Scanner (`scanner/library_scan.rs`) & Browse Read Models (`read_models/browse.rs`) | `[x]` Done | **5 optimized / hardened** | Split `read_models/browse.rs` (1,534 L, 761 L `browse`) into `browse/{mod,filters,facets}.rs`; split `scanner/library_scan.rs` (2,343 L) into `library_scan.rs` + `scan_indexing.rs` + `tmdb_match.rs`; parallelized 7 facet queries via `tokio::try_join!`, parallelized TMDB season episode fetching (6-way semaphore), hoisted `default_episode_ordering` into scan context, converted 6 full-model scanner queries to `select_only`, and deduplicated browse filter normalization/intersection |
-| **Stage 7** | Integrations Monoliths (TMDB, Quality Sync, Anime, Indexers, Downloads) | `[ ]` Not started | — | 5 files between 1,439–2,562 L |
+| **Checkpoint 1–6** | Spiderweb Resolution & `AGENTS.md` Section 3 Doc Backfill | `[x]` Done | **3 fixed, 2 verified** | Batched N+1 lookups in `watchlist/mdblist_sync.rs`, extracted shared Plex PIN/user helpers in `external_auth/plex.rs` reused by `invites/redeem.rs`, emitted `DomainEvent::RequestUpdated` on `targets/delete.rs`, verified `discover_lookup.rs` & `cdh/{manual_import,queue}.rs`, and backfilled `//!`/`///` + JSDoc headers across Stages 1–6 |
+| **Stage 7A** | Metadata Providers (`tmdb.rs` + `anime.rs`) | `[ ]` Not started | — | 2,562 L `tmdb.rs`, 1,757 L `anime.rs` |
+| **Stage 7B** | Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`) | `[ ]` Not started | — | 2,431 L + 1,728 L end-to-end sync |
+| **Stage 7C** | Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs` + 7 client headers) | `[ ]` Not started | — | 1,638 L `indexers/client.rs`, 1,439 L `downloads/mod.rs`, client quirk headers & `is_blackhole` policy audit |
 | **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `Dashboard`) | `[ ]` Not started | — | 6–9 edits each, 790–990 L |
 | **Stage 9** | Oversized Integration Test Suites | `[ ]` Not started | — | 6 Rust test files (2.6k–6.3k L) + 2 UI specs |
 
@@ -328,24 +331,67 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 
 ---
 
-### Stage 7 — Integrations Monoliths
+### Stages 1–6 Review & Documentation Checkpoint *(Completed)*
+**Spiderweb Resolution:**
+- [x] **`watchlist/mdblist_sync.rs` N+1 batching:** Replaced per-item `media_external_ids::find().one()` and `media_requests::find().one()` inside `sync_mdblist_watchlist_for_user` with batched `select_only` + `is_in` preloads (chunked by 500) and quota-exhaustion short-circuiting, matching `plex_sync.rs`.
+- [x] **Shared Plex OAuth PIN/user helpers (`external_auth/plex.rs` & `invites/redeem.rs`):** Extracted `create_plex_pin`, `poll_plex_pin`, and `fetch_plex_user` in `external_auth/plex.rs` and removed ~120 L of duplicated Plex HTTP/JSON/header boilerplate from `invites/redeem.rs` and `plex_start`/`plex_poll`/`plex_link_start`/`plex_link_poll`.
+- [x] **`read_models/discover_lookup.rs` parity check:** Verified `available_profile_ids` aggregates across all targets per `media_item_id` (multi-target safe) and `request_status_rank` (`Available > PartiallyAvailable > Processing > Approved > Pending`) aligns with `requests/options.rs` and `RequestStatus::is_active()`.
+- [x] **`cdh/manual_import.rs` & `cdh/queue.rs` vs `try_remove_failed_from_client`:** Verified both have intentionally distinct semantics (`manual_import.rs` removes *completed* downloads with `ImportedSeeding` fallback on torrent error; `queue.rs` performs explicit user-initiated removal returning `BadRequest` on failure). Closed with no change needed.
+- [x] **`targets/delete.rs` `DomainEvent::RequestUpdated`:** Both `delete_media_item` and `delete_target` now query affected `media_requests` via `select_only` before deletion and emit deduplicated `DomainEvent::RequestUpdated` events after commit so SSE clients refresh detached requests immediately.
+- [ ] **Deferred Spiderweb Items (Tracked for Final Sweep):**
+  - `scanner/target_scan.rs`: verify request reconciliation edge cases on target prune/rescan.
+  - `routes/media/catalog/request_media.rs`: optional future extraction of admin quick-add orchestration into a `CatalogService`/`TargetService` facade method.
+
+**Documentation Backfill (`AGENTS.md` Section 3):**
+- [x] Added concise `//!` ownership/non-ownership/invariant headers across all 45 Stage 1–6 refactored Rust modules (`marquee-core`, `marquee-arr-v3`, `marquee-server`) and `///` contract docs on primary `marquee-core` entry points.
+- [x] Added top-of-file JSDoc headers across all 11 Stage 2 refactored Vue/TS files (`RequestsSettingsView.vue`, `AuthSettingsView.vue`, `useAuthSettings.ts`, `policyHelpers.ts`, and 7 modal/tab components).
+
+---
+
+### Stage 7A — Metadata Providers (`tmdb.rs` + `anime.rs`)
 **Target Files:**
 - `crates/marquee-integrations/src/metadata/tmdb.rs` (2,562 L)
-- `crates/marquee-integrations/src/quality_sync/sync.rs` (2,431 L) & `crates/marquee-core/src/quality/sync.rs` (1,728 L)
 - `crates/marquee-integrations/src/metadata/anime.rs` (1,757 L)
-- `crates/marquee-integrations/src/indexers/client.rs` (1,638 L)
-- `crates/marquee-integrations/src/downloads/mod.rs` (1,439 L)
 
 **Planned Structure:**
-- Split `tmdb.rs` into `tmdb/{mod.rs, dto.rs, movies.rs, tv.rs, discover.rs}`.
-- Split `quality_sync/sync.rs` into fetch/cache, parser/validator, and mapper modules.
-- Split `indexers/client.rs` into capability cache, query builder, and response parser (Torznab/Newznab).
-- Split `downloads/mod.rs` into trait definitions vs payload/magnet/torrent resolution helpers.
+- Split `tmdb.rs` into `tmdb/{mod.rs, dto.rs, movies.rs, tv.rs, discover.rs}` with `//!` headers.
+- Split `anime.rs` into source fetchers/mappings vs episode correlation engine.
 
 **Deep Review & Bug-Hunting Checklist:**
 - [ ] Verify `HttpResilience` (timeouts, retries, rate limits, circuit breakers) is consistently applied everywhere.
-- [ ] Audit `downloads/mod.rs` torrent payload resolution & proxy handling for SSRF/size limits and error handling.
 - [ ] Audit `anime.rs` episode correlation edge cases (specials, absolute numbering, multi-cour splits).
+
+---
+
+### Stage 7B — Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`)
+**Target Files:**
+- `crates/marquee-integrations/src/quality_sync/sync.rs` (2,431 L)
+- `crates/marquee-core/src/quality/sync.rs` (1,728 L)
+
+**Planned Structure:**
+- Split `integrations/quality_sync/sync.rs` into fetch/cache, parser/validator, and mapper modules.
+- Split `core/quality/sync.rs` into prefilter/diff vs transactional apply modules.
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Verify `HttpResilience` and ETag/cache handling on remote TRaSH guide fetches.
+- [ ] Verify DB write transactions are never held across remote fetches and batching is clean on both SQLite & PostgreSQL.
+
+---
+
+### Stage 7C — Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs`)
+**Target Files:**
+- `crates/marquee-integrations/src/indexers/client.rs` (1,638 L)
+- `crates/marquee-integrations/src/downloads/mod.rs` (1,439 L)
+- All 7 download client adapters: `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`
+
+**Planned Structure:**
+- Split `indexers/client.rs` into capability cache, query builder, and Torznab/Newznab response parser.
+- Split `downloads/mod.rs` into `DownloadClient` trait/contract/dispatcher vs payload resolution, infohash parsing, and remote path mapping.
+- Add concise `//!` API/quirk headers to all 7 download client files (`qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`).
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Audit `downloads/mod.rs` torrent payload resolution & proxy handling for SSRF/size limits and error handling.
+- [ ] Evaluate whether `is_blackhole(...)` branches in `marquee-core/src/acquisition/` can cleanly move behind `DownloadClient` capability/policy methods.
 
 ---
 

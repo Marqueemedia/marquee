@@ -1,3 +1,9 @@
+//! Arr v3 `/calendar`, `/wanted/missing`, and `/wanted/cutoff` handlers.
+//!
+//! Owns projecting `ReadModelService` calendar and wanted read models into Radarr/Sonarr v3 DTOs
+//! with shared pagination (`list_wanted_inner`). Does *not* own SQL read models (`marquee-core`).
+//! Invariant: read-only `GET` handlers respecting `scoped_library_id`; zero direct SeaORM queries.
+
 use std::sync::Arc;
 
 use axum::extract::State;

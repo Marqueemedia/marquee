@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Modal for creating a local requester account with initial role, quality-profile grants,
+ * and rolling quotas. Preserves retry state cleanly on partial failure.
+ */
 import { computed, reactive, ref, watch } from 'vue';
 import { Loader2 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';

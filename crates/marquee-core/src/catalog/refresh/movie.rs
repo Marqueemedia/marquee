@@ -1,3 +1,10 @@
+//! Movie metadata refresh and collection-part linking inside `CatalogService`.
+//!
+//! Owns applying refreshed TMDB movie metadata, release dates, genres, aliases, credits, and
+//! `collection_parts` links in a single write transaction. Does *not* own series/episode refresh
+//! (`refresh::series`) or rematch orchestration (`refresh::mod`).
+//! Invariant: external TMDB fetches occur prior to calling into this module's TX apply helpers.
+
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{collection_parts, media_aliases, media_items, movie_details};
 use marquee_domain::{ExternalIdProvider, MediaItemId};

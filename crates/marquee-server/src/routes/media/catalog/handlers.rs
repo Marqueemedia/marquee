@@ -1,3 +1,9 @@
+//! HTTP handlers for `/api/v1/media` listing, detail, upsert, refresh, rematch, and deletion.
+//!
+//! Owns Axum extraction, input validation (`validate_upsert_media_common`), RBAC checks, and
+//! delegation to `CatalogService`, `TargetService`, and `JobEngine`. Does *not* own the
+//! combined add-and-route flow (`request_media`).
+
 use std::sync::Arc;
 
 use axum::{

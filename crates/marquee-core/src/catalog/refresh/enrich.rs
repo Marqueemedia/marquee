@@ -1,3 +1,10 @@
+//! Catalog metadata enrichment helpers (IMDb ratings, aliases, credits, and anime mapping sync).
+//!
+//! Owns `apply_imdb_ratings`, `list_imdb_rating_targets`, alias/credit sync helpers, and
+//! external-ID upsert utilities shared across movie and series refresh paths. Does *not* own
+//! full media item refresh orchestration (`refresh::mod`).
+//! Invariant: `apply_imdb_ratings` batches lookups via `select_only` + `is_in` and updates only changed rows.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Utc;

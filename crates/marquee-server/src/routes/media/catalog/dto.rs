@@ -1,3 +1,8 @@
+//! OpenAPI (`utoipa::ToSchema`) DTOs for `/api/v1/media` catalog endpoints.
+//!
+//! Owns request/response payload structs and `From` conversions from `marquee-core` catalog views.
+//! Does *not* contain Axum route handlers (`handlers`, `request_media`) or domain logic.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};

@@ -1,3 +1,11 @@
+//! Version target folder/library relocation orchestration and DB commit.
+//!
+//! Owns `move_target`, target-lock acquisition, conflict resolution (`ReplaceExisting` / `KeepBoth`),
+//! atomic DB path/library commit (`commit_move_tx`), and post-commit request/media event emission.
+//! Does *not* own low-level filesystem copy/rename/rollback mechanics (`targets::relocation_disk`).
+//! Invariants: never holds DB write transactions across disk transfers; reconciles linked
+//! `media_requests` in the commit TX and publishes `DomainEvent::RequestUpdated` post-commit.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

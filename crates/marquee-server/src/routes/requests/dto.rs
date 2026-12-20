@@ -1,3 +1,9 @@
+//! OpenAPI (`utoipa::ToSchema`) request/response DTOs for `/api/v1/requests`, invites, and watchlists.
+//!
+//! Owns HTTP wire types and `From` conversions from `marquee-core` view structs.
+//! Does *not* contain route handlers (`handlers`, `policies`, `invites`, `watchlist`, `account_links`)
+//! or business validation logic (`marquee-core`).
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};

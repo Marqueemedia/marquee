@@ -1,3 +1,10 @@
+//! Pure TMDB title normalization, query variant generation, and search-hit scoring for scanner discovery.
+//!
+//! Owns `normalize_match_title`, query variant builders, and candidate-vs-TMDB match selection
+//! (including year, subtitle, diacritic, and Roman numeral heuristics). Does *not* perform DB
+//! mutations or filesystem I/O (`scanner::library_scan`, `scanner::scan_indexing`).
+//! Invariant: deterministic, pure matching logic with zero external state.
+
 use std::collections::HashMap;
 
 use marquee_domain::MediaType;

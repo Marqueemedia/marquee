@@ -1,3 +1,10 @@
+//! Download-client queue polling and external-ID reconciliation for CDH cycles.
+//!
+//! Owns fetching live queues from enabled clients, applying remote path mappings, recording
+//! per-client health/poll status, and matching live items to `tracked_downloads` rows.
+//! Does *not* execute file imports (`import_exec`) or terminal state transitions (`transitions`).
+//! Invariant: client HTTP calls run outside DB write transactions; client adapters are built once per cycle.
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};

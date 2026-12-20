@@ -1,3 +1,10 @@
+//! Disjunctive SQL facet counts and alphabetical scrubber queries for library browse.
+//!
+//! Owns `query_browse_facets`, `query_monitored_counts`, and `query_browse_scrubber`.
+//! Does *not* own filter compilation (`browse::filters`) or paginated item queries (`browse::mod`).
+//! Invariant: runs all 7 independent read-only facet queries concurrently via `tokio::try_join!`
+//! on the `ReadDb` pool with SQLite + PostgreSQL parity.
+
 use std::collections::BTreeMap;
 
 use marquee_db::entities::{media_items, version_targets};

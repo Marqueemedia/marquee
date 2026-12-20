@@ -1,3 +1,9 @@
+//! HTTP handlers for admin invite CRUD and public invite preview/redemption (`/api/v1/invites/*`).
+//!
+//! Owns invite creation, listing, revoking, deleting, and local/Plex PIN redemption endpoints
+//! delegating to `InviteService`. Does *not* own invite business rules or token hashing (`marquee-core`).
+//! Invariant: public redemption endpoints set `HttpOnly` session cookies and rate-limit failures.
+
 use std::sync::Arc;
 
 use axum::{

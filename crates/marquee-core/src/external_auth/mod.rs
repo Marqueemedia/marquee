@@ -4,7 +4,7 @@ mod grants;
 pub(crate) mod identity;
 mod jellyfin;
 mod oidc;
-mod plex;
+pub(crate) mod plex;
 
 use std::sync::Arc;
 use std::time::Duration;

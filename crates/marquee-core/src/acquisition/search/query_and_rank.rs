@@ -1,3 +1,10 @@
+//! Indexer query construction, fallback text search, and release candidate ranking.
+//!
+//! Owns sanitizing search titles/aliases, executing fallback text searches when ID queries return
+//! empty, and scoring candidates against quality profiles, custom formats, and blocklists.
+//! Does *not* own target search orchestration (`target_search`) or download client submission (`grab`).
+//! Invariant: pure ranking + read-only DB/indexer lookups; never mutates catalog or download state.
+
 use std::collections::{HashMap, HashSet};
 
 use marquee_db::entities::{episodes, media_external_ids, media_items};

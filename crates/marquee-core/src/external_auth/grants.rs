@@ -1,3 +1,11 @@
+//! External user provisioning and access-grant management (Plex/Jellyfin bulk import & grants).
+//!
+//! Owns creating or linking Marquee accounts for discovered external media server users and
+//! applying initial roles, request profile grants, and quotas. Does *not* own Plex OAuth PIN
+//! login (`external_auth::plex`) or server friend discovery (`external_auth::discovery`).
+//! Invariants: enforces RBAC anti-escalation and never overwrites an existing identity's tokens
+//! across users without explicit unlinking.
+
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,

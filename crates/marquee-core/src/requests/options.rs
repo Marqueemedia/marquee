@@ -1,3 +1,10 @@
+//! Read-only request eligibility and per-season availability view builder.
+//!
+//! Owns `RequestService::get_request_options` and per-season status projection across local
+//! targets, active requests, and TMDB season metadata. Does *not* mutate requests or evaluate
+//! quota/grant storage rules (see `requests::service` and `requests::policy`).
+//! Invariant: uses `ReadDb` exclusively; never writes to the database during options lookup.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 

@@ -1,3 +1,10 @@
+//! Untracked download discovery and catalog matching during CDH cycles.
+//!
+//! Owns matching completed/active downloads present in a download client's managed category
+//! against local `media_items` / `version_targets` so externally-added or recovered downloads
+//! can be adopted into `tracked_downloads`. Does *not* perform file imports (`import_exec`).
+//! Invariant: read-only catalog matching before inserting adopted tracked rows in short write TXs.
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};

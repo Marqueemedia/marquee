@@ -1,3 +1,11 @@
+//! Bulk target mutation operations (`bulk_update_targets`).
+//!
+//! Owns applying quality profile, monitoring, root folder, and tag add/remove/replace edits
+//! across multiple `version_targets` in one transaction. Does *not* own single-target CRUD
+//! (`targets::crud`) or physical file relocation (`targets::relocation`).
+//! Invariants: acquires target locks in deterministic sorted order, batches N×M tag mutations,
+//! and deduplicates post-commit `DomainEvent::MediaUpdated` emissions per media item.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,6 +35,11 @@ const SQL_IN_CHUNK_SIZE: usize = 500;
 const BULK_ROLLUP_CHUNK_SIZE: usize = 20;
 
 impl TargetService {
+    /// Applies monitoring, quality profile, root folder, and tag updates across multiple
+    /// `version_targets` atomically under sorted per-target locks.
+    ///
+    /// Side effects: recomputes quality cutoffs for changed profiles and publishes deduplicated
+    /// `DomainEvent::MediaUpdated` events per affected media item after commit.
     pub async fn bulk_update_targets(
         &self,
         input: BulkUpdateTargetsInput,

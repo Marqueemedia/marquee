@@ -1,3 +1,9 @@
+//! Axum `/api/v1/media` catalog route assembly and OpenAPI exports.
+//!
+//! Owns re-exporting catalog DTOs (`dto`), CRUD/refresh handlers (`handlers`), and the
+//! add-and-route `request_media` endpoint (`request_media`). Does *not* own business rules
+//! or DB queries (delegates to `CatalogService` and `TargetService`).
+
 mod dto;
 mod handlers;
 mod request_media;

@@ -1,3 +1,10 @@
+//! Series and anime metadata refresh, season/episode reconciliation, and ordering updates.
+//!
+//! Owns applying refreshed TMDB/TVDB/anime series metadata, season/episode upserts, and
+//! `version_target_episodes` rollup recomputation. Does *not* own movie refresh (`refresh::movie`)
+//! or external rating enrichment (`refresh::enrich`).
+//! Invariant: all remote season/episode/anime correlation fetches complete outside DB write TXs.
+
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{episodes, media_aliases, seasons, series_details};
 use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, SeriesType};

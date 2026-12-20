@@ -1,3 +1,10 @@
+//! Shareable user invite management (`create`, `list`, `preview`, `revoke`, `delete`).
+//!
+//! Owns invite code generation/hashing, role/profile/quota snapshot validation, and anti-escalation
+//! checks. Does *not* own invite redemption or Plex PIN signup flows (`invites::redeem`).
+//! Invariants: plaintext invite codes are returned only at creation (stored as SHA-256 hashes);
+//! revoking/creating invites enforces RBAC anti-escalation so callers cannot grant higher privileges.
+
 use std::collections::HashMap;
 use std::str::FromStr;
 

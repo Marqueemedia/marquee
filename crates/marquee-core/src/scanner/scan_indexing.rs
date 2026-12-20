@@ -1,3 +1,10 @@
+//! Discovered-candidate indexing, TMDB match-and-upsert, and target profile/label refinement.
+//!
+//! Owns `index_discovered_candidate`, `match_and_upsert_discovered_{item,movie,series}`,
+//! best-match simple-profile assignment, and target label refinement. Does *not* own full library
+//! walk orchestration (`scanner::library_scan`) or title scoring (`scanner::tmdb_match`).
+//! Invariant: fetches TV seasons concurrently (bounded 6-way semaphore) strictly outside DB write TXs.
+
 use std::collections::HashSet;
 
 use chrono::Utc;

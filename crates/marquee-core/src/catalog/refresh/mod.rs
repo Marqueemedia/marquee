@@ -1,3 +1,10 @@
+//! Catalog metadata refresh and TMDB rematch orchestration (`refresh_media_item`, `rematch_media_item`).
+//!
+//! Owns top-level refresh/rematch scheduling, rematch target-owner merge (`maybe_merge_rematch_owner_in_tx`),
+//! and shared field updates. Does *not* own movie-specific (`refresh::movie`), series-specific
+//! (`refresh::series`), or enrichment/rating sync (`refresh::enrich`) details.
+//! Invariant: all external TMDB/TVDB/anime HTTP fetches complete before opening DB write transactions.
+
 mod enrich;
 mod movie;
 mod series;

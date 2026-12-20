@@ -1,3 +1,10 @@
+//! Catalog media item creation, upsert, and metadata mutation service methods.
+//!
+//! Owns `upsert_movie`, `upsert_series`, and catalog write mutations. Does *not* own read-only
+//! listing/detail queries (`catalog::media_queries`) or full TMDB refresh/rematch (`catalog::refresh`).
+//! Invariant: external TMDB/collection fetches run outside DB write transactions; collection
+//! linking uses batched `update_many` and publishes `DomainEvent::MediaUpdated` post-commit.
+
 use chrono::Utc;
 use marquee_db::entities::{
     collection_parts, libraries, media_items, movie_details, series_details, version_targets,

@@ -1,3 +1,9 @@
+//! Arr v3 `/blocklist` listing and single/bulk deletion handlers.
+//!
+//! Owns translating Radarr/Sonarr blocklist endpoints into `AcquisitionService` blocklist calls
+//! with library scoping. Does *not* own blocklist persistence (`marquee-core`).
+//! Invariant: pure DTO compatibility layer; zero direct SeaORM queries.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

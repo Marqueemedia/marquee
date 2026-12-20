@@ -1,3 +1,11 @@
+//! Request fulfillment orchestration bridging approved requests to catalog targets and search jobs.
+//!
+//! Owns `fulfill_approved_request`: upserting catalog media items, evaluating routing rules,
+//! creating/updating `version_targets`, and enqueueing `JOB_TARGET_SEARCH`. Does *not* own
+//! request approval/policy checks (`requests::service`) or post-import status reconciliation
+//! (`requests::reconcile`).
+//! Invariant: external TMDB fetches happen outside DB write transactions; target locks guard mutations.
+
 use std::collections::BTreeSet;
 use std::str::FromStr;
 

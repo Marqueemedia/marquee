@@ -1,4 +1,8 @@
 <script setup lang="ts">
+/**
+ * Requests Settings tab presenting global request toggles/defaults and role-level
+ * profile grant & quota policy cards. Respects `canWrite` permission gating.
+ */
 import { computed } from 'vue';
 import { Loader2, Pencil, Save, Sliders, Zap } from 'lucide-vue-next';
 import QuotaLimitEditor from './QuotaLimitEditor.vue';

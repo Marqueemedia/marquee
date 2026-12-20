@@ -1,3 +1,9 @@
+//! HTTP handlers for self-service Plex and MDBList account linking (`/api/v1/account/*`).
+//!
+//! Owns Plex OAuth link PIN start/poll/unlink and MDBList API-key link/toggle/sync/unlink routes
+//! delegating to `ExternalAuthService` and `WatchlistService`. Does *not* own login auth flows.
+//! Invariant: strictly scoped to the authenticated user; never echoes decrypted tokens or API keys.
+
 use std::sync::Arc;
 
 use axum::{Extension, Json, extract::State, http::StatusCode};

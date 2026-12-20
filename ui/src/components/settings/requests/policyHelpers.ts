@@ -1,3 +1,7 @@
+/**
+ * Pure helper functions for formatting, normalizing, and diffing role/user request policies,
+ * quality-profile grants, and rolling quota specs across RequestsSettingsView components.
+ */
 import type {
   RoleProfileGrantSpec,
   RoleRequestPolicyResponse,

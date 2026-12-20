@@ -1,3 +1,10 @@
+//! Full-library disk scan orchestration, candidate discovery, and mass-prune safety guards.
+//!
+//! Owns `scan_library_with_progress`, `LibraryScanContext`, owned-directory resolution,
+//! unmounted-NAS / mass-prune circuit breakers, and rematch checks. Does *not* own individual
+//! candidate indexing/TMDB upsert (`scanner::scan_indexing`) or title matching (`scanner::tmdb_match`).
+//! Invariant: never holds DB write transactions across filesystem walking, `ffprobe`, or TMDB HTTP calls.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -69,6 +76,9 @@ impl ScannerService {
             .await
     }
 
+    /// Walks all root folders of `library_id`, discovers new media candidates via TMDB matching,
+    /// scans existing targets, and prunes missing files (guarded by unmounted-NAS and mass-prune
+    /// circuit breakers). Respects `cancel` and never holds DB write TXs across disk or HTTP I/O.
     pub async fn scan_library_with_progress(
         &self,
         library_id: LibraryId,

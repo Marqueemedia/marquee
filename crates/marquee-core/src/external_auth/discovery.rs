@@ -1,3 +1,10 @@
+//! Plex server discovery and shared-friend listing for admin onboarding.
+//!
+//! Owns querying configured Plex media servers and Plex.tv friend rosters, cross-referencing
+//! them against existing Marquee `user_identities` and active invites. Does *not* create Marquee
+//! users or modify grants (`external_auth::grants`) or run Plex OAuth PIN login (`external_auth::plex`).
+//! Invariants: all external Plex HTTP calls occur outside DB transactions and redact tokens from errors.
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, FixedOffset, Utc};

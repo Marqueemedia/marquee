@@ -1,10 +1,23 @@
+//! Media item and version target deletion with optional disk/recycle-bin cleanup.
+//!
+//! Owns `delete_media_item`, `delete_target`, optional import-exclusion recording, and disk
+//! deletion planning. Does *not* own target updates (`targets::crud`) or file moves (`targets::relocation`).
+//! Invariants: disk I/O runs strictly outside DB write transactions under per-target locks and
+//! honors `read_only_mode`; publishes `DomainEvent::MediaUpdated` and `DomainEvent::RequestUpdated`
+//! for any affected requests after commit.
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use chrono::Utc;
-use marquee_db::entities::{media_files, media_items, root_folders, version_targets};
+use marquee_db::entities::{
+    media_files, media_items, media_requests, root_folders, version_targets,
+};
 use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::{LibraryId, MediaItemId, VersionTargetId};
+use marquee_domain::{
+    LibraryId, MediaItemId, MediaRequestId, RequestStatus, UserId, VersionTargetId,
+};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
 };
@@ -31,6 +44,11 @@ pub(super) struct DiskFileDeletion {
 }
 
 impl TargetService {
+    /// Deletes a `media_items` row and all of its `version_targets`, optionally removing files
+    /// from disk (honoring `read_only_mode` and recycle bin) and recording an import exclusion.
+    ///
+    /// Side effects: enqueues media-server refresh + delete notification outbox events in-TX,
+    /// and publishes `DomainEvent::MediaUpdated` + `DomainEvent::RequestUpdated` post-commit.
     pub async fn delete_media_item(
         &self,
         id: MediaItemId,
@@ -68,7 +86,8 @@ impl TargetService {
             delete_disk_files(&mm_cfg, deletions).await?;
         }
 
-        self.db
+        let affected_requests = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     let Some(item) = media_items::Entity::find_by_id(id.as_i64())
@@ -80,6 +99,17 @@ impl TargetService {
                             id.as_i64()
                         )));
                     };
+
+                    let affected_req_rows: Vec<(i64, String, String)> =
+                        media_requests::Entity::find()
+                            .select_only()
+                            .column(media_requests::Column::Id)
+                            .column(media_requests::Column::UserId)
+                            .column(media_requests::Column::Status)
+                            .filter(media_requests::Column::MediaItemId.eq(item.id))
+                            .into_tuple()
+                            .all(tx)
+                            .await?;
 
                     let targets = version_targets::Entity::find()
                         .filter(version_targets::Column::MediaItemId.eq(item.id))
@@ -149,7 +179,7 @@ impl TargetService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>(())
+                    Ok::<_, CoreError>(parse_affected_requests(affected_req_rows))
                 })
             })
             .await?;
@@ -158,9 +188,21 @@ impl TargetService {
             media_item_id: id,
             reason: "media.deleted".to_string(),
         });
+        for (request_id, user_id, status) in affected_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
         Ok(())
     }
 
+    /// Deletes a single `version_targets` row (and its parent `media_items` row when no sibling
+    /// targets remain), optionally deleting files on disk and recording an import exclusion.
+    ///
+    /// Side effects: enqueues media-server refresh + notification outbox events in-TX and
+    /// publishes `DomainEvent::MediaUpdated` + `DomainEvent::RequestUpdated` post-commit.
     pub async fn delete_target(
         &self,
         id: VersionTargetId,
@@ -188,7 +230,7 @@ impl TargetService {
             delete_disk_files(&mm_cfg, deletions).await?;
         }
 
-        let media_item_id = self
+        let (media_item_id, affected_requests) = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
@@ -221,6 +263,17 @@ impl TargetService {
                         .map(|m| m.title.clone())
                         .unwrap_or_else(|| format!("Media #{item_id}"));
 
+                    let mut affected_req_rows: Vec<(i64, String, String)> =
+                        media_requests::Entity::find()
+                            .select_only()
+                            .column(media_requests::Column::Id)
+                            .column(media_requests::Column::UserId)
+                            .column(media_requests::Column::Status)
+                            .filter(media_requests::Column::VersionTargetId.eq(id.as_i64()))
+                            .into_tuple()
+                            .all(tx)
+                            .await?;
+
                     if add_import_exclusion
                         && let Some(ref item) = item_opt
                     {
@@ -236,6 +289,17 @@ impl TargetService {
                         .count(tx)
                         .await?;
                     if remaining == 0 {
+                        let media_req_rows: Vec<(i64, String, String)> =
+                            media_requests::Entity::find()
+                                .select_only()
+                                .column(media_requests::Column::Id)
+                                .column(media_requests::Column::UserId)
+                                .column(media_requests::Column::Status)
+                                .filter(media_requests::Column::MediaItemId.eq(item_id))
+                                .into_tuple()
+                                .all(tx)
+                                .await?;
+                        affected_req_rows.extend(media_req_rows);
                         media_items::Entity::delete_by_id(item_id).exec(tx).await?;
                     }
 
@@ -277,7 +341,10 @@ impl TargetService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>(MediaItemId::new(item_id))
+                    Ok::<_, CoreError>((
+                        MediaItemId::new(item_id),
+                        parse_affected_requests(affected_req_rows),
+                    ))
                 })
             })
             .await?;
@@ -286,6 +353,13 @@ impl TargetService {
             media_item_id,
             reason: "target.deleted".to_string(),
         });
+        for (request_id, user_id, status) in affected_requests {
+            self.events.publish(DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            });
+        }
         Ok(())
     }
 
@@ -450,4 +524,23 @@ pub(super) async fn delete_disk_files(
     })
     .await
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk deletion task failed: {e}")))?
+}
+
+fn parse_affected_requests(
+    rows: Vec<(i64, String, String)>,
+) -> Vec<(MediaRequestId, UserId, RequestStatus)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (req_id, uid_raw, status_raw) in rows {
+        if !seen.insert(req_id) {
+            continue;
+        }
+        if let (Ok(user_id), Ok(status)) = (
+            UserId::from_str(&uid_raw),
+            RequestStatus::from_str(&status_raw),
+        ) {
+            out.push((MediaRequestId::new(req_id), user_id, status));
+        }
+    }
+    out
 }
