@@ -27,7 +27,7 @@ use crate::media_fs::{
 };
 use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use super::{MAX_BATCH_INPUT, TargetService};
-use super::crud::{DiskFileDeletion, delete_disk_files};
+use super::delete::{DiskFileDeletion, delete_disk_files};
 use super::types::{MediaFileListFilter, MediaFileView, UpdateMediaFileInput, UpsertMediaFileInput};
 use super::validation::{clean_opt_len, model_to_media_file_view, validate_relative_file_path};
 

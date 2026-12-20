@@ -1,8 +1,11 @@
+mod bulk;
 mod crud;
+mod delete;
 mod exclusions;
 mod files;
 mod monitoring;
 mod relocation;
+mod relocation_disk;
 mod types;
 mod validation;
 

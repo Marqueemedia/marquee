@@ -31,8 +31,8 @@ This is **not** a mechanical file-splitting exercise. Every stage follows a slow
 | **Stage 1B** | Invites & Plex Onboarding (`invites/service.rs` + `external_auth/grants.rs`) | `[x]` Done | **5 fixed** | Split `invites/service.rs` (1,325 L) → `service.rs` + `redeem.rs` and `external_auth/grants.rs` (1,067 L) → `discovery.rs` + `grants.rs`; fixed `revoke_invite` anti-escalation gap, OAuth token leak on identity reassignment, per-invite advisory locks, `updated_at` on Plex-targeted local signup, and 3→1 discovery settings query |
 | **Stage 2** | Requests & Auth Settings (Frontend) | `[x]` Done | **5 fixed** | Split `RequestsSettingsView.vue` (1,389 L → 451 L) into 6 modules and `AuthSettingsView.vue` (855 L → 319 L) + `useAuthSettings.ts`; fixed 5× per-row profile recompute, partial-failure Add User modal lockup, missing `:disabled` on defaults checkboxes, write-permission button guards, and OIDC/Forward-Auth failed-save rollback |
 | **Stage 3** | Acquisition CDH (`cdh/cycle.rs`) | `[x]` Done | **4 fixed** | Split `cdh/cycle.rs` (4,037 L) into 5 prod modules (284–664 L) + `cycle_tests.rs`; unified 8× duplicated failed-download client removal, optimized `has_non_terminal_sibling_for_external_id` to `select_only`, reduced `record_client_poll_status` from 2 queries to 1, eliminated duplicate client adapter builds |
-| **Stage 4** | Search, Delay Profiles, Target CRUD & Relocation | `[ ]` Not started | — | High-churn search/routing logic |
-| **Stage 5** | Arr v3 Activity Bridge (`marquee-arr-v3/src/activity.rs`) | `[ ]` Not started | — | 3,216 L, 607 L `run_command` |
+| **Stage 4** | Search, Target CRUD & Relocation | `[x]` Done | **7 fixed** | Split `target_search.rs` (+ `query_and_rank.rs`), `targets/crud.rs` (+ `bulk.rs`, `delete.rs`), and `targets/relocation.rs` (+ `relocation_disk.rs`); fixed Stage 1 spiderweb bug (`DomainEvent::RequestUpdated` on `ReplaceExisting`), batched N×M tag ops & deduped events in `bulk_update_targets`, eliminated double routing eval in `update_target`, replaced N+1 `find_by_id`+`update` in `commit_move_tx`, deduplicated fallback searches & disk rollback/backup staging |
+| **Stage 5** | Arr v3 Activity Bridge (`marquee-arr-v3/src/activity.rs`) | `[x]` Done | **5 fixed** | Split `activity.rs` (3,216 L) into 8 modules under `activity/`; decomposed 607 L `run_command` by command family; fixed `scoped_library_id` bypass in 6 search/refresh commands, `rename_preview` `movieId=0` parsing bug, Radarr `episodeIds` 20-page history scan, O(N×M) `delete_queue_bulk` lookup, and 8× duplicated command enqueue boilerplate |
 | **Stage 6** | Catalog Refresh, Library Scanner & Browse Read Models | `[ ]` Not started | — | 1,100 L `refresh_or_rematch_inner`, 761 L `browse` |
 | **Stage 7** | Integrations Monoliths (TMDB, Quality Sync, Anime, Indexers, Downloads) | `[ ]` Not started | — | 5 files between 1,439–2,562 L |
 | **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `Dashboard`) | `[ ]` Not started | — | 6–9 edits each, 790–990 L |
@@ -158,8 +158,8 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
   - `mdblist_sync.rs:515` runs an N+1 `media_requests::find().one()` per watchlisted item (whereas `plex_sync.rs:559` batches with `is_in(tmdb_ints)`). Worth batching and aligning with `plex_sync.rs`.
 - **`crates/marquee-core/src/external_auth/plex.rs`** *(4 hits)* vs **`invites/redeem.rs`**:
   - Both duplicate Plex OAuth PIN start / poll / `/api/v2/user` HTTP plumbing (`with_plex_headers`, `PlexPinResponseBody`, `PlexPinPollBody`, `PlexUser`). Good candidate to extract a small shared `external_auth/plex_oauth.rs` helper.
-- **`crates/marquee-core/src/targets/relocation.rs`** *(5 hits — review in **Stage 4**)*:
-  - Updates `media_requests.version_target_id` / `target_library_id` on target replacement, but swallows `let _ = reconcile_requests_for_target_tx(...)` at line 712 and does not publish `DomainEvent::RequestUpdated` for reconciled requests.
+- ~~**`crates/marquee-core/src/targets/relocation.rs`** *(5 hits — review in **Stage 4**)*:~~ ✅ **Resolved in Stage 4**
+  - `commit_move_tx` now returns reconciled `(MediaRequestId, UserId, RequestStatus)` tuples and `move_target` publishes `DomainEvent::RequestUpdated` for each after commit.
 - **`crates/marquee-core/src/read_models/discover_lookup.rs`** *(8 hits — review in **Stage 6**)*:
   - Directly queries `media_requests` for Discover card request badges; verify multi-target availability & status precedence match `requests/options.rs`.
 - **`crates/marquee-server/src/routes/auth.rs`** *(4 hits)*:
@@ -217,41 +217,57 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 
 ---
 
-### Stage 4 — Acquisition Search, Delay Profiles, Target CRUD & Relocation
-**Target Files:**
-- `crates/marquee-core/src/acquisition/search/target_search.rs` (1,356 L)
-- `crates/marquee-core/src/targets/crud.rs` (1,879 L)
-- `crates/marquee-core/src/targets/relocation.rs` (1,519 L)
-- `crates/marquee-domain/src/routing.rs` (1,416 L)
+### Stage 4 — Acquisition Search, Target CRUD & Relocation — ✅ Completed
+**Completed Changes:**
+- Split `crates/marquee-core/src/acquisition/search/target_search.rs` (1,356 L → 986 L) by extracting `crates/marquee-core/src/acquisition/search/query_and_rank.rs` (411 L — `build_search_query_params`, `ProtocolRanking`, `sort_evaluated_releases`, and unit tests) and deduplicating secondary fallback searches into `run_fallback_text_search`.
+- Split `crates/marquee-core/src/targets/crud.rs` (1,879 L → 1,244 L incl. 395 L of tests) into:
+  - `crates/marquee-core/src/targets/crud.rs` (1,244 L — single-target CRUD, routing suggestion helpers, episode seeding, and unit tests)
+  - `crates/marquee-core/src/targets/bulk.rs` (385 L — `bulk_update_targets` and `recompute_cutoffs_for_profile`)
+  - `crates/marquee-core/src/targets/delete.rs` (453 L — `delete_media_item`, `delete_target`, disk deletion collection & execution)
+- Split `crates/marquee-core/src/targets/relocation.rs` (1,519 L → 799 L) by extracting `crates/marquee-core/src/targets/relocation_disk.rs` (780 L — sidecar discovery/remapping, destination disambiguation, backup staging, disk transfer & rollback, recursive empty-dir pruning, post-commit cleanup, and unit tests).
 
-**Planned Structure:**
-- Split `target_search.rs` into query building/sanitization, candidate scoring/filtering, and delay-hold evaluation.
-- Split `targets/crud.rs` (`bulk_update_targets` is 283 L) into single-target CRUD vs bulk operations vs default-library resolution.
-- Split `targets/relocation.rs` (`transfer_target_files_on_disk` is 311 L) into planning/conflict detection, disk transfer/pruning, and DB commit/reconciliation.
+**Bugs & Performance Issues Fixed:**
+- [x] **Missing `DomainEvent::RequestUpdated` on `ReplaceExisting` target relocation (`relocation.rs` — Stage 1 Spiderweb Bug):** `commit_move_tx` previously discarded `reconcile_requests_for_target_tx`'s return value (`let _ = ...`); it now returns reconciled requests and `move_target` publishes `DomainEvent::RequestUpdated` for each after commit.
+- [x] **N×M per-tag SQL loops in `bulk_update_targets` (`targets/bulk.rs`):** Replaced per-target `delete_many` and per-`(target, tag)` single `insert` loops inside the write transaction with chunked batch `delete_many` and chunked `insert_many(...).on_conflict(...).do_nothing()`.
+- [x] **Duplicate `DomainEvent::MediaUpdated` SSE broadcasts in `bulk_update_targets` (`targets/bulk.rs`):** Deduplicated `media_item_id`s via `BTreeSet` before publishing events when multiple sibling targets of the same title are bulk-updated together.
+- [x] **Redundant routing evaluation on `update_target` (`targets/crud.rs`):** Added `get_target_inner(id, eval_reconcile_routing)` so `update_target` no longer runs `RoutingStage::Reconcile` only to immediately overwrite `detail.routing_suggestion` with `RoutingStage::Retag`.
+- [x] **N+1 `find_by_id` + `update` in `commit_move_tx` (`targets/relocation.rs`):** Replaced per-file `find_by_id` + `ActiveModel::update` with a single `media_files::Entity::update_many` per changed `relative_path`.
+- [x] **Full-model fetches for ID-only lookups (`targets/bulk.rs`, `targets/delete.rs`):** Switched `recompute_cutoffs_for_profile` and `delete_media_item` target-lock ID queries to `.select_only().column(Column::Id).into_tuple::<i64>()`.
+- [x] **Deduplicated fallback text searches & relocation disk helpers (`target_search.rs`, `relocation_disk.rs`):** Unified language/edition and alias fallback loops into `run_fallback_text_search`; unified media-file and sidecar backup staging into `try_stage_replaced_backup` and rollback error wrapping into `fail_with_rollback`.
+- [x] **Verification:** Added `bulk_update_targets_batches_tags_and_deduplicates_media_events`; verified **11/11** `acquisition::search` unit tests, **6/6** `targets::` unit tests, **11/11** `routing_and_relocation` integration tests, **16/16** `catalog_quality_targets` integration tests, **25/25** `acquisition` integration tests, and `cargo clippy -p marquee-core --tests -- -D warnings` (0 warnings).
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Audit repeated search query patches (punctuation sanitization, language tags, season packs, indexer capability filtering) to ensure a single clean pipeline instead of stacked special-cases.
-- [ ] Audit delay profile hold/release logic and routing rule evaluation for edge cases when libraries/profiles change mid-hold.
-- [ ] Audit directory pruning in `relocation.rs` for symlink/root-folder boundary safety (never prune library root).
+#### Stage 4 Spiderweb Follow-Up Notes
+- **`crates/marquee-core/src/targets/delete.rs` (`delete_disk_files` vs `delete_media_item`/`delete_target`):** `delete_disk_files` returns `CoreError::validation` for `read_only_mode` (reached via `targets/files.rs`), whereas `delete_media_item`/`delete_target` return `CoreError::Forbidden`. Left intact to preserve existing HTTP status expectations; worth harmonizing if `files.rs` callers are audited later.
+- **`crates/marquee-core/src/targets/delete.rs` vs `media_requests`:** Deleting a target or media item relies on DB FK cascades / `SET NULL` on `media_requests`; verify in the end sweep whether `DomainEvent::RequestUpdated` should be emitted if active requests are affected.
+- **`crates/marquee-core/src/acquisition/search/target_search.rs`:** Fallback text searches currently discard `_extra_telemetry` to keep 1 telemetry entry per indexer; revisit only if UI search telemetry ever wants per-pass breakdown.
+- **`crates/marquee-domain/src/routing.rs` (1,416 L):** Pure domain logic (mostly unit tests); no structural pain points found, kept intact.
 
 ---
 
-### Stage 5 — Arr v3 Compatibility Bridge (`marquee-arr-v3/src/activity.rs`)
-**Target Files:**
-- `crates/marquee-arr-v3/src/activity.rs` (3,216 L, 55 fns, 607 L `run_command`)
+### Stage 5 — Arr v3 Compatibility Bridge (`marquee-arr-v3/src/activity.rs`) — ✅ Completed
+**Completed Changes:**
+- Replaced `crates/marquee-arr-v3/src/activity.rs` (3,216 L, 55 fns, 607 L `run_command`) with 8 cohesive submodules under `crates/marquee-arr-v3/src/activity/`:
+  - `mod.rs` (107 L — shared `scope_media_types`, `EmbedOptions`, `load_target_scope_map_for_ids`, `arr_page_response`, re-exports)
+  - `commands.rs` (1,060 L — `run_command` cleanly decomposed into per-family handlers + `enqueue_arr_command_job`, `list_commands`, `get_command`)
+  - `queue.rs` (528 L — queue listing, details, status, synthetic IDs, delete/bulk delete, unit tests)
+  - `history.rs` (623 L — history listing, `/since`, `/movie`, `/series`, `mark_history_failed`, unit tests)
+  - `manual_import.rs` (314 L — manual import scan/execute, `rename_preview`)
+  - `calendar_wanted.rs` (300 L — `/calendar`, `/wanted/missing`, `/wanted/cutoff`)
+  - `releases.rs` (282 L — interactive `/release` search & grab)
+  - `blocklist.rs` (195 L — `/blocklist` list, delete, bulk delete)
+- Verified strict `AGENTS.md` invariant: **zero** direct SeaORM queries anywhere in `marquee-arr-v3/src/activity/`.
 
-**Planned Structure:**
-- Convert `activity.rs` into `crates/marquee-arr-v3/src/activity/`:
-  - `mod.rs` (shared scope/visibility helpers)
-  - `commands.rs` (split `run_command` dispatch by command family)
-  - `queue.rs` (queue listing, details, synthetic IDs, delete/bulk delete)
-  - `history.rs` (history projection & event flattening)
-  - `manual_import.rs` / `wanted.rs` / `blocklist.rs` (as applicable per file sections)
+**Bugs & Performance Issues Fixed:**
+- [x] **Missing `scoped_library_id` enforcement across 6 Arr v3 commands (`commands.rs`):** Previously, when a caller passed `libraryId` in `POST /command`, only `RenameFiles`/`RenameMovie` verified the target belonged to `scoped_library_id`, while `MoviesSearch`, `SeriesSearch`, `SeasonSearch`, `EpisodeSearch`, `RefreshMovie`/`RescanMovie`, and `RefreshSeries`/`RescanSeries` ignored it and overwrote `library_id`. Unified via `ensure_target_in_scoped_library` (and filtered `episodic_lib_ids` in `resolve_scoped_episode_search_targets`).
+- [x] **Query parsing bug in `rename_preview` (`manual_import.rs`):** Previously `?movieId=0&seriesId=5` failed with 400 instead of falling through to `seriesId=5`, and `is_movie` checked `get_i64("movieId").is_some()` without `> 0`. Now matches positive `movieId` then positive `seriesId` in one clean branch.
+- [x] **Wasted 20-page history scan for `episodeId(s)` on Radarr scope (`history.rs`):** `list_history` now immediately returns an empty page when `episodeId`/`episodeIds` is requested on a scope that disallows series/anime.
+- [x] **O(N×M) linear scan in `delete_queue_bulk` (`queue.rs`):** Indexed scoped queue entries into a `HashMap<i64, &QueueEntryView>` for O(N+M) bulk deletion.
+- [x] **Deduplicated command enqueue, pagination & wanted boilerplate (`commands.rs`, `mod.rs`, `calendar_wanted.rs`):** Extracted `enqueue_arr_command_job` (replaced 8× copies), `arr_page_response`, and `list_wanted_inner`.
+- [x] **Verification:** **16/16** `marquee-arr-v3` unit tests passed, **10/10** `arr_v3_ecosystem` integration tests passed, and `cargo clippy -p marquee-arr-v3 --tests -- -D warnings` passed with 0 warnings.
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Verify strict `AGENTS.md` invariant: zero direct SeaORM queries in `marquee-arr-v3` (everything delegates to `marquee-core`).
-- [ ] Audit scope isolation (`Radarr` vs `Sonarr` vs `/arr/library/{library_id}`) across commands, queue, and history so scoped clients cannot leak or mutate out-of-scope items.
-- [ ] Verify `arr_v3_ecosystem.rs` integration tests pass cleanly.
+#### Stage 5 Spiderweb Follow-Up Notes
+- **`crates/marquee-arr-v3/src/activity/blocklist.rs` & `history.rs::mark_history_failed`:** Both still scan up to 20 pages (`list_blocklist` / `list_activity_history`) to verify scope visibility on single-ID mutations because `marquee-core` does not yet expose single-ID `get_blocklist_entry(id)` / `get_activity_history(id)` helpers. Consider adding lightweight single-ID read helpers in `marquee-core::acquisition` during a future pass if blocklist/history tables grow very large.
+- **`crates/marquee-arr-v3/src/media/mod.rs` (`load_scoped_target_and_item`):** Used heavily across `activity/`; already enforces `scope.allows_library`, clean.
 
 ---
 

@@ -1,0 +1,385 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::Utc;
+use marquee_db::entities::{root_folders, version_target_tags, version_targets};
+use marquee_db::rollups::{
+    load_domain_quality_profile_in_tx, recompute_target_rollups_with_options,
+};
+use marquee_domain::quality::QualityProfile;
+use marquee_domain::{MediaItemId, QualityProfileId, VersionTargetId};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
+
+use crate::error::CoreError;
+use crate::events::DomainEvent;
+
+use super::types::{BulkUpdateTargetsInput, VersionTargetSummary};
+use super::validation::{
+    dedup_tag_ids, ensure_folder_within_root, load_targets_tags_map, model_to_target_summary,
+    validate_label, verify_tags_exist,
+};
+use super::{CUTOFF_RECOMPUTE_CHUNK_SIZE, MAX_BATCH_INPUT, TargetService};
+
+const SQL_IN_CHUNK_SIZE: usize = 500;
+const BULK_ROLLUP_CHUNK_SIZE: usize = 20;
+
+impl TargetService {
+    pub async fn bulk_update_targets(
+        &self,
+        input: BulkUpdateTargetsInput,
+    ) -> Result<Vec<VersionTargetSummary>, CoreError> {
+        let target_ids: Vec<i64> = input
+            .target_ids
+            .into_iter()
+            .map(VersionTargetId::as_i64)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if target_ids.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("target_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("target_ids"),
+            ));
+        }
+
+        let add_tags = dedup_tag_ids(input.add_tag_ids);
+        let remove_tags = dedup_tag_ids(input.remove_tag_ids);
+        if add_tags.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("add_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("add_tag_ids"),
+            ));
+        }
+        if remove_tags.len() > MAX_BATCH_INPUT {
+            return Err(CoreError::validation(
+                format!("remove_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
+                Some("remove_tag_ids"),
+            ));
+        }
+
+        let clean_label = input.label.as_deref().map(validate_label).transpose()?;
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let now = Utc::now().fixed_offset();
+        let rescore_files = input.quality_profile_id.is_some();
+
+        // Phase 1: commit target metadata and tag updates in a single fast write_tx
+        // (without holding the SQLite writer lock across 500 rollup recomputations).
+        let updated_targets_with_profiles: Vec<(i64, Option<i64>)> = self
+            .db
+            .write_tx(|tx| {
+                let target_ids = target_ids.clone();
+                let add_tags = add_tags.clone();
+                let remove_tags = remove_tags.clone();
+                let clean_label = clean_label.clone();
+                Box::pin(async move {
+                    verify_tags_exist(tx, &add_tags).await?;
+
+                    let rf_row = if let Some(rfid) = input.root_folder_id {
+                        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
+                            .one(tx)
+                            .await?
+                        else {
+                            return Err(CoreError::NotFound(format!(
+                                "Root folder {} not found",
+                                rfid.as_i64()
+                            )));
+                        };
+                        Some(rf)
+                    } else {
+                        None
+                    };
+
+                    if let Some(Some(new_pid)) = input.quality_profile_id {
+                        let exists = load_domain_quality_profile_in_tx(tx, new_pid)
+                            .await?
+                            .is_some();
+                        if !exists {
+                            return Err(CoreError::validation(
+                                "Referenced quality profile does not exist",
+                                Some("quality_profile_id"),
+                            ));
+                        }
+                    }
+
+                    let mut targets = Vec::with_capacity(target_ids.len());
+                    for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                        let mut batch = version_targets::Entity::find()
+                            .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                            .all(tx)
+                            .await?;
+                        targets.append(&mut batch);
+                    }
+                    if targets.len() != target_ids.len() {
+                        return Err(CoreError::NotFound(
+                            "One or more version targets do not exist".to_string(),
+                        ));
+                    }
+                    if let Some(ref rf) = rf_row {
+                        for t in &targets {
+                            if t.library_id != rf.library_id {
+                                return Err(CoreError::validation(
+                                    "Bulk root_folder_id does not belong to every selected target's library",
+                                    Some("root_folder_id"),
+                                ));
+                            }
+                            ensure_folder_within_root(&t.folder_path, &rf.path)?;
+                        }
+                    }
+                    if let Some(ref new_label) = clean_label {
+                        // Guard against duplicate (library_id, media_item_id, label) within the
+                        // selected batch AND against unselected sibling targets in the same library.
+                        let mut batch_keys: HashSet<(i64, i64)> =
+                            HashSet::with_capacity(targets.len());
+                        for t in &targets {
+                            if !batch_keys.insert((t.library_id, t.media_item_id)) {
+                                return Err(CoreError::Conflict(format!(
+                                    "Cannot assign version label '{new_label}' to multiple selected versions of the same title in the same library"
+                                )));
+                            }
+                        }
+                        let selected_set: HashSet<i64> = target_ids.iter().copied().collect();
+                        let media_ids: Vec<i64> = targets
+                            .iter()
+                            .map(|t| t.media_item_id)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        for media_chunk in media_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                            let existing_same_label = version_targets::Entity::find()
+                                .filter(
+                                    version_targets::Column::MediaItemId.is_in(media_chunk.to_vec()),
+                                )
+                                .filter(version_targets::Column::Label.eq(new_label))
+                                .all(tx)
+                                .await?;
+                            for sibling in existing_same_label {
+                                if !selected_set.contains(&sibling.id)
+                                    && batch_keys
+                                        .contains(&(sibling.library_id, sibling.media_item_id))
+                                {
+                                    return Err(CoreError::Conflict(format!(
+                                        "A version target with label '{new_label}' already exists for one of the selected titles in its library"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+
+                    let mut pairs = Vec::with_capacity(targets.len());
+                    for t in targets {
+                        let tid = t.id;
+                        let effective_pid = match input.quality_profile_id {
+                            Some(opt) => opt.map(QualityProfileId::as_i64),
+                            None => t.quality_profile_id,
+                        };
+                        let mut active: version_targets::ActiveModel = t.into();
+                        if let Some(ref new_label) = clean_label {
+                            active.label = Set(new_label.clone());
+                        }
+                        if let Some(m) = input.monitored {
+                            active.monitored = Set(m);
+                        }
+                        if let Some(opt_pid) = input.quality_profile_id {
+                            active.quality_profile_id = Set(opt_pid.map(QualityProfileId::as_i64));
+                        }
+                        if let Some(rfid) = input.root_folder_id {
+                            active.root_folder_id = Set(rfid.as_i64());
+                        }
+                        if let Some(avail) = input.minimum_availability {
+                            active.minimum_availability = Set(avail.as_str().to_string());
+                        }
+                        active.updated_at = Set(now);
+                        active.update(tx).await?;
+                        pairs.push((tid, effective_pid));
+                    }
+
+                    // Batch tag removals across all selected targets instead of per-target DELETEs.
+                    if !remove_tags.is_empty() {
+                        let rm_raw: Vec<i64> = remove_tags.iter().map(|tg| tg.as_i64()).collect();
+                        for tid_chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                            for rm_chunk in rm_raw.chunks(SQL_IN_CHUNK_SIZE) {
+                                version_target_tags::Entity::delete_many()
+                                    .filter(
+                                        version_target_tags::Column::VersionTargetId
+                                            .is_in(tid_chunk.to_vec()),
+                                    )
+                                    .filter(
+                                        version_target_tags::Column::TagId.is_in(rm_chunk.to_vec()),
+                                    )
+                                    .exec(tx)
+                                    .await?;
+                            }
+                        }
+                    }
+
+                    // Batch tag additions across all selected targets instead of N×M single INSERTs.
+                    if !add_tags.is_empty() {
+                        let mut tag_models =
+                            Vec::with_capacity(target_ids.len().saturating_mul(add_tags.len()));
+                        for &tid in &target_ids {
+                            for tag_id in &add_tags {
+                                tag_models.push(version_target_tags::ActiveModel {
+                                    version_target_id: Set(tid),
+                                    tag_id: Set(tag_id.as_i64()),
+                                });
+                            }
+                        }
+                        for chunk in tag_models.chunks(MAX_BATCH_INPUT) {
+                            match version_target_tags::Entity::insert_many(chunk.to_vec())
+                                .on_conflict(
+                                    OnConflict::columns([
+                                        version_target_tags::Column::VersionTargetId,
+                                        version_target_tags::Column::TagId,
+                                    ])
+                                    .do_nothing()
+                                    .to_owned(),
+                                )
+                                .exec(tx)
+                                .await
+                            {
+                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    }
+
+                    Ok::<_, CoreError>(pairs)
+                })
+            })
+            .await?;
+
+        // Phase 2: recompute target rollups in small chunked write_tx batches so other writers
+        // can interleave cleanly on SQLite.
+        for chunk in updated_targets_with_profiles.chunks(BULK_ROLLUP_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let ruleset = Arc::clone(&ruleset);
+            self.db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> =
+                            HashMap::new();
+                        for (tid, effective_pid) in chunk_vec {
+                            let profile_opt = if let Some(pid) = effective_pid {
+                                if let Some(cached) = profiles_by_id.get(&pid) {
+                                    cached.as_ref()
+                                } else {
+                                    let loaded = load_domain_quality_profile_in_tx(
+                                        tx,
+                                        QualityProfileId::new(pid),
+                                    )
+                                    .await?;
+                                    profiles_by_id.insert(pid, loaded);
+                                    profiles_by_id.get(&pid).and_then(|o| o.as_ref())
+                                }
+                            } else {
+                                None
+                            };
+                            recompute_target_rollups_with_options(
+                                tx,
+                                VersionTargetId::new(tid),
+                                profile_opt,
+                                Some(ruleset.as_ref()),
+                                rescore_files,
+                            )
+                            .await?;
+                        }
+                        Ok::<(), CoreError>(())
+                    })
+                })
+                .await?;
+        }
+
+        let updated_ids: Vec<i64> = updated_targets_with_profiles
+            .into_iter()
+            .map(|(tid, _)| tid)
+            .collect();
+        let read_conn = self.db.read().conn();
+        let mut rows = Vec::with_capacity(updated_ids.len());
+        for chunk in updated_ids.chunks(SQL_IN_CHUNK_SIZE) {
+            let mut batch = version_targets::Entity::find()
+                .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
+                .order_by_asc(version_targets::Column::Id)
+                .all(read_conn)
+                .await?;
+            rows.append(&mut batch);
+        }
+        rows.sort_by_key(|r| r.id);
+        let mut tags_map = load_targets_tags_map(read_conn, &rows).await?;
+        let unique_media_ids: BTreeSet<i64> = rows.iter().map(|r| r.media_item_id).collect();
+        for media_id in unique_media_ids {
+            self.events.publish(DomainEvent::MediaUpdated {
+                media_item_id: MediaItemId::new(media_id),
+                reason: "target.bulk_updated".to_string(),
+            });
+        }
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let tags = tags_map.remove(&r.id).unwrap_or_default();
+                model_to_target_summary(r, tags)
+            })
+            .collect())
+    }
+
+    pub async fn recompute_cutoffs_for_profile(
+        &self,
+        profile_id: QualityProfileId,
+    ) -> Result<usize, CoreError> {
+        let ruleset = self.quality.compiled_ruleset().await?;
+        let target_ids: Vec<i64> = version_targets::Entity::find()
+            .select_only()
+            .column(version_targets::Column::Id)
+            .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+            .order_by_asc(version_targets::Column::Id)
+            .into_tuple()
+            .all(self.db.read().conn())
+            .await?;
+
+        let mut updated = 0usize;
+        for chunk in target_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
+            let chunk_vec = chunk.to_vec();
+            let ruleset = Arc::clone(&ruleset);
+            let chunk_updated = self
+                .db
+                .write_tx(|tx| {
+                    Box::pin(async move {
+                        let Some(profile) =
+                            load_domain_quality_profile_in_tx(tx, profile_id).await?
+                        else {
+                            return Ok::<_, CoreError>(0);
+                        };
+                        let targets = version_targets::Entity::find()
+                            .filter(version_targets::Column::Id.is_in(chunk_vec))
+                            .filter(
+                                version_targets::Column::QualityProfileId.eq(profile_id.as_i64()),
+                            )
+                            .all(tx)
+                            .await?;
+                        let mut count = 0usize;
+                        for t in targets {
+                            recompute_target_rollups_with_options(
+                                tx,
+                                VersionTargetId::new(t.id),
+                                Some(&profile),
+                                Some(ruleset.as_ref()),
+                                true,
+                            )
+                            .await?;
+                            count += 1;
+                        }
+                        Ok::<_, CoreError>(count)
+                    })
+                })
+                .await?;
+            updated += chunk_updated;
+        }
+
+        Ok(updated)
+    }
+}

@@ -1,5 +1,6 @@
 mod auto_sweep;
 mod matching;
+mod query_and_rank;
 mod rss_sync;
 mod target_search;
 

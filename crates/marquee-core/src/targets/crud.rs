@@ -1,24 +1,21 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use marquee_domain::naming::MediaManagementConfig;
-use marquee_domain::quality::QualityProfile;
 use marquee_domain::{
-    CollisionLevel, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId, QueueClass,
-    RootFolderId, RoutingMode, RoutingRuleId, RoutingStage, SourceKind, VersionTargetId,
+    CollisionLevel, GenreId, MediaItemId, MediaType, QualityProfileId, QueueClass, RootFolderId,
+    RoutingMode, RoutingRuleId, RoutingStage, SourceKind, VersionTargetId,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
-use serde_json::json;
 
 use marquee_db::entities::{
-    episodes, libraries, library_default_tags, media_files, media_item_genres, media_items,
-    root_folders, version_target_episodes, version_target_tags, version_targets,
+    episodes, libraries, library_default_tags, media_item_genres, media_items, root_folders,
+    version_target_episodes, version_target_tags, version_targets,
 };
 use marquee_db::rollups::{
     load_domain_quality_profile_in_tx, recompute_target_rollups,
@@ -31,20 +28,13 @@ use crate::error::{CoreError, is_foreign_key_violation, is_unique_violation};
 use crate::events::DomainEvent;
 use crate::jobs::{EnqueueJobRequest, target_move_dedup_key};
 use crate::media_fs::{
-    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-    create_dir_all_with_perms, ensure_within_root, hash_dedup_key, load_media_management_config,
-    move_to_recycle_bin, prune_empty_dirs_up_to, resolve_target_base_dir, resolve_target_dir,
+    create_dir_all_with_perms, load_media_management_config, resolve_target_dir,
 };
-use crate::outbox::{MEDIA_SERVER_REFRESH_DEBOUNCE_SECS, OutboxDispatcher, OutboxEventInput};
 use crate::routing::{EvaluateRoutingInput, RoutingSuggestion};
-use super::{CUTOFF_RECOMPUTE_CHUNK_SIZE, JOB_TARGET_MOVE, MAX_BATCH_INPUT, TargetService};
-
-const SQL_IN_CHUNK_SIZE: usize = 500;
-const BULK_ROLLUP_CHUNK_SIZE: usize = 20;
-use super::exclusions::record_import_exclusion_in_tx;
+use super::{JOB_TARGET_MOVE, MAX_BATCH_INPUT, TargetService};
 use super::types::{
-    BulkUpdateTargetsInput, CreateVersionTargetInput, MoveCollisionAction, MoveTargetRequest,
-    TargetListFilter, UpdateVersionTargetInput, VersionTargetDetail, VersionTargetSummary,
+    CreateVersionTargetInput, MoveCollisionAction, MoveTargetRequest, TargetListFilter,
+    UpdateVersionTargetInput, VersionTargetDetail, VersionTargetSummary,
 };
 use super::validation::{
     clean_opt_len, dedup_tag_ids, ensure_folder_within_root, load_target_episodes,
@@ -331,6 +321,14 @@ impl TargetService {
     }
 
     pub async fn get_target(&self, id: VersionTargetId) -> Result<VersionTargetDetail, CoreError> {
+        self.get_target_inner(id, true).await
+    }
+
+    async fn get_target_inner(
+        &self,
+        id: VersionTargetId,
+        eval_reconcile_routing: bool,
+    ) -> Result<VersionTargetDetail, CoreError> {
         let conn = self.db.read().conn();
         let Some(row) = version_targets::Entity::find_by_id(id.as_i64())
             .one(conn)
@@ -351,7 +349,7 @@ impl TargetService {
             episodes: ep_rows,
             routing_suggestion: None,
         };
-        if detail.summary.routing_mode == RoutingMode::Auto {
+        if eval_reconcile_routing && detail.summary.routing_mode == RoutingMode::Auto {
             detail.routing_suggestion = self
                 .evaluate_routing_suggestion_readonly(
                     id,
@@ -630,11 +628,11 @@ impl TargetService {
             reason: "target.updated".to_string(),
         });
 
-        let mut detail = self.get_target(id).await?;
-
         let routing_trigger = clean_tags.is_some()
             || input.quality_profile_id.is_some()
             || input.edition.is_some();
+        let mut detail = self.get_target_inner(id, !routing_trigger).await?;
+
         if routing_trigger && detail.summary.routing_mode == RoutingMode::Auto {
             detail.routing_suggestion = self
                 .evaluate_retag_routing_suggestion(id, media_item_id, &detail)
@@ -795,646 +793,6 @@ impl TargetService {
 
         Ok(Some(suggestion))
     }
-
-    pub async fn delete_media_item(
-        &self,
-        id: MediaItemId,
-        delete_files: bool,
-        add_import_exclusion: bool,
-    ) -> Result<(), CoreError> {
-        let now = Utc::now().fixed_offset();
-        let target_ids_to_lock: Vec<VersionTargetId> = version_targets::Entity::find()
-            .filter(version_targets::Column::MediaItemId.eq(id.as_i64()))
-            .all(self.db.read().conn())
-            .await?
-            .into_iter()
-            .map(|t| VersionTargetId::new(t.id))
-            .collect();
-        let _target_locks = self.target_locks.lock_targets(target_ids_to_lock).await;
-
-        let disk_plan = if delete_files {
-            let mm_cfg = load_media_management_config(&self.config_store).await?;
-            if mm_cfg.read_only_mode {
-                return Err(CoreError::Forbidden(
-                    "Read-Only Safe Mode is enabled; deleting media files from disk is blocked"
-                        .to_string(),
-                ));
-            }
-            let deletions = self.collect_disk_deletions_for_media(id).await?;
-            Some((mm_cfg, deletions))
-        } else {
-            None
-        };
-
-        if let Some((mm_cfg, deletions)) = disk_plan {
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
-
-        self.db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let Some(item) = media_items::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Media item {} not found",
-                            id.as_i64()
-                        )));
-                    };
-
-                    let targets = version_targets::Entity::find()
-                        .filter(version_targets::Column::MediaItemId.eq(item.id))
-                        .all(tx)
-                        .await?;
-                    let rf_ids: Vec<i64> = targets
-                        .iter()
-                        .map(|t| t.root_folder_id)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
-                    for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                        for rf in root_folders::Entity::find()
-                            .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
-                            .all(tx)
-                            .await?
-                        {
-                            rf_map.insert(rf.id, rf.path);
-                        }
-                    }
-
-                    if add_import_exclusion {
-                        record_import_exclusion_in_tx(tx, &item, now).await?;
-                    }
-
-                    media_items::Entity::delete_by_id(item.id).exec(tx).await?;
-
-                    for t in &targets {
-                        if let Some(root_str) = rf_map.get(&t.root_folder_id)
-                            && let Ok((target_dir, _)) =
-                                resolve_target_base_dir(Path::new(root_str), &t.folder_path)
-                        {
-                            let path_str = target_dir.to_string_lossy().to_string();
-                            OutboxDispatcher::enqueue_in_tx_debounced(
-                                tx,
-                                OutboxEventInput {
-                                    topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                    dedup_key: Some(hash_dedup_key("ms_refresh:delete", &path_str)),
-                                    payload: json!({
-                                        "event": "delete",
-                                        "library_id": LibraryId::new(t.library_id),
-                                        "media_item_id": MediaItemId::new(item.id),
-                                        "version_target_id": VersionTargetId::new(t.id),
-                                        "path": path_str,
-                                    }),
-                                },
-                                MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
-                            )
-                            .await?;
-                        }
-                    }
-
-                    OutboxDispatcher::enqueue_in_tx(
-                        tx,
-                        OutboxEventInput {
-                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                            dedup_key: None,
-                            payload: json!({
-                                "event": "delete",
-                                "title": item.title,
-                                "message": format!("Deleted '{}' from library", item.title),
-                                "media_item_id": MediaItemId::new(item.id),
-                                "delete_files": delete_files,
-                            }),
-                        },
-                    )
-                    .await?;
-
-                    Ok::<_, CoreError>(())
-                })
-            })
-            .await?;
-
-        self.events.publish(DomainEvent::MediaUpdated {
-            media_item_id: id,
-            reason: "media.deleted".to_string(),
-        });
-        Ok(())
-    }
-
-    pub async fn delete_target(
-        &self,
-        id: VersionTargetId,
-        delete_files: bool,
-        add_import_exclusion: bool,
-    ) -> Result<(), CoreError> {
-        let now = Utc::now().fixed_offset();
-        let _target_lock = self.target_locks.lock_target(id).await;
-
-        let disk_plan = if delete_files {
-            let mm_cfg = load_media_management_config(&self.config_store).await?;
-            if mm_cfg.read_only_mode {
-                return Err(CoreError::Forbidden(
-                    "Read-Only Safe Mode is enabled; deleting media files from disk is blocked"
-                        .to_string(),
-                ));
-            }
-            let deletions = self.collect_disk_deletions_for_target(id).await?;
-            Some((mm_cfg, deletions))
-        } else {
-            None
-        };
-
-        if let Some((mm_cfg, deletions)) = disk_plan {
-            delete_disk_files(&mm_cfg, deletions).await?;
-        }
-
-        let media_item_id = self
-            .db
-            .write_tx(|tx| {
-                Box::pin(async move {
-                    let Some(target) = version_targets::Entity::find_by_id(id.as_i64())
-                        .one(tx)
-                        .await?
-                    else {
-                        return Err(CoreError::NotFound(format!(
-                            "Version target {} not found",
-                            id.as_i64()
-                        )));
-                    };
-                    let item_id = target.media_item_id;
-                    let target_library_id = target.library_id;
-                    let target_label = target.label.clone();
-                    let refresh_path = if let Some(rf) =
-                        root_folders::Entity::find_by_id(target.root_folder_id)
-                            .one(tx)
-                            .await?
-                    {
-                        resolve_target_base_dir(Path::new(&rf.path), &target.folder_path)
-                            .ok()
-                            .map(|(dir, _)| dir.to_string_lossy().to_string())
-                    } else {
-                        None
-                    };
-                    let item_opt = media_items::Entity::find_by_id(item_id).one(tx).await?;
-                    let item_title = item_opt
-                        .as_ref()
-                        .map(|m| m.title.clone())
-                        .unwrap_or_else(|| format!("Media #{item_id}"));
-
-                    if add_import_exclusion
-                        && let Some(ref item) = item_opt
-                    {
-                        record_import_exclusion_in_tx(tx, item, now).await?;
-                    }
-
-                    version_targets::Entity::delete_by_id(id.as_i64())
-                        .exec(tx)
-                        .await?;
-
-                    let remaining = version_targets::Entity::find()
-                        .filter(version_targets::Column::MediaItemId.eq(item_id))
-                        .count(tx)
-                        .await?;
-                    if remaining == 0 {
-                        media_items::Entity::delete_by_id(item_id).exec(tx).await?;
-                    }
-
-                    if let Some(ref path_str) = refresh_path {
-                        OutboxDispatcher::enqueue_in_tx_debounced(
-                            tx,
-                            OutboxEventInput {
-                                topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
-                                dedup_key: Some(hash_dedup_key("ms_refresh:delete", path_str)),
-                                payload: json!({
-                                    "event": "delete",
-                                    "library_id": LibraryId::new(target_library_id),
-                                    "media_item_id": MediaItemId::new(item_id),
-                                    "version_target_id": id,
-                                    "path": path_str,
-                                }),
-                            },
-                            MEDIA_SERVER_REFRESH_DEBOUNCE_SECS,
-                        )
-                        .await?;
-                    }
-                    OutboxDispatcher::enqueue_in_tx(
-                        tx,
-                        OutboxEventInput {
-                            topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
-                            dedup_key: None,
-                            payload: json!({
-                                "event": "delete",
-                                "title": item_title,
-                                "message": format!(
-                                    "Deleted '{}' ({}) from library",
-                                    item_title, target_label
-                                ),
-                                "media_item_id": MediaItemId::new(item_id),
-                                "version_target_id": id,
-                                "delete_files": delete_files,
-                            }),
-                        },
-                    )
-                    .await?;
-
-                    Ok::<_, CoreError>(MediaItemId::new(item_id))
-                })
-            })
-            .await?;
-
-        self.events.publish(DomainEvent::MediaUpdated {
-            media_item_id,
-            reason: "target.deleted".to_string(),
-        });
-        Ok(())
-    }
-
-    async fn collect_disk_deletions_for_media(
-        &self,
-        media_item_id: MediaItemId,
-    ) -> Result<Vec<DiskFileDeletion>, CoreError> {
-        let conn = self.db.read().conn();
-        if media_items::Entity::find_by_id(media_item_id.as_i64())
-            .one(conn)
-            .await?
-            .is_none()
-        {
-            return Err(CoreError::NotFound(format!(
-                "Media item {} not found",
-                media_item_id.as_i64()
-            )));
-        }
-        let targets = version_targets::Entity::find()
-            .filter(version_targets::Column::MediaItemId.eq(media_item_id.as_i64()))
-            .all(conn)
-            .await?;
-        collect_disk_deletions_for_targets(conn, &targets).await
-    }
-
-    async fn collect_disk_deletions_for_target(
-        &self,
-        target_id: VersionTargetId,
-    ) -> Result<Vec<DiskFileDeletion>, CoreError> {
-        let conn = self.db.read().conn();
-        let Some(target) = version_targets::Entity::find_by_id(target_id.as_i64())
-            .one(conn)
-            .await?
-        else {
-            return Err(CoreError::NotFound(format!(
-                "Version target {} not found",
-                target_id.as_i64()
-            )));
-        };
-        collect_disk_deletions_for_targets(conn, &[target]).await
-    }
-
-    pub async fn bulk_update_targets(
-        &self,
-        input: BulkUpdateTargetsInput,
-    ) -> Result<Vec<VersionTargetSummary>, CoreError> {
-        let target_ids: Vec<i64> = input
-            .target_ids
-            .into_iter()
-            .map(VersionTargetId::as_i64)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if target_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if target_ids.len() > MAX_BATCH_INPUT {
-            return Err(CoreError::validation(
-                format!("target_ids cannot exceed {MAX_BATCH_INPUT} items"),
-                Some("target_ids"),
-            ));
-        }
-
-        let add_tags = dedup_tag_ids(input.add_tag_ids);
-        let remove_tags = dedup_tag_ids(input.remove_tag_ids);
-        if add_tags.len() > MAX_BATCH_INPUT {
-            return Err(CoreError::validation(
-                format!("add_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
-                Some("add_tag_ids"),
-            ));
-        }
-        if remove_tags.len() > MAX_BATCH_INPUT {
-            return Err(CoreError::validation(
-                format!("remove_tag_ids cannot exceed {MAX_BATCH_INPUT} items"),
-                Some("remove_tag_ids"),
-            ));
-        }
-
-        let clean_label = input.label.as_deref().map(validate_label).transpose()?;
-        let ruleset = self.quality.compiled_ruleset().await?;
-        let now = Utc::now().fixed_offset();
-        let rescore_files = input.quality_profile_id.is_some();
-
-        // Phase 1: commit target metadata and tag updates in a single fast write_tx
-        // (without holding the SQLite writer lock across 500 rollup recomputations).
-        let updated_targets_with_profiles: Vec<(i64, Option<i64>)> = self
-            .db
-            .write_tx(|tx| {
-                let target_ids = target_ids.clone();
-                let add_tags = add_tags.clone();
-                let remove_tags = remove_tags.clone();
-                let clean_label = clean_label.clone();
-                Box::pin(async move {
-                    verify_tags_exist(tx, &add_tags).await?;
-
-                    let rf_row = if let Some(rfid) = input.root_folder_id {
-                        let Some(rf) = root_folders::Entity::find_by_id(rfid.as_i64())
-                            .one(tx)
-                            .await?
-                        else {
-                            return Err(CoreError::NotFound(format!(
-                                "Root folder {} not found",
-                                rfid.as_i64()
-                            )));
-                        };
-                        Some(rf)
-                    } else {
-                        None
-                    };
-
-                    if let Some(Some(new_pid)) = input.quality_profile_id {
-                        let exists = load_domain_quality_profile_in_tx(tx, new_pid)
-                            .await?
-                            .is_some();
-                        if !exists {
-                            return Err(CoreError::validation(
-                                "Referenced quality profile does not exist",
-                                Some("quality_profile_id"),
-                            ));
-                        }
-                    }
-
-                    let mut targets = Vec::with_capacity(target_ids.len());
-                    for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                        let mut batch = version_targets::Entity::find()
-                            .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
-                            .all(tx)
-                            .await?;
-                        targets.append(&mut batch);
-                    }
-                    if targets.len() != target_ids.len() {
-                        return Err(CoreError::NotFound(
-                            "One or more version targets do not exist".to_string(),
-                        ));
-                    }
-                    if let Some(ref rf) = rf_row {
-                        for t in &targets {
-                            if t.library_id != rf.library_id {
-                                return Err(CoreError::validation(
-                                    "Bulk root_folder_id does not belong to every selected target's library",
-                                    Some("root_folder_id"),
-                                ));
-                            }
-                            ensure_folder_within_root(&t.folder_path, &rf.path)?;
-                        }
-                    }
-                    if let Some(ref new_label) = clean_label {
-                        // Guard against duplicate (library_id, media_item_id, label) within the
-                        // selected batch AND against unselected sibling targets in the same library.
-                        let mut batch_keys: HashSet<(i64, i64)> =
-                            HashSet::with_capacity(targets.len());
-                        for t in &targets {
-                            if !batch_keys.insert((t.library_id, t.media_item_id)) {
-                                return Err(CoreError::Conflict(format!(
-                                    "Cannot assign version label '{new_label}' to multiple selected versions of the same title in the same library"
-                                )));
-                            }
-                        }
-                        let selected_set: HashSet<i64> = target_ids.iter().copied().collect();
-                        let media_ids: Vec<i64> = targets
-                            .iter()
-                            .map(|t| t.media_item_id)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        for media_chunk in media_ids.chunks(SQL_IN_CHUNK_SIZE) {
-                            let existing_same_label = version_targets::Entity::find()
-                                .filter(version_targets::Column::MediaItemId.is_in(media_chunk.to_vec()))
-                                .filter(version_targets::Column::Label.eq(new_label))
-                                .all(tx)
-                                .await?;
-                            for sibling in existing_same_label {
-                                if !selected_set.contains(&sibling.id)
-                                    && batch_keys.contains(&(sibling.library_id, sibling.media_item_id))
-                                {
-                                    return Err(CoreError::Conflict(format!(
-                                        "A version target with label '{new_label}' already exists for one of the selected titles in its library"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-
-                    let mut pairs = Vec::with_capacity(targets.len());
-                    for t in targets {
-                        let tid = t.id;
-                        let effective_pid = match input.quality_profile_id {
-                            Some(opt) => opt.map(QualityProfileId::as_i64),
-                            None => t.quality_profile_id,
-                        };
-                        let mut active: version_targets::ActiveModel = t.into();
-                        if let Some(ref new_label) = clean_label {
-                            active.label = Set(new_label.clone());
-                        }
-                        if let Some(m) = input.monitored {
-                            active.monitored = Set(m);
-                        }
-                        if let Some(opt_pid) = input.quality_profile_id {
-                            active.quality_profile_id = Set(opt_pid.map(QualityProfileId::as_i64));
-                        }
-                        if let Some(rfid) = input.root_folder_id {
-                            active.root_folder_id = Set(rfid.as_i64());
-                        }
-                        if let Some(avail) = input.minimum_availability {
-                            active.minimum_availability = Set(avail.as_str().to_string());
-                        }
-                        active.updated_at = Set(now);
-                        active.update(tx).await?;
-
-                        if !remove_tags.is_empty() {
-                            let rm_raw: Vec<i64> =
-                                remove_tags.iter().map(|tg| tg.as_i64()).collect();
-                            for rm_chunk in rm_raw.chunks(SQL_IN_CHUNK_SIZE) {
-                                version_target_tags::Entity::delete_many()
-                                    .filter(version_target_tags::Column::VersionTargetId.eq(tid))
-                                    .filter(
-                                        version_target_tags::Column::TagId.is_in(rm_chunk.to_vec()),
-                                    )
-                                    .exec(tx)
-                                    .await?;
-                            }
-                        }
-                        for tag_id in &add_tags {
-                            match version_target_tags::Entity::insert(
-                                version_target_tags::ActiveModel {
-                                    version_target_id: Set(tid),
-                                    tag_id: Set(tag_id.as_i64()),
-                                },
-                            )
-                            .on_conflict(
-                                OnConflict::columns([
-                                    version_target_tags::Column::VersionTargetId,
-                                    version_target_tags::Column::TagId,
-                                ])
-                                .do_nothing()
-                                .to_owned(),
-                            )
-                            .exec(tx)
-                            .await
-                            {
-                                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                        }
-                        pairs.push((tid, effective_pid));
-                    }
-
-                    Ok::<_, CoreError>(pairs)
-                })
-            })
-            .await?;
-
-        // Phase 2: recompute target rollups in small chunked write_tx batches so other writers
-        // can interleave cleanly on SQLite.
-        for chunk in updated_targets_with_profiles.chunks(BULK_ROLLUP_CHUNK_SIZE) {
-            let chunk_vec = chunk.to_vec();
-            let ruleset = Arc::clone(&ruleset);
-            self.db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let mut profiles_by_id: HashMap<i64, Option<QualityProfile>> =
-                            HashMap::new();
-                        for (tid, effective_pid) in chunk_vec {
-                            let profile_opt = if let Some(pid) = effective_pid {
-                                if let Some(cached) = profiles_by_id.get(&pid) {
-                                    cached.as_ref()
-                                } else {
-                                    let loaded = load_domain_quality_profile_in_tx(
-                                        tx,
-                                        QualityProfileId::new(pid),
-                                    )
-                                    .await?;
-                                    profiles_by_id.insert(pid, loaded);
-                                    profiles_by_id.get(&pid).and_then(|o| o.as_ref())
-                                }
-                            } else {
-                                None
-                            };
-                            recompute_target_rollups_with_options(
-                                tx,
-                                VersionTargetId::new(tid),
-                                profile_opt,
-                                Some(ruleset.as_ref()),
-                                rescore_files,
-                            )
-                            .await?;
-                        }
-                        Ok::<(), CoreError>(())
-                    })
-                })
-                .await?;
-        }
-
-        let updated_ids: Vec<i64> = updated_targets_with_profiles
-            .into_iter()
-            .map(|(tid, _)| tid)
-            .collect();
-        let read_conn = self.db.read().conn();
-        let mut rows = Vec::with_capacity(updated_ids.len());
-        for chunk in updated_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            let mut batch = version_targets::Entity::find()
-                .filter(version_targets::Column::Id.is_in(chunk.to_vec()))
-                .order_by_asc(version_targets::Column::Id)
-                .all(read_conn)
-                .await?;
-            rows.append(&mut batch);
-        }
-        rows.sort_by_key(|r| r.id);
-        let mut tags_map = load_targets_tags_map(read_conn, &rows).await?;
-        for row in &rows {
-            self.events.publish(DomainEvent::MediaUpdated {
-                media_item_id: MediaItemId::new(row.media_item_id),
-                reason: "target.bulk_updated".to_string(),
-            });
-        }
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let tags = tags_map.remove(&r.id).unwrap_or_default();
-                model_to_target_summary(r, tags)
-            })
-            .collect())
-    }
-
-
-    pub async fn recompute_cutoffs_for_profile(
-        &self,
-        profile_id: QualityProfileId,
-    ) -> Result<usize, CoreError> {
-        let ruleset = self.quality.compiled_ruleset().await?;
-        let target_ids: Vec<i64> = version_targets::Entity::find()
-            .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
-            .order_by_asc(version_targets::Column::Id)
-            .all(self.db.read().conn())
-            .await?
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-
-        let mut updated = 0usize;
-        for chunk in target_ids.chunks(CUTOFF_RECOMPUTE_CHUNK_SIZE) {
-            let chunk_vec = chunk.to_vec();
-            let ruleset = Arc::clone(&ruleset);
-            let chunk_updated = self
-                .db
-                .write_tx(|tx| {
-                    Box::pin(async move {
-                        let Some(profile) =
-                            load_domain_quality_profile_in_tx(tx, profile_id).await?
-                        else {
-                            return Ok::<_, CoreError>(0);
-                        };
-                        let targets = version_targets::Entity::find()
-                            .filter(version_targets::Column::Id.is_in(chunk_vec))
-                            .filter(
-                                version_targets::Column::QualityProfileId.eq(profile_id.as_i64()),
-                            )
-                            .all(tx)
-                            .await?;
-                        let mut count = 0usize;
-                        for t in targets {
-                            recompute_target_rollups_with_options(
-                                tx,
-                                VersionTargetId::new(t.id),
-                                Some(&profile),
-                                Some(ruleset.as_ref()),
-                                true,
-                            )
-                            .await?;
-                            count += 1;
-                        }
-                        Ok::<_, CoreError>(count)
-                    })
-                })
-                .await?;
-            updated += chunk_updated;
-        }
-
-        Ok(updated)
-    }
-}
-
-
-pub(super) struct DiskFileDeletion {
-    pub(super) root_path: PathBuf,
-    pub(super) target_dir: PathBuf,
-    pub(super) file_path: PathBuf,
 }
 
 async fn seed_target_episodes_in_tx(
@@ -1483,129 +841,6 @@ async fn seed_target_episodes_in_tx(
     Ok(())
 }
 
-async fn collect_disk_deletions_for_targets(
-    conn: &DatabaseConnection,
-    targets: &[version_targets::Model],
-) -> Result<Vec<DiskFileDeletion>, CoreError> {
-    if targets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rf_ids: Vec<i64> = targets
-        .iter()
-        .map(|t| t.root_folder_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut rf_map: HashMap<i64, String> = HashMap::with_capacity(rf_ids.len());
-    for chunk in rf_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        for r in root_folders::Entity::find()
-            .filter(root_folders::Column::Id.is_in(chunk.to_vec()))
-            .all(conn)
-            .await?
-        {
-            rf_map.insert(r.id, r.path);
-        }
-    }
-
-    let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
-    let mut files = Vec::new();
-    for chunk in target_ids.chunks(SQL_IN_CHUNK_SIZE) {
-        let mut batch = media_files::Entity::find()
-            .filter(media_files::Column::VersionTargetId.is_in(chunk.to_vec()))
-            .all(conn)
-            .await?;
-        files.append(&mut batch);
-    }
-
-    let mut files_by_target: HashMap<i64, Vec<String>> = HashMap::new();
-    for f in files {
-        files_by_target
-            .entry(f.version_target_id)
-            .or_default()
-            .push(f.relative_path);
-    }
-
-    let mut out = Vec::new();
-    for t in targets {
-        let Some(root_str) = rf_map.get(&t.root_folder_id) else {
-            continue;
-        };
-        let root_path = PathBuf::from(root_str);
-        if !tokio::fs::try_exists(&root_path).await.unwrap_or(false) {
-            continue;
-        }
-        let (target_dir, _) = resolve_target_base_dir(&root_path, &t.folder_path)?;
-        for rel in files_by_target.remove(&t.id).unwrap_or_default() {
-            let file_path = target_dir.join(&rel);
-            out.push(DiskFileDeletion {
-                root_path: root_path.clone(),
-                target_dir: target_dir.clone(),
-                file_path,
-            });
-        }
-    }
-    Ok(out)
-}
-
-pub(super) async fn delete_disk_files(
-    mm_cfg: &MediaManagementConfig,
-    deletions: Vec<DiskFileDeletion>,
-) -> Result<(), CoreError> {
-    if deletions.is_empty() {
-        return Ok(());
-    }
-    if mm_cfg.read_only_mode {
-        return Err(CoreError::validation(
-            "Cannot delete media files while Read-Only Safe Mode is enabled",
-            Some("delete_files"),
-        ));
-    }
-
-    let recycle_bin = mm_cfg
-        .recycle_bin_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let prune_empty = mm_cfg.delete_empty_folders;
-
-    tokio::task::spawn_blocking(move || {
-        for d in deletions {
-            if let Ok(meta) = std::fs::symlink_metadata(&d.file_path) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(CoreError::validation(
-                        format!(
-                            "Refusing to delete non-regular or symlink path '{}'",
-                            d.file_path.display()
-                        ),
-                        Some("delete_files"),
-                    ));
-                }
-                let safe_path = ensure_within_root(&d.root_path, &d.file_path)?;
-                if let Some(ref rb) = recycle_bin {
-                    move_to_recycle_bin(&safe_path, &d.root_path, Path::new(rb))?;
-                } else if let Err(err) = std::fs::remove_file(&safe_path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(CoreError::Internal(anyhow::anyhow!(
-                        "Failed to delete '{}': {err}",
-                        safe_path.display()
-                    )));
-                }
-                if prune_empty {
-                    if let Some(parent) = safe_path.parent() {
-                        prune_empty_dirs_up_to(parent, &d.root_path);
-                    }
-                    prune_empty_dirs_up_to(&d.target_dir, &d.root_path);
-                }
-            }
-        }
-        Ok::<_, CoreError>(())
-    })
-    .await
-    .map_err(|e| CoreError::Internal(anyhow::anyhow!("Disk deletion task failed: {e}")))?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1617,8 +852,9 @@ mod tests {
     use crate::catalog::UpsertMovieInput;
     use crate::crypto::SecretKey;
     use crate::libraries::CreateLibraryInput;
+    use crate::media_fs::{OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH};
     use crate::runtime::AppRuntime;
-    use crate::targets::UpsertMediaFileInput;
+    use crate::targets::{BulkUpdateTargetsInput, UpsertMediaFileInput};
 
     async fn setup_runtime() -> (TempDir, Arc<AppRuntime>) {
         let dir = TempDir::new().unwrap();
@@ -1875,5 +1111,134 @@ mod tests {
             .unwrap();
         assert_eq!(updated.len(), 25);
         assert!(updated.iter().all(|t| !t.monitored));
+    }
+
+    #[tokio::test]
+    async fn bulk_update_targets_batches_tags_and_deduplicates_media_events() {
+        let (dir, rt) = setup_runtime().await;
+        let movies_dir = dir.path().join("bulk_tags");
+        std::fs::create_dir_all(&movies_dir).unwrap();
+
+        let lib = rt
+            .libraries
+            .create(CreateLibraryInput {
+                name: "Bulk Tags".to_string(),
+                media_type: MediaType::Movie,
+                default_quality_profile_id: None,
+                scan_quality_profile_mode: marquee_domain::ScanProfileMode::None,
+                scan_quality_profile_id: None,
+                scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+                scan_custom_label: None,
+                default_monitor_preset: MonitorPreset::All,
+                default_minimum_availability: MinimumAvailability::Released,
+                default_use_season_folders: false,
+                monitor_on_scan: true,
+                enabled: true,
+                is_default: false,
+                root_folders: vec![movies_dir.to_string_lossy().to_string()],
+                default_tag_ids: vec![],
+            })
+            .await
+            .unwrap();
+        let rf_id = lib.root_folders[0].id;
+        let tag_a = rt.tags.create("4k").await.unwrap();
+        let tag_b = rt.tags.create("hdr").await.unwrap();
+
+        let item = rt
+            .catalog
+            .upsert_movie(UpsertMovieInput {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                overview: None,
+                status: None,
+                poster_url: None,
+                backdrop_url: None,
+                runtime_mins: Some(155),
+                content_rating: None,
+                original_language: None,
+                collection_id: None,
+                in_cinemas_date: None,
+                digital_release_date: None,
+                physical_release_date: None,
+                external_ids: vec![],
+                aliases: vec![],
+                genres: vec![],
+                synced_now: false,
+            })
+            .await
+            .unwrap();
+
+        let t1 = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "1080p".to_string(),
+                folder_path: "Dune (2021) 1080p".to_string(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![tag_a.id],
+                inherit_library_defaults: false,
+            })
+            .await
+            .unwrap();
+        let t2 = rt
+            .targets
+            .create_target(CreateVersionTargetInput {
+                media_item_id: item.id,
+                library_id: lib.id,
+                root_folder_id: rf_id,
+                label: "4K".to_string(),
+                folder_path: "Dune (2021) 4K".to_string(),
+                quality_profile_id: None,
+                monitored: true,
+                monitor_preset: MonitorPreset::All,
+                edition: None,
+                preferred_language: None,
+                minimum_availability: MinimumAvailability::Released,
+                use_season_folders: false,
+                source_kind: SourceKind::Manual,
+                tag_ids: vec![tag_a.id],
+                inherit_library_defaults: false,
+            })
+            .await
+            .unwrap();
+
+        let mut rx = rt.events.subscribe();
+        let updated = rt
+            .targets
+            .bulk_update_targets(BulkUpdateTargetsInput {
+                target_ids: vec![t1.summary.id, t2.summary.id],
+                add_tag_ids: vec![tag_b.id],
+                remove_tag_ids: vec![tag_a.id],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(updated.len(), 2);
+        for summary in &updated {
+            assert_eq!(summary.tag_ids, vec![tag_b.id]);
+        }
+
+        // Only one deduplicated MediaUpdated event should be published for the shared media_item_id.
+        let mut media_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                DomainEvent::MediaUpdated { media_item_id, ref reason }
+                    if media_item_id == item.id && reason == "target.bulk_updated"
+            ) {
+                media_events += 1;
+            }
+        }
+        assert_eq!(media_events, 1);
     }
 }
