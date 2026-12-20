@@ -345,12 +345,24 @@ impl TargetService {
         let summary = model_to_target_summary(row, tag_ids);
         let files = load_target_files(conn, id.as_i64()).await?;
         let ep_rows = load_target_episodes(conn, id.as_i64()).await?;
-        Ok(VersionTargetDetail {
+        let mut detail = VersionTargetDetail {
             summary,
             files,
             episodes: ep_rows,
             routing_suggestion: None,
-        })
+        };
+        if detail.summary.routing_mode == RoutingMode::Auto {
+            detail.routing_suggestion = self
+                .evaluate_routing_suggestion_readonly(
+                    id,
+                    detail.summary.media_item_id,
+                    &detail,
+                    RoutingStage::Reconcile,
+                )
+                .await?
+                .map(|(suggestion, _)| suggestion);
+        }
+        Ok(detail)
     }
 
     pub async fn list_targets(
@@ -632,12 +644,15 @@ impl TargetService {
         Ok(detail)
     }
 
-    async fn evaluate_retag_routing_suggestion(
+    /// Pure read-only routing suggestion check safe for both `GET` (`RoutingStage::Reconcile`)
+    /// and retag updates (`RoutingStage::Retag`). Never performs DB writes.
+    async fn evaluate_routing_suggestion_readonly(
         &self,
         id: VersionTargetId,
         media_item_id: MediaItemId,
         detail: &VersionTargetDetail,
-    ) -> Result<Option<RoutingSuggestion>, CoreError> {
+        stage: RoutingStage,
+    ) -> Result<Option<(RoutingSuggestion, bool)>, CoreError> {
         let Some(ref routing) = self.routing else {
             return Ok(None);
         };
@@ -664,7 +679,7 @@ impl TargetService {
 
         let Ok(eval_out) = routing
             .evaluate_for_context(EvaluateRoutingInput {
-                stage: RoutingStage::Retag,
+                stage,
                 media_type,
                 media_item_id: Some(media_item_id),
                 moving_target_id: Some(id),
@@ -712,17 +727,46 @@ impl TargetService {
             .as_ref()
             .and_then(|c| c.suggested_folder_path.clone());
 
-        let mut auto_move_job_id = None;
+        Ok(Some((
+            RoutingSuggestion {
+                matched_rule_id: rule_id,
+                matched_rule_name: rule_name,
+                dest_library_id: dest_lib_id,
+                dest_library_name: eval_out.target_library_name.unwrap_or_default(),
+                dest_root_folder_id: dest_rf_id,
+                dest_root_folder_path: eval_out.target_root_folder_path.unwrap_or_default(),
+                suggested_label,
+                suggested_folder_path,
+                collision_level,
+                auto_move_job_id: None,
+            },
+            eval_out.evaluation.auto_move_on_retag,
+        )))
+    }
+
+    async fn evaluate_retag_routing_suggestion(
+        &self,
+        id: VersionTargetId,
+        media_item_id: MediaItemId,
+        detail: &VersionTargetDetail,
+    ) -> Result<Option<RoutingSuggestion>, CoreError> {
+        let Some((mut suggestion, auto_move_on_retag)) = self
+            .evaluate_routing_suggestion_readonly(id, media_item_id, detail, RoutingStage::Retag)
+            .await?
+        else {
+            return Ok(None);
+        };
+
         let cfg = load_media_management_config(&self.config_store).await?;
-        if eval_out.evaluation.auto_move_on_retag
+        if auto_move_on_retag
             && !cfg.read_only_mode
-            && collision_level == CollisionLevel::None
+            && suggestion.collision_level == CollisionLevel::None
             && let Some(ref jobs) = self.jobs
         {
             let move_req = MoveTargetRequest {
                 version_target_id: id,
-                dest_library_id: dest_lib_id,
-                dest_root_folder_id: dest_rf_id,
+                dest_library_id: suggestion.dest_library_id,
+                dest_root_folder_id: suggestion.dest_root_folder_id,
                 dest_folder_path: None,
                 new_label: None,
                 new_edition: None,
@@ -730,7 +774,7 @@ impl TargetService {
                 move_files: true,
                 collision_action: MoveCollisionAction::Fail,
                 routing_mode: None,
-                routed_by_rule_id: Some(Some(rule_id)),
+                routed_by_rule_id: Some(Some(suggestion.matched_rule_id)),
             };
             if let Ok(payload) = serde_json::to_value(&move_req)
                 && let Ok(enqueued) = jobs
@@ -745,22 +789,11 @@ impl TargetService {
                     })
                     .await
             {
-                auto_move_job_id = Some(enqueued.job_id);
+                suggestion.auto_move_job_id = Some(enqueued.job_id);
             }
         }
 
-        Ok(Some(RoutingSuggestion {
-            matched_rule_id: rule_id,
-            matched_rule_name: rule_name,
-            dest_library_id: dest_lib_id,
-            dest_library_name: eval_out.target_library_name.unwrap_or_default(),
-            dest_root_folder_id: dest_rf_id,
-            dest_root_folder_path: eval_out.target_root_folder_path.unwrap_or_default(),
-            suggested_label,
-            suggested_folder_path,
-            collision_level,
-            auto_move_job_id,
-        }))
+        Ok(Some(suggestion))
     }
 
     pub async fn delete_media_item(

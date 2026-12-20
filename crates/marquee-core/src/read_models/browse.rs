@@ -938,6 +938,82 @@ pub(super) fn escape_like_contains(needle: &str) -> String {
     out
 }
 
+/// Builds a token-wildcard LIKE pattern where runs of whitespace or common title separators
+/// (`-`, `:`, `.`, `'`, `_`) become `%`, so e.g. `"super kitties"` matches `"SuperKitties"`
+/// and `"spider man"` matches `"Spider-Man"`.
+pub(super) fn flexible_like_pattern(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len() + 4);
+    out.push('%');
+    let mut last_was_sep = true;
+    for ch in needle.chars() {
+        match ch {
+            '\0' => {}
+            '\\' | '%' => {
+                out.push('\\');
+                out.push(ch);
+                last_was_sep = false;
+            }
+            c if c.is_whitespace() || matches!(c, '-' | ':' | '.' | '\'' | '’' | '_') => {
+                if !last_was_sep {
+                    out.push('%');
+                    last_was_sep = true;
+                }
+            }
+            c => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+                last_was_sep = false;
+            }
+        }
+    }
+    if !out.ends_with('%') {
+        out.push('%');
+    }
+    out
+}
+
+/// Strips whitespace and common separators so `"super kitties"` and `"superkitties"` both
+/// normalize to `"superkitties"`.
+pub(super) fn compact_search_needle(needle: &str) -> String {
+    needle
+        .chars()
+        .filter(|c| {
+            *c != '\0' && !c.is_whitespace() && !matches!(c, '-' | ':' | '.' | '\'' | '’' | '_')
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Dual SQLite + PostgreSQL flexible LIKE match on a text column:
+/// matches either the token-wildcard pattern (`%super%kitties%`) OR the space/hyphen-stripped
+/// column against the compact needle (`%superkitties%`).
+pub(super) fn sql_flexible_text_match(col_expr: SimpleExpr, needle: &str) -> SimpleExpr {
+    use sea_orm::sea_query::ExprTrait as _;
+    let token_pattern = flexible_like_pattern(needle);
+    let compact = compact_search_needle(needle);
+
+    let token_match = Expr::expr(Func::lower(col_expr.clone()))
+        .like(LikeExpr::new(token_pattern).escape('\\'));
+
+    if compact.is_empty() {
+        return token_match;
+    }
+
+    let compact_pattern = escape_like_contains(&compact);
+    let no_spaces = Func::cust(Alias::new("REPLACE"))
+        .arg(Func::lower(col_expr))
+        .arg(" ")
+        .arg("");
+    let no_hyphens = Func::cust(Alias::new("REPLACE"))
+        .arg(no_spaces)
+        .arg("-")
+        .arg("");
+    let compact_match = Expr::expr(no_hyphens).like(LikeExpr::new(compact_pattern).escape('\\'));
+
+    token_match.or(compact_match)
+}
+
 fn sql_is_missing_expr() -> SimpleExpr {
     use sea_orm::sea_query::ExprTrait as _;
     Expr::col((version_targets::Entity, version_targets::Column::Monitored))
@@ -1189,17 +1265,14 @@ impl BrowseSqlFilters {
             );
         }
         for needle in [&self.vl_search, &self.query_search].into_iter().flatten() {
-            let pattern = escape_like_contains(needle);
-            let title_match = Expr::expr(Func::lower(Expr::col((
-                media_items::Entity,
-                media_items::Column::Title,
-            ))))
-            .like(LikeExpr::new(pattern.clone()).escape('\\'));
-            let sort_match = Expr::expr(Func::lower(Expr::col((
-                media_items::Entity,
-                media_items::Column::SortTitle,
-            ))))
-            .like(LikeExpr::new(pattern).escape('\\'));
+            let title_match = sql_flexible_text_match(
+                Expr::col((media_items::Entity, media_items::Column::Title)),
+                needle,
+            );
+            let sort_match = sql_flexible_text_match(
+                Expr::col((media_items::Entity, media_items::Column::SortTitle)),
+                needle,
+            );
             stmt.and_where(title_match.or(sort_match));
         }
         if !self.vl_resolutions.is_empty() {
@@ -1449,5 +1522,13 @@ mod tests {
     #[test]
     fn escape_like_contains_strips_nul_and_escapes_wildcards() {
         assert_eq!(escape_like_contains("100%_\\x\0"), "%100\\%\\_\\\\x%");
+    }
+
+    #[test]
+    fn flexible_like_pattern_and_compact_needle_handle_compound_and_hyphenated_titles() {
+        assert_eq!(flexible_like_pattern("super kitties"), "%super%kitties%");
+        assert_eq!(flexible_like_pattern("Spider-Man: Home"), "%spider%man%home%");
+        assert_eq!(compact_search_needle("super kitties"), "superkitties");
+        assert_eq!(compact_search_needle("Spider-Man: Home"), "spidermanhome");
     }
 }

@@ -134,6 +134,7 @@ const {
   removeQueueError,
   resetActionState,
   handleRoutingSuggestion,
+  dismissSuggestion,
   dismissAndPinSuggestion,
   handleMoveQueued,
   handleAutoSearch,
@@ -542,7 +543,7 @@ function openRequestModal(seasonNumber: number | null = null): void {
           <button
             type="button"
             class="btn btn-sm"
-            @click="pendingSuggestion = null"
+            @click="dismissSuggestion"
           >
             Dismiss
           </button>
@@ -694,11 +695,14 @@ function openRequestModal(seasonNumber: number | null = null): void {
 
           <MediaActivityHistory
             v-if="canViewQueue"
+            :key="`history-${media.id}`"
             :items="itemHistory"
             :total="itemHistoryTotal"
+            :page="itemHistoryPage"
+            :page-size="10"
             :has-more="itemHistoryHasMore"
             :loading-more="loadingMoreHistory"
-            @load-more="loadItemHistory(itemHistoryPage + 1, true)"
+            @change-page="(p) => loadItemHistory(p, false)"
           />
         </div>
 

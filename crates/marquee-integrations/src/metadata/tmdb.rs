@@ -808,6 +808,35 @@ impl std::fmt::Debug for TmdbClient {
     }
 }
 
+fn normalize_compact_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// If a multi-word query (2–4 words, e.g. `"super kitties"`) could be a compound title
+/// (`"SuperKitties"`), returns the whitespace/separator-collapsed fallback query.
+fn compact_search_fallback(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !(2..=4).contains(&tokens.len()) {
+        return None;
+    }
+    let compact: String = tokens
+        .into_iter()
+        .flat_map(|t| t.chars().filter(|c| c.is_alphanumeric()))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if compact.chars().count() < 4 || compact.eq_ignore_ascii_case(trimmed) {
+        return None;
+    }
+    Some(compact)
+}
+
 impl TmdbClient {
     pub fn new(
         http: HttpClientFactory,
@@ -923,7 +952,7 @@ impl TmdbClient {
         })
     }
 
-    pub async fn search_movie(
+    async fn search_movie_raw(
         &self,
         query: &str,
         year: Option<i32>,
@@ -962,7 +991,33 @@ impl TmdbClient {
             .collect())
     }
 
-    pub async fn search_tv(
+    pub async fn search_movie(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<TmdbSearchResult>> {
+        let mut results = self.search_movie_raw(query, year).await?;
+        if let Some(compact) = compact_search_fallback(query)
+            && !results
+                .iter()
+                .any(|r| normalize_compact_title(&r.title).contains(&compact))
+            && let Ok(extra) = self.search_movie_raw(&compact, year).await
+            && !extra.is_empty()
+        {
+            let mut seen: std::collections::HashSet<i32> =
+                extra.iter().map(|r| r.tmdb_id).collect();
+            let mut merged = extra;
+            for r in results {
+                if seen.insert(r.tmdb_id) {
+                    merged.push(r);
+                }
+            }
+            results = merged;
+        }
+        Ok(results)
+    }
+
+    async fn search_tv_raw(
         &self,
         query: &str,
         year: Option<i32>,
@@ -997,7 +1052,33 @@ impl TmdbClient {
             .collect())
     }
 
-    pub async fn search_multi(&self, query: &str) -> Result<Vec<TmdbMultiSearchResult>> {
+    pub async fn search_tv(
+        &self,
+        query: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<TmdbSearchResult>> {
+        let mut results = self.search_tv_raw(query, year).await?;
+        if let Some(compact) = compact_search_fallback(query)
+            && !results
+                .iter()
+                .any(|r| normalize_compact_title(&r.title).contains(&compact))
+            && let Ok(extra) = self.search_tv_raw(&compact, year).await
+            && !extra.is_empty()
+        {
+            let mut seen: std::collections::HashSet<i32> =
+                extra.iter().map(|r| r.tmdb_id).collect();
+            let mut merged = extra;
+            for r in results {
+                if seen.insert(r.tmdb_id) {
+                    merged.push(r);
+                }
+            }
+            results = merged;
+        }
+        Ok(results)
+    }
+
+    async fn search_multi_raw(&self, query: &str) -> Result<Vec<TmdbMultiSearchResult>> {
         let adult = bool_str(self.preferences.include_adult);
         let params = [
             ("query", query),
@@ -1039,6 +1120,30 @@ impl TmdbClient {
                 })
             })
             .collect())
+    }
+
+    pub async fn search_multi(&self, query: &str) -> Result<Vec<TmdbMultiSearchResult>> {
+        let mut results = self.search_multi_raw(query).await?;
+        if let Some(compact) = compact_search_fallback(query)
+            && !results
+                .iter()
+                .any(|r| normalize_compact_title(&r.title).contains(&compact))
+            && let Ok(extra) = self.search_multi_raw(&compact).await
+            && !extra.is_empty()
+        {
+            let mut seen: std::collections::HashSet<(String, i32)> = extra
+                .iter()
+                .map(|r| (r.media_type.clone(), r.tmdb_id))
+                .collect();
+            let mut merged = extra;
+            for r in results {
+                if seen.insert((r.media_type.clone(), r.tmdb_id)) {
+                    merged.push(r);
+                }
+            }
+            results = merged;
+        }
+        Ok(results)
     }
 
     pub async fn movie_details(&self, tmdb_id: i32) -> Result<TmdbMovieDetails> {
@@ -2438,5 +2543,20 @@ mod tests {
         assert_eq!(person.imdb_id.as_deref(), Some("nm0898288"));
         assert_eq!(person.credits.len(), 1);
         assert_eq!(person.credits[0].job.as_deref(), Some("Director · Screenplay"));
+    }
+
+    #[test]
+    fn compact_search_fallback_collapses_compound_queries_only() {
+        assert_eq!(
+            compact_search_fallback("super kitties").as_deref(),
+            Some("superkitties")
+        );
+        assert_eq!(
+            compact_search_fallback("Spider-Man").as_deref(),
+            Some("spiderman")
+        );
+        assert_eq!(compact_search_fallback("SuperKitties"), None);
+        assert_eq!(compact_search_fallback("a b"), None);
+        assert_eq!(normalize_compact_title("SuperKitties!"), "superkitties");
     }
 }

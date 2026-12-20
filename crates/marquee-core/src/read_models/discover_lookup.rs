@@ -10,13 +10,13 @@ use marquee_domain::{
 };
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::metadata::TmdbDiscoverEntry;
-use sea_orm::sea_query::{Expr, Func, LikeExpr, Query};
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 
 use super::ReadModelService;
-use super::browse::escape_like_contains;
+use super::browse::sql_flexible_text_match;
 use super::types::{
     DiscoverCreditView, DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView,
     LookupResultView,
@@ -1024,31 +1024,27 @@ async fn search_local_media_items(
     media_types: &[&str],
     term: &str,
 ) -> Result<Vec<media_items::Model>, CoreError> {
-    use sea_orm::sea_query::ExprTrait as _;
-    let pattern = escape_like_contains(&term.to_lowercase());
     let alias_subquery = Query::select()
         .column(media_aliases::Column::MediaItemId)
         .from(media_aliases::Entity)
-        .and_where(
-            Expr::expr(Func::lower(Expr::col(
-                media_aliases::Column::NormalizedAlias,
-            )))
-            .like(LikeExpr::new(&pattern).escape('\\')),
-        )
+        .and_where(sql_flexible_text_match(
+            Expr::col(media_aliases::Column::NormalizedAlias),
+            term,
+        ))
         .to_owned();
 
     let rows = media_items::Entity::find()
         .filter(media_items::Column::MediaType.is_in(media_types.iter().copied()))
         .filter(
             Condition::any()
-                .add(
-                    Expr::expr(Func::lower(Expr::col(media_items::Column::Title)))
-                        .like(LikeExpr::new(&pattern).escape('\\')),
-                )
-                .add(
-                    Expr::expr(Func::lower(Expr::col(media_items::Column::SortTitle)))
-                        .like(LikeExpr::new(&pattern).escape('\\')),
-                )
+                .add(sql_flexible_text_match(
+                    Expr::col(media_items::Column::Title),
+                    term,
+                ))
+                .add(sql_flexible_text_match(
+                    Expr::col(media_items::Column::SortTitle),
+                    term,
+                ))
                 .add(media_items::Column::Id.in_subquery(alias_subquery)),
         )
         .order_by_asc(media_items::Column::SortTitle)

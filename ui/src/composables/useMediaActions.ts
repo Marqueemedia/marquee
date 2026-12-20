@@ -1,4 +1,4 @@
-import { ref, type ComputedRef, type Ref } from 'vue';
+import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import {
   automaticSearch,
   cancelDelayedGrab,
@@ -44,8 +44,25 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
   const toasts = useToastStore();
   const busyAction = ref<string | null>(null);
   const banner = ref<MediaBanner | null>(null);
-  const pendingSuggestion = ref<{ targetId: string; suggestion: RoutingSuggestionResponse } | null>(null);
+  const manualSuggestion = ref<{ targetId: string; suggestion: RoutingSuggestionResponse } | null>(null);
+  const dismissedSuggestionKeys = ref<Set<string>>(new Set());
   const pinningSuggestion = ref(false);
+
+  const pendingSuggestion = computed<{
+    targetId: string;
+    suggestion: RoutingSuggestionResponse;
+  } | null>(() => {
+    if (manualSuggestion.value) return manualSuggestion.value;
+    if (!opts.canManage.value) return null;
+    const active =
+      opts.targets.value.find((t) => String(t.summary.id) === opts.activeTargetId.value) ??
+      opts.targets.value[0];
+    const sug = active?.routing_suggestion ?? null;
+    if (!active || !sug) return null;
+    const key = `${active.summary.id}:${sug.matched_rule_id}`;
+    if (dismissedSuggestionKeys.value.has(key)) return null;
+    return { targetId: String(active.summary.id), suggestion: sug };
+  });
 
   const pendingQueueRemoval = ref<PendingQueueRemoval | null>(null);
   const removingQueueEntry = ref(false);
@@ -54,23 +71,40 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
   function resetActionState(): void {
     busyAction.value = null;
     banner.value = null;
-    pendingSuggestion.value = null;
+    manualSuggestion.value = null;
+    dismissedSuggestionKeys.value = new Set();
     pendingQueueRemoval.value = null;
     removeQueueError.value = null;
+  }
+
+  function dismissSuggestion(): void {
+    const cur = pendingSuggestion.value;
+    if (cur) {
+      const next = new Set(dismissedSuggestionKeys.value);
+      next.add(`${cur.targetId}:${cur.suggestion.matched_rule_id}`);
+      dismissedSuggestionKeys.value = next;
+    }
+    manualSuggestion.value = null;
   }
 
   function handleRoutingSuggestion(payload: { targetId: string; suggestion: RoutingSuggestionResponse }): void {
     if (payload.suggestion.auto_move_job_id) {
       const jobId = String(payload.suggestion.auto_move_job_id);
       opts.trackItemJob(jobId, 'target_move');
-      pendingSuggestion.value = null;
+      manualSuggestion.value = null;
+      const next = new Set(dismissedSuggestionKeys.value);
+      next.add(`${payload.targetId}:${payload.suggestion.matched_rule_id}`);
+      dismissedSuggestionKeys.value = next;
       banner.value = {
         tone: 'ok',
         text: `Routing rule "${payload.suggestion.matched_rule_name}" automatically queued move to ${payload.suggestion.dest_library_name} (job #${jobId}).`,
       };
       return;
     }
-    pendingSuggestion.value = payload;
+    const next = new Set(dismissedSuggestionKeys.value);
+    next.delete(`${payload.targetId}:${payload.suggestion.matched_rule_id}`);
+    dismissedSuggestionKeys.value = next;
+    manualSuggestion.value = payload;
   }
 
   async function dismissAndPinSuggestion(): Promise<void> {
@@ -81,7 +115,7 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
     try {
       await updateTarget(targetId, { routing_mode: 'pinned' });
       if (opts.id.value !== itemId) return;
-      pendingSuggestion.value = null;
+      dismissSuggestion();
       banner.value = { tone: 'ok', text: 'Target pinned to its current library.' };
       await opts.loadAll(targetId);
     } catch (err) {
@@ -96,7 +130,7 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
   }
 
   function handleMoveQueued(jobId: string): void {
-    pendingSuggestion.value = null;
+    dismissSuggestion();
     opts.trackItemJob(jobId, 'target_move');
     banner.value = { tone: 'ok', text: `Version move queued (job #${jobId}).` };
   }
@@ -297,6 +331,7 @@ export function useMediaActions(opts: UseMediaActionsOptions) {
     removeQueueError,
     resetActionState,
     handleRoutingSuggestion,
+    dismissSuggestion,
     dismissAndPinSuggestion,
     handleMoveQueued,
     handleAutoSearch,
