@@ -124,7 +124,8 @@ pub use quality::{
 };
 pub use read_models::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
-    DashboardSummary, DiscoverEntryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
+    DiscoverSeasonSummaryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket,
     SortDirection, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,

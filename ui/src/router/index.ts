@@ -82,7 +82,7 @@ export const routes: RouteRecordRaw[] = [
     name: 'person-detail',
     component: () => import('@/views/people/PersonView.vue'),
     props: (route) => ({ tmdbId: String(route.params.tmdbId) }),
-    meta: { permissions: ['library.view'] },
+    meta: { permissions: ['library.view', 'requests.create'] },
   },
   {
     path: '/search',
@@ -131,6 +131,16 @@ export const routes: RouteRecordRaw[] = [
     path: '/discover',
     name: 'discover',
     component: () => import('@/views/discover/DiscoverView.vue'),
+    meta: { permissions: ['library.view', 'requests.create'] },
+  },
+  {
+    path: '/discover/:mediaType/:tmdbId',
+    name: 'discover-detail',
+    component: () => import('@/views/discover/DiscoverDetailView.vue'),
+    props: (route) => ({
+      mediaType: String(route.params.mediaType),
+      tmdbId: String(route.params.tmdbId),
+    }),
     meta: { permissions: ['library.view', 'requests.create'] },
   },
 

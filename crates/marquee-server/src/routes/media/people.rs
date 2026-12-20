@@ -259,7 +259,9 @@ async fn get_person_detail(
     AuthUser(principal): AuthUser,
     Path(tmdb_id): Path<i32>,
 ) -> Result<Json<PersonDetailResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        principal.require_permission("library.view")?;
+    }
     validate_positive_id_opt("tmdb_id", Some(tmdb_id))?;
     let detail = state
         .runtime

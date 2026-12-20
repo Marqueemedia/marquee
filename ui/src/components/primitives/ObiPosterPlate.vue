@@ -20,6 +20,7 @@ const props = withDefaults(
     selectable?: boolean;
     checked?: boolean;
     monitored?: boolean;
+    showMonitoredDot?: boolean;
   }>(),
   {
     year: null,
@@ -36,6 +37,7 @@ const props = withDefaults(
     selectable: false,
     checked: false,
     monitored: true,
+    showMonitoredDot: true,
   },
 );
 
@@ -124,8 +126,12 @@ function handlePlateClick(): void {
       />
 
       <!-- Top-left: Monitored status dot + optional rating score pill -->
-      <div class="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5">
+      <div
+        v-if="showMonitoredDot || score"
+        class="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5"
+      >
         <span
+          v-if="showMonitoredDot"
           class="h-2.5 w-2.5 rounded-full border border-black/50 shadow-xs"
           :class="monitored ? 'bg-emerald-500' : 'bg-zinc-500/80'"
           aria-hidden="true"

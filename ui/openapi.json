@@ -1884,6 +1884,68 @@
         ]
       }
     },
+    "/api/v1/discover/{media_type}/{tmdb_id}": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "get_discover_detail",
+        "parameters": [
+          {
+            "name": "media_type",
+            "in": "path",
+            "description": "Media type: `movie` or `series` (`tv`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tmdb_id",
+            "in": "path",
+            "description": "TMDB title ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rich TMDB title details cross-referenced against local library, watchlist, and user requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverDetailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid media type, TMDB ID, or TMDB API key not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/downloads/blocklist": {
       "get": {
         "tags": [
@@ -18848,6 +18910,250 @@
           }
         }
       },
+      "DiscoverCreditResponse": {
+        "type": "object",
+        "required": [
+          "tmdb_person_id",
+          "name",
+          "credit_type",
+          "billing_order"
+        ],
+        "properties": {
+          "billing_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "character_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credit_type": {
+            "type": "string",
+            "description": "`\"cast\"` or `\"crew\"`"
+          },
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb_person_id": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "DiscoverDetailResponse": {
+        "type": "object",
+        "required": [
+          "tmdb_id",
+          "media_type",
+          "title",
+          "status",
+          "genres",
+          "seasons",
+          "credits",
+          "in_library",
+          "in_watchlist",
+          "available_profile_ids"
+        ],
+        "properties": {
+          "available_profile_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QualityProfileId"
+            }
+          },
+          "backdrop_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "collection_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "collection_tmdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "content_rating": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoverCreditResponse"
+            }
+          },
+          "digital_release_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "imdb_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_cinemas_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_library": {
+            "type": "boolean"
+          },
+          "in_watchlist": {
+            "type": "boolean"
+          },
+          "media_item_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MediaItemId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "media_type": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "network_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "physical_release_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runtime_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoverSeasonSummaryResponse"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tmdb_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "tmdb_votes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "tvdb_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "DiscoverEntryResponse": {
         "allOf": [
           {
@@ -18896,6 +19202,42 @@
             }
           }
         ]
+      },
+      "DiscoverSeasonSummaryResponse": {
+        "type": "object",
+        "required": [
+          "season_number"
+        ],
+        "properties": {
+          "air_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poster_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "season_number": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
       },
       "DiscoveredPlexConnection": {
         "type": "object",

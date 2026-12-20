@@ -27,7 +27,8 @@ pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 
 pub use types::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
-    DashboardSummary, DiscoverEntryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
+    DiscoverSeasonSummaryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, SaveVirtualLibraryInput, ScrubberBucket, SortDirection,
     VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
@@ -38,6 +39,7 @@ pub struct ReadModelService {
     pub(super) db: DbPools,
     pub(super) settings: SettingsService,
     pub(super) discover_cache: Cache<String, Vec<TmdbDiscoverEntry>>,
+    pub(super) discover_detail_cache: Cache<String, DiscoverDetailView>,
     pub(super) person_search_cache: Cache<String, Vec<TmdbPersonSearchResult>>,
     pub(super) person_detail_cache: Cache<String, TmdbPersonDetails>,
 }
@@ -45,6 +47,10 @@ pub struct ReadModelService {
 impl ReadModelService {
     pub fn new(db: DbPools, settings: SettingsService, _http: HttpClientFactory) -> Self {
         let discover_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(1800))
+            .build();
+        let discover_detail_cache = Cache::builder()
             .max_capacity(256)
             .time_to_live(Duration::from_secs(1800))
             .build();
@@ -60,6 +66,7 @@ impl ReadModelService {
             db,
             settings,
             discover_cache,
+            discover_detail_cache,
             person_search_cache,
             person_detail_cache,
         }

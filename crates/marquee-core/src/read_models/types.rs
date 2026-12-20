@@ -295,6 +295,62 @@ pub struct DiscoverEntryView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverCreditView {
+    pub tmdb_person_id: i32,
+    pub name: String,
+    pub profile_url: Option<String>,
+    /// `"cast"` or `"crew"`
+    pub credit_type: String,
+    pub department: Option<String>,
+    pub job: Option<String>,
+    pub character_name: Option<String>,
+    pub billing_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverSeasonSummaryView {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverDetailView {
+    pub tmdb_id: i32,
+    pub media_type: MediaType,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub content_rating: Option<String>,
+    pub tmdb_rating: Option<f64>,
+    pub tmdb_votes: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub tvdb_id: Option<i32>,
+    pub original_language: Option<String>,
+    pub network_name: Option<String>,
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+    pub collection_tmdb_id: Option<i32>,
+    pub collection_name: Option<String>,
+    pub seasons: Vec<DiscoverSeasonSummaryView>,
+    pub credits: Vec<DiscoverCreditView>,
+    pub in_library: bool,
+    pub media_item_id: Option<MediaItemId>,
+    pub in_watchlist: bool,
+    pub request_status: Option<RequestStatus>,
+    pub available_profile_ids: Vec<QualityProfileId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupResultView {
     pub media_type: MediaType,
     pub title: String,

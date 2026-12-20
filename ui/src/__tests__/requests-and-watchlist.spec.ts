@@ -9,6 +9,7 @@ import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPic
 import InviteAcceptView from '@/views/auth/InviteAcceptView.vue';
 import RequestsView from '@/views/activity/RequestsView.vue';
 import DashboardView from '@/views/dashboard/DashboardView.vue';
+import DiscoverDetailView from '@/views/discover/DiscoverDetailView.vue';
 import RequestsSettingsView from '@/views/settings/RequestsSettingsView.vue';
 import { useAuthStore } from '@/stores/auth';
 
@@ -48,6 +49,7 @@ const mockUnlinkAccountPlex = vi.fn();
 
 const mockGetDashboard = vi.fn();
 const mockGetDiscoverShelves = vi.fn();
+const mockGetDiscoverDetail = vi.fn();
 const mockGetWantedMissing = vi.fn();
 const mockGetWantedCutoff = vi.fn();
 const mockGetQueue = vi.fn();
@@ -102,6 +104,7 @@ vi.mock('@/api/watchlist', () => ({
 vi.mock('@/api/dashboard', () => ({
   getDashboard: (...a: unknown[]) => mockGetDashboard(...a),
   getDiscoverShelves: (...a: unknown[]) => mockGetDiscoverShelves(...a),
+  getDiscoverDetail: (...a: unknown[]) => mockGetDiscoverDetail(...a),
   getWantedMissing: (...a: unknown[]) => mockGetWantedMissing(...a),
   getWantedCutoff: (...a: unknown[]) => mockGetWantedCutoff(...a),
 }));
@@ -645,5 +648,141 @@ describe('Phase 3 — Requests, Watchlist, Requester Mode & Settings Console', (
     expect(wrapper.text()).toContain('Reconnect Required');
     expect(wrapper.text()).toContain('Reconnect Plex');
     expect(wrapper.text()).toContain('Disconnect');
+  });
+
+  it('RequesterDashboardView places bookmark on top-left and navigates to hero page on poster click', async () => {
+    setRolePermissions(['Requester'], ['library.view', 'calendar.view', 'requests.create']);
+    mockGetDiscoverShelves.mockResolvedValue([
+      {
+        tmdb_id: 27205,
+        media_type: 'movies',
+        title: 'Inception',
+        year: 2010,
+        release_date: '2010-07-16',
+        overview: 'A thief who steals corporate secrets through dream-sharing technology.',
+        poster_url: null,
+        backdrop_url: null,
+        vote_average: 8.4,
+        popularity: 95,
+        in_library: false,
+        media_item_id: null,
+        in_watchlist: false,
+        request_status: null,
+        available_profile_ids: [],
+      },
+    ]);
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: DashboardView },
+        { path: '/requests', component: { template: '<div />' } },
+        { path: '/discover', component: { template: '<div />' } },
+        { path: '/discover/:mediaType/:tmdbId', component: { template: '<div data-hero-page />' } },
+        { path: '/media/:id', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/');
+    await router.isReady();
+
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [i18n, router], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    // Bookmark button should be top-left so it never overlaps the top-right + Request badge.
+    const bookmarkBtn = wrapper.find('button[aria-label="Add Inception to watchlist"]');
+    expect(bookmarkBtn.exists()).toBe(true);
+    expect(bookmarkBtn.classes()).toContain('left-1.5');
+    expect(bookmarkBtn.classes()).not.toContain('right-1.5');
+
+    // Clicking the poster card navigates to the Discover Hero page.
+    const inceptionCard = wrapper.findAll('article').find((el) => el.text().includes('Inception'));
+    expect(inceptionCard).toBeDefined();
+    await inceptionCard!.trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/discover/movie/27205');
+  });
+
+  it('DiscoverDetailView renders hero overview, cast & crew, and opens request modal', async () => {
+    setRolePermissions(['Requester'], ['library.view', 'requests.create']);
+    mockGetDiscoverDetail.mockResolvedValue({
+      tmdb_id: 27205,
+      media_type: 'movie',
+      title: 'Inception',
+      original_title: 'Inception',
+      year: 2010,
+      overview: 'A thief who steals corporate secrets through dream-sharing technology.',
+      status: 'released',
+      poster_url: null,
+      backdrop_url: null,
+      runtime_mins: 148,
+      genres: ['Action', 'Science Fiction'],
+      content_rating: 'PG-13',
+      tmdb_rating: 8.4,
+      tmdb_votes: 35000,
+      imdb_id: 'tt1375666',
+      tvdb_id: null,
+      original_language: 'en',
+      network_name: null,
+      in_cinemas_date: '2010-07-16',
+      digital_release_date: null,
+      physical_release_date: null,
+      collection_tmdb_id: null,
+      collection_name: null,
+      seasons: [],
+      credits: [
+        {
+          tmdb_person_id: 6193,
+          name: 'Leonardo DiCaprio',
+          profile_url: null,
+          credit_type: 'cast',
+          department: 'Acting',
+          job: null,
+          character_name: 'Dom Cobb',
+          billing_order: 0,
+        },
+        {
+          tmdb_person_id: 525,
+          name: 'Christopher Nolan',
+          profile_url: null,
+          credit_type: 'crew',
+          department: 'Directing',
+          job: 'Director',
+          character_name: null,
+          billing_order: 0,
+        },
+      ],
+      in_library: false,
+      media_item_id: null,
+      in_watchlist: false,
+      request_status: null,
+      available_profile_ids: [],
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/discover/:mediaType/:tmdbId', component: DiscoverDetailView, props: true },
+        { path: '/person/:tmdbId', component: { template: '<div />' } },
+        { path: '/requests', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/discover/movie/27205');
+    await router.isReady();
+
+    const wrapper = mount(DiscoverDetailView, {
+      props: { mediaType: 'movie', tmdbId: '27205' },
+      global: { plugins: [i18n, router], stubs: { teleport: true } },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Inception');
+    expect(wrapper.text()).toContain('dream-sharing technology');
+    expect(wrapper.text()).toContain('Christopher Nolan');
+    expect(wrapper.text()).toContain('Leonardo DiCaprio');
+    expect(wrapper.text()).toContain('Dom Cobb');
+    expect(wrapper.text()).toContain('Request Movie');
   });
 });

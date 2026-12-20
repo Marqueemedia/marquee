@@ -16,7 +16,6 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
-import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
@@ -114,24 +113,6 @@ const addSeed = ref<{
   tmdbId?: number;
   selection?: MediaLookupResult;
 }>({});
-
-const requestModal = ref<{
-  open: boolean;
-  mediaType: 'movie' | 'series' | 'anime';
-  tmdbId: number;
-  title: string;
-  year: number | null;
-  posterUrl: string | null;
-  inWatchlist: boolean;
-}>({
-  open: false,
-  mediaType: 'movie',
-  tmdbId: 0,
-  title: '',
-  year: null,
-  posterUrl: null,
-  inWatchlist: false,
-});
 
 const visibleShelves = computed(() =>
   ALL_SHELVES.filter((s) => {
@@ -328,17 +309,7 @@ function handleCardSelect(entry: DiscoverEntryResponse): void {
     addModalOpen.value = true;
     return;
   }
-  if (canCreateRequests.value) {
-    requestModal.value = {
-      open: true,
-      mediaType,
-      tmdbId: entry.tmdb_id,
-      title: entry.title,
-      year,
-      posterUrl: entry.poster_url ?? null,
-      inWatchlist: entry.in_watchlist,
-    };
-  }
+  void router.push(`/discover/${mediaType}/${entry.tmdb_id}`);
 }
 
 function cardActionLabel(entry: DiscoverEntryResponse): string {
@@ -685,7 +656,7 @@ watch(
             <button
               type="button"
               :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
-              class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
+              class="absolute top-1.5 left-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
               :class="
                 entry.in_watchlist
                   ? 'border-accent bg-accent text-accent-fg'
@@ -701,6 +672,7 @@ watch(
               :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
               :poster-url="entry.poster_url"
               :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+              :show-monitored-dot="false"
               :status="cardStatusTone(entry)"
               :versions="[
                 {
@@ -819,7 +791,7 @@ watch(
               <button
                 type="button"
                 :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
-                class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
+                class="absolute top-1.5 left-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
                 :class="
                   entry.in_watchlist
                     ? 'border-accent bg-accent text-accent-fg'
@@ -835,6 +807,7 @@ watch(
                 :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
                 :poster-url="entry.poster_url"
                 :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+                :show-monitored-dot="false"
                 :status="cardStatusTone(entry)"
                 :versions="[
                   {
@@ -858,19 +831,6 @@ watch(
       :initial-selection="addSeed.selection ?? null"
       @close="addModalOpen = false"
       @added="() => { addModalOpen = false; void loadAll(); }"
-    />
-
-    <RequestMediaModal
-      :open="requestModal.open"
-      :media-type="requestModal.mediaType"
-      :tmdb-id="requestModal.tmdbId"
-      :title="requestModal.title"
-      :year="requestModal.year"
-      :poster-url="requestModal.posterUrl"
-      :initial-in-watchlist="requestModal.inWatchlist"
-      @close="requestModal.open = false"
-      @requested="() => { void loadAll(); }"
-      @watchlist-changed="() => { if (enabledShelves.includes('watchlist')) void loadShelf('watchlist', 1, loadSeq); }"
     />
   </div>
 </template>
