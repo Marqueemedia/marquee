@@ -662,13 +662,14 @@ pub async fn recompute_target_rollups_with_options(
             regular_avail_cnt
         };
 
-        let target_cutoff_met = if aired_mon_cnt > 0 {
-            all_monitored_met
-        } else if mon_cnt > 0 {
-            mon_avail_cnt > 0 && all_monitored_met
-        } else {
-            regular_avail_cnt > 0 && all_regular_available_met
-        };
+        let target_cutoff_met = compute_series_target_cutoff_met(
+            aired_mon_cnt,
+            mon_cnt,
+            mon_avail_cnt,
+            regular_avail_cnt,
+            all_monitored_met,
+            all_regular_available_met,
+        );
 
         (mon_cnt, avail_cnt, missing_cnt, target_cutoff_met)
     };
@@ -697,6 +698,23 @@ pub async fn recompute_target_rollups_with_options(
     active.update(tx).await?;
 
     Ok(Some(snapshot))
+}
+
+fn compute_series_target_cutoff_met(
+    aired_mon_cnt: i32,
+    mon_cnt: i32,
+    mon_avail_cnt: i32,
+    regular_avail_cnt: i32,
+    all_monitored_met: bool,
+    all_regular_available_met: bool,
+) -> bool {
+    if aired_mon_cnt > 0 {
+        all_monitored_met
+    } else if mon_cnt > 0 {
+        (mon_avail_cnt > 0 || regular_avail_cnt > 0) && all_monitored_met
+    } else {
+        regular_avail_cnt > 0 && all_regular_available_met
+    }
 }
 
 #[cfg(test)]
@@ -886,5 +904,27 @@ mod tests {
             file_meets_cutoff(&file, Some(120), Some("en"), Some(&profile), None, &[]),
             "1080p WEB-DL file must meet cutoff even with stale disallowed Bluray-1080p cutoff and stale negative CF score"
         );
+    }
+
+    #[test]
+    fn series_target_cutoff_met_handles_future_episodes_preset_without_false_upgrade_wanted() {
+        use super::compute_series_target_cutoff_met;
+
+        // Fallout (2024) with Future Episodes: S1 & S2 on disk (unmonitored, regular_avail_cnt = 16),
+        // only unaired S3 monitored (mon_cnt = 1, aired_mon_cnt = 0, mon_avail_cnt = 0).
+        assert!(
+            compute_series_target_cutoff_met(0, 1, 0, 16, true, true),
+            "unaired future-only monitored episodes with existing aired files on disk should be cutoff met"
+        );
+
+        // Pre-air monitored file below cutoff still flags upgrade wanted (cutoff_met = false).
+        assert!(!compute_series_target_cutoff_met(0, 1, 1, 16, false, true));
+
+        // Brand-new unaired show with 0 files on disk must NOT falsely claim cutoff met.
+        assert!(!compute_series_target_cutoff_met(0, 1, 0, 0, true, true));
+
+        // Aired monitored episodes: governed strictly by all_monitored_met.
+        assert!(compute_series_target_cutoff_met(8, 9, 8, 16, true, true));
+        assert!(!compute_series_target_cutoff_met(8, 9, 8, 16, false, true));
     }
 }

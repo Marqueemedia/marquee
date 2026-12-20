@@ -44,6 +44,21 @@ const bulkAutoSearchMock = vi.fn().mockResolvedValue({
   kind: 'target_search',
   deduplicated: false,
 });
+const previewRoutingReconcileMock = vi.fn().mockResolvedValue([]);
+const applyRoutingReconcileMock = vi.fn().mockResolvedValue({
+  job_id: '909',
+  kind: 'routing_reconcile_apply',
+  deduplicated: false,
+});
+
+vi.mock('@/api/routing', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/routing')>();
+  return {
+    ...actual,
+    previewRoutingReconcile: (...args: unknown[]) => previewRoutingReconcileMock(...args),
+    applyRoutingReconcile: (...args: unknown[]) => applyRoutingReconcileMock(...args),
+  };
+});
 
 vi.mock('@/api/acquisition', () => ({
   automaticSearch: (...args: unknown[]) => automaticSearchMock(...args),
@@ -1699,6 +1714,119 @@ describe('LibraryView', () => {
       content_rating: 'PG-13',
     });
     expect(router.currentRoute.value.query.rating).toBe('PG-13');
+    wrapper.unmount();
+  });
+
+  it('MassEditModal exposes Move Now when tag edit triggers a routing rule match', async () => {
+    bulkEditTargetsMock.mockResolvedValueOnce([]);
+    previewRoutingReconcileMock.mockResolvedValueOnce([
+      {
+        version_target_id: '101',
+        media_item_id: '11',
+        media_type: 'series',
+        title: 'Fallout',
+        year: 2024,
+        current_library_id: '1',
+        current_library_name: 'TV Shows',
+        current_root_folder_id: '1',
+        current_root_folder_path: '/data/media/tv',
+        current_folder_path: 'Fallout (2024)',
+        current_label: 'Default',
+        routing_mode: 'auto',
+        matched_rule_id: '5',
+        matched_rule_name: '4K Tag Rule',
+        dest_library_id: '2',
+        dest_library_name: 'TV 4K',
+        dest_root_folder_id: '2',
+        dest_root_folder_path: '/data/media/tv-4k',
+        suggested_folder_path: 'Fallout (2024)',
+        suggested_label: null,
+        file_count: 16,
+        total_size_bytes: 29_000_000_000,
+        collision: { level: 'none', reason: null },
+        existing_siblings: [],
+      },
+      {
+        // Unrelated target not in this mass edit — must be filtered out
+        version_target_id: '999',
+        media_item_id: '99',
+        media_type: 'series',
+        title: 'Other Show',
+        year: 2020,
+        current_library_id: '1',
+        current_library_name: 'TV Shows',
+        current_root_folder_id: '1',
+        current_root_folder_path: '/data/media/tv',
+        current_folder_path: 'Other Show (2020)',
+        current_label: 'Default',
+        routing_mode: 'auto',
+        matched_rule_id: '5',
+        matched_rule_name: '4K Tag Rule',
+        dest_library_id: '2',
+        dest_library_name: 'TV 4K',
+        dest_root_folder_id: '2',
+        dest_root_folder_path: '/data/media/tv-4k',
+        suggested_folder_path: 'Other Show (2020)',
+        suggested_label: null,
+        file_count: 1,
+        total_size_bytes: 1_000_000,
+        collision: { level: 'none', reason: null },
+        existing_siblings: [],
+      },
+    ]);
+
+    const wrapper = mount(MassEditModal, {
+      props: {
+        open: true,
+        targetIds: ['101', '102'],
+        mediaType: 'series',
+        tags: [{ id: '1', name: '4k' } as never],
+      },
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    // Select "4k" in Add Tag select
+    const selects = wrapper.findAll('select');
+    const addTagSelect = selects.find((s) => s.text().includes('4k'));
+    expect(addTagSelect).toBeDefined();
+    await addTagSelect!.setValue('1');
+    await flushPromises();
+
+    const applyBtn = wrapper.findAll('button').find((b) => b.text().includes('Apply Changes'));
+    expect(applyBtn).toBeDefined();
+    await applyBtn!.trigger('click');
+    await flushPromises();
+
+    expect(bulkEditTargetsMock).toHaveBeenCalledTimes(1);
+    expect(previewRoutingReconcileMock).toHaveBeenCalledWith({ media_type: 'series' });
+    // Modal stays open and displays Move Now for the 1 matched target (not the unrelated 999)
+    expect(wrapper.emitted('close')).toBeFalsy();
+    expect(wrapper.text()).toContain('Routing Rule Matched (1 target)');
+    expect(wrapper.text()).toContain('Fallout');
+    expect(wrapper.text()).toContain('4K Tag Rule');
+    expect(wrapper.text()).not.toContain('Other Show');
+
+    const moveNowBtn = wrapper.findAll('button').find((b) => b.text().includes('Move Now (1)'));
+    expect(moveNowBtn).toBeDefined();
+    await moveNowBtn!.trigger('click');
+    await flushPromises();
+
+    expect(applyRoutingReconcileMock).toHaveBeenCalledWith({
+      items: [
+        {
+          version_target_id: '101',
+          dest_library_id: '2',
+          dest_root_folder_id: '2',
+          dest_folder_path: 'Fallout (2024)',
+          new_label: null,
+          routed_by_rule_id: '5',
+          collision_action: { action: 'fail' },
+          move_files: true,
+        },
+      ],
+    });
+    expect(wrapper.emitted('close')).toBeTruthy();
     wrapper.unmount();
   });
 });
