@@ -1,117 +1,36 @@
 <script setup lang="ts">
+/**
+ * Discover view orchestrating TMDB, custom list, and personal Watchlist shelves.
+ *
+ * Delegates shelf fetching, pagination, bookmarking, Plex sync, and SSE updates to
+ * `useDiscoverShelves.ts`, and shelf rendering to `DiscoverShelfSection.vue`.
+ * Owns route deep-link handling (`?q=` / `?tmdb=`) and `AddMediaModal` seed state.
+ */
 import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
-import { useLocalStorage } from '@vueuse/core';
 import {
   AlertTriangle,
-  ArrowLeft,
-  Bookmark,
-  BookmarkCheck,
-  ChevronLeft,
-  ChevronRight,
   EyeOff,
   Loader2,
   RefreshCw,
   Search,
   SlidersHorizontal,
 } from 'lucide-vue-next';
+import DiscoverShelfSection from '@/components/discover/DiscoverShelfSection.vue';
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
-import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
-import {
-  getDiscoverShelves,
-  getDiscoverShelvesCatalog,
-  type DiscoverEntryResponse,
-} from '@/api/dashboard';
+import type { DiscoverEntryResponse } from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
-import { getMetadataSettings } from '@/api/settings';
-import {
-  addWatchlistItem,
-  getAccountPlexStatus,
-  removeWatchlistItem,
-  syncPlexWatchlist,
-  type PlexAccountLinkStatusResponse,
-} from '@/api/watchlist';
-import { useSseEvent } from '@/composables/useSseEvent';
-import { errorMessage } from '@/lib/api';
+import { useDiscoverShelves } from '@/composables/useDiscoverShelves';
 import { useAuthStore } from '@/stores/auth';
-import { useToastStore } from '@/stores/toasts';
-
-type ShelfId = string;
-
-interface ShelfDef {
-  id: ShelfId;
-  label: string;
-}
-
-const DEFAULT_SHELVES: ShelfDef[] = [
-  { id: 'watchlist', label: 'Your Watchlist' },
-  { id: 'trending', label: 'Trending' },
-  { id: 'digital', label: 'Digital / Streaming' },
-  { id: 'theaters', label: 'In Theaters' },
-  { id: 'physical', label: '4K Blu-ray / Physical' },
-  { id: 'upcoming', label: 'Upcoming' },
-  { id: 'tv', label: 'New TV' },
-];
-
-const allShelves = ref<ShelfDef[]>([...DEFAULT_SHELVES]);
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
-const toasts = useToastStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
 const canCreateRequests = computed(() => auth.canCreateRequests);
 
-const enabledShelves = useLocalStorage<ShelfId[]>(
-  'marquee.discover.shelves.v1',
-  DEFAULT_SHELVES.map((s) => s.id),
-);
-const hideOwned = ref(false);
-const filterQuery = ref(typeof route.query.q === 'string' ? route.query.q : '');
 const customizeOpen = ref(false);
-const focusedShelf = ref<ShelfId | null>(null);
-
-const loading = ref(true);
-const loadingMore = ref(false);
-const tmdbConfigured = ref<boolean | null>(null);
-const plexStatus = ref<PlexAccountLinkStatusResponse | null>(null);
-const syncingPlex = ref(false);
-const shelfErrors = ref<Partial<Record<ShelfId, string>>>({});
-let loadSeq = 0;
-
-const shelfData = ref<Record<ShelfId, DiscoverEntryResponse[]>>({
-  watchlist: [],
-  trending: [],
-  digital: [],
-  theaters: [],
-  physical: [],
-  upcoming: [],
-  tv: [],
-});
-
-const shelfPage = ref<Record<ShelfId, number>>({
-  watchlist: 1,
-  trending: 1,
-  digital: 1,
-  theaters: 1,
-  physical: 1,
-  upcoming: 1,
-  tv: 1,
-});
-
-const shelfHasMore = ref<Record<ShelfId, boolean>>({
-  watchlist: true,
-  trending: true,
-  digital: true,
-  theaters: true,
-  physical: true,
-  upcoming: true,
-  tv: true,
-});
-
-const railRefs = ref<Partial<Record<ShelfId, HTMLElement | null>>>({});
-
 const addModalOpen = ref(false);
 const addSeed = ref<{
   mediaType?: 'movie' | 'series' | 'anime';
@@ -120,199 +39,31 @@ const addSeed = ref<{
   selection?: MediaLookupResult;
 }>({});
 
-const visibleShelves = computed(() =>
-  allShelves.value.filter((s) => {
-    if (!enabledShelves.value.includes(s.id)) return false;
-    // Auto-hide Your Watchlist in overview mode when empty so it stays clutter-free.
-    if (
-      s.id === 'watchlist' &&
-      focusedShelf.value !== 'watchlist' &&
-      (shelfData.value.watchlist?.length ?? 0) === 0
-    ) {
-      return false;
-    }
-    return true;
-  }),
-);
-
-const activeFocusedShelfDef = computed<ShelfDef | null>(() =>
-  focusedShelf.value ? visibleShelves.value.find((s) => s.id === focusedShelf.value) ?? null : null,
-);
-
-function setRailRef(id: ShelfId, el: unknown): void {
-  railRefs.value[id] = el instanceof HTMLElement ? el : null;
-}
-
-function scrollRail(id: ShelfId, direction: -1 | 1): void {
-  const el = railRefs.value[id];
-  if (!el) return;
-  const delta = Math.max(240, Math.round(el.clientWidth * 0.8));
-  el.scrollBy({ left: direction * delta, behavior: 'smooth' });
-}
-
-function filteredEntries(id: ShelfId): DiscoverEntryResponse[] {
-  const q = filterQuery.value.trim().toLowerCase();
-  return (shelfData.value[id] ?? []).filter((entry) => {
-    if (hideOwned.value && entry.in_library) return false;
-    if (q && !entry.title.toLowerCase().includes(q)) return false;
-    return true;
-  });
-}
-
-function toggleShelf(id: ShelfId): void {
-  const current = enabledShelves.value;
-  if (current.includes(id)) {
-    enabledShelves.value = current.filter((x) => x !== id);
-    if (focusedShelf.value === id) {
-      focusedShelf.value = null;
-    }
-  } else {
-    enabledShelves.value = [...current, id];
-    if ((shelfData.value[id]?.length ?? 0) === 0) {
-      void loadShelf(id, 1);
-    }
-  }
-}
-
-function restoreDefaultShelves(): void {
-  enabledShelves.value = allShelves.value.map((s) => s.id);
-  focusedShelf.value = null;
-  void loadAll();
-}
-
-async function loadShelf(id: ShelfId, page = 1, seq = loadSeq): Promise<void> {
-  const nextErrors = { ...shelfErrors.value };
-  delete nextErrors[id];
-  shelfErrors.value = nextErrors;
-  try {
-    const items = await getDiscoverShelves({ shelf: id, page });
-    if (seq !== loadSeq) return;
-    if (page === 1) {
-      shelfData.value = {
-        ...shelfData.value,
-        [id]: items,
-      };
-      shelfPage.value = { ...shelfPage.value, [id]: 1 };
-      shelfHasMore.value = { ...shelfHasMore.value, [id]: items.length >= 20 };
-    } else {
-      const existing = shelfData.value[id] ?? [];
-      const seen = new Set(existing.map((e) => `${e.media_type}:${e.tmdb_id}`));
-      const unique = items.filter((e) => !seen.has(`${e.media_type}:${e.tmdb_id}`));
-      shelfData.value = {
-        ...shelfData.value,
-        [id]: [...existing, ...unique],
-      };
-      shelfPage.value = { ...shelfPage.value, [id]: page };
-      shelfHasMore.value = {
-        ...shelfHasMore.value,
-        [id]: items.length >= 20 && unique.length > 0,
-      };
-    }
-  } catch (err) {
-    if (seq !== loadSeq) return;
-    if (page === 1) {
-      shelfData.value = { ...shelfData.value, [id]: [] };
-    }
-    shelfErrors.value = {
-      ...shelfErrors.value,
-      [id]: errorMessage(err, 'Failed to load shelf.'),
-    };
-  }
-}
-
-async function loadMoreFocused(): Promise<void> {
-  const id = focusedShelf.value;
-  if (!id || loadingMore.value || !shelfHasMore.value[id]) return;
-  loadingMore.value = true;
-  try {
-    const nextPage = (shelfPage.value[id] ?? 1) + 1;
-    await loadShelf(id, nextPage, loadSeq);
-  } finally {
-    loadingMore.value = false;
-  }
-}
-
-async function loadAll(): Promise<void> {
-  const seq = ++loadSeq;
-  loading.value = true;
-  if (auth.hasPermission('system.settings')) {
-    try {
-      const meta = await getMetadataSettings();
-      if (seq !== loadSeq) return;
-      tmdbConfigured.value = meta.has_tmdb_api_key;
-    } catch {
-      if (seq !== loadSeq) return;
-      tmdbConfigured.value = null;
-    }
-  }
-  try {
-    const catalog = await getDiscoverShelvesCatalog();
-    if (seq === loadSeq && catalog.length > 0) {
-      const prevIds = new Set(allShelves.value.map((s) => s.id));
-      allShelves.value = catalog.map((c) => ({ id: c.id, label: c.label }));
-      // Auto-enable newly configured custom Discover shelves on first discovery.
-      const newlyAddedCustom = catalog
-        .filter((c) => !c.builtin && !prevIds.has(c.id))
-        .map((c) => c.id);
-      if (newlyAddedCustom.length > 0) {
-        const merged = Array.from(new Set([...enabledShelves.value, ...newlyAddedCustom]));
-        enabledShelves.value = merged;
-      }
-    }
-  } catch {
-    // Fall back to default shelves if catalog fails.
-  }
-
-  const toLoad = allShelves.value.filter((s) => {
-    if (!enabledShelves.value.includes(s.id)) return false;
-    if (tmdbConfigured.value === false && s.id !== 'watchlist' && !s.id.startsWith('list:')) {
-      return false;
-    }
-    return true;
-  });
-  await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
-  if (seq === loadSeq) {
-    // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
-    const tmdbShelfIds = toLoad
-      .map((s) => s.id)
-      .filter((id) => id !== 'watchlist' && !id.startsWith('list:'));
-    if (
-      tmdbConfigured.value === null &&
-      tmdbShelfIds.length > 0 &&
-      tmdbShelfIds.every((id) =>
-        (shelfErrors.value[id] ?? '').toLowerCase().includes('tmdb'),
-      )
-    ) {
-      tmdbConfigured.value = false;
-      for (const id of tmdbShelfIds) {
-        delete shelfErrors.value[id];
-      }
-    }
-    loading.value = false;
-  }
-}
-
-function applyDeepLink(): void {
-  const q = typeof route.query.q === 'string' ? route.query.q.trim() : '';
-  if (q) {
-    filterQuery.value = q;
-  }
-  const rawTmdb = typeof route.query.tmdb === 'string' ? Number(route.query.tmdb) : NaN;
-  if (Number.isFinite(rawTmdb) && rawTmdb > 0 && canManage.value) {
-    const existing = Object.values(shelfData.value)
-      .flat()
-      .find((entry) => entry.tmdb_id === rawTmdb);
-    if (existing) {
-      handleCardSelect(existing);
-    } else {
-      addSeed.value = {
-        query: q || `tmdb:${rawTmdb}`,
-        tmdbId: rawTmdb,
-      };
-      addModalOpen.value = true;
-    }
-  }
-}
+const {
+  allShelves,
+  enabledShelves,
+  visibleShelves,
+  activeFocusedShelfDef,
+  hideOwned,
+  filterQuery,
+  focusedShelf,
+  loading,
+  loadingMore,
+  tmdbConfigured,
+  plexStatus,
+  syncingPlex,
+  shelfErrors,
+  shelfData,
+  shelfHasMore,
+  filteredEntries,
+  toggleShelf,
+  restoreDefaultShelves,
+  loadMoreFocused,
+  loadAll,
+  toggleBookmark,
+  loadPlexStatus,
+  handleSyncPlexWatchlist,
+} = useDiscoverShelves(typeof route.query.q === 'string' ? route.query.q : '');
 
 function handleCardSelect(entry: DiscoverEntryResponse): void {
   if (entry.in_library && entry.media_item_id) {
@@ -344,100 +95,27 @@ function handleCardSelect(entry: DiscoverEntryResponse): void {
   void router.push(`/discover/${mediaType}/${entry.tmdb_id}`);
 }
 
-function cardActionLabel(entry: DiscoverEntryResponse): string {
-  if (entry.in_library) return 'In Library';
-  if (entry.request_status) return entry.request_status.replace('_', ' ');
-  if (canManage.value) return '+ Add';
-  if (canCreateRequests.value) return '+ Request';
-  return 'TMDB';
-}
-
-function cardStatusTone(entry: DiscoverEntryResponse): 'ok' | 'warn' | 'accent' {
-  if (entry.in_library) return 'ok';
-  if (entry.request_status) return 'warn';
-  return 'accent';
-}
-
-function setShelfWatchlistFlag(mediaType: string, tmdbId: number, val: boolean): void {
-  for (const id of Object.keys(shelfData.value) as ShelfId[]) {
-    for (const item of shelfData.value[id]) {
-      if (item.media_type === mediaType && item.tmdb_id === tmdbId) {
-        item.in_watchlist = val;
-      }
-    }
+function applyDeepLink(): void {
+  const q = typeof route.query.q === 'string' ? route.query.q.trim() : '';
+  if (q) {
+    filterQuery.value = q;
   }
-}
-
-async function toggleBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<void> {
-  ev.stopPropagation();
-  const mediaType: 'movie' | 'series' = entry.media_type === 'tv' ? 'series' : 'movie';
-  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
-  const prevVal = entry.in_watchlist;
-  const nextVal = !prevVal;
-  // Optimistically flip bookmark across all loaded shelves.
-  setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, nextVal);
-  try {
-    if (nextVal) {
-      await addWatchlistItem({
-        media_type: mediaType,
-        tmdb_id: entry.tmdb_id,
-        title: entry.title,
-        year,
-        poster_url: entry.poster_url ?? null,
-      });
-      toasts.success('Added to Watchlist', entry.title);
+  const rawTmdb = typeof route.query.tmdb === 'string' ? Number(route.query.tmdb) : NaN;
+  if (Number.isFinite(rawTmdb) && rawTmdb > 0 && canManage.value) {
+    const existing = Object.values(shelfData.value)
+      .flat()
+      .find((entry) => entry.tmdb_id === rawTmdb);
+    if (existing) {
+      handleCardSelect(existing);
     } else {
-      await removeWatchlistItem(mediaType, entry.tmdb_id);
-      toasts.info('Removed from Watchlist', entry.title);
+      addSeed.value = {
+        query: q || `tmdb:${rawTmdb}`,
+        tmdbId: rawTmdb,
+      };
+      addModalOpen.value = true;
     }
-    if (enabledShelves.value.includes('watchlist')) {
-      void loadShelf('watchlist', 1, loadSeq);
-    }
-  } catch (err) {
-    setShelfWatchlistFlag(entry.media_type, entry.tmdb_id, prevVal);
-    toasts.error('Watchlist update failed', errorMessage(err, 'Could not update watchlist.'));
   }
 }
-
-async function loadPlexStatus(): Promise<void> {
-  try {
-    plexStatus.value = await getAccountPlexStatus();
-  } catch {
-    plexStatus.value = null;
-  }
-}
-
-async function handleSyncPlexWatchlist(): Promise<void> {
-  if (syncingPlex.value) return;
-  syncingPlex.value = true;
-  try {
-    await syncPlexWatchlist();
-    toasts.info('Plex Watchlist sync queued');
-    await loadShelf('watchlist', 1, loadSeq);
-  } catch (err) {
-    const msg = errorMessage(err, 'Failed to trigger Plex Watchlist sync.');
-    shelfErrors.value = {
-      ...shelfErrors.value,
-      watchlist: msg,
-    };
-    toasts.error('Plex Watchlist sync failed', msg);
-  } finally {
-    syncingPlex.value = false;
-  }
-}
-
-useSseEvent('watchlist.updated', () => {
-  if (enabledShelves.value.includes('watchlist')) {
-    void loadShelf('watchlist', 1, loadSeq);
-  }
-  void loadPlexStatus();
-});
-useSseEvent('request.created', () => {
-  void loadAll();
-});
-useSseEvent('request.updated', () => {
-  void loadAll();
-});
 
 onMounted(async () => {
   await Promise.all([loadAll(), loadPlexStatus()]);
@@ -623,236 +301,44 @@ watch(
     </div>
 
     <!-- Focused Single-Shelf Full Grid View -->
-    <section
+    <DiscoverShelfSection
       v-else-if="activeFocusedShelfDef"
-      class="border border-border bg-card rounded-ui overflow-hidden"
-    >
-      <header class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-obi px-3.5 sm:px-4 py-2.5">
-        <div class="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg cursor-pointer"
-            @click="focusedShelf = null"
-          >
-            <ArrowLeft class="h-3.5 w-3.5" />
-            <span>All Shelves</span>
-          </button>
-          <span class="text-border-strong" aria-hidden="true">/</span>
-          <span class="micro-label truncate">{{ activeFocusedShelfDef.label }}</span>
-        </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <RouterLink
-            v-if="activeFocusedShelfDef.id === 'watchlist' && plexStatus?.token_stale"
-            to="/account/profile"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline"
-          >
-            <AlertTriangle class="h-3 w-3" />
-            <span>Reconnect Plex</span>
-          </RouterLink>
-          <button
-            v-else-if="activeFocusedShelfDef.id === 'watchlist' && plexStatus?.has_token"
-            type="button"
-            class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer"
-            :disabled="syncingPlex"
-            @click="handleSyncPlexWatchlist"
-          >
-            <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlex }" />
-            <span>{{ syncingPlex ? 'Syncing…' : 'Sync Plex' }}</span>
-          </button>
-          <span class="font-mono text-[11px] tabular-nums text-muted">
-            {{ filteredEntries(activeFocusedShelfDef.id).length }} titles
-          </span>
-        </div>
-      </header>
-
-      <div class="p-3 sm:p-4 space-y-4">
-        <div
-          v-if="shelfErrors[activeFocusedShelfDef.id]"
-          role="alert"
-          class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
-        >
-          {{ shelfErrors[activeFocusedShelfDef.id] }}
-        </div>
-        <div
-          v-else-if="filteredEntries(activeFocusedShelfDef.id).length === 0"
-          class="py-8 text-center text-xs text-muted font-mono"
-        >
-          No matching titles in this shelf.
-        </div>
-        <div v-else class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
-          <div
-            v-for="entry in filteredEntries(activeFocusedShelfDef.id)"
-            :key="`grid-${activeFocusedShelfDef.id}-${entry.media_type}-${entry.tmdb_id}`"
-            class="relative"
-          >
-            <button
-              type="button"
-              :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
-              class="absolute top-1.5 left-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
-              :class="
-                entry.in_watchlist
-                  ? 'border-accent bg-accent text-accent-fg'
-                  : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
-              "
-              @click="toggleBookmark(entry, $event)"
-            >
-              <BookmarkCheck v-if="entry.in_watchlist" class="h-3.5 w-3.5" />
-              <Bookmark v-else class="h-3.5 w-3.5" />
-            </button>
-            <ObiPosterPlate
-              :title="entry.title"
-              :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
-              :poster-url="entry.poster_url"
-              :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-              :show-monitored-dot="false"
-              :status="cardStatusTone(entry)"
-              :versions="[
-                {
-                  label: cardActionLabel(entry),
-                  status: cardStatusTone(entry),
-                },
-              ]"
-              @select="handleCardSelect(entry)"
-            />
-          </div>
-        </div>
-
-        <div
-          v-if="shelfHasMore[activeFocusedShelfDef.id] && !filterQuery.trim()"
-          class="flex justify-center pt-1"
-        >
-          <button
-            type="button"
-            class="btn"
-            :disabled="loadingMore"
-            @click="loadMoreFocused"
-          >
-            <Loader2 v-if="loadingMore" class="h-3.5 w-3.5 animate-spin" />
-            <span>{{ loadingMore ? 'Loading more…' : 'Load more' }}</span>
-          </button>
-        </div>
-      </div>
-    </section>
+      :shelf="activeFocusedShelfDef"
+      mode="grid"
+      :entries="filteredEntries(activeFocusedShelfDef.id)"
+      :error="shelfErrors[activeFocusedShelfDef.id]"
+      :has-more="shelfHasMore[activeFocusedShelfDef.id]"
+      :loading-more="loadingMore"
+      :show-load-more="!filterQuery.trim()"
+      :plex-status="plexStatus"
+      :syncing-plex="syncingPlex"
+      :can-manage="canManage"
+      :can-create-requests="canCreateRequests"
+      @back="focusedShelf = null"
+      @select="handleCardSelect"
+      @toggle-bookmark="toggleBookmark"
+      @load-more="loadMoreFocused"
+      @sync-plex="handleSyncPlexWatchlist"
+    />
 
     <!-- Overview Mode: Horizontal Carousel Rails -->
     <div v-else class="space-y-4 sm:space-y-5">
-      <section
+      <DiscoverShelfSection
         v-for="shelf in visibleShelves"
         :key="shelf.id"
-        class="border border-border bg-card rounded-ui overflow-hidden"
-      >
-        <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-3.5 sm:px-4 py-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="micro-label truncate">{{ shelf.label }}</span>
-            <span class="font-mono text-[11px] tabular-nums text-muted shrink-0">
-              {{ filteredEntries(shelf.id).length }}
-            </span>
-          </div>
-
-          <div class="flex items-center gap-1.5 shrink-0">
-            <RouterLink
-              v-if="shelf.id === 'watchlist' && plexStatus?.token_stale"
-              to="/account/profile"
-              class="inline-flex items-center gap-1 font-mono text-[11px] text-warn hover:underline mr-1"
-            >
-              <AlertTriangle class="h-3 w-3" />
-              <span>Reconnect Plex</span>
-            </RouterLink>
-            <button
-              v-else-if="shelf.id === 'watchlist' && plexStatus?.has_token"
-              type="button"
-              class="inline-flex items-center gap-1 border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-fg hover:border-border-strong rounded-ui cursor-pointer mr-1"
-              :disabled="syncingPlex"
-              @click="handleSyncPlexWatchlist"
-            >
-              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingPlex }" />
-              <span>{{ syncingPlex ? 'Syncing…' : 'Sync Plex' }}</span>
-            </button>
-            <div class="hidden sm:flex items-center gap-1">
-              <button
-                type="button"
-                class="flex h-6 w-6 items-center justify-center border border-border bg-card text-muted hover:border-border-strong hover:text-fg rounded-ui cursor-pointer"
-                :aria-label="`Scroll ${shelf.label} left`"
-                @click="scrollRail(shelf.id, -1)"
-              >
-                <ChevronLeft class="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                class="flex h-6 w-6 items-center justify-center border border-border bg-card text-muted hover:border-border-strong hover:text-fg rounded-ui cursor-pointer"
-                :aria-label="`Scroll ${shelf.label} right`"
-                @click="scrollRail(shelf.id, 1)"
-              >
-                <ChevronRight class="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <button
-              type="button"
-              class="px-2 py-0.5 font-mono text-[11px] font-medium text-accent hover:underline cursor-pointer"
-              @click="focusedShelf = shelf.id"
-            >
-              See all →
-            </button>
-          </div>
-        </header>
-
-        <div class="p-3 sm:p-4">
-          <div
-            v-if="shelfErrors[shelf.id]"
-            role="alert"
-            class="border border-err/40 bg-err-soft px-3 py-2 text-xs text-err rounded-ui"
-          >
-            {{ shelfErrors[shelf.id] }}
-          </div>
-          <div
-            v-else-if="filteredEntries(shelf.id).length === 0"
-            class="py-6 text-center text-xs text-muted font-mono"
-          >
-            No matching titles in this shelf.
-          </div>
-          <div
-            v-else
-            :ref="(el) => setRailRef(shelf.id, el)"
-            class="flex gap-2.5 sm:gap-3 overflow-x-auto snap-x snap-mandatory scroll-smooth pb-1"
-          >
-            <div
-              v-for="entry in filteredEntries(shelf.id)"
-              :key="`${shelf.id}-${entry.media_type}-${entry.tmdb_id}`"
-              class="relative w-[116px] sm:w-[144px] md:w-[156px] lg:w-[164px] shrink-0 snap-start"
-            >
-              <button
-                type="button"
-                :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
-                class="absolute top-1.5 left-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
-                :class="
-                  entry.in_watchlist
-                    ? 'border-accent bg-accent text-accent-fg'
-                    : 'border-white/20 bg-black/60 text-white hover:bg-black/80'
-                "
-                @click="toggleBookmark(entry, $event)"
-              >
-                <BookmarkCheck v-if="entry.in_watchlist" class="h-3.5 w-3.5" />
-                <Bookmark v-else class="h-3.5 w-3.5" />
-              </button>
-              <ObiPosterPlate
-                :title="entry.title"
-                :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
-                :poster-url="entry.poster_url"
-                :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
-                :show-monitored-dot="false"
-                :status="cardStatusTone(entry)"
-                :versions="[
-                  {
-                    label: cardActionLabel(entry),
-                    status: cardStatusTone(entry),
-                  },
-                ]"
-                @select="handleCardSelect(entry)"
-              />
-            </div>
-          </div>
-        </div>
-      </section>
+        :shelf="shelf"
+        mode="rail"
+        :entries="filteredEntries(shelf.id)"
+        :error="shelfErrors[shelf.id]"
+        :plex-status="plexStatus"
+        :syncing-plex="syncingPlex"
+        :can-manage="canManage"
+        :can-create-requests="canCreateRequests"
+        @focus="focusedShelf = $event"
+        @select="handleCardSelect"
+        @toggle-bookmark="toggleBookmark"
+        @sync-plex="handleSyncPlexWatchlist"
+      />
     </div>
 
     <AddMediaModal

@@ -9,7 +9,7 @@ use marquee_domain::{
     ActivityEventType, DownloadClientId, DownloadClientType, DownloadEvent, DownloadState,
     MediaItemId, TrackedDownloadId, VersionTargetId,
 };
-use marquee_integrations::downloads::{QueueItem, blackhole, is_blackhole};
+use marquee_integrations::downloads::{QueueItem, client_external_ids_match};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
@@ -69,13 +69,17 @@ impl AcquisitionService {
             let cid_str = c.id.to_string();
             for item in &mut items {
                 apply_mapped_path(&c.base_url, &cid_str, item, &mappings);
-                let is_bh = is_blackhole(item.client_type);
                 let tracked = tracked_by_key
                     .get(&(c.id, item.external_id.to_ascii_lowercase()))
                     .or_else(|| {
                         tracked_by_key.iter().find_map(|((cid, ext), view)| {
-                            (*cid == c.id && external_ids_match(&item.external_id, ext, is_bh))
-                                .then_some(view)
+                            (*cid == c.id
+                                && client_external_ids_match(
+                                    item.client_type,
+                                    &item.external_id,
+                                    ext,
+                                ))
+                            .then_some(view)
                         })
                     })
                     .cloned();
@@ -147,11 +151,7 @@ impl AcquisitionService {
         }
 
         let now = Utc::now().fixed_offset();
-        let is_bh = client_row
-            .client_type
-            .parse::<DownloadClientType>()
-            .ok()
-            .is_some_and(is_blackhole);
+        let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
         let client_id_raw = client_row.id;
         let client_name = client_row.name.clone();
         let ext_id_owned = external_id.to_string();
@@ -172,7 +172,9 @@ impl AcquisitionService {
                         .find(|t| {
                             t.external_id
                                 .as_deref()
-                                .is_some_and(|e| external_ids_match(&ext_id_owned, e, is_bh))
+                                .is_some_and(|e| {
+                                    external_ids_match(client_type, &ext_id_owned, e)
+                                })
                         });
 
                     let Some(td) = matched else {
@@ -405,12 +407,11 @@ impl AcquisitionService {
                         return items
                             .iter()
                             .find(|i| {
-                                i.external_id.eq_ignore_ascii_case(ext_trimmed)
-                                    || (is_blackhole(i.client_type)
-                                        && blackhole::matches_external_id(
-                                            &i.external_id,
-                                            ext_trimmed,
-                                        ))
+                                client_external_ids_match(
+                                    i.client_type,
+                                    &i.external_id,
+                                    ext_trimmed,
+                                )
                             })
                             .map(|i| i.external_id.clone());
                     }

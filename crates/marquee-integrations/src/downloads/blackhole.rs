@@ -1,3 +1,12 @@
+//! Filesystem-backed Torrent and Usenet Blackhole download client adapter.
+//!
+//! Owns watch-folder writes (`.torrent`, `.magnet`, `.nzb`), completed-folder queue scanning,
+//! write-probe health checks, and stem/video-extension external-ID matching (`matches_external_id`).
+//! Does *not* own HTTP payload prefetch (`downloads::payload`) or Read-Only Safe Mode policy
+//! enforcement (`marquee-core`).
+//! Quirks: rejects symlink watch/completed roots, enforces a 16 MiB file cap, and uses fuzzy
+//! stem matching across watch and completed directories.
+
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};

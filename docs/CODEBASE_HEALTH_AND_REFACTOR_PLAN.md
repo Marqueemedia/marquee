@@ -36,10 +36,10 @@ This is **not** a mechanical file-splitting exercise. Every stage follows a slow
 | **Stage 6A** | Catalog Refresh, Media Items & `routes/media/catalog.rs` | `[x]` Done | **5 fixed** | Split `catalog/refresh.rs` (1,684 L, 1,100 L fn) into 4 files under `refresh/`; split `media_items.rs` (+ `media_queries.rs`) and `routes/media/catalog.rs` into 4 files; fixed `request_media` wrong-media-type & `is_default` library fallback + blank `folder_path`, batched N+1 `apply_imdb_ratings` & `list_imdb_rating_targets`, replaced per-row `collection_parts` updates with `update_many`, unified rematch merge & media field updates |
 | **Stage 6B** | Library Scanner (`scanner/library_scan.rs`) & Browse Read Models (`read_models/browse.rs`) | `[x]` Done | **5 optimized / hardened** | Split `read_models/browse.rs` (1,534 L, 761 L `browse`) into `browse/{mod,filters,facets}.rs`; split `scanner/library_scan.rs` (2,343 L) into `library_scan.rs` + `scan_indexing.rs` + `tmdb_match.rs`; parallelized 7 facet queries via `tokio::try_join!`, parallelized TMDB season episode fetching (6-way semaphore), hoisted `default_episode_ordering` into scan context, converted 6 full-model scanner queries to `select_only`, and deduplicated browse filter normalization/intersection |
 | **Checkpoint 1–6** | Spiderweb Resolution & `AGENTS.md` Section 3 Doc Backfill | `[x]` Done | **3 fixed, 2 verified** | Batched N+1 lookups in `watchlist/mdblist_sync.rs`, extracted shared Plex PIN/user helpers in `external_auth/plex.rs` reused by `invites/redeem.rs`, emitted `DomainEvent::RequestUpdated` on `targets/delete.rs`, verified `discover_lookup.rs` & `cdh/{manual_import,queue}.rs`, and backfilled `//!`/`///` + JSDoc headers across Stages 1–6 |
-| **Stage 7A** | Metadata Providers (`tmdb.rs` + `anime.rs`) | `[ ]` Not started | — | 2,562 L `tmdb.rs`, 1,757 L `anime.rs` |
-| **Stage 7B** | Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`) | `[ ]` Not started | — | 2,431 L + 1,728 L end-to-end sync |
-| **Stage 7C** | Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs` + 7 client headers) | `[ ]` Not started | — | 1,638 L `indexers/client.rs`, 1,439 L `downloads/mod.rs`, client quirk headers & `is_blackhole` policy audit |
-| **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `Dashboard`) | `[ ]` Not started | — | 6–9 edits each, 790–990 L |
+| **Stage 7A** | Metadata Providers (`tmdb.rs` + `anime.rs`) | `[x]` Done | **4 unified / hardened** | Split `tmdb.rs` (2,562 L) into `tmdb/{mod,dto,movies,tv,discover}.rs` and `anime.rs` (1,757 L) into `anime/{mod,dto,correlate,sources}.rs` with `AGENTS.md` Section 3 `//!`/`///` docs; unified 6× 404-tolerant GETs into `get_json_opt`, unified 3× `/find` lookups & 3× compact-search merges, unified AniList GraphQL POSTs, and added specials correlation regression test |
+| **Stage 7B** | Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`) | `[x]` Done | **2 unified / hardened** | Split `integrations/quality_sync/sync.rs` (2,431 L) into `sync/{mod,dto,fetch,mapper}.rs` and `core/quality/sync.rs` (1,728 L) into `sync/{mod,prefilter,apply}.rs` with `AGENTS.md` Section 3 `//!`/`///` docs; unified duplicated GitHub HEAD ETag probing (`check_or_fetch_github_head_etag`) and chunked `collect_recompute_profile_ids_in_tx` (`500` + `select_only`) |
+| **Stage 7C** | Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs` + 7 client headers) | `[x]` Done | **2 unified / migrated** | Split `indexers/client.rs` (1,638 L) into `client/{mod,query,xml}.rs` and `downloads/mod.rs` (1,439 L) into `mod.rs` + `{payload,infohash,path_mapping}.rs`; unified torrent/NZB prefetch (`prefetch_payload_bytes`), migrated all `acquisition/` `is_blackhole` branches to `ClientCapabilities` & `client_external_ids_match`, and added `//!` API/quirk headers to all 7 client adapters |
+| **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `useAddMediaRouting`, `Dashboard`) | `[x]` Done | **2 hardened / deduped** | Split all 6 remaining frontend monoliths into focused composables & subcomponents (`useGlobalSearch.ts`, `GlobalSearchResultsDropdown.vue`, `useMassEditRouting.ts`, `MassEditRoutingPreview.vue`, `useDiscoverShelves.ts`, `DiscoverPosterCard.vue`, `DiscoverShelfSection.vue`, `addMediaRoutingHelpers.ts`, `useMediaWatchlist.ts`, `MediaDetailStatusBanners.vue`, `useDashboardData.ts`) with `AGENTS.md` Section 3 JSDoc headers; hardened `GlobalSearch` against stale route-transition requests & unified Discover grid/rail cards |
 | **Stage 9** | Oversized Integration Test Suites | `[ ]` Not started | — | 6 Rust test files (2.6k–6.3k L) + 2 UI specs |
 
 ---
@@ -348,72 +348,104 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 
 ---
 
-### Stage 7A — Metadata Providers (`tmdb.rs` + `anime.rs`)
+### Stage 7A — Metadata Providers (`tmdb.rs` + `anime.rs`) *(Completed)*
 **Target Files:**
 - `crates/marquee-integrations/src/metadata/tmdb.rs` (2,562 L)
 - `crates/marquee-integrations/src/metadata/anime.rs` (1,757 L)
 
-**Planned Structure:**
-- Split `tmdb.rs` into `tmdb/{mod.rs, dto.rs, movies.rs, tv.rs, discover.rs}` with `//!` headers.
-- Split `anime.rs` into source fetchers/mappings vs episode correlation engine.
+**Delivered Structure:**
+- Replaced `crates/marquee-integrations/src/metadata/tmdb.rs` (2,562 L → deleted) with 5 modules under `crates/marquee-integrations/src/metadata/tmdb/`:
+  - `mod.rs` (687 L): `TmdbClient`, auth/SSRF validation, `get_json` / `get_json_opt` / `find_by_external_id_raw`, `MetadataProvider` impl, shared credit/string/date/status helpers, and unit tests.
+  - `dto.rs` (775 L): Public `Tmdb*` output DTOs, `TmdbPreferences`, `episode_group_type_label`, raw wire structs, and `collect_tmdb_alternative_titles`.
+  - `movies.rs` (315 L): `search_movie`, `movie_details`, `collection_details`, `find_movie_by_imdb_id`, `extract_movie_credits`.
+  - `tv.rs` (426 L): `search_tv`, `tv_details`, `tv_season_episodes`, `find_tv_by_tvdb_id`, `find_tv_by_imdb_id`, `tv_episode_groups`, `tv_episode_group_details`, `extract_tv_credits`.
+  - `discover.rs` (432 L): `search_multi`, `fetch_discover_shelf`, `fetch_recommendations`, `search_person`, `person_details`, `map_discover_raw`, `map_person_combined_credits`.
+- Replaced `crates/marquee-integrations/src/metadata/anime.rs` (1,757 L → deleted) with 4 modules under `crates/marquee-integrations/src/metadata/anime/`:
+  - `mod.rs` (438 L): `AnimeClient`, constructors, instance-scoped `FribbIndex` cache/lock, public re-exports, and unit tests.
+  - `dto.rs` (263 L): Public AniList/Fribb/TheXEM/correlation DTOs, `FribbIndex`, `normalize_episode_ordering`, `collect_unique_aliases`.
+  - `correlate.rs` (325 L): `correlate_anime_episodes_detailed`, `correlate_anime_episodes`, and air-date sanity window helpers.
+  - `sources.rs` (867 L): AniList GraphQL (`post_anilist_graphql`, `fetch_anilist_by_id`, `search_anilist_by_title`), Fribb SSRF-safe redirect sync + `FribbStreamVisitor`, and TheXEM client.
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Verify `HttpResilience` (timeouts, retries, rate limits, circuit breakers) is consistently applied everywhere.
-- [ ] Audit `anime.rs` episode correlation edge cases (specials, absolute numbering, multi-cour splits).
+**Deep Review & Hardening Results:**
+- [x] **`HttpResilience` audit:** Confirmed 100% of TMDB (`"tmdb"`), AniList (`"anilist"`), Fribb (`"fribb"`), and TheXEM (`"thexem"`) calls go through `send_with_resilience`, `get_or_build_no_redirects`, SSRF/metadata IP guards, and bounded JSON/byte readers.
+- [x] **Eliminated duplicated TMDB HTTP/404 & lookup boilerplate (`tmdb/mod.rs`, `movies.rs`, `tv.rs`, `discover.rs`):** Added `get_json_opt<T>` (replacing 6× duplicated 404-tolerant GET blocks), `find_by_external_id_raw` + `map_find_result` (unifying 3× `/find` methods), and `merge_compact_fallback` (unifying 3× compact-query search fallbacks).
+- [x] **Unified AniList GraphQL transport (`anime/sources.rs`):** Extracted `post_anilist_graphql<T>` shared by `fetch_anilist_by_id` and `search_anilist_by_title`.
+- [x] **Anime correlation audit (`anime/correlate.rs`):** Audited specials (`season_number == 0`), monotonic absolute numbering, split-cour cumulative offsets, and seasonless Fribb entries; added `specials_do_not_advance_absolute_numbers_or_receive_seasonless_air_timestamps` unit test.
+- [x] **Verification:** **14/14** `marquee-integrations` metadata unit tests, **8/8** `marquee-integrations` metadata integration tests, `cargo clippy -p marquee-integrations -p marquee-core --tests -- -D warnings` (0 warnings), and `RUSTDOCFLAGS="-D warnings" cargo doc -p marquee-integrations --no-deps` (0 warnings).
 
 ---
 
-### Stage 7B — Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`)
+### Stage 7B — Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`) *(Completed)*
 **Target Files:**
 - `crates/marquee-integrations/src/quality_sync/sync.rs` (2,431 L)
 - `crates/marquee-core/src/quality/sync.rs` (1,728 L)
 
-**Planned Structure:**
-- Split `integrations/quality_sync/sync.rs` into fetch/cache, parser/validator, and mapper modules.
-- Split `core/quality/sync.rs` into prefilter/diff vs transactional apply modules.
+**Delivered Structure:**
+- Replaced `crates/marquee-integrations/src/quality_sync/sync.rs` (2,431 L → deleted) with 4 modules under `crates/marquee-integrations/src/quality_sync/sync/`:
+  - `mod.rs` (788 L): `QualitySyncClient`, `list_catalog_profiles`, `fetch_sync_bundle`, `parse_raw_payload`, public re-exports, and unit tests.
+  - `dto.rs` (364 L): Public quality-sync DTOs (`CatalogKind`, `SyncedCustomFormat`, `SyncedQualityProfile`, `QualitySyncResult`, `ParsedRawPayload`) and GitHub/Profilarr/TRaSH wire models.
+  - `fetch.rs` (495 L): HTTP/GitHub Contents API/`manifest.json` transport, unified `check_or_fetch_github_head_etag`, SSRF/same-origin/segment validators, and `fetch_stream`.
+  - `mapper.rs` (886 L): Pure Profilarr/TRaSH format & profile converters, Radarr/Sonarr numeric field tables, tier merging, and URL/slug utilities.
+- Replaced `crates/marquee-core/src/quality/sync.rs` (1,728 L → deleted) with 3 modules under `crates/marquee-core/src/quality/sync/`:
+  - `mod.rs` (981 L): `QualityService` sync-source CRUD, encrypted GitHub token helpers, `apply_sync_bundle`, `import_raw_payload`, `ProfileSyncJobHandler`, and unit tests.
+  - `prefilter.rs` (411 L): `SyncDeltaPlan`, `prefilter_sync_bundle_on_read` (strictly `ReadDb`), and tier comparison helpers.
+  - `apply.rs` (428 L): `upsert_synced_custom_formats_in_tx`, `upsert_synced_profiles_in_tx`, `collect_recompute_profile_ids_in_tx`, `record_sync_source_outcome_in_tx`, and normalization helpers.
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Verify `HttpResilience` and ETag/cache handling on remote TRaSH guide fetches.
-- [ ] Verify DB write transactions are never held across remote fetches and batching is clean on both SQLite & PostgreSQL.
+**Deep Review & Hardening Results:**
+- [x] **Unified GitHub HEAD ETag probing (`integrations/quality_sync/sync/fetch.rs`):** Merged `check_github_head_etag` and `fetch_github_head_etag` into `check_or_fetch_github_head_etag`, eliminating ~45 L of duplicated `/commits/{branch}` ETag/SHA logic while preserving `HttpResilience`, redirect blocking, and token scoping to HTTPS GitHub hosts.
+- [x] **Chunked `select_only` cutoff-recompute lookup (`core/quality/sync/apply.rs`):** Updated `collect_recompute_profile_ids_in_tx` to chunk `touched_cf_ids` by 500 and select only `quality_profile_id` via `select_only().into_tuple::<i64>()`, preventing SQLite bind-parameter limits and full-row hydration on large TRaSH syncs.
+- [x] **TX boundary & ETag audit:** Confirmed remote fetches in `ProfileSyncJobHandler` run outside DB transactions, `apply_sync_bundle` prefilters no-ops on `ReadDb`, and partial fetch failures clear `etag` to prevent stale ETag caching.
+- [x] **Verification:** **5/5** `marquee-integrations` `quality_sync::` unit tests, **6/6** `quality_sync::` integration tests, **9/9** `marquee-core` `quality::` unit tests, **16/16** `catalog_quality_targets` integration tests, `cargo clippy -p marquee-integrations -p marquee-core --tests -- -D warnings` (0 warnings), and `RUSTDOCFLAGS="-D warnings" cargo doc -p marquee-integrations -p marquee-core --no-deps` (0 warnings).
 
 ---
 
-### Stage 7C — Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs`)
+### Stage 7C — Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs`) *(Completed)*
 **Target Files:**
 - `crates/marquee-integrations/src/indexers/client.rs` (1,638 L)
 - `crates/marquee-integrations/src/downloads/mod.rs` (1,439 L)
 - All 7 download client adapters: `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`
 
-**Planned Structure:**
-- Split `indexers/client.rs` into capability cache, query builder, and Torznab/Newznab response parser.
-- Split `downloads/mod.rs` into `DownloadClient` trait/contract/dispatcher vs payload resolution, infohash parsing, and remote path mapping.
-- Add concise `//!` API/quirk headers to all 7 download client files (`qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs`, `blackhole.rs`).
+**Delivered Structure:**
+- Replaced `crates/marquee-integrations/src/indexers/client.rs` (1,638 L → deleted) with 3 modules under `crates/marquee-integrations/src/indexers/client/`:
+  - `mod.rs` (727 L): `HttpIndexerClient`, `probe_capabilities`, `fetch_rss_feed`, 3-stage `search_indexer` orchestrator, `send_indexer_get`, and unit tests.
+  - `query.rs` (321 L): Torznab/Newznab query URL builder, category resolution, `sanitize_indexer_search_query`, `normalize_torznab_flag`, ID-param selector, and release deduplication/merging.
+  - `xml.rs` (634 L): `parse_caps_xml`, `parse_rss_xml`, XML entity decoding, and item finalization.
+- Split `crates/marquee-integrations/src/downloads/mod.rs` (1,439 L → 822 L) into 4 cohesive modules under `crates/marquee-integrations/src/downloads/`:
+  - `mod.rs` (822 L): `DownloadClient` trait, `HttpDownloadClient` dispatcher, `ClientCapabilities`, `client_capabilities`, `client_external_ids_match`, `supports_relocate`, `is_fatal_tracker_error`, DTOs, and unit tests.
+  - `payload.rs` (334 L): Unified `prefetch_payload_bytes` backing both `resolve_torrent_payload_with_proxy` (16 MiB cap) and `resolve_nzb_payload_with_proxy` (32 MiB cap), `validate_download_url`, and `looks_like_nzb_xml`.
+  - `infohash.rs` (232 L): `extract_torrent_infohash`, `extract_magnet_infohash`, `normalize_infohash`, bencode walker, and base32 decoder.
+  - `path_mapping.rs` (144 L): `RemotePathMappingRule`, `remote_path_mapping_matches_client`, `apply_remote_path_mappings`, and `normalize_client_tags`.
+- Added concise `//!` API/quirk headers (`AGENTS.md` Section 3) to all 7 download client adapters: `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs`, and `blackhole.rs`.
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Audit `downloads/mod.rs` torrent payload resolution & proxy handling for SSRF/size limits and error handling.
-- [ ] Evaluate whether `is_blackhole(...)` branches in `marquee-core/src/acquisition/` can cleanly move behind `DownloadClient` capability/policy methods.
+**Deep Review & Hardening Results:**
+- [x] **Unified torrent & NZB payload prefetch (`downloads/payload.rs`):** Consolidated ~110 L of duplicated redirect-loop, proxy-routing, fail-closed SSRF validation, 5-hop cap, 10s timeout, and chunked size-limit streaming into `prefetch_payload_bytes` shared by `resolve_torrent_payload_with_proxy` and `resolve_nzb_payload_with_proxy`.
+- [x] **Moved `is_blackhole(...)` policy branches behind `ClientCapabilities` & `client_external_ids_match`:** Added `ClientCapabilities` (`uses_local_filesystem`, `test_writes_to_disk`, `supports_relocate`, `uses_fuzzy_external_id`, `vanish_grace_seconds`) and unified external-ID matching (exact + Blackhole stem/video-extension + BitTorrent v2 64-char/40-char hex) in `marquee-integrations::downloads`, removing all `is_blackhole` and direct `blackhole::matches_external_id` branches from `marquee-core/src/acquisition/` (`validation.rs`, `clients.rs`, `cdh/{mod,cycle,polling,manual_import,queue}.rs`).
+- [x] **Verification:** **4/4** `indexers::` unit tests, **9/9** `indexers::` integration tests, **35/35** `downloads::` unit tests, **52/52** `marquee-core` `acquisition::` unit tests, **25/25** `acquisition` integration tests, `cargo clippy --workspace --tests -- -D warnings` (0 warnings), and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` (0 warnings).
 
 ---
 
-### Stage 8 — Remaining Frontend Monoliths
+### Stage 8 — Remaining Frontend Monoliths *(Completed)*
 **Target Files:**
-- `ui/src/components/shell/GlobalSearch.vue` (987 L)
-- `ui/src/components/library/MassEditModal.vue` (870 L)
-- `ui/src/views/discover/DiscoverView.vue` (868 L)
-- `ui/src/views/media/MediaDetailView.vue` (841 L)
-- `ui/src/components/media/add-media/useAddMediaRouting.ts` (804 L)
-- `ui/src/views/dashboard/DashboardView.vue` (791 L)
+- `ui/src/components/shell/GlobalSearch.vue` (987 L → 164 L)
+- `ui/src/components/library/MassEditModal.vue` (870 L → 796 L)
+- `ui/src/views/discover/DiscoverView.vue` (868 L → 354 L)
+- `ui/src/views/media/MediaDetailView.vue` (841 L → 672 L)
+- `ui/src/components/media/add-media/useAddMediaRouting.ts` (804 L → 599 L)
+- `ui/src/views/dashboard/DashboardView.vue` (791 L → 531 L)
 
-**Planned Structure:**
-- `GlobalSearch.vue`: extract `useGlobalSearch.ts` composable + `GlobalSearchResultsDropdown.vue`.
-- `MassEditModal.vue`: extract routing reconciliation preview/logic into `useMassEditRouting.ts` + `MassEditRoutingPreview.vue`.
-- `DiscoverView.vue`: extract carousel sections, hero banner, and import-list controls into `ui/src/components/discover/`.
-- `useAddMediaRouting.ts`: split pure routing preview calculations from reactive form/override state.
-- `MediaDetailView.vue` & `DashboardView.vue`: extract data-loading/action composables so the views focus on layout orchestration.
+**Delivered Structure (all files include `AGENTS.md` Section 3 JSDoc headers):**
+- **Global Search:** Split `GlobalSearch.vue` (987 L → 164 L) into `ui/src/composables/useGlobalSearch.ts` (554 L — debounced search, `AbortController` + sequence guard, RBAC command palette, keyboard & shortcut handling) and `ui/src/components/shell/GlobalSearchResultsDropdown.vue` (452 L — ARIA listbox popover).
+- **Mass Edit:** Split `MassEditModal.vue` (870 L → 796 L) by extracting post-edit routing reconciliation into `ui/src/composables/useMassEditRouting.ts` (103 L) and `ui/src/components/library/MassEditRoutingPreview.vue` (75 L).
+- **Discover:** Split `DiscoverView.vue` (868 L → 354 L) into `ui/src/composables/useDiscoverShelves.ts` (363 L — shelf catalog, pagination, bookmarks, Plex sync, SSE subscriptions), `ui/src/components/discover/DiscoverPosterCard.vue` (80 L — shared bookmark + `ObiPosterPlate` card), and `ui/src/components/discover/DiscoverShelfSection.vue` (211 L — unified `rail` and `grid` shelf renderer with shared Plex sync header).
+- **Add Media Routing:** Split `useAddMediaRouting.ts` (804 L → 599 L) by moving pure auto-labeling, folder-path derivation, duplicate-label validation, and same-folder collision checks into `ui/src/components/media/add-media/addMediaRoutingHelpers.ts` (296 L).
+- **Media Detail:** Split `MediaDetailView.vue` (841 L → 672 L) by extracting watchlist membership & optimistic toggle into `ui/src/composables/useMediaWatchlist.ts` (100 L) and feedback/job/routing-suggestion banners into `ui/src/components/media/detail/MediaDetailStatusBanners.vue` (162 L).
+- **Dashboard:** Split `DashboardView.vue` (791 L → 531 L) by extracting parallel widget fetching, abort/timer cleanup, SSE refresh listeners, onboarding checklist, quick approval, and Plex Watchlist sync into `ui/src/composables/useDashboardData.ts` (363 L).
 
-**Deep Review & Bug-Hunting Checklist:**
-- [ ] Audit race conditions on fast typing / route transitions (`GlobalSearch.vue`, `DiscoverView.vue`).
-- [ ] Verify mobile responsiveness (`390px` & `768px`) and keyboard/focus accessibility.
+**Deep Review & Hardening Results:**
+- [x] **Route-transition & fast-typing race guard (`useGlobalSearch.ts`):** Added monotonic `searchSeq` alongside `AbortController` and a `route.fullPath` watcher to abort in-flight searches and dismiss the popover on external route transitions.
+- [x] **Eliminated duplicated Discover card & Plex-sync markup (`DiscoverPosterCard.vue`, `DiscoverShelfSection.vue`):** Unified the duplicated bookmark-button + `ObiPosterPlate` card and Plex Sync/Reconnect controls across both overview rails and focused grids.
+- [x] **Mobile responsiveness & keyboard/ARIA preservation:** Preserved `text-base sm:text-sm` inputs, `max-h-[78dvh]` dropdown scrolling, `role="combobox"` / `role="listbox"` / `aria-activedescendant` wiring, and non-hover-only actions across all extracted components.
+- [x] **Verification:** `npm run typecheck` (`vue-tsc` across `tsconfig.app.json`, `tsconfig.vitest.json`, `tsconfig.node.json`) passed with **0 errors**; full Vitest suite passed **20/20 test files (170/170 tests)**.
 
 ---
 

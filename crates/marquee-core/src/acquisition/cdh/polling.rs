@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::{ActivityEventType, DownloadClientType, DownloadEvent, DownloadState};
-use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, blackhole, is_blackhole};
+use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, client_capabilities};
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio_util::sync::CancellationToken;
@@ -18,9 +18,12 @@ use tokio_util::sync::CancellationToken;
 use crate::acquisition::AcquisitionService;
 use crate::error::CoreError;
 
-use super::{CdhCycleSummary, apply_mapped_path, category_matches, is_hex_of_len, normalize_match_title};
+use super::{
+    CdhCycleSummary, apply_mapped_path, category_matches, external_ids_match, normalize_match_title,
+};
 
 pub(super) const DEFAULT_VANISH_GRACE_SECS: i64 = 300;
+#[cfg(test)]
 pub(super) const BLACKHOLE_VANISH_GRACE_SECS: i64 = 7 * 86_400;
 
 pub(super) struct PolledQueues {
@@ -29,43 +32,25 @@ pub(super) struct PolledQueues {
 }
 
 pub(super) fn vanish_grace_seconds(client_type: Option<DownloadClientType>) -> i64 {
-    if client_type.is_some_and(is_blackhole) {
-        BLACKHOLE_VANISH_GRACE_SECS
-    } else {
-        DEFAULT_VANISH_GRACE_SECS
-    }
+    client_type.map_or(DEFAULT_VANISH_GRACE_SECS, |ct| {
+        client_capabilities(ct).vanish_grace_seconds
+    })
 }
 
 pub(super) fn find_live_item<'a>(
     live_items: &'a HashMap<(i64, String), QueueItem>,
     client_id: i64,
     ext_id: &str,
-    is_bh: bool,
+    client_type: Option<DownloadClientType>,
 ) -> Option<&'a QueueItem> {
     let ext_lower = ext_id.trim().to_ascii_lowercase();
-    if let Some(exact) = live_items.get(&(client_id, ext_lower.clone())) {
+    if let Some(exact) = live_items.get(&(client_id, ext_lower)) {
         return Some(exact);
     }
-    if is_bh {
-        return live_items.iter().find_map(|((cid, _), item)| {
-            (*cid == client_id && blackhole::matches_external_id(&item.external_id, ext_id))
-                .then_some(item)
-        });
-    }
-    // BitTorrent v2 SHA-256 (64-char hex) <-> 40-char truncated torrent ID matching.
-    if is_hex_of_len(&ext_lower, 64) {
-        let prefix40 = &ext_lower[..40];
-        if let Some(item) = live_items.get(&(client_id, prefix40.to_string())) {
-            return Some(item);
-        }
-    } else if is_hex_of_len(&ext_lower, 40)
-        && let Some((_, item)) = live_items.iter().find(|((cid, k), _)| {
-            *cid == client_id && is_hex_of_len(k, 64) && k.starts_with(&ext_lower)
-        })
-    {
-        return Some(item);
-    }
-    None
+    live_items.iter().find_map(|((cid, _), item)| {
+        (*cid == client_id && external_ids_match(client_type, &item.external_id, ext_id))
+            .then_some(item)
+    })
 }
 
 pub(super) fn find_matching_external_id_candidates<'a>(
@@ -130,11 +115,7 @@ impl AcquisitionService {
                     }
                     // Look up any tracked IDs for this client that aged past the client's default
                     // history window (e.g. SABnzbd/NZBGet servers with >150 history entries).
-                    let is_bh = c
-                        .client_type
-                        .parse::<DownloadClientType>()
-                        .ok()
-                        .is_some_and(is_blackhole);
+                    let client_type = c.client_type.parse::<DownloadClientType>().ok();
                     let missing_ids: Vec<String> = active_rows
                         .iter()
                         .filter(|td| td.client_id == Some(c.id))
@@ -143,7 +124,7 @@ impl AcquisitionService {
                             if ext.is_empty() {
                                 return None;
                             }
-                            find_live_item(&live_items, c.id, ext, is_bh)
+                            find_live_item(&live_items, c.id, ext, client_type)
                                 .is_none()
                                 .then(|| ext.to_string())
                         })

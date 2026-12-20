@@ -1,3 +1,11 @@
+//! Active download hygiene, stall/slow classification, and packed-archive screening for CDH.
+//!
+//! Owns `classify_slow_or_stalled`, stall-recovery hysteresis, active torrent file-list hygiene
+//! screening (`screen_active_torrent_hygiene`), and packed-archive wait/timeout handling.
+//! Does *not* own the main poll cycle (`cycle`) or CAS state-transition persistence (`transitions`).
+//! Invariant: honors `stalled_max_progress_pct` (H&R protection) and never holds DB write
+//! transactions across download-client file-list HTTP calls.
+
 use chrono::{Duration, Utc};
 use marquee_db::entities::{download_clients, tracked_downloads};
 use marquee_domain::hygiene::{CompiledHygienePolicy, HygieneVerdict};

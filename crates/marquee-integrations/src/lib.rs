@@ -10,12 +10,12 @@ pub mod quality_sync;
 pub mod resilience;
 
 pub use downloads::{
-    AddDownloadRequest, AddDownloadResult, ClientConnection, ClientTestResult, DownloadClient,
-    HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedNzbPayload,
+    AddDownloadRequest, AddDownloadResult, ClientCapabilities, ClientConnection, ClientTestResult,
+    DownloadClient, HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedNzbPayload,
     ResolvedTorrentPayload, TorrentFileEntry, apply_remote_path_mappings, build_download_client,
-    client_protocol, extract_magnet_infohash, is_blackhole, looks_like_nzb_xml,
-    normalize_client_tags, resolve_nzb_payload_with_proxy, resolve_torrent_payload,
-    resolve_torrent_payload_with_proxy,
+    client_capabilities, client_external_ids_match, client_protocol, extract_magnet_infohash,
+    is_blackhole, looks_like_nzb_xml, normalize_client_tags, resolve_nzb_payload_with_proxy,
+    resolve_torrent_payload, resolve_torrent_payload_with_proxy,
 };
 pub use http::{
     HttpClientFactory, configured_env_proxy_url, is_blocked_metadata_ip, redact_additional_params,

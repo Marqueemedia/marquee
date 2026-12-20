@@ -14,8 +14,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use marquee_db::entities::{indexers, tracked_download_episodes, tracked_downloads};
-use marquee_domain::{DownloadProtocol, EpisodeId};
-use marquee_integrations::downloads::{QueueItem, RemotePathMappingRule, apply_remote_path_mappings};
+use marquee_domain::{DownloadClientType, DownloadProtocol, EpisodeId};
+use marquee_integrations::downloads::{
+    QueueItem, RemotePathMappingRule, apply_remote_path_mappings, client_external_ids_match,
+};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 use walkdir::WalkDir;
@@ -55,25 +57,14 @@ pub struct CdhCycleSummary {
     pub errors: Vec<String>,
 }
 
-pub(super) fn is_hex_of_len(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(super) fn external_ids_match(client_ext_id: &str, tracked_ext_id: &str, is_bh: bool) -> bool {
-    let a = client_ext_id.trim();
-    let b = tracked_ext_id.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    if is_bh {
-        return marquee_integrations::downloads::blackhole::matches_external_id(a, b);
-    }
-    // BitTorrent v2 SHA-256 (64-char hex) <-> 40-char truncated torrent ID matching.
-    (is_hex_of_len(a, 64) && is_hex_of_len(b, 40) && a[..40].eq_ignore_ascii_case(b))
-        || (is_hex_of_len(a, 40) && is_hex_of_len(b, 64) && b[..40].eq_ignore_ascii_case(a))
+pub(super) fn external_ids_match(
+    client_type: Option<DownloadClientType>,
+    client_ext_id: &str,
+    tracked_ext_id: &str,
+) -> bool {
+    // Unknown/unparsed client types fall back to strict API-client matching (exact + BT v2 hex).
+    let effective_type = client_type.unwrap_or(DownloadClientType::Qbittorrent);
+    client_external_ids_match(effective_type, client_ext_id, tracked_ext_id)
 }
 
 pub(super) fn apply_mapped_path(

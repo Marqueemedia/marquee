@@ -215,12 +215,44 @@ mod tests {
             ),
         );
         // Blackhole single-file output matches tracked stem `Movie.2025` and exact filename.
-        assert!(find_live_item(&live_items, 10, "Movie.2025", true).is_some());
-        assert!(find_live_item(&live_items, 10, "Movie.2025.mkv", true).is_some());
+        assert!(
+            find_live_item(
+                &live_items,
+                10,
+                "Movie.2025",
+                Some(DownloadClientType::TorrentBlackhole)
+            )
+            .is_some()
+        );
+        assert!(
+            find_live_item(
+                &live_items,
+                10,
+                "Movie.2025.mkv",
+                Some(DownloadClientType::TorrentBlackhole)
+            )
+            .is_some()
+        );
         // Different client id must never match.
-        assert!(find_live_item(&live_items, 11, "Movie.2025", true).is_none());
+        assert!(
+            find_live_item(
+                &live_items,
+                11,
+                "Movie.2025",
+                Some(DownloadClientType::TorrentBlackhole)
+            )
+            .is_none()
+        );
         // Non-blackhole clients require exact external_id match.
-        assert!(find_live_item(&live_items, 10, "Movie.2025", false).is_none());
+        assert!(
+            find_live_item(
+                &live_items,
+                10,
+                "Movie.2025",
+                Some(DownloadClientType::Qbittorrent)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1333,7 +1365,15 @@ mod tests {
             "downloading",
         );
         map40.insert((1, v2_prefix40.to_string()), item);
-        assert!(find_live_item(&map40, 1, v2_full, false).is_some());
+        assert!(
+            find_live_item(
+                &map40,
+                1,
+                v2_full,
+                Some(DownloadClientType::Qbittorrent)
+            )
+            .is_some()
+        );
 
         let mut map64 = HashMap::new();
         let item64 = make_queue_item(
@@ -1344,7 +1384,15 @@ mod tests {
             "downloading",
         );
         map64.insert((1, v2_full.to_string()), item64);
-        assert!(find_live_item(&map64, 1, v2_prefix40, false).is_some());
+        assert!(
+            find_live_item(
+                &map64,
+                1,
+                v2_prefix40,
+                Some(DownloadClientType::Qbittorrent)
+            )
+            .is_some()
+        );
     }
 
     #[tokio::test]

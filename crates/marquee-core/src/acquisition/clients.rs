@@ -7,7 +7,7 @@ use marquee_db::entities::{
 use marquee_domain::{DownloadClientId, DownloadClientType, RemotePathMappingId, TagId};
 use marquee_integrations::downloads::{
     ClientConnection, ClientTestResult, DownloadClient, RemotePathMappingRule,
-    build_download_client, client_protocol, is_blackhole,
+    build_download_client, client_capabilities, client_protocol,
 };
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use sea_orm::{
@@ -237,7 +237,7 @@ impl AcquisitionService {
                             id.as_i64()
                         )));
                     };
-                    if !is_blackhole(input.client_type)
+                    if !client_capabilities(input.client_type).uses_local_filesystem
                         && new_secret_op.is_none()
                         && row.secret_enc.is_some()
                         && !same_url_origin(&row.base_url, &base_url)
@@ -359,7 +359,7 @@ impl AcquisitionService {
                 CoreError::NotFound(format!("Download client {} not found", id.as_i64()))
             })?;
         let parsed_type = row.client_type.parse::<DownloadClientType>()?;
-        if is_blackhole(parsed_type)
+        if client_capabilities(parsed_type).test_writes_to_disk
             && crate::media_fs::load_media_management_config(&self.config_store)
                 .await?
                 .read_only_mode
@@ -436,7 +436,8 @@ impl AcquisitionService {
         secret: Option<String>,
         ignore_tls_errors: bool,
     ) -> Result<ClientTestResult, CoreError> {
-        if is_blackhole(client_type)
+        let caps = client_capabilities(client_type);
+        if caps.test_writes_to_disk
             && crate::media_fs::load_media_management_config(&self.config_store)
                 .await?
                 .read_only_mode
@@ -457,7 +458,7 @@ impl AcquisitionService {
                     {
                         match row.secret_enc.as_deref() {
                             Some(enc) => {
-                                if !is_blackhole(client_type)
+                                if !caps.uses_local_filesystem
                                     && !same_url_origin(&row.base_url, &clean_url)
                                 {
                                     return Err(CoreError::validation(

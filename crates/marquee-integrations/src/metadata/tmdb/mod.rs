@@ -1,0 +1,687 @@
+//! Hardened TMDB v3/v4 metadata provider client and shared HTTP/projection utilities.
+//!
+//! Owns `TmdbClient` configuration, v3 API-key / v4 bearer auth dispatch, `HttpResilience`
+//! GET helpers (`get_json`, `get_json_opt`), `MetadataProvider` impl, and shared string/image/
+//! status/credit helpers. Does *not* own endpoint-specific movie (`tmdb::movies`), TV/episode
+//! (`tmdb::tv`), discover/person (`tmdb::discover`), or raw DTO definitions (`tmdb::dto`).
+//! Invariants: validates base URLs against SSRF/embedded credentials, disables HTTP redirects,
+//! bounds JSON payloads, and applies `"tmdb"` rate-limit/retry/circuit-breaker resilience.
+
+mod discover;
+mod dto;
+mod movies;
+mod tv;
+
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use reqwest::StatusCode;
+use secrecy::{ExposeSecret, SecretString};
+
+use marquee_domain::MediaType;
+
+use crate::http::{
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
+    validate_base_url,
+};
+use crate::metadata::{MetadataProvider, MetadataSearchResult, send_with_resilience};
+use crate::resilience::HttpResilience;
+
+pub use self::dto::{
+    TmdbCollectionDetails, TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry,
+    TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary,
+    TmdbMovieDetails, TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails,
+    TmdbPersonSearchResult, TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome,
+    TmdbTvDetails, episode_group_type_label,
+};
+
+pub const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
+pub const DEFAULT_TMDB_LANGUAGE: &str = "en-US";
+pub const DEFAULT_TMDB_REGION: &str = "US";
+pub const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p/w500";
+pub const TMDB_BACKDROP_BASE: &str = "https://image.tmdb.org/t/p/w1280";
+pub const TMDB_PROFILE_BASE: &str = "https://image.tmdb.org/t/p/w185";
+
+pub(super) const TMDB_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const MAX_STORED_CAST: usize = 20;
+const MAX_STORED_CREW: usize = 12;
+
+/// Hardened TMDB v3/v4 client with SSRF validation, 429 Retry-After backoff, and bounded JSON parsing.
+#[derive(Clone)]
+pub struct TmdbClient {
+    http: HttpClientFactory,
+    resilience: HttpResilience,
+    base_url: String,
+    api_key: SecretString,
+    pub(super) preferences: TmdbPreferences,
+}
+
+impl std::fmt::Debug for TmdbClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TmdbClient")
+            .field("base_url", &redact_url_secrets(&self.base_url))
+            .field("token_type", &self.token_type_label())
+            .field("preferences", &self.preferences)
+            .finish()
+    }
+}
+
+impl TmdbClient {
+    /// Creates a new `TmdbClient` after validating the API key and SSRF-checking `base_url`.
+    pub fn new(
+        http: HttpClientFactory,
+        base_url: impl AsRef<str>,
+        api_key: impl Into<SecretString>,
+        preferences: TmdbPreferences,
+    ) -> Result<Self> {
+        let api_key = api_key.into();
+        if api_key.expose_secret().trim().is_empty() {
+            bail!("TMDB API key is required");
+        }
+        let clean_base = validate_base_url(base_url.as_ref(), DEFAULT_TMDB_BASE_URL)?;
+        let parsed_base = url::Url::parse(&clean_base).context("Invalid TMDB base URL")?;
+        if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+            bail!("TMDB base URL must not contain embedded username or password credentials");
+        }
+
+        Ok(Self {
+            http,
+            resilience: HttpResilience::new(),
+            base_url: clean_base,
+            api_key,
+            preferences,
+        })
+    }
+
+    /// Attaches a shared instance-owned `HttpResilience` coordinator (rate limiter + circuit breaker).
+    pub fn with_resilience(mut self, resilience: HttpResilience) -> Self {
+        self.resilience = resilience;
+        self
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn preferences(&self) -> &TmdbPreferences {
+        &self.preferences
+    }
+
+    fn normalized_token(&self) -> &str {
+        let trimmed = self.api_key.expose_secret().trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+            trimmed[7..].trim()
+        } else {
+            trimmed
+        }
+    }
+
+    fn is_v4_bearer(&self) -> bool {
+        let token = self.normalized_token();
+        token.len() > 60 && token.contains('.')
+    }
+
+    fn token_type_label(&self) -> &'static str {
+        if self.is_v4_bearer() {
+            "v4_bearer"
+        } else {
+            "v3_api_key"
+        }
+    }
+
+    fn build_get(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+        let token = self.normalized_token();
+        let req = client.get(url).timeout(TMDB_TIMEOUT);
+        if self.is_v4_bearer() {
+            req.bearer_auth(token)
+        } else {
+            req.query(&[("api_key", token)])
+        }
+    }
+
+    pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        context_msg: &str,
+    ) -> Result<T> {
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let url = format!("{}{}", self.base_url, path);
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
+            let mut req = self.build_get(&client, &url);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            req
+        })
+        .await
+        .with_context(|| context_msg.to_string())?;
+
+        if !res.status().is_success() {
+            bail!("TMDB {} returned HTTP {}", path, res.status());
+        }
+        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("Invalid TMDB JSON from {path}"))
+    }
+
+    /// Performs a resilient TMDB GET, returning `Ok(None)` on HTTP 404 instead of an error.
+    pub(super) async fn get_json_opt<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        context_msg: &str,
+    ) -> Result<Option<T>> {
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let url = format!("{}{}", self.base_url, path);
+        let res = send_with_resilience(&self.resilience, "tmdb", || {
+            let mut req = self.build_get(&client, &url);
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            req
+        })
+        .await
+        .with_context(|| context_msg.to_string())?;
+
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            bail!("TMDB {} returned HTTP {}", path, res.status());
+        }
+        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+            .map(Some)
+            .with_context(|| format!("Invalid TMDB JSON from {path}"))
+    }
+
+    /// Queries `/find/{external_id}` with the specified `external_source`, returning `None` on 404.
+    async fn find_by_external_id_raw(
+        &self,
+        external_id: &str,
+        external_source: &str,
+        context_msg: &str,
+    ) -> Result<Option<dto::TmdbFindResponse>> {
+        let path = format!("/find/{external_id}");
+        let params = [
+            ("external_source", external_source),
+            ("language", self.preferences.language.as_str()),
+        ];
+        self.get_json_opt(&path, &params, context_msg).await
+    }
+
+    /// Verifies API-key validity and measures latency against `/configuration`.
+    pub async fn test_connection(&self) -> Result<TmdbTestOutcome> {
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
+        let url = format!("{}/configuration", self.base_url);
+        let started = Instant::now();
+        let res = send_with_resilience(&self.resilience, "tmdb", || self.build_get(&client, &url))
+            .await
+            .context("Failed to connect to TMDB")?;
+        if !res.status().is_success() {
+            bail!("TMDB rejected the API key (HTTP {})", res.status());
+        }
+        Ok(TmdbTestOutcome {
+            ok: true,
+            token_type: self.token_type_label().to_string(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+#[async_trait]
+impl MetadataProvider for TmdbClient {
+    async fn search(
+        &self,
+        query: &str,
+        media_type: Option<MediaType>,
+    ) -> Result<Vec<MetadataSearchResult>> {
+        match media_type {
+            Some(MediaType::Movie) => {
+                let items = self.search_movie(query, None).await?;
+                Ok(items
+                    .into_iter()
+                    .map(|r| MetadataSearchResult {
+                        external_id: r.tmdb_id.to_string(),
+                        media_type: MediaType::Movie,
+                        title: r.title,
+                        year: r.year,
+                        overview: r.overview,
+                        poster_url: r.poster_url,
+                    })
+                    .collect())
+            }
+            Some(mt @ (MediaType::Series | MediaType::Anime)) => {
+                let items = self.search_tv(query, None).await?;
+                Ok(items
+                    .into_iter()
+                    .map(|r| MetadataSearchResult {
+                        external_id: r.tmdb_id.to_string(),
+                        media_type: mt,
+                        title: r.title,
+                        year: r.year,
+                        overview: r.overview,
+                        poster_url: r.poster_url,
+                    })
+                    .collect())
+            }
+            None => {
+                let items = self.search_multi(query).await?;
+                Ok(items
+                    .into_iter()
+                    .map(|r| MetadataSearchResult {
+                        external_id: r.tmdb_id.to_string(),
+                        media_type: if r.media_type == "movies" {
+                            MediaType::Movie
+                        } else {
+                            MediaType::Series
+                        },
+                        title: r.title,
+                        year: r.year,
+                        overview: r.overview,
+                        poster_url: r.poster_url,
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
+pub(super) fn normalize_compact_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// If a multi-word query (2–4 words, e.g. `"super kitties"`) could be a compound title
+/// (`"SuperKitties"`), returns the whitespace/separator-collapsed fallback query.
+pub(super) fn compact_search_fallback(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !(2..=4).contains(&tokens.len()) {
+        return None;
+    }
+    let compact: String = tokens
+        .into_iter()
+        .flat_map(|t| t.chars().filter(|c| c.is_alphanumeric()))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if compact.chars().count() < 4 || compact.eq_ignore_ascii_case(trimmed) {
+        return None;
+    }
+    Some(compact)
+}
+
+/// Prepends compact-query fallback results ahead of primary results while deduplicating by `key_fn`.
+pub(super) fn merge_compact_fallback<T, K: Eq + Hash>(
+    primary: Vec<T>,
+    extra: Vec<T>,
+    key_fn: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen: HashSet<K> = extra.iter().map(&key_fn).collect();
+    let mut merged = extra;
+    for r in primary {
+        if seen.insert(key_fn(&r)) {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
+fn map_find_result(r: dto::TmdbMultiRaw, prefer_tv_fields: bool) -> TmdbSearchResult {
+    let title = if prefer_tv_fields {
+        non_empty_trimmed(r.name).or_else(|| non_empty_trimmed(r.title))
+    } else {
+        non_empty_trimmed(r.title).or_else(|| non_empty_trimmed(r.name))
+    }
+    .unwrap_or_default();
+    let year = if prefer_tv_fields {
+        parse_year(r.first_air_date.as_deref().or(r.release_date.as_deref()))
+    } else {
+        parse_year(r.release_date.as_deref().or(r.first_air_date.as_deref()))
+    };
+    TmdbSearchResult {
+        tmdb_id: r.id,
+        title,
+        original_title: None,
+        year,
+        overview: non_empty(r.overview),
+        poster_url: image_url(TMDB_IMAGE_BASE, r.poster_path),
+        backdrop_url: image_url(TMDB_BACKDROP_BASE, r.backdrop_path),
+        vote_average: r.vote_average.filter(|&v| v.is_finite() && v > 0.0),
+    }
+}
+
+pub(super) fn is_valid_imdb_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub(super) fn bool_str(b: bool) -> &'static str {
+    if b { "true" } else { "false" }
+}
+
+pub(super) fn non_empty(val: Option<String>) -> Option<String> {
+    val.filter(|s| !s.is_empty())
+}
+
+pub(super) fn non_empty_trimmed(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn image_url(base: &str, path: Option<String>) -> Option<String> {
+    path.map(|p| p.trim().to_string())
+        .filter(|p| {
+            !p.is_empty()
+                && !p.starts_with("//")
+                && !p.contains("..")
+                && !p.chars().any(char::is_control)
+        })
+        .map(|p| {
+            if p.starts_with('/') {
+                format!("{base}{p}")
+            } else {
+                format!("{base}/{p}")
+            }
+        })
+}
+
+pub(super) fn parse_year(date: Option<&str>) -> Option<i32> {
+    date.and_then(|d| d.get(0..4)).and_then(|y| y.parse().ok())
+}
+
+pub(super) fn normalize_status(raw: Option<&str>) -> String {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "released" => "released".to_string(),
+        "in production" | "post production" | "planned" | "rumored" | "pilot" => {
+            "announced".to_string()
+        }
+        "returning series" => "continuing".to_string(),
+        "ended" | "canceled" => "ended".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Curated creative crew jobs stored locally on media items, with sort priority and display label.
+fn curated_crew_job(job: &str) -> Option<(u8, &'static str, &'static str)> {
+    match job.trim() {
+        "Creator" => Some((0, "Creator", "Creating")),
+        "Director" | "Series Director" => Some((1, "Director", "Directing")),
+        "Screenplay" => Some((2, "Screenplay", "Writing")),
+        "Writer" | "Teleplay" => Some((3, "Writer", "Writing")),
+        "Story" => Some((4, "Story", "Writing")),
+        "Original Music Composer" | "Music" => Some((5, "Composer", "Sound")),
+        "Director of Photography" => Some((6, "Cinematographer", "Camera")),
+        _ => None,
+    }
+}
+
+pub(super) struct CrewAccumulator {
+    tmdb_id: i32,
+    name: String,
+    profile_url: Option<String>,
+    department: String,
+    min_priority: u8,
+    jobs: Vec<(u8, String)>,
+}
+
+pub(super) fn push_curated_crew(
+    acc: &mut Vec<CrewAccumulator>,
+    tmdb_id: i32,
+    name: Option<String>,
+    profile_path: Option<String>,
+    raw_job: &str,
+) {
+    if tmdb_id <= 0 {
+        return;
+    }
+    let Some((prio, label, dept)) = curated_crew_job(raw_job) else {
+        return;
+    };
+    let Some(clean_name) = non_empty_trimmed(name) else {
+        return;
+    };
+    let profile_url = image_url(TMDB_PROFILE_BASE, profile_path);
+
+    if let Some(existing) = acc.iter_mut().find(|c| c.tmdb_id == tmdb_id) {
+        if existing.profile_url.is_none() && profile_url.is_some() {
+            existing.profile_url = profile_url;
+        }
+        if prio < existing.min_priority {
+            existing.min_priority = prio;
+            existing.department = dept.to_string();
+        }
+        if !existing.jobs.iter().any(|(_, j)| j == label) {
+            existing.jobs.push((prio, label.to_string()));
+        }
+    } else {
+        acc.push(CrewAccumulator {
+            tmdb_id,
+            name: clean_name,
+            profile_url,
+            department: dept.to_string(),
+            min_priority: prio,
+            jobs: vec![(prio, label.to_string())],
+        });
+    }
+}
+
+pub(super) fn finalize_crew(mut acc: Vec<CrewAccumulator>) -> Vec<TmdbCreditPerson> {
+    acc.sort_by_key(|c| c.min_priority);
+    acc.into_iter()
+        .take(MAX_STORED_CREW)
+        .enumerate()
+        .map(|(idx, mut c)| {
+            c.jobs.sort_by_key(|(p, _)| *p);
+            let combined_job = c
+                .jobs
+                .into_iter()
+                .map(|(_, j)| j)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            TmdbCreditPerson {
+                tmdb_id: c.tmdb_id,
+                name: c.name,
+                credit_type: "crew".to_string(),
+                department: Some(c.department),
+                job: Some(combined_job),
+                character_name: None,
+                profile_url: c.profile_url,
+                billing_order: idx as i32,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn normalize_status_maps_pilot_to_announced_and_unknown_to_unknown() {
+        assert_eq!(normalize_status(Some("Released")), "released");
+        assert_eq!(normalize_status(Some("Pilot")), "announced");
+        assert_eq!(normalize_status(Some("Planned")), "announced");
+        assert_eq!(normalize_status(Some("Returning Series")), "continuing");
+        assert_eq!(normalize_status(Some("Canceled")), "ended");
+        assert_eq!(normalize_status(Some("SomeFutureStatus")), "unknown");
+        assert_eq!(normalize_status(None), "unknown");
+    }
+
+    #[tokio::test]
+    async fn tv_season_episodes_treats_404_as_empty_and_parses_original_titles() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/tv/100/season/99"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/movie/55"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 55,
+                "title": "Spirited Away",
+                "original_title": "千と千尋の神隠し",
+                "release_date": "2001-07-20",
+                "status": "Released",
+                "original_language": "ja",
+                "runtime": 125
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/tv/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 100,
+                "name": "Frieren: Beyond Journey's End",
+                "original_name": "葬送のフリーレン",
+                "first_air_date": "2023-09-29",
+                "status": "Pilot",
+                "original_language": "ja"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TmdbClient::new(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            "test-v3-key",
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+
+        let eps = client.tv_season_episodes(100, 99).await.unwrap();
+        assert!(eps.is_empty());
+
+        let movie = client.movie_details(55).await.unwrap();
+        assert_eq!(movie.original_title.as_deref(), Some("千と千尋の神隠し"));
+
+        let tv = client.tv_details(100).await.unwrap();
+        assert_eq!(tv.original_name.as_deref(), Some("葬送のフリーレン"));
+        assert_eq!(tv.status, "announced");
+    }
+
+    #[tokio::test]
+    async fn parses_movie_and_tv_credits_and_person_endpoints() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/movie/693134"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 693134,
+                "title": "Dune: Part Two",
+                "release_date": "2024-02-27",
+                "status": "Released",
+                "credits": {
+                    "cast": [
+                        { "id": 1190668, "name": "Timothée Chalamet", "character": "Paul Atreides", "order": 0, "profile_path": "/tim.jpg" },
+                        { "id": 505710, "name": "Zendaya", "character": "Chani", "order": 1, "profile_path": "/zen.jpg" }
+                    ],
+                    "crew": [
+                        { "id": 137427, "name": "Denis Villeneuve", "department": "Directing", "job": "Director", "profile_path": "/dv.jpg" },
+                        { "id": 137427, "name": "Denis Villeneuve", "department": "Writing", "job": "Screenplay", "profile_path": "/dv.jpg" },
+                        { "id": 947, "name": "Hans Zimmer", "department": "Sound", "job": "Original Music Composer", "profile_path": "/hz.jpg" },
+                        { "id": 999999, "name": "Ignored Exec", "department": "Production", "job": "Executive Producer" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/search/person"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {
+                        "id": 137427,
+                        "name": "Denis Villeneuve",
+                        "profile_path": "/dv.jpg",
+                        "known_for_department": "Directing",
+                        "popularity": 42.5,
+                        "known_for": [{ "title": "Dune" }, { "title": "Arrival" }]
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/person/137427"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 137427,
+                "name": "Denis Villeneuve",
+                "biography": "Canadian filmmaker.",
+                "birthday": "1967-10-03",
+                "known_for_department": "Directing",
+                "profile_path": "/dv.jpg",
+                "external_ids": { "imdb_id": "nm0898288" },
+                "combined_credits": {
+                    "cast": [],
+                    "crew": [
+                        { "id": 693134, "media_type": "movie", "title": "Dune: Part Two", "release_date": "2024-02-27", "department": "Directing", "job": "Director", "popularity": 95.0 },
+                        { "id": 693134, "media_type": "movie", "title": "Dune: Part Two", "release_date": "2024-02-27", "department": "Writing", "job": "Screenplay", "popularity": 95.0 }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TmdbClient::new(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            "test-v3-key",
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+
+        let movie = client.movie_details(693134).await.unwrap();
+        assert_eq!(movie.credits.len(), 4);
+        assert_eq!(movie.credits[0].name, "Timothée Chalamet");
+        assert_eq!(movie.credits[0].credit_type, "cast");
+        assert_eq!(movie.credits[2].name, "Denis Villeneuve");
+        assert_eq!(movie.credits[2].job.as_deref(), Some("Director · Screenplay"));
+        assert_eq!(movie.credits[3].name, "Hans Zimmer");
+        assert_eq!(movie.credits[3].job.as_deref(), Some("Composer"));
+
+        let people = client.search_person("Denis").await.unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].known_for_titles, vec!["Dune", "Arrival"]);
+
+        let person = client.person_details(137427).await.unwrap().unwrap();
+        assert_eq!(person.imdb_id.as_deref(), Some("nm0898288"));
+        assert_eq!(person.credits.len(), 1);
+        assert_eq!(person.credits[0].job.as_deref(), Some("Director · Screenplay"));
+    }
+
+    #[test]
+    fn compact_search_fallback_collapses_compound_queries_only() {
+        assert_eq!(
+            compact_search_fallback("super kitties").as_deref(),
+            Some("superkitties")
+        );
+        assert_eq!(
+            compact_search_fallback("Spider-Man").as_deref(),
+            Some("spiderman")
+        );
+        assert_eq!(compact_search_fallback("SuperKitties"), None);
+        assert_eq!(compact_search_fallback("a b"), None);
+        assert_eq!(normalize_compact_title("SuperKitties!"), "superkitties");
+    }
+}

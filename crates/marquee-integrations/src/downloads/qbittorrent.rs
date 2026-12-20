@@ -1,3 +1,11 @@
+//! qBittorrent WebUI API v2 (`/api/v2/*`) download client adapter.
+//!
+//! Owns qBittorrent auth handshakes, torrent submission, queue polling, file listing, tracker
+//! error inspection, and post-import relocation (`setLocation`). Does *not* own payload prefetch
+//! (`downloads::payload`) or CDH state transitions (`marquee-core`).
+//! Quirks: caches `SID` session cookies per `(url, user, secret_digest)` in `HttpClientFactory`
+//! with automatic 403 re-login retry; supports BitTorrent v1/v2 infohashes and category/tag mapping.
+
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};

@@ -13,7 +13,7 @@ use marquee_domain::hygiene::CompiledHygienePolicy;
 use marquee_domain::{
     ActivityEventType, DownloadClientType, DownloadEvent, DownloadProtocol, DownloadState,
 };
-use marquee_integrations::downloads::{is_blackhole, supports_relocate};
+use marquee_integrations::downloads::supports_relocate;
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use tokio_util::sync::CancellationToken;
@@ -144,9 +144,8 @@ impl AcquisitionService {
             };
 
             let client_type = client_row.client_type.parse::<DownloadClientType>().ok();
-            let is_bh = client_type.is_some_and(is_blackhole);
 
-            let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, is_bh)
+            let Some(live) = find_live_item(&polled.live_items, td_client_id, &ext_id, client_type)
             else {
                 let grace_secs = vanish_grace_seconds(client_type);
                 let vanish_grace_elapsed = cur_state == DownloadState::ImportedSeeding

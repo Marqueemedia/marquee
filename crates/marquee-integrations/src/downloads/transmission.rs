@@ -1,3 +1,11 @@
+//! Transmission JSON-RPC (`/transmission/rpc`) download client adapter.
+//!
+//! Owns Transmission RPC calls for session checks, metainfo/magnet submission, queue polling,
+//! file listing, removal, and `torrent-set-location` relocation. Does *not* own torrent prefetch
+//! (`downloads::payload`) or CDH state transitions (`marquee-core`).
+//! Quirks: handles HTTP 409 `X-Transmission-Session-Id` CSRF negotiation and caches the session
+//! token per `(url, user, secret_digest)` in `HttpClientFactory` alongside optional Basic Auth.
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::StatusCode;

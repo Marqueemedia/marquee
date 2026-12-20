@@ -1,3 +1,11 @@
+//! Deluge Web JSON-RPC (`/json`) download client adapter.
+//!
+//! Owns password-only `auth.login` session handling, torrent submission, Label-plugin category
+//! assignment, queue/file queries, removal, and `core.move_storage` relocation. Does *not* own
+//! torrent prefetch (`downloads::payload`) or CDH orchestration (`marquee-core`).
+//! Quirks: caches the `_session_id` cookie in `HttpClientFactory` and re-authenticates once on
+//! 401/403 or unauthenticated RPC responses.
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::StatusCode;

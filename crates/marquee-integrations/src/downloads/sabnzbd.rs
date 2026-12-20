@@ -1,3 +1,11 @@
+//! SABnzbd REST API (`/api`, `output=json`) download client adapter.
+//!
+//! Owns SABnzbd `apikey` query/form requests, NZB upload/URL submission, queue + history polling,
+//! targeted `lookup_missing_ids`, and item deletion. Does *not* own NZB prefetch (`downloads::payload`)
+//! or CDH orchestration (`marquee-core`).
+//! Quirks: uses GET for read modes and POST form for mutations; strictly validates `nzo_id` to
+//! reject wildcard values (`"all"`, `"failed"`); does not support API-driven `seed_relocate_path`.
+
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 

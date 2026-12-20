@@ -9,7 +9,8 @@ use marquee_domain::{
     DownloadEvent, DownloadProtocol, DownloadState, EpisodeId, TrackedDownloadId, VersionTargetId,
 };
 use marquee_integrations::downloads::{
-    QueueItem, apply_remote_path_mappings, is_blackhole, remote_path_mapping_matches_client,
+    QueueItem, apply_remote_path_mappings, client_external_ids_match,
+    remote_path_mapping_matches_client,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -22,7 +23,7 @@ use crate::media_fs::{TransferOutcome, ensure_within_root, load_media_management
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::{
-    apply_mapped_path, external_ids_match, is_seeding_finished, load_tracked_episodes_map,
+    apply_mapped_path, is_seeding_finished, load_tracked_episodes_map,
     relocate_base_dir,
 };
 
@@ -376,9 +377,9 @@ impl AcquisitionService {
                 && !ext_id.trim().is_empty()
                 && let Ok(adapter) = self.build_client_adapter(c)
                 && let Ok(items) = adapter.list_queue().await
-                && let Some(mut item) = items.into_iter().find(|i| {
-                    external_ids_match(&i.external_id, ext_id, is_blackhole(i.client_type))
-                })
+                && let Some(mut item) = items
+                    .into_iter()
+                    .find(|i| client_external_ids_match(i.client_type, &i.external_id, ext_id))
             {
                 apply_mapped_path(&c.base_url, &cid_str, &mut item, &mappings);
                 if let Some(p) = item
