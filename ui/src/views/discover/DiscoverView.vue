@@ -18,7 +18,11 @@ import {
 import AddMediaModal from '@/components/media/AddMediaModal.vue';
 import CommandBar from '@/components/primitives/CommandBar.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
-import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
+import {
+  getDiscoverShelves,
+  getDiscoverShelvesCatalog,
+  type DiscoverEntryResponse,
+} from '@/api/dashboard';
 import type { MediaLookupResult } from '@/api/media';
 import { getMetadataSettings } from '@/api/settings';
 import {
@@ -33,14 +37,14 @@ import { errorMessage } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
 import { useToastStore } from '@/stores/toasts';
 
-type ShelfId = 'watchlist' | 'trending' | 'digital' | 'theaters' | 'physical' | 'upcoming' | 'tv';
+type ShelfId = string;
 
 interface ShelfDef {
   id: ShelfId;
   label: string;
 }
 
-const ALL_SHELVES: ShelfDef[] = [
+const DEFAULT_SHELVES: ShelfDef[] = [
   { id: 'watchlist', label: 'Your Watchlist' },
   { id: 'trending', label: 'Trending' },
   { id: 'digital', label: 'Digital / Streaming' },
@@ -49,6 +53,8 @@ const ALL_SHELVES: ShelfDef[] = [
   { id: 'upcoming', label: 'Upcoming' },
   { id: 'tv', label: 'New TV' },
 ];
+
+const allShelves = ref<ShelfDef[]>([...DEFAULT_SHELVES]);
 
 const route = useRoute();
 const router = useRouter();
@@ -59,7 +65,7 @@ const canCreateRequests = computed(() => auth.canCreateRequests);
 
 const enabledShelves = useLocalStorage<ShelfId[]>(
   'marquee.discover.shelves.v1',
-  ALL_SHELVES.map((s) => s.id),
+  DEFAULT_SHELVES.map((s) => s.id),
 );
 const hideOwned = ref(false);
 const filterQuery = ref(typeof route.query.q === 'string' ? route.query.q : '');
@@ -115,10 +121,14 @@ const addSeed = ref<{
 }>({});
 
 const visibleShelves = computed(() =>
-  ALL_SHELVES.filter((s) => {
+  allShelves.value.filter((s) => {
     if (!enabledShelves.value.includes(s.id)) return false;
     // Auto-hide Your Watchlist in overview mode when empty so it stays clutter-free.
-    if (s.id === 'watchlist' && focusedShelf.value !== 'watchlist' && shelfData.value.watchlist.length === 0) {
+    if (
+      s.id === 'watchlist' &&
+      focusedShelf.value !== 'watchlist' &&
+      (shelfData.value.watchlist?.length ?? 0) === 0
+    ) {
       return false;
     }
     return true;
@@ -158,14 +168,14 @@ function toggleShelf(id: ShelfId): void {
     }
   } else {
     enabledShelves.value = [...current, id];
-    if (shelfData.value[id].length === 0) {
+    if ((shelfData.value[id]?.length ?? 0) === 0) {
       void loadShelf(id, 1);
     }
   }
 }
 
 function restoreDefaultShelves(): void {
-  enabledShelves.value = ALL_SHELVES.map((s) => s.id);
+  enabledShelves.value = allShelves.value.map((s) => s.id);
   focusedShelf.value = null;
   void loadAll();
 }
@@ -235,15 +245,37 @@ async function loadAll(): Promise<void> {
       tmdbConfigured.value = null;
     }
   }
-  const toLoad = ALL_SHELVES.filter((s) => {
+  try {
+    const catalog = await getDiscoverShelvesCatalog();
+    if (seq === loadSeq && catalog.length > 0) {
+      const prevIds = new Set(allShelves.value.map((s) => s.id));
+      allShelves.value = catalog.map((c) => ({ id: c.id, label: c.label }));
+      // Auto-enable newly configured custom Discover shelves on first discovery.
+      const newlyAddedCustom = catalog
+        .filter((c) => !c.builtin && !prevIds.has(c.id))
+        .map((c) => c.id);
+      if (newlyAddedCustom.length > 0) {
+        const merged = Array.from(new Set([...enabledShelves.value, ...newlyAddedCustom]));
+        enabledShelves.value = merged;
+      }
+    }
+  } catch {
+    // Fall back to default shelves if catalog fails.
+  }
+
+  const toLoad = allShelves.value.filter((s) => {
     if (!enabledShelves.value.includes(s.id)) return false;
-    if (tmdbConfigured.value === false && s.id !== 'watchlist') return false;
+    if (tmdbConfigured.value === false && s.id !== 'watchlist' && !s.id.startsWith('list:')) {
+      return false;
+    }
     return true;
   });
   await Promise.all(toLoad.map((s) => loadShelf(s.id, 1, seq)));
   if (seq === loadSeq) {
     // If non-admins hit TMDB-unconfigured errors on all TMDB shelves, collapse into the single notice.
-    const tmdbShelfIds = toLoad.map((s) => s.id).filter((id) => id !== 'watchlist');
+    const tmdbShelfIds = toLoad
+      .map((s) => s.id)
+      .filter((id) => id !== 'watchlist' && !id.startsWith('list:'));
     if (
       tmdbConfigured.value === null &&
       tmdbShelfIds.length > 0 &&
@@ -474,7 +506,7 @@ watch(
     >
       <span class="micro-label mr-1">VISIBLE SHELVES</span>
       <button
-        v-for="shelf in ALL_SHELVES"
+        v-for="shelf in allShelves"
         :key="shelf.id"
         type="button"
         class="px-2.5 py-1 text-xs font-mono border rounded-chip cursor-pointer transition-colors"

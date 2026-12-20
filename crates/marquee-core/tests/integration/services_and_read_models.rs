@@ -258,6 +258,7 @@ async fn settings_and_system_backups_and_logs() {
             tmdb_api_key: Some("tmdb-secret-key".to_string()),
             tvdb_api_key: Some("tvdb-secret-key".to_string()),
             tvdb_pin: None,
+            mdblist_api_key: None,
         })
         .await
         .expect("update metadata");
@@ -1418,6 +1419,7 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
             tmdb_api_key: Some("stored-tmdb-secret".to_string()),
             tvdb_api_key: Some("stored-tvdb-secret".to_string()),
             tvdb_pin: Some("1234-pin".to_string()),
+            mdblist_api_key: None,
         })
         .await
         .expect("save metadata settings");
@@ -2153,6 +2155,7 @@ async fn system_and_settings_stage1c_hardening() {
                 tmdb_api_key: None,
                 tvdb_api_key: None,
                 tvdb_pin: None,
+                mdblist_api_key: None,
             })
             .await,
         Err(marquee_core::CoreError::Validation { .. })
@@ -2395,6 +2398,7 @@ async fn read_models_audit_discover_and_lookup_respect_custom_tmdb_base_url_and_
             tmdb_api_key: Some("test-tmdb-key".to_string()),
             tvdb_api_key: None,
             tvdb_pin: None,
+            mdblist_api_key: None,
         })
         .await
         .unwrap();

@@ -28,7 +28,8 @@ pub(super) const MAX_PAGE_NUMBER: u64 = 10_000;
 pub use types::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
     DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
-    DiscoverSeasonSummaryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry, FacetBucket, LibraryBrowseQuery,
+    LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, SaveVirtualLibraryInput, ScrubberBucket, SortDirection,
     VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,

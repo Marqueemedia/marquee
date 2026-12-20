@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod external_auth;
 pub mod iam;
+pub mod import_lists;
 pub mod importer;
 pub mod invites;
 pub mod jobs;
@@ -53,8 +54,9 @@ pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
     CollectionSummary, EpisodeDetailView, EpisodeListFilter, EpisodeSyncSummary, EpisodeView,
     ExternalIdView, GenreView,
-    JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH, MediaAliasView, MediaCatalogFilter,
-    MediaCreditView, MediaItemDetail, MediaItemSummary, MovieDetailsView,
+    JOB_COLLECTION_SYNC, JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MediaAliasView,
+    MediaCatalogFilter, MediaCreditView, MediaItemDetail, MediaItemSummary, MediaRatingView,
+    MovieDetailsView,
     SeasonWithEpisodesView, SeriesDetailsView, UnmatchedCountView, UnmatchedFileView,
     UnmatchedItemView, UnmatchedSummaryView, UpdateCollectionInput, UpdateMediaItemInput,
     UpsertAliasInput,
@@ -76,6 +78,11 @@ pub use iam::{
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,
     PermissionOverrideInput, RoleView, SaveRoleInput, SessionView, UpdateUserInput,
     UserIdentityView, UserView,
+};
+pub use import_lists::{
+    CreateImportExclusionInput, CreateImportListInput, ImportListService, ImportListSyncOutcome,
+    ImportListTestOutcome, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
+    UpdateImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
@@ -125,7 +132,8 @@ pub use quality::{
 pub use read_models::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
     DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
-    DiscoverSeasonSummaryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    DiscoverSeasonSummaryView, DiscoverShelfCatalogEntry, FacetBucket, LibraryBrowseQuery,
+    LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket,
     SortDirection, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
@@ -175,6 +183,8 @@ pub use targets::{
     VersionTargetSummary,
 };
 pub use watchlist::{
-    AddWatchlistItemInput, JOB_PLEX_WATCHLIST_SYNC, PlexWatchlistSyncBatchResult,
-    PlexWatchlistSyncJobHandler, PlexWatchlistSyncUserResult, WatchlistItemView, WatchlistService,
+    AddWatchlistItemInput, JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC,
+    MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult, MdbListWatchlistSyncJobHandler,
+    MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult, PlexWatchlistSyncJobHandler,
+    PlexWatchlistSyncUserResult, WatchlistItemView, WatchlistService,
 };

@@ -483,6 +483,14 @@ pub struct MetadataSettings {
     pub tmdb_base_url: String,
     #[serde(default)]
     pub tvdb_base_url: String,
+    #[serde(default)]
+    pub mdblist_base_url: String,
+    #[serde(default)]
+    pub mdblist_ratings_sync_enabled: bool,
+    #[serde(default = "default_mdblist_daily_budget")]
+    pub mdblist_daily_request_budget: i32,
+    #[serde(default = "default_mdblist_ratings_ttl_days")]
+    pub mdblist_ratings_ttl_days: i32,
 }
 
 fn default_meta_lang() -> String {
@@ -493,6 +501,12 @@ fn default_meta_region() -> String {
 }
 fn default_episode_ordering() -> String {
     "tmdb_aired".to_string()
+}
+fn default_mdblist_daily_budget() -> i32 {
+    500
+}
+fn default_mdblist_ratings_ttl_days() -> i32 {
+    14
 }
 
 impl Default for MetadataSettings {
@@ -508,6 +522,10 @@ impl Default for MetadataSettings {
             tvmaze_enabled: true,
             tmdb_base_url: String::new(),
             tvdb_base_url: String::new(),
+            mdblist_base_url: String::new(),
+            mdblist_ratings_sync_enabled: false,
+            mdblist_daily_request_budget: default_mdblist_daily_budget(),
+            mdblist_ratings_ttl_days: default_mdblist_ratings_ttl_days(),
         }
     }
 }
@@ -521,6 +539,8 @@ pub struct MetadataSecrets {
     pub tvdb_api_key: Option<String>,
     #[serde(default)]
     pub tvdb_pin: Option<String>,
+    #[serde(default)]
+    pub mdblist_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +550,7 @@ pub struct MetadataSettingsView {
     pub has_tmdb_api_key: bool,
     pub has_tvdb_api_key: bool,
     pub has_tvdb_pin: bool,
+    pub has_mdblist_api_key: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -540,6 +561,7 @@ pub struct UpdateMetadataSettingsInput {
     pub tmdb_api_key: Option<String>,
     pub tvdb_api_key: Option<String>,
     pub tvdb_pin: Option<String>,
+    pub mdblist_api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

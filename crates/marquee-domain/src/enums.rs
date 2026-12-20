@@ -17,6 +17,7 @@ macro_rules! define_str_enum {
         pub enum $name {
             $(
                 #[serde(rename = $str_val)]
+                #[schema(rename = $str_val)]
                 $variant,
             )+
         }
@@ -314,6 +315,8 @@ impl RequestStatus {
 define_str_enum!(RequestSource, "request_source" {
     Manual => "manual",
     PlexWatchlist => "plex_watchlist",
+    MdbListWatchlist => "mdblist_watchlist",
+    ImportList => "import_list",
 });
 
 #[allow(clippy::derivable_impls)]
@@ -326,6 +329,49 @@ impl Default for RequestSource {
 define_str_enum!(WatchlistSource, "watchlist_source" {
     Local => "local",
     Plex => "plex",
+    MdbList => "mdblist",
+});
+
+define_str_enum!(ImportListProviderType, "import_list_provider" {
+    MdbList => "mdblist",
+});
+
+define_str_enum!(ImportListAction, "import_list_action" {
+    BrowseOnly => "browse_only",
+    AddToLibrary => "add_to_library",
+    CreateRequest => "create_request",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for ImportListAction {
+    fn default() -> Self {
+        Self::BrowseOnly
+    }
+}
+
+define_str_enum!(ImportListMediaFilter, "import_list_media_filter" {
+    All => "all",
+    Movie => "movie",
+    Series => "series",
+    Anime => "anime",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for ImportListMediaFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+define_str_enum!(RatingSource, "rating_source" {
+    RtCritics => "rt_critics",
+    RtAudience => "rt_audience",
+    Metacritic => "metacritic",
+    Letterboxd => "letterboxd",
+    Trakt => "trakt",
+    Mal => "mal",
+    RogerEbert => "rogerebert",
+    MdbList => "mdblist",
 });
 
 define_str_enum!(TvQuotaMode, "tv_quota_mode" {
@@ -516,8 +562,39 @@ mod tests {
             RequestStatus::Cancelled,
             RequestStatus::Failed,
         ]);
-        assert_roundtrip(&[RequestSource::Manual, RequestSource::PlexWatchlist]);
-        assert_roundtrip(&[WatchlistSource::Local, WatchlistSource::Plex]);
+        assert_roundtrip(&[
+            RequestSource::Manual,
+            RequestSource::PlexWatchlist,
+            RequestSource::MdbListWatchlist,
+            RequestSource::ImportList,
+        ]);
+        assert_roundtrip(&[
+            WatchlistSource::Local,
+            WatchlistSource::Plex,
+            WatchlistSource::MdbList,
+        ]);
+        assert_roundtrip(&[ImportListProviderType::MdbList]);
+        assert_roundtrip(&[
+            ImportListAction::BrowseOnly,
+            ImportListAction::AddToLibrary,
+            ImportListAction::CreateRequest,
+        ]);
+        assert_roundtrip(&[
+            ImportListMediaFilter::All,
+            ImportListMediaFilter::Movie,
+            ImportListMediaFilter::Series,
+            ImportListMediaFilter::Anime,
+        ]);
+        assert_roundtrip(&[
+            RatingSource::RtCritics,
+            RatingSource::RtAudience,
+            RatingSource::Metacritic,
+            RatingSource::Letterboxd,
+            RatingSource::Trakt,
+            RatingSource::Mal,
+            RatingSource::RogerEbert,
+            RatingSource::MdbList,
+        ]);
         assert_roundtrip(&[TvQuotaMode::Series, TvQuotaMode::Season]);
     }
 }

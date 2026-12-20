@@ -11,6 +11,7 @@ export type WantedItemResponse = Schema<'WantedItemResponse'>;
 export type CalendarEntryResponse = Schema<'CalendarEntryResponse'>;
 export type CalendarFeedTokenResponse = Schema<'CalendarFeedTokenResponse'>;
 export type DiscoverEntryResponse = Schema<'DiscoverEntryResponse'>;
+export type DiscoverShelfCatalogEntryResponse = Schema<'DiscoverShelfCatalogEntryResponse'>;
 export type DiscoverDetailResponse = Schema<'DiscoverDetailResponse'>;
 export type DiscoverCreditResponse = Schema<'DiscoverCreditResponse'>;
 export type DiscoverSeasonSummaryResponse = Schema<'DiscoverSeasonSummaryResponse'>;
@@ -48,6 +49,12 @@ export function rotateCalendarFeedToken(): Promise<CalendarFeedTokenResponse> {
 /** Absolute-path iCal feed URL (PUBLIC_URL-aware) for subscribing in calendar apps. */
 export function calendarFeedUrl(query?: CalendarIcsQuery): string {
   return apiUrl(`/api/v1/calendar/feed.ics${buildQuery(query)}`);
+}
+
+export function getDiscoverShelvesCatalog(
+  signal?: AbortSignal,
+): Promise<DiscoverShelfCatalogEntryResponse[]> {
+  return api.get('/api/v1/discover/shelves/catalog', { signal });
 }
 
 export function getDiscoverShelves(

@@ -46,6 +46,9 @@ pub const DEDUP_HOUSEKEEPING_PRUNING: &str = "housekeeping_pruning";
 pub const DEDUP_PROFILE_SYNC: &str = "profile_sync";
 pub const DEDUP_METADATA_REFRESH: &str = "metadata_refresh";
 pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
+pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
+pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
+pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 
 /// Canonical `dedup_key` for scheduled tasks shared across the scheduler ticker, manual schedule
 /// trigger endpoint, `/api/v1/*` routes, and Arr v3 commands so duplicate jobs cannot run concurrently.
@@ -68,6 +71,9 @@ pub fn canonical_schedule_dedup_key(task_key: &str) -> String {
         "profile_sync" => DEDUP_PROFILE_SYNC.to_string(),
         "metadata_refresh" => DEDUP_METADATA_REFRESH.to_string(),
         "plex_watchlist_sync" => DEDUP_PLEX_WATCHLIST_SYNC.to_string(),
+        "import_list_sync_all" => DEDUP_IMPORT_LIST_SYNC_ALL.to_string(),
+        "mdblist_ratings_sync" => DEDUP_MDBLIST_RATINGS_SYNC.to_string(),
+        "mdblist_watchlist_sync" => DEDUP_MDBLIST_WATCHLIST_SYNC.to_string(),
         other => format!("schedule:{other}"),
     }
 }
@@ -86,6 +92,10 @@ pub fn target_move_dedup_key(target_id: impl std::fmt::Display) -> String {
 
 pub fn organize_apply_dedup_key(target_id: impl std::fmt::Display) -> String {
     format!("organize_apply:{target_id}")
+}
+
+pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
+    format!("import_list_sync:{list_id}")
 }
 
 pub(super) async fn advance_schedule_from_payload_in_tx(

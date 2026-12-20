@@ -1801,6 +1801,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: Some(24),
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -1823,6 +1824,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: Some(24),
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -1884,6 +1886,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: None,
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -1906,6 +1909,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: None,
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -1952,6 +1956,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: Some(48),
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -2086,6 +2091,7 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
                 plex_auto_request_tv: true,
                 max_uses: Some(2),
                 expires_in_hours: None,
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -2199,6 +2205,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: Some(24),
+                ..Default::default()
             },
             AuditContext::default(),
         )
@@ -2224,6 +2231,7 @@ async fn scoped_api_key_and_moderator_policy_anti_escalation() {
                 plex_auto_request_tv: false,
                 max_uses: Some(1),
                 expires_in_hours: Some(24),
+                ..Default::default()
             },
             AuditContext::default(),
         )

@@ -85,7 +85,14 @@ async function loadInvite(): Promise<void> {
   loading.value = true;
   loadError.value = '';
   try {
-    invite.value = await previewInvite(props.code);
+    const res = await previewInvite(props.code);
+    invite.value = res;
+    if (res.target_plex_username && !username.value) {
+      username.value = res.target_plex_username;
+    }
+    if (res.target_plex_email && !email.value) {
+      email.value = res.target_plex_email;
+    }
   } catch (err) {
     loadError.value =
       err instanceof ApiClientError && err.status === 404
@@ -216,6 +223,21 @@ onMounted(() => void loadInvite());
         </div>
 
         <template v-else-if="invite">
+          <div
+            v-if="invite.is_plex_targeted"
+            class="rounded-ui border border-accent/30 bg-accent-soft px-3 py-2 text-xs text-fg"
+          >
+            <template v-if="invite.allow_plex">
+              Personal invite reserved for Plex user
+              <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
+            </template>
+            <template v-else>
+              Personal invite for
+              <strong class="font-semibold">{{ invite.target_plex_username || 'your Plex account' }}</strong>.
+              Create a local password below — your Plex account will be linked automatically for future Plex sign-in.
+            </template>
+          </div>
+
           <div
             v-if="actionError"
             role="alert"

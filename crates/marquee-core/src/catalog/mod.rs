@@ -6,6 +6,7 @@ mod anime_mappings;
 mod collections;
 mod episodes;
 mod jobs;
+mod mdblist_ratings;
 mod media_items;
 mod merge;
 mod refresh;
@@ -20,13 +21,14 @@ pub(super) const FRIBB_INSERT_CHUNK_SIZE: usize = 1000;
 pub(super) const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
+pub use mdblist_ratings::{JOB_MDBLIST_RATINGS_SYNC, MdbListRatingsSyncJobHandler};
 pub(crate) use refresh::detect_daily_series;
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{
     AnimeMappingQuery, AnimeMappingView, CollectionDetail, CollectionPartView, CollectionSummary,
     EpisodeDetailView, EpisodeListFilter, EpisodeSyncSummary, EpisodeView, ExternalIdView,
     GenreView, MediaAliasView, MediaCatalogFilter, MediaCreditView, MediaItemDetail,
-    MediaItemSummary, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
+    MediaItemSummary, MediaRatingView, MovieDetailsView, SeasonWithEpisodesView, SeriesDetailsView,
     UnmatchedCountView, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
     UpdateCollectionInput, UpdateMediaItemInput, UpsertAliasInput, UpsertCollectionInput,
     UpsertCollectionPartInput, UpsertEpisodeInput, UpsertMovieInput, UpsertSeasonInput,

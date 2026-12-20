@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    quality_profiles, role_permissions, roles, user_identities, user_invites,
-    user_request_profile_grants, user_request_quotas, user_roles, users,
+    quality_profiles, role_permissions, roles, settings as settings_entity, user_identities,
+    user_invites, user_request_profile_grants, user_request_quotas, user_roles, users,
 };
 use marquee_domain::{
     PermissionEffect, QuotaOverrideSpec, RoleId, UserId, UserInviteId,
@@ -18,7 +18,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::types::{
@@ -41,6 +41,30 @@ const MIN_USERNAME_CHARS: usize = 2;
 const MAX_USERNAME_CHARS: usize = 64;
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_EXPIRES_HOURS: i64 = 8760;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InvitePlexTarget {
+    plex_id: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+fn invite_plex_target_key(invite_id: i64) -> String {
+    format!("invite.target_plex.{invite_id}")
+}
+
+async fn load_invite_plex_target<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    invite_id: i64,
+) -> Result<Option<InvitePlexTarget>, CoreError> {
+    let key = invite_plex_target_key(invite_id);
+    let Some(row) = settings_entity::Entity::find_by_id(key).one(conn).await? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<InvitePlexTarget>(&row.value_text).ok())
+}
 
 #[derive(Deserialize)]
 struct PlexPinResponseBody {
@@ -167,6 +191,19 @@ impl InviteService {
                 .collect()
         };
 
+        let target_keys: Vec<String> = rows.iter().map(|r| invite_plex_target_key(r.id)).collect();
+        let targets_by_key: HashMap<String, InvitePlexTarget> = settings_entity::Entity::find()
+            .filter(settings_entity::Column::Key.is_in(target_keys))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter_map(|s| {
+                serde_json::from_str::<InvitePlexTarget>(&s.value_text)
+                    .ok()
+                    .map(|t| (s.key, t))
+            })
+            .collect();
+
         let actor_is_admin = actor.is_effective_admin();
         let now = Utc::now();
         let mut views = Vec::with_capacity(rows.len());
@@ -215,6 +252,7 @@ impl InviteService {
                 .created_by_user_id
                 .as_deref()
                 .and_then(|s| UserId::from_str(s).ok());
+            let target = targets_by_key.get(&invite_plex_target_key(row.id));
             views.push(UserInviteView {
                 id: UserInviteId::new(row.id),
                 code,
@@ -238,6 +276,9 @@ impl InviteService {
                 created_by_user_id,
                 created_by_username,
                 created_at: row.created_at.with_timezone(&Utc),
+                target_plex_id: target.map(|t| t.plex_id.clone()),
+                target_plex_username: target.and_then(|t| t.username.clone()),
+                target_plex_email: target.and_then(|t| t.email.clone()),
             });
         }
         Ok(views)
@@ -292,12 +333,50 @@ impl InviteService {
         }
         validate_quota_override(&input.quota_override)?;
 
+        let plex_target: Option<InvitePlexTarget> = if let Some(pid) =
+            non_empty_trimmed(input.target_plex_id.as_deref())
+        {
+            if pid.len() > 128 || pid.chars().any(char::is_control) {
+                return Err(CoreError::validation(
+                    "Invalid target_plex_id",
+                    Some("target_plex_id"),
+                ));
+            }
+            let target_email = normalize_and_validate_email(
+                input.target_plex_email.as_deref(),
+                "target_plex_email",
+            )?;
+            let target_username = non_empty_trimmed(input.target_plex_username.as_deref())
+                .map(|s| s.chars().take(MAX_USERNAME_CHARS).collect::<String>());
+            Some(InvitePlexTarget {
+                plex_id: pid.to_string(),
+                username: target_username,
+                email: target_email,
+            })
+        } else {
+            None
+        };
+
+        // Plex-targeted invites are always personal single-use invites.
+        let effective_max_uses = if plex_target.is_some() {
+            Some(1)
+        } else {
+            input.max_uses
+        };
+
         let label = input
             .label
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(MAX_LABEL_CHARS).collect::<String>());
+            .map(|s| s.chars().take(MAX_LABEL_CHARS).collect::<String>())
+            .or_else(|| {
+                plex_target.as_ref().map(|t| {
+                    t.username
+                        .clone()
+                        .unwrap_or_else(|| format!("Plex {}", t.plex_id))
+                })
+            });
 
         let raw_code = generate_opaque_token();
         let code_hash = sha256_hex(&raw_code);
@@ -346,8 +425,22 @@ impl InviteService {
                 let secret_key = secret_key.clone();
                 let profile_overrides = input.profile_overrides.clone();
                 let quota_override = input.quota_override;
+                let plex_target = plex_target.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    if let Some(ref target) = plex_target
+                        && user_identities::Entity::find()
+                            .filter(user_identities::Column::Provider.eq("plex"))
+                            .filter(user_identities::Column::ProviderSubject.eq(&target.plex_id))
+                            .one(tx)
+                            .await?
+                            .is_some()
+                    {
+                        return Err(CoreError::Conflict(
+                            "This Plex user already has a Marquee account".into(),
+                        ));
+                    }
+
                     let target_role = match input.role_id {
                         Some(rid) => roles::Entity::find_by_id(rid.as_i64())
                             .one(tx)
@@ -407,7 +500,7 @@ impl InviteService {
                         quota_override_json: Set(quota_json),
                         plex_auto_request_movies: Set(input.plex_auto_request_movies),
                         plex_auto_request_tv: Set(input.plex_auto_request_tv),
-                        max_uses: Set(input.max_uses),
+                        max_uses: Set(effective_max_uses),
                         uses_count: Set(0),
                         expires_at: Set(expires_at),
                         revoked_at: Set(None),
@@ -427,6 +520,28 @@ impl InviteService {
                     active.code_enc = Set(Some(enc));
                     let updated = active.update(tx).await?;
 
+                    if let Some(ref target) = plex_target {
+                        let target_json = serde_json::to_string(target)
+                            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
+                        settings_entity::Entity::insert(settings_entity::ActiveModel {
+                            key: Set(invite_plex_target_key(updated.id)),
+                            schema_version: Set(1),
+                            value_text: Set(target_json),
+                            encrypted: Set(false),
+                            updated_at: Set(now_fixed),
+                        })
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
+                                .update_columns([
+                                    settings_entity::Column::ValueText,
+                                    settings_entity::Column::UpdatedAt,
+                                ])
+                                .to_owned(),
+                        )
+                        .exec(tx)
+                        .await?;
+                    }
+
                     record_audit_tx(
                         tx,
                         Some(&actor_uid),
@@ -439,7 +554,8 @@ impl InviteService {
                             "label": label,
                             "allow_local": input.allow_local,
                             "allow_plex": input.allow_plex,
-                            "max_uses": input.max_uses,
+                            "max_uses": effective_max_uses,
+                            "target_plex_id": plex_target.as_ref().map(|t| t.plex_id.as_str()),
                         })),
                     )
                     .await?;
@@ -469,6 +585,9 @@ impl InviteService {
             created_by_user_id: Some(actor.user_id),
             created_by_username: Some(actor_username),
             created_at: inserted.created_at.with_timezone(&Utc),
+            target_plex_id: plex_target.as_ref().map(|t| t.plex_id.clone()),
+            target_plex_username: plex_target.as_ref().and_then(|t| t.username.clone()),
+            target_plex_email: plex_target.as_ref().and_then(|t| t.email.clone()),
         })
     }
 
@@ -576,6 +695,7 @@ impl InviteService {
         let auth_cfg = self.settings.get_auth().await?.settings;
         let allow_local = row.allow_local && auth_cfg.local_auth_enabled;
         let allow_plex = row.allow_plex && auth_cfg.plex.enabled;
+        let plex_target = load_invite_plex_target(conn, row.id).await?;
 
         Ok(PublicInvitePreview {
             valid: status == InviteStatus::Active && (allow_local || allow_plex),
@@ -586,6 +706,9 @@ impl InviteService {
             allow_plex,
             expires_at: row.expires_at.map(|dt| dt.with_timezone(&Utc)),
             remaining_uses,
+            target_plex_username: plex_target.as_ref().and_then(|t| t.username.clone()),
+            target_plex_email: plex_target.as_ref().and_then(|t| t.email.clone()),
+            is_plex_targeted: plex_target.is_some(),
         })
     }
 
@@ -658,6 +781,21 @@ impl InviteService {
                 let audit = audit.clone();
                 Box::pin(async move {
                     let invite = consume_invite_slot_tx(tx, &hash, true, false).await?;
+                    let plex_target = load_invite_plex_target(tx, invite.id).await?;
+                    if let Some(ref target) = plex_target
+                        && user_identities::Entity::find()
+                            .filter(user_identities::Column::Provider.eq("plex"))
+                            .filter(user_identities::Column::ProviderSubject.eq(&target.plex_id))
+                            .one(tx)
+                            .await?
+                            .is_some()
+                    {
+                        return Err(CoreError::Conflict(
+                            "This Plex account already has a Marquee account. Please sign in normally."
+                                .into(),
+                        ));
+                    }
+
                     let now = Utc::now().fixed_offset();
                     let new_uid = UserId::new_v7();
                     let uid_str = new_uid.to_string();
@@ -665,7 +803,7 @@ impl InviteService {
                     users::ActiveModel {
                         id: Set(uid_str.clone()),
                         username: Set(username.clone()),
-                        email: Set(email),
+                        email: Set(email.clone()),
                         password_hash: Set(Some(pw_hash)),
                         disabled: Set(false),
                         preferences_json: Set("{}".to_string()),
@@ -681,6 +819,35 @@ impl InviteService {
                             CoreError::from(e)
                         }
                     })?;
+
+                    if let Some(ref target) = plex_target {
+                        let meta_username = target
+                            .username
+                            .as_deref()
+                            .unwrap_or(&username);
+                        let meta_email = target.email.as_deref().or(email.as_deref());
+                        let meta_json = build_identity_metadata_json(meta_username, meta_email);
+                        user_identities::ActiveModel {
+                            user_id: Set(uid_str.clone()),
+                            provider: Set("plex".to_string()),
+                            provider_subject: Set(target.plex_id.clone()),
+                            metadata_json: Set(meta_json),
+                            access_token_enc: Set(None),
+                            created_at: Set(now),
+                            ..Default::default()
+                        }
+                        .insert(tx)
+                        .await
+                        .map_err(|e| {
+                            if is_unique_violation(&e) {
+                                CoreError::Conflict(
+                                    "This Plex account already has a Marquee account".into(),
+                                )
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
+                    }
 
                     apply_invite_role_and_policies_tx(tx, &uid_str, &invite, now).await?;
 
@@ -917,6 +1084,13 @@ impl InviteService {
                     }
 
                     let invite = consume_invite_slot_tx(tx, &hash, false, true).await?;
+                    if let Some(target) = load_invite_plex_target(tx, invite.id).await?
+                        && target.plex_id != subject
+                    {
+                        return Err(CoreError::Forbidden(
+                            "This invite link is reserved for a different Plex account.".into(),
+                        ));
+                    }
                     let candidate = allocate_unique_username(tx, &username_hint, "plex").await?;
                     let new_uid = UserId::new_v7();
                     let uid_str = new_uid.to_string();

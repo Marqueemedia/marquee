@@ -1,5 +1,6 @@
 pub mod anime;
 pub mod imdb;
+pub mod mdblist;
 pub mod tmdb;
 pub mod tvmaze;
 pub mod tvdb;
@@ -22,6 +23,11 @@ pub use anime::{
 };
 pub use imdb::{
     DEFAULT_IMDB_RATINGS_URL, ImdbRatingsClient, ImdbRatingsSyncResult, parse_ratings_tsv_gz,
+};
+pub use mdblist::{
+    DEFAULT_MDBLIST_BASE_URL, MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem,
+    MdbListMediaInfo, MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome,
+    MdbListUserInfo, parse_mdblist_target,
 };
 pub use tmdb::{
     DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, TMDB_BACKDROP_BASE,
@@ -65,6 +71,7 @@ fn metadata_provider_rps(provider_label: &str) -> u32 {
         "anilist" => 3,
         "thexem" => 5,
         "fribb" => 5,
+        "mdblist" => 1,
         _ => 10,
     }
 }

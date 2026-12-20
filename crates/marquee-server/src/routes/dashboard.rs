@@ -1228,6 +1228,55 @@ async fn get_calendar_ics(
     ))
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscoverShelfCatalogEntryResponse {
+    pub id: String,
+    pub label: String,
+    pub builtin: bool,
+    pub provider: Option<String>,
+    pub import_list_id: Option<marquee_domain::ImportListId>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub item_count: Option<i32>,
+}
+
+impl From<marquee_core::DiscoverShelfCatalogEntry> for DiscoverShelfCatalogEntryResponse {
+    fn from(v: marquee_core::DiscoverShelfCatalogEntry) -> Self {
+        Self {
+            id: v.id,
+            label: v.label,
+            builtin: v.builtin,
+            provider: v.provider,
+            import_list_id: v.import_list_id,
+            last_synced_at: v.last_synced_at,
+            item_count: v.item_count,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/discover/shelves/catalog",
+    tag = "Discover",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Available built-in and custom Discover shelves", body = [DiscoverShelfCatalogEntryResponse])
+    )
+)]
+async fn get_discover_shelves_catalog(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<DiscoverShelfCatalogEntryResponse>>, ApiError> {
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        principal.require_permission("library.view")?;
+    }
+    let items = state
+        .runtime
+        .read_models
+        .list_discover_shelves_catalog()
+        .await?;
+    Ok(Json(items.into_iter().map(Into::into).collect()))
+}
+
 #[utoipa::path(
     get,
     path = "/discover/shelves",
@@ -1303,6 +1352,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(get_calendar_feed_token))
         .routes(routes!(rotate_calendar_feed_token))
         .routes(routes!(get_calendar_ics))
+        .routes(routes!(get_discover_shelves_catalog))
         .routes(routes!(get_discover_shelf))
         .routes(routes!(get_discover_detail))
 }

@@ -1,6 +1,7 @@
 pub mod downloads;
 pub mod http;
 pub mod indexers;
+pub mod lists;
 pub mod media_servers;
 pub mod mediainfo;
 pub mod metadata;
@@ -30,6 +31,10 @@ pub use indexers::{
     parse_rss_xml, probe_capabilities, resolve_search_categories, sanitize_indexer_search_query,
     search_indexer,
 };
+pub use lists::{
+    ExternalListItem, ExternalListSummary, ImportListProvider, MdbListImportConfig,
+    MdbListImportListProvider,
+};
 pub use media_servers::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, MediaServerClient, MediaServerEvent,
     MediaServerTestResult, PathMapping, PlexDiscoveryStore, PlexWatchlistClient,
@@ -39,8 +44,11 @@ pub use media_servers::{
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
-    CorrelatedEpisodeUpdate, FribbEntry, FribbIndex, FribbSyncResult, MetadataProvider,
-    MetadataSearchResult, ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient, TmdbCollectionDetails,
+    CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex, FribbSyncResult,
+    MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListMediaInfo,
+    MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
+    MetadataProvider, MetadataSearchResult, ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
+    TmdbCollectionDetails,
     TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails,
     TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
     TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,

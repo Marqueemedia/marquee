@@ -267,6 +267,7 @@ fn v1_openapi_router(
         .merge(routes::quality::router())
         .merge(routes::acquisition::router())
         .merge(routes::media_management::router())
+        .merge(routes::import_lists::router())
         .merge(routes::integrations::router())
         .merge(routes::settings::router())
         .merge(routes::jobs::router())

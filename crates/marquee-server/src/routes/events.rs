@@ -62,7 +62,7 @@ fn event_allowed_for_principal(
         DomainEvent::QueueUpdated
         | DomainEvent::DownloadImported { .. }
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
-        DomainEvent::MediaUpdated { .. } => can_view_library,
+        DomainEvent::MediaUpdated { .. } | DomainEvent::ImportListSynced { .. } => can_view_library,
         DomainEvent::RequestCreated { user_id, .. }
         | DomainEvent::RequestUpdated { user_id, .. } => {
             *user_id == principal_user_id || can_manage_requests

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, LibraryId, MediaItemId, MediaType,
-    PersonId, QualityProfileId, RequestStatus, TagId, VersionTargetId, VirtualLibraryId,
+    ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, ImportListId, LibraryId, MediaItemId,
+    MediaType, PersonId, QualityProfileId, RequestStatus, TagId, VersionTargetId, VirtualLibraryId,
     VirtualMediaType,
 };
 use marquee_integrations::metadata::TmdbDiscoverEntry;
@@ -278,6 +278,17 @@ pub struct CalendarEntryView {
     pub episode_title: Option<String>,
     pub monitored: bool,
     pub has_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverShelfCatalogEntry {
+    pub id: String,
+    pub label: String,
+    pub builtin: bool,
+    pub provider: Option<String>,
+    pub import_list_id: Option<ImportListId>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub item_count: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

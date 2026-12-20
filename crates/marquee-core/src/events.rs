@@ -2,7 +2,8 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use marquee_domain::{
-    JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus, TrackedDownloadId, UserId,
+    ImportListId, JobId, LibraryId, MediaItemId, MediaRequestId, RequestStatus, TrackedDownloadId,
+    UserId,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +60,10 @@ pub enum DomainEvent {
     WatchlistUpdated {
         user_id: UserId,
     },
+    ImportListSynced {
+        import_list_id: ImportListId,
+        item_count: i32,
+    },
 }
 
 impl DomainEvent {
@@ -76,6 +81,7 @@ impl DomainEvent {
             Self::RequestCreated { .. } => "request.created",
             Self::RequestUpdated { .. } => "request.updated",
             Self::WatchlistUpdated { .. } => "watchlist.updated",
+            Self::ImportListSynced { .. } => "import_list.synced",
         }
     }
 }

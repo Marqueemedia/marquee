@@ -107,6 +107,7 @@ const sampleMovie: MediaItemDetailResponse = {
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-02T00:00:00Z',
   genres: [{ id: '1', name: 'Sci-Fi' }],
+  ratings: [],
   credits: sampleCredits,
   external_ids: [{ provider: 'tmdb_movie', external_id: '693134' }],
   aliases: [],

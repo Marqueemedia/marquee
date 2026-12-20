@@ -923,6 +923,9 @@ pub struct PublicInvitePreviewResponse {
     pub allow_plex: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub remaining_uses: Option<i32>,
+    pub target_plex_username: Option<String>,
+    pub target_plex_email: Option<String>,
+    pub is_plex_targeted: bool,
 }
 
 impl From<PublicInvitePreview> for PublicInvitePreviewResponse {
@@ -936,6 +939,9 @@ impl From<PublicInvitePreview> for PublicInvitePreviewResponse {
             allow_plex: v.allow_plex,
             expires_at: v.expires_at,
             remaining_uses: v.remaining_uses,
+            target_plex_username: v.target_plex_username,
+            target_plex_email: v.target_plex_email,
+            is_plex_targeted: v.is_plex_targeted,
         }
     }
 }

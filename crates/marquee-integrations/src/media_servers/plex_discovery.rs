@@ -623,6 +623,11 @@ pub async fn fetch_server_users_with_token(
                 users.push(shared);
             }
         }
+    } else {
+        tracing::warn!(
+            status = %shared_res.status(),
+            "Plex /api/users request returned non-success status"
+        );
     }
 
     // 3. Fetch Plex Home / managed / family users via /api/v2/home/users (JSON).

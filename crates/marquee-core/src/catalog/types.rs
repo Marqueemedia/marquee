@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use marquee_domain::{
     AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,
     LibraryId, MediaFileId, MediaItemId, MediaType, MinimumAvailability, MonitorPreset, PersonId,
-    QualityProfileId, RootFolderId, SeasonId, SeriesType, TagId, VersionTargetId,
+    QualityProfileId, RatingSource, RootFolderId, SeasonId, SeriesType, TagId, VersionTargetId,
 };
 use serde::Serialize;
 
@@ -84,6 +84,16 @@ pub struct MediaCreditView {
     pub job: Option<String>,
     pub character_name: Option<String>,
     pub billing_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaRatingView {
+    pub source: RatingSource,
+    pub score: f64,
+    pub normalized_score: i32,
+    pub votes: Option<i32>,
+    pub url: Option<String>,
+    pub fetched_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +185,7 @@ pub struct MediaItemDetail {
     pub external_ids: Vec<ExternalIdView>,
     pub aliases: Vec<MediaAliasView>,
     pub genres: Vec<GenreView>,
+    pub ratings: Vec<MediaRatingView>,
     pub credits: Vec<MediaCreditView>,
     pub seasons: Vec<SeasonWithEpisodesView>,
     pub created_at: DateTime<Utc>,

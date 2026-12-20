@@ -10,6 +10,139 @@
     "version": "2.0.0-rc.1"
   },
   "paths": {
+    "/api/v1/account/mdblist": {
+      "get": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "get_account_mdblist_status",
+        "responses": {
+          "200": {
+            "description": "Current user MDBList watchlist link status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MdbListAccountLinkStatusResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "put_account_mdblist",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccountMdbListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "MDBList account linked or updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MdbListAccountLinkStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid API key or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "unlink_account_mdblist",
+        "responses": {
+          "204": {
+            "description": "MDBList account unlinked and synced watchlist cleared"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/account/mdblist/sync": {
+      "post": {
+        "tags": [
+          "Account"
+        ],
+        "operationId": "trigger_account_mdblist_sync",
+        "responses": {
+          "202": {
+            "description": "Personal MDBList watchlist sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/account/plex": {
       "get": {
         "tags": [
@@ -1866,6 +1999,40 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/discover/shelves/catalog": {
+      "get": {
+        "tags": [
+          "Discover"
+        ],
+        "operationId": "get_discover_shelves_catalog",
+        "responses": {
+          "200": {
+            "description": "Available built-in and custom Discover shelves",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DiscoverShelfCatalogEntryResponse"
+                  }
                 }
               }
             }
@@ -4720,6 +4887,436 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists": {
+      "get": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "list_import_lists",
+        "responses": {
+          "200": {
+            "description": "Configured import lists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImportListResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "create_import_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateImportListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Import list created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/providers/mdblist/browse": {
+      "get": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "browse_mdblist_lists",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`\"user\"` (your own lists) or `\"top\"` (popular public lists).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Available MDBList lists for selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MdbListSummary"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "MDBList API key not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/sync-all": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "sync_all_import_lists",
+        "responses": {
+          "202": {
+            "description": "Import lists sweep job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/test": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "test_import_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestImportListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Import list test succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListTestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Provider unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/{id}": {
+      "get": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "get_import_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Import list details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "update_import_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateImportListBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Import list updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "delete_import_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Import list deleted"
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/import-lists/{id}/sync": {
+      "post": {
+        "tags": [
+          "Import Lists"
+        ],
+        "operationId": "sync_import_list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import list ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImportListId"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Import list sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
                 }
               }
             }
@@ -13909,6 +14506,94 @@
         ]
       }
     },
+    "/api/v1/settings/metadata/mdblist-ratings/sync": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "trigger_mdblist_ratings_sync",
+        "responses": {
+          "202": {
+            "description": "MDBList aggregated ratings sync job queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncJobAcceptedResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/metadata/mdblist/test": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "test_mdblist",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TestTmdbBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "MDBList connection test succeeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MdbListTestOutcome"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "MDBList unreachable or invalid key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/metadata/tmdb/test": {
       "post": {
         "tags": [
@@ -18060,6 +18745,119 @@
           }
         }
       },
+      "CreateImportListBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "provider",
+          "config"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportListAction"
+          },
+          "config": {},
+          "discover_sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_items_per_sync": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "media_filter": {
+            "$ref": "#/components/schemas/ImportListMediaFilter"
+          },
+          "min_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ImportListProviderType"
+          },
+          "quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "root_folder_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootFolderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search_on_add": {
+            "type": "boolean"
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_on_discover": {
+            "type": "boolean"
+          },
+          "sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "CreateInviteBody": {
         "type": "object",
         "properties": {
@@ -19236,6 +20034,55 @@
           "season_number": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "DiscoverShelfCatalogEntryResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "builtin"
+        ],
+        "properties": {
+          "builtin": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "import_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "item_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "label": {
+            "type": "string"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -21086,6 +21933,215 @@
           }
         }
       },
+      "ImportListAction": {
+        "type": "string",
+        "enum": [
+          "browse_only",
+          "add_to_library",
+          "create_request"
+        ]
+      },
+      "ImportListId": {
+        "type": "string",
+        "example": "1"
+      },
+      "ImportListMediaFilter": {
+        "type": "string",
+        "enum": [
+          "all",
+          "movie",
+          "series",
+          "anime"
+        ]
+      },
+      "ImportListProviderType": {
+        "type": "string",
+        "enum": [
+          "mdblist"
+        ]
+      },
+      "ImportListResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "enabled",
+          "action",
+          "media_filter",
+          "config",
+          "has_secret_override",
+          "show_on_discover",
+          "discover_sort_order",
+          "monitored",
+          "search_on_add",
+          "max_items_per_sync",
+          "sync_interval_minutes",
+          "tag_ids",
+          "last_item_count",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportListAction"
+          },
+          "config": {},
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "discover_sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_secret_override": {
+            "type": "boolean"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ImportListId"
+          },
+          "last_item_count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last_sync_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_sync_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "max_items_per_sync": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "media_filter": {
+            "$ref": "#/components/schemas/ImportListMediaFilter"
+          },
+          "min_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ImportListProviderType"
+          },
+          "quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "root_folder_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootFolderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search_on_add": {
+            "type": "boolean"
+          },
+          "show_on_discover": {
+            "type": "boolean"
+          },
+          "sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ImportListTestResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "sample_titles",
+          "fetched_count"
+        ],
+        "properties": {
+          "fetched_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "sample_titles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "ImportModeDto": {
         "type": "string",
         "enum": [
@@ -22171,6 +23227,154 @@
           }
         }
       },
+      "MdbListAccountLinkStatusResponse": {
+        "type": "object",
+        "required": [
+          "linked",
+          "token_stale",
+          "auto_request_enabled"
+        ],
+        "properties": {
+          "auto_request_enabled": {
+            "type": "boolean"
+          },
+          "last_synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "linked": {
+            "type": "boolean"
+          },
+          "token_stale": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MdbListSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "dynamic",
+          "is_private"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dynamic": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_private": {
+            "type": "boolean"
+          },
+          "item_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MdbListTestOutcome": {
+        "type": "object",
+        "required": [
+          "ok",
+          "latency_ms",
+          "is_supporter"
+        ],
+        "properties": {
+          "api_requests_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "api_requests_remaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "api_requests_used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "is_supporter": {
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "user_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "MediaAliasDto": {
         "type": "object",
         "required": [
@@ -22389,6 +23593,7 @@
           "external_ids",
           "aliases",
           "genres",
+          "ratings",
           "credits",
           "seasons",
           "created_at",
@@ -22505,6 +23710,12 @@
               "string",
               "null"
             ]
+          },
+          "ratings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaRatingResponse"
+            }
           },
           "runtime_mins": {
             "type": [
@@ -22885,6 +24096,45 @@
           }
         }
       },
+      "MediaRatingResponse": {
+        "type": "object",
+        "required": [
+          "source",
+          "score",
+          "normalized_score",
+          "fetched_at"
+        ],
+        "properties": {
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "normalized_score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "score": {
+            "type": "number",
+            "format": "double"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RatingSource"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "votes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "MediaRequestId": {
         "type": "string",
         "example": "1"
@@ -23245,9 +24495,14 @@
           "tvmaze_enabled",
           "tmdb_base_url",
           "tvdb_base_url",
+          "mdblist_base_url",
+          "mdblist_ratings_sync_enabled",
+          "mdblist_daily_request_budget",
+          "mdblist_ratings_ttl_days",
           "has_tmdb_api_key",
           "has_tvdb_api_key",
-          "has_tvdb_pin"
+          "has_tvdb_pin",
+          "has_mdblist_api_key"
         ],
         "properties": {
           "anime_mapping_sync_enabled": {
@@ -23255,6 +24510,9 @@
           },
           "default_episode_ordering": {
             "type": "string"
+          },
+          "has_mdblist_api_key": {
+            "type": "boolean"
           },
           "has_tmdb_api_key": {
             "type": "boolean"
@@ -23273,6 +24531,20 @@
           },
           "language": {
             "type": "string"
+          },
+          "mdblist_base_url": {
+            "type": "string"
+          },
+          "mdblist_daily_request_budget": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mdblist_ratings_sync_enabled": {
+            "type": "boolean"
+          },
+          "mdblist_ratings_ttl_days": {
+            "type": "integer",
+            "format": "int32"
           },
           "prefer_english_titles": {
             "type": "boolean"
@@ -27410,6 +28682,19 @@
           }
         }
       },
+      "RatingSource": {
+        "type": "string",
+        "enum": [
+          "rt_critics",
+          "rt_audience",
+          "metacritic",
+          "letterboxd",
+          "trakt",
+          "mal",
+          "rogerebert",
+          "mdblist"
+        ]
+      },
       "ReconcileApplyBody": {
         "type": "object",
         "required": [
@@ -28180,7 +29465,9 @@
         "type": "string",
         "enum": [
           "manual",
-          "plex_watchlist"
+          "plex_watchlist",
+          "mdblist_watchlist",
+          "import_list"
         ]
       },
       "RequestStatus": {
@@ -30544,6 +31831,35 @@
           }
         }
       },
+      "TestImportListBody": {
+        "type": "object",
+        "required": [
+          "provider",
+          "config"
+        ],
+        "properties": {
+          "config": {},
+          "provider": {
+            "$ref": "#/components/schemas/ImportListProviderType"
+          },
+          "saved_list_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportListId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "TestIndexerConfigBody": {
         "type": "object",
         "required": [
@@ -31212,6 +32528,24 @@
           }
         }
       },
+      "UpdateAccountMdbListBody": {
+        "type": "object",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional personal MDBList API key. Provide to link/rotate; omit to update only `auto_request_enabled`."
+          },
+          "auto_request_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateApiKeyBody": {
         "type": "object",
         "properties": {
@@ -31523,6 +32857,115 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "UpdateImportListBody": {
+        "type": "object",
+        "required": [
+          "name",
+          "config"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ImportListAction"
+          },
+          "config": {},
+          "discover_sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_items_per_sync": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "media_filter": {
+            "$ref": "#/components/schemas/ImportListMediaFilter"
+          },
+          "min_rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "min_year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "quality_profile_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QualityProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_user_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "root_folder_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootFolderId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search_on_add": {
+            "type": "boolean"
+          },
+          "secret_override": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_on_discover": {
+            "type": "boolean"
+          },
+          "sync_interval_minutes": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "tag_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagId"
+            }
+          },
+          "target_library_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -31847,6 +33290,26 @@
           },
           "language": {
             "type": "string"
+          },
+          "mdblist_api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mdblist_base_url": {
+            "type": "string"
+          },
+          "mdblist_daily_request_budget": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "mdblist_ratings_sync_enabled": {
+            "type": "boolean"
+          },
+          "mdblist_ratings_ttl_days": {
+            "type": "integer",
+            "format": "int32"
           },
           "prefer_english_titles": {
             "type": "boolean"
@@ -33651,7 +35114,8 @@
         "type": "string",
         "enum": [
           "local",
-          "plex"
+          "plex",
+          "mdblist"
         ]
       }
     },

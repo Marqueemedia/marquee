@@ -439,11 +439,12 @@ fn merge_watchlist_rows(rows: Vec<user_watchlist_items::Model>) -> Vec<MergedWat
         }
     }
 
-    // Keep consistent source ordering (`local`, then `plex`).
+    // Keep consistent source ordering (`local`, then `plex`, then `mdblist`).
     for entry in &mut merged {
         entry.sources.sort_by_key(|s| match s {
             WatchlistSource::Local => 0,
             WatchlistSource::Plex => 1,
+            WatchlistSource::MdbList => 2,
         });
     }
     merged

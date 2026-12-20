@@ -1,0 +1,550 @@
+use std::fmt;
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Utc};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use marquee_core::jobs::{DEDUP_IMPORT_LIST_SYNC_ALL, import_list_sync_dedup_key};
+use marquee_core::{
+    CreateImportListInput, EnqueueJobRequest, ImportListTestOutcome, ImportListView,
+    JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+};
+use marquee_domain::{
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
+    QualityProfileId, QueueClass, RootFolderId, TagId, UserId,
+};
+use marquee_integrations::MdbListSummary;
+
+use crate::error::{ApiError, ErrorEnvelope};
+use crate::middleware::{AuthUser, ServerState};
+use crate::proxy::RequestContext;
+use crate::routes::jobs::AsyncJobAcceptedResponse;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListResponse {
+    pub id: ImportListId,
+    pub name: String,
+    pub provider: ImportListProviderType,
+    pub enabled: bool,
+    pub action: ImportListAction,
+    pub media_filter: ImportListMediaFilter,
+    pub config: Value,
+    pub has_secret_override: bool,
+    pub show_on_discover: bool,
+    pub discover_sort_order: i32,
+    pub target_library_id: Option<LibraryId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub root_folder_id: Option<RootFolderId>,
+    pub monitored: bool,
+    pub search_on_add: bool,
+    pub min_rating: Option<f64>,
+    pub min_year: Option<i32>,
+    pub max_items_per_sync: i32,
+    pub sync_interval_minutes: i32,
+    pub request_user_id: Option<UserId>,
+    pub tag_ids: Vec<TagId>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_sync_status: Option<String>,
+    pub last_sync_error: Option<String>,
+    pub last_item_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<ImportListView> for ImportListResponse {
+    fn from(v: ImportListView) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            provider: v.provider,
+            enabled: v.enabled,
+            action: v.action,
+            media_filter: v.media_filter,
+            config: v.config,
+            has_secret_override: v.has_secret_override,
+            show_on_discover: v.show_on_discover,
+            discover_sort_order: v.discover_sort_order,
+            target_library_id: v.target_library_id,
+            quality_profile_id: v.quality_profile_id,
+            root_folder_id: v.root_folder_id,
+            monitored: v.monitored,
+            search_on_add: v.search_on_add,
+            min_rating: v.min_rating,
+            min_year: v.min_year,
+            max_items_per_sync: v.max_items_per_sync,
+            sync_interval_minutes: v.sync_interval_minutes,
+            request_user_id: v.request_user_id,
+            tag_ids: v.tag_ids,
+            last_synced_at: v.last_synced_at,
+            last_sync_status: v.last_sync_status,
+            last_sync_error: v.last_sync_error,
+            last_item_count: v.last_item_count,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_sort_order() -> i32 {
+    100
+}
+fn default_max_items() -> i32 {
+    50
+}
+fn default_sync_interval() -> i32 {
+    720
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateImportListBody {
+    pub name: String,
+    pub provider: ImportListProviderType,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: ImportListAction,
+    #[serde(default)]
+    pub media_filter: ImportListMediaFilter,
+    pub config: Value,
+    #[schema(value_type = Option<String>)]
+    pub secret_override: Option<SecretString>,
+    #[serde(default)]
+    pub show_on_discover: bool,
+    #[serde(default = "default_sort_order")]
+    pub discover_sort_order: i32,
+    pub target_library_id: Option<LibraryId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub root_folder_id: Option<RootFolderId>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default)]
+    pub search_on_add: bool,
+    pub min_rating: Option<f64>,
+    pub min_year: Option<i32>,
+    #[serde(default = "default_max_items")]
+    pub max_items_per_sync: i32,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval_minutes: i32,
+    pub request_user_id: Option<UserId>,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+}
+
+impl fmt::Debug for CreateImportListBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateImportListBody")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateImportListBody {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: ImportListAction,
+    #[serde(default)]
+    pub media_filter: ImportListMediaFilter,
+    pub config: Value,
+    #[schema(value_type = Option<String>)]
+    pub secret_override: Option<SecretString>,
+    #[serde(default)]
+    pub show_on_discover: bool,
+    #[serde(default = "default_sort_order")]
+    pub discover_sort_order: i32,
+    pub target_library_id: Option<LibraryId>,
+    pub quality_profile_id: Option<QualityProfileId>,
+    pub root_folder_id: Option<RootFolderId>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default)]
+    pub search_on_add: bool,
+    pub min_rating: Option<f64>,
+    pub min_year: Option<i32>,
+    #[serde(default = "default_max_items")]
+    pub max_items_per_sync: i32,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval_minutes: i32,
+    pub request_user_id: Option<UserId>,
+    #[serde(default)]
+    pub tag_ids: Vec<TagId>,
+}
+
+impl fmt::Debug for UpdateImportListBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateImportListBody")
+            .field("name", &self.name)
+            .field(
+                "secret_override",
+                &self.secret_override.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct TestImportListBody {
+    pub provider: ImportListProviderType,
+    pub config: Value,
+    #[schema(value_type = Option<String>)]
+    pub secret_override: Option<SecretString>,
+    pub saved_list_id: Option<ImportListId>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportListTestResponse {
+    pub ok: bool,
+    pub sample_titles: Vec<String>,
+    pub fetched_count: usize,
+}
+
+impl From<ImportListTestOutcome> for ImportListTestResponse {
+    fn from(v: ImportListTestOutcome) -> Self {
+        Self {
+            ok: v.ok,
+            sample_titles: v.sample_titles,
+            fetched_count: v.fetched_count,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct BrowseMdbListQuery {
+    /// `"user"` (your own lists) or `"top"` (popular public lists).
+    pub scope: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/import-lists",
+    tag = "Import Lists",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Configured import lists", body = [ImportListResponse]))
+)]
+async fn list_import_lists(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<Vec<ImportListResponse>>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let items = state.runtime.import_lists.list().await?;
+    Ok(Json(items.into_iter().map(Into::into).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists",
+    tag = "Import Lists",
+    request_body = CreateImportListBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 201, description = "Import list created", body = ImportListResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope)
+    )
+)]
+async fn create_import_list(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<CreateImportListBody>,
+) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let created = state
+        .runtime
+        .import_lists
+        .create(CreateImportListInput {
+            name: body.name,
+            provider: body.provider,
+            enabled: body.enabled,
+            action: body.action,
+            media_filter: body.media_filter,
+            config: body.config,
+            secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+            show_on_discover: body.show_on_discover,
+            discover_sort_order: body.discover_sort_order,
+            target_library_id: body.target_library_id,
+            quality_profile_id: body.quality_profile_id,
+            root_folder_id: body.root_folder_id,
+            monitored: body.monitored,
+            search_on_add: body.search_on_add,
+            min_rating: body.min_rating,
+            min_year: body.min_year,
+            max_items_per_sync: body.max_items_per_sync,
+            sync_interval_minutes: body.sync_interval_minutes,
+            request_user_id: body.request_user_id,
+            tag_ids: body.tag_ids,
+        })
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "import_list.created",
+            Some(&created.id.to_string()),
+            &ctx,
+            json!({ "name": created.name, "provider": created.provider.as_str() }),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(created.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/import-lists/{id}",
+    tag = "Import Lists",
+    params(("id" = ImportListId, Path, description = "Import list ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Import list details", body = ImportListResponse),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn get_import_list(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<ImportListId>,
+) -> Result<Json<ImportListResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let item = state.runtime.import_lists.get(id).await?;
+    Ok(Json(item.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/import-lists/{id}",
+    tag = "Import Lists",
+    params(("id" = ImportListId, Path, description = "Import list ID")),
+    request_body = UpdateImportListBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Import list updated", body = ImportListResponse),
+        (status = 400, description = "Validation error", body = ErrorEnvelope),
+        (status = 404, description = "Not found", body = ErrorEnvelope)
+    )
+)]
+async fn update_import_list(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<ImportListId>,
+    Json(body): Json<UpdateImportListBody>,
+) -> Result<Json<ImportListResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let updated = state
+        .runtime
+        .import_lists
+        .update(
+            id,
+            UpdateImportListInput {
+                name: body.name,
+                enabled: body.enabled,
+                action: body.action,
+                media_filter: body.media_filter,
+                config: body.config,
+                secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                show_on_discover: body.show_on_discover,
+                discover_sort_order: body.discover_sort_order,
+                target_library_id: body.target_library_id,
+                quality_profile_id: body.quality_profile_id,
+                root_folder_id: body.root_folder_id,
+                monitored: body.monitored,
+                search_on_add: body.search_on_add,
+                min_rating: body.min_rating,
+                min_year: body.min_year,
+                max_items_per_sync: body.max_items_per_sync,
+                sync_interval_minutes: body.sync_interval_minutes,
+                request_user_id: body.request_user_id,
+                tag_ids: body.tag_ids,
+            },
+        )
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "import_list.updated",
+            Some(&id.to_string()),
+            &ctx,
+            json!({ "name": updated.name }),
+        )
+        .await;
+    Ok(Json(updated.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/import-lists/{id}",
+    tag = "Import Lists",
+    params(("id" = ImportListId, Path, description = "Import list ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "Import list deleted"))
+)]
+async fn delete_import_list(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<ImportListId>,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("library.manage")?;
+    state.runtime.import_lists.delete(id).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "import_list.deleted",
+            Some(&id.to_string()),
+            &ctx,
+            json!({}),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/test",
+    tag = "Import Lists",
+    request_body = TestImportListBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Import list test succeeded", body = ImportListTestResponse),
+        (status = 400, description = "Invalid configuration", body = ErrorEnvelope),
+        (status = 503, description = "Provider unreachable", body = ErrorEnvelope)
+    )
+)]
+async fn test_import_list(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<TestImportListBody>,
+) -> Result<Json<ImportListTestResponse>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let override_key = body
+        .secret_override
+        .as_ref()
+        .map(|s| s.expose_secret().to_string());
+    let outcome = state
+        .runtime
+        .import_lists
+        .test_list(
+            body.provider,
+            &body.config,
+            override_key.as_deref(),
+            body.saved_list_id,
+        )
+        .await?;
+    Ok(Json(outcome.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/{id}/sync",
+    tag = "Import Lists",
+    params(("id" = ImportListId, Path, description = "Import list ID")),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Import list sync job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn sync_import_list(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path(id): Path<ImportListId>,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let _ = state.runtime.import_lists.get(id).await?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_IMPORT_LIST_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(import_list_sync_dedup_key(id.as_i64())),
+            priority: 5,
+            payload: json!({ "import_list_id": id.as_i64() }),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    post,
+    path = "/import-lists/sync-all",
+    tag = "Import Lists",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Import lists sweep job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn sync_all_import_lists(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("library.manage")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_IMPORT_LIST_SYNC_ALL.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(DEDUP_IMPORT_LIST_SYNC_ALL.to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/import-lists/providers/mdblist/browse",
+    tag = "Import Lists",
+    params(BrowseMdbListQuery),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Available MDBList lists for selection", body = [MdbListSummary]),
+        (status = 400, description = "MDBList API key not configured", body = ErrorEnvelope)
+    )
+)]
+async fn browse_mdblist_lists(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Query(query): Query<BrowseMdbListQuery>,
+) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
+    principal.require_permission("library.manage")?;
+    let scope = query.scope.as_deref().unwrap_or("user");
+    let items = state
+        .runtime
+        .import_lists
+        .browse_mdblist_lists(scope)
+        .await?;
+    Ok(Json(items))
+}
+
+pub fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_import_lists, create_import_list))
+        .routes(routes!(
+            get_import_list,
+            update_import_list,
+            delete_import_list
+        ))
+        .routes(routes!(test_import_list))
+        .routes(routes!(sync_import_list))
+        .routes(routes!(sync_all_import_lists))
+        .routes(routes!(browse_mdblist_lists))
+}

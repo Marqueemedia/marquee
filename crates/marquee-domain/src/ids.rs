@@ -214,6 +214,9 @@ define_id!(RoleRequestProfileGrantId);
 define_id!(UserRequestProfileGrantId);
 define_id!(UserInviteId);
 
+// Group I — Import Lists & Ratings
+define_id!(ImportListId);
+
 /// Non-enumerable UUIDv7 identifier for users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(transparent)]
