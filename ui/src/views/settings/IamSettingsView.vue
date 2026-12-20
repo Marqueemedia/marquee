@@ -7,13 +7,10 @@ import {
   Eye,
   EyeOff,
   Inbox,
-  Loader2,
   Pencil,
   Plus,
-  RefreshCw,
   Shield,
   Trash2,
-  UserPlus,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
@@ -32,11 +29,6 @@ import {
   type RoleResponse,
   type UserResponse,
 } from '@/api/iam';
-import {
-  grantExternalAuthUser,
-  listPlexAuthUsers,
-  type ExternalServerUserResponse,
-} from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 
 interface PermMeta {
@@ -70,19 +62,6 @@ const error = ref('');
 const feedback = ref('');
 const users = ref<UserResponse[]>([]);
 const roles = ref<RoleResponse[]>([]);
-const plexServerUsers = ref<ExternalServerUserResponse[]>([]);
-const loadingPlexUsers = ref(false);
-const plexRoleSelection = reactive<Record<string, string>>({});
-const importingPlexId = ref<string | null>(null);
-
-const unlinkedPlexUsers = computed(() =>
-  plexServerUsers.value.filter((u) => !u.linked_user_id),
-);
-
-const availableRoleNames = computed(() => {
-  const names = roles.value.map((r) => r.name);
-  return names.length > 0 ? names : ['Requester', 'User', 'Viewer', 'Moderator', 'Admin'];
-});
 
 // User modal
 const userModalOpen = ref(false);
@@ -133,49 +112,6 @@ function permLabel(key: string): string {
   return PERMISSION_META.find((p) => p.key === key)?.label ?? key;
 }
 
-async function loadPlexUsers(): Promise<void> {
-  loadingPlexUsers.value = true;
-  try {
-    const res = await listPlexAuthUsers({});
-    plexServerUsers.value = res.server_users ?? [];
-    const defaultRole = availableRoleNames.value.includes('Requester')
-      ? 'Requester'
-      : availableRoleNames.value[0] ?? 'Requester';
-    for (const u of plexServerUsers.value) {
-      if (!plexRoleSelection[u.external_id]) {
-        plexRoleSelection[u.external_id] = defaultRole;
-      }
-    }
-  } catch {
-    plexServerUsers.value = [];
-  } finally {
-    loadingPlexUsers.value = false;
-  }
-}
-
-async function importPlexUser(u: ExternalServerUserResponse): Promise<void> {
-  if (importingPlexId.value) return;
-  importingPlexId.value = u.external_id;
-  error.value = '';
-  feedback.value = '';
-  try {
-    const role = plexRoleSelection[u.external_id] || 'Requester';
-    await grantExternalAuthUser('plex', {
-      external_id: u.external_id,
-      external_username: u.username,
-      external_email: u.email ?? null,
-      mode: 'create',
-      role,
-    });
-    feedback.value = `Imported Plex user "${u.username}" as ${role}.`;
-    await loadAll();
-  } catch (err) {
-    error.value = err instanceof ApiClientError ? err.message : 'Failed to import Plex user.';
-  } finally {
-    importingPlexId.value = null;
-  }
-}
-
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
@@ -188,7 +124,6 @@ async function loadAll(): Promise<void> {
   } finally {
     loading.value = false;
   }
-  void loadPlexUsers();
 }
 
 function resetOverridesMap(u?: UserResponse): void {
@@ -448,77 +383,6 @@ onMounted(() => void loadAll());
             >
               <Trash2 class="h-3.5 w-3.5" />
             </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Discovered Plex Server Users (persisted from Settings -> Auth / Requests) -->
-      <div
-        v-if="unlinkedPlexUsers.length > 0"
-        data-iam-plex-users
-        class="space-y-2 pt-2"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span class="micro-label">DISCOVERED PLEX SERVER USERS</span>
-            <span class="px-1.5 py-0.5 font-mono text-[10px] tabular-nums border border-border bg-obi text-muted rounded-chip">
-              {{ unlinkedPlexUsers.length }}
-            </span>
-          </div>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="loadingPlexUsers"
-            @click="loadPlexUsers"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingPlexUsers }" />
-            <span>Refresh Plex</span>
-          </button>
-        </div>
-
-        <div class="divide-y divide-border border border-border rounded-ui bg-card">
-          <div
-            v-for="pu in unlinkedPlexUsers"
-            :key="pu.external_id"
-            class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0"
-          >
-            <div class="min-w-0 space-y-0.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-sm font-semibold text-fg">{{ pu.username }}</span>
-                <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-bg text-accent rounded-chip">
-                  Plex
-                </span>
-                <span
-                  v-if="pu.is_owner"
-                  class="px-1.5 py-0.5 font-mono text-[10px] border border-ok/40 bg-ok-soft text-ok rounded-chip"
-                >
-                  Owner
-                </span>
-              </div>
-              <div v-if="pu.email" class="font-mono text-xs text-muted">{{ pu.email }}</div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <select
-                v-model="plexRoleSelection[pu.external_id]"
-                :aria-label="`Role for Plex user ${pu.username}`"
-                class="field w-36 text-base sm:text-xs"
-              >
-                <option v-for="rn in availableRoleNames" :key="rn" :value="rn">
-                  {{ rn }}
-                </option>
-              </select>
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                :disabled="importingPlexId === pu.external_id"
-                @click="importPlexUser(pu)"
-              >
-                <Loader2 v-if="importingPlexId === pu.external_id" class="h-3.5 w-3.5 animate-spin" />
-                <UserPlus v-else class="h-3.5 w-3.5" />
-                <span>Import</span>
-              </button>
-            </div>
           </div>
         </div>
       </div>

@@ -4537,6 +4537,9 @@ export interface components {
             profile_overrides?: components["schemas"]["UserProfileGrantOverrideSpec"][];
             quota_override?: components["schemas"]["QuotaOverrideSpec"];
             role_id?: components["schemas"]["RoleId"] | null;
+            target_plex_email?: string | null;
+            target_plex_id?: string | null;
+            target_plex_username?: string | null;
         };
         CreateLibraryBody: {
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
@@ -6851,11 +6854,14 @@ export interface components {
             allow_plex: boolean;
             /** Format: date-time */
             expires_at?: string | null;
+            is_plex_targeted: boolean;
             label?: string | null;
             /** Format: int32 */
             remaining_uses?: number | null;
             role_name: string;
             status: components["schemas"]["PublicInviteStatusDto"];
+            target_plex_email?: string | null;
+            target_plex_username?: string | null;
             valid: boolean;
         };
         /** @enum {string} */
@@ -8376,6 +8382,9 @@ export interface components {
             role_id: components["schemas"]["RoleId"];
             role_name: string;
             status: components["schemas"]["InviteStatusDto"];
+            target_plex_email?: string | null;
+            target_plex_id?: string | null;
+            target_plex_username?: string | null;
             /** Format: int32 */
             uses_count: number;
         };

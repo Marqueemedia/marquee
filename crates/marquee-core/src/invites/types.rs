@@ -35,6 +35,12 @@ pub struct UserInviteView {
     pub created_by_user_id: Option<UserId>,
     pub created_by_username: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub target_plex_id: Option<String>,
+    #[serde(default)]
+    pub target_plex_username: Option<String>,
+    #[serde(default)]
+    pub target_plex_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,9 +53,15 @@ pub struct PublicInvitePreview {
     pub allow_plex: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub remaining_uses: Option<i32>,
+    #[serde(default)]
+    pub target_plex_username: Option<String>,
+    #[serde(default)]
+    pub target_plex_email: Option<String>,
+    #[serde(default)]
+    pub is_plex_targeted: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateInviteInput {
     #[serde(default)]
     pub label: Option<String>,
@@ -74,6 +86,13 @@ pub struct CreateInviteInput {
     /// Optional expiration offset in hours (`1..=8760`). `None` = never expires.
     #[serde(default)]
     pub expires_in_hours: Option<i64>,
+    /// Optional Plex account ID to bind this invite to a specific Plex user (enforces `max_uses = 1`).
+    #[serde(default)]
+    pub target_plex_id: Option<String>,
+    #[serde(default)]
+    pub target_plex_username: Option<String>,
+    #[serde(default)]
+    pub target_plex_email: Option<String>,
 }
 
 fn default_true() -> bool {

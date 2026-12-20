@@ -96,7 +96,13 @@ const generalForm = reactive({
 // Top-bar modals
 const plexImportOpen = ref(false);
 const invitesOpen = ref(false);
+const inviteTargetPlexUser = ref<ExternalServerUserResponse | null>(null);
 const addUserOpen = ref(false);
+
+function openInvitesModal(target: ExternalServerUserResponse | null = null): void {
+  inviteTargetPlexUser.value = target;
+  invitesOpen.value = true;
+}
 const savingAddUser = ref(false);
 const addUserError = ref('');
 const addUserDraft = reactive({
@@ -701,7 +707,7 @@ onMounted(() => void loadAll());
             v-if="canEditPolicies"
             type="button"
             class="btn btn-primary btn-sm"
-            @click="invitesOpen = true"
+            @click="openInvitesModal(null)"
           >
             <Link2 class="h-3.5 w-3.5" />
             <span>Invites</span>
@@ -895,6 +901,15 @@ onMounted(() => void loadAll());
               >
                 {{ requesterRoleNames[0] }}
               </span>
+              <button
+                v-if="canEditPolicies"
+                type="button"
+                class="btn btn-sm"
+                @click="openInvitesModal(pu)"
+              >
+                <Link2 class="h-3.5 w-3.5" />
+                <span>Invite</span>
+              </button>
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
@@ -1365,7 +1380,9 @@ onMounted(() => void loadAll());
       :profiles="profiles"
       :role-policies="requesterRolePolicies"
       :tv-quota-mode="generalForm.tv_quota_mode"
-      @close="invitesOpen = false"
+      :plex-users="unlinkedPlexUsers"
+      :initial-target-plex-user="inviteTargetPlexUser"
+      @close="invitesOpen = false; inviteTargetPlexUser = null"
       @changed="(cnt) => (activeInvitesCount = cnt)"
     />
   </div>

@@ -544,6 +544,9 @@ pub struct UserInviteResponse {
     pub created_by_user_id: Option<UserId>,
     pub created_by_username: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub target_plex_id: Option<String>,
+    pub target_plex_username: Option<String>,
+    pub target_plex_email: Option<String>,
 }
 
 impl From<UserInviteView> for UserInviteResponse {
@@ -568,6 +571,9 @@ impl From<UserInviteView> for UserInviteResponse {
             created_by_user_id: v.created_by_user_id,
             created_by_username: v.created_by_username,
             created_at: v.created_at,
+            target_plex_id: v.target_plex_id,
+            target_plex_username: v.target_plex_username,
+            target_plex_email: v.target_plex_email,
         }
     }
 }
@@ -590,6 +596,12 @@ pub struct CreateInviteBody {
     pub plex_auto_request_tv: bool,
     pub max_uses: Option<i32>,
     pub expires_in_hours: Option<i64>,
+    #[serde(default)]
+    pub target_plex_id: Option<String>,
+    #[serde(default)]
+    pub target_plex_username: Option<String>,
+    #[serde(default)]
+    pub target_plex_email: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -1815,6 +1827,9 @@ async fn create_invite(
                 plex_auto_request_tv: body.plex_auto_request_tv,
                 max_uses: body.max_uses,
                 expires_in_hours: body.expires_in_hours,
+                target_plex_id: body.target_plex_id,
+                target_plex_username: body.target_plex_username,
+                target_plex_email: body.target_plex_email,
             },
             ctx.audit_context(),
         )

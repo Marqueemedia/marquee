@@ -14,6 +14,7 @@ import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPic
 import QuotaLimitEditor from '@/components/settings/requests/QuotaLimitEditor.vue';
 import { getAuthProviders } from '@/api/auth';
 import type { QualityProfileResponse } from '@/api/quality';
+import type { ExternalServerUserResponse } from '@/api/settings';
 import {
   createInvite,
   listInvites,
@@ -33,9 +34,13 @@ const props = withDefaults(
     profiles: QualityProfileResponse[];
     rolePolicies: RoleRequestPolicyResponse[];
     tvQuotaMode?: TvQuotaMode;
+    plexUsers?: ExternalServerUserResponse[];
+    initialTargetPlexUser?: ExternalServerUserResponse | null;
   }>(),
   {
     tvQuotaMode: 'series',
+    plexUsers: () => [],
+    initialTargetPlexUser: null,
   },
 );
 
@@ -56,6 +61,7 @@ const localAuthEnabled = ref(true);
 const draft = reactive({
   label: '',
   roleId: '',
+  targetPlexId: '',
   allow_plex: true,
   allow_local: true,
   max_uses: '1',
@@ -69,9 +75,23 @@ const draft = reactive({
   plex_auto_request_tv: false,
 });
 
+const selectedTargetPlexUser = computed(
+  () => props.plexUsers.find((u) => u.external_id === draft.targetPlexId) ?? null,
+);
+
 const selectedRole = computed(() =>
   props.rolePolicies.find((r) => String(r.role_id) === draft.roleId) ?? null,
 );
+
+function onTargetPlexChange(): void {
+  const target = selectedTargetPlexUser.value;
+  if (target) {
+    draft.max_uses = '1';
+    if (!draft.label.trim()) {
+      draft.label = target.username;
+    }
+  }
+}
 
 function parseOptionalInt(raw: string | number | null | undefined): number | null {
   const trimmed = String(raw ?? '').trim();
@@ -131,8 +151,9 @@ async function handleCreate(): Promise<void> {
   creating.value = true;
   modalError.value = '';
   try {
+    const target = selectedTargetPlexUser.value;
     const created = await createInvite({
-      label: draft.label.trim() || null,
+      label: draft.label.trim() || (target ? target.username : null),
       role_id: draft.roleId || null,
       allow_local: draft.allow_local,
       allow_plex: draft.allow_plex,
@@ -145,10 +166,14 @@ async function handleCreate(): Promise<void> {
       },
       plex_auto_request_movies: draft.plex_auto_request_movies,
       plex_auto_request_tv: draft.plex_auto_request_tv,
-      max_uses: parseOptionalInt(draft.max_uses),
+      max_uses: target ? 1 : parseOptionalInt(draft.max_uses),
       expires_in_hours: parseOptionalInt(draft.expires_in_hours),
+      target_plex_id: target?.external_id ?? null,
+      target_plex_username: target?.username ?? null,
+      target_plex_email: target?.email ?? null,
     });
     draft.label = '';
+    draft.targetPlexId = '';
     draft.profileOverrides = [];
     draft.movie_limit = '';
     draft.movie_window_days = '';
@@ -192,9 +217,16 @@ function statusPillClass(status: UserInviteResponse['status']): string {
 }
 
 watch(
-  () => props.open,
-  (isOpen) => {
+  () => [props.open, props.initialTargetPlexUser] as const,
+  ([isOpen, initialTarget]) => {
     if (isOpen) {
+      if (initialTarget) {
+        draft.targetPlexId = initialTarget.external_id;
+        draft.label = initialTarget.username;
+        draft.max_uses = '1';
+      } else {
+        draft.targetPlexId = '';
+      }
       if (!draft.roleId) {
         const reqRole =
           props.rolePolicies.find((r) => r.role_name === 'Requester') ?? props.rolePolicies[0];
@@ -206,6 +238,7 @@ watch(
           localAuthEnabled.value = p.local_enabled;
           if (!p.plex_enabled) draft.allow_plex = false;
           if (!p.local_enabled) draft.allow_local = false;
+          if (!p.plex_enabled && p.local_enabled) draft.allow_local = true;
         })
         .catch(() => {
           // non-fatal
@@ -242,6 +275,30 @@ watch(
       >
         <div class="micro-label">CREATE INVITE LINK</div>
 
+        <div v-if="plexUsers.length > 0" class="space-y-1">
+          <label class="text-xs font-medium text-fg">
+            Target Plex User <span class="text-muted font-normal">(optional)</span>
+          </label>
+          <select
+            v-model="draft.targetPlexId"
+            class="field w-full text-base sm:text-sm"
+            @change="onTargetPlexChange"
+          >
+            <option value="">Anyone with the link (open invite)</option>
+            <option v-for="pu in plexUsers" :key="pu.external_id" :value="pu.external_id">
+              {{ pu.username }}{{ pu.email ? ` (${pu.email})` : '' }}
+            </option>
+          </select>
+          <p v-if="selectedTargetPlexUser" class="text-[11px] text-muted">
+            <template v-if="plexAuthEnabled">
+              Personal single-use link reserved for Plex user <strong class="text-fg">{{ selectedTargetPlexUser.username }}</strong>.
+            </template>
+            <template v-else>
+              Plex Auth is disabled — <strong class="text-fg">{{ selectedTargetPlexUser.username }}</strong> will create a local password and their account will be pre-linked to their Plex ID for future Plex sign-in.
+            </template>
+          </p>
+        </div>
+
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="space-y-1">
             <label class="text-xs font-medium text-fg">Label <span class="text-muted font-normal">(optional)</span></label>
@@ -274,7 +331,11 @@ watch(
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div class="space-y-1">
             <label class="text-[11px] text-muted">Max Uses</label>
-            <select v-model="draft.max_uses" class="field w-full text-base sm:text-xs">
+            <select
+              v-model="draft.max_uses"
+              class="field w-full text-base sm:text-xs"
+              :disabled="Boolean(selectedTargetPlexUser)"
+            >
               <option value="1">Single-use (1)</option>
               <option value="5">5 uses</option>
               <option value="10">10 uses</option>
@@ -396,6 +457,12 @@ watch(
                 </span>
                 <span class="rounded-chip border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted">
                   {{ inv.role_name }}
+                </span>
+                <span
+                  v-if="inv.target_plex_id"
+                  class="rounded-chip border border-accent/40 bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-accent"
+                >
+                  Plex: {{ inv.target_plex_username || inv.target_plex_id }}
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted">
