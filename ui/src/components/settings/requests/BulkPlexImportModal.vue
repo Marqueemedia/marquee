@@ -141,6 +141,9 @@ async function loadServerUsers(): Promise<void> {
       discovery_token: plexDiscoveryToken.value,
       machine_id: selectedMachineId.value || null,
     });
+    if (plexDiscoveryToken.value) {
+      plexDiscoveryToken.value = null;
+    }
     serverUsers.value = res.server_users;
     selectedExternalIds.value = res.server_users
       .filter((u) => !u.linked_user_id)
@@ -166,13 +169,16 @@ async function beginDiscovery(): Promise<void> {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
+    let pollInFlight = false;
     pollTimer = setInterval(async () => {
       if (seq !== pollSeq) return;
+      if (pollInFlight) return;
       if (Date.now() - startedAt > 180_000) {
         stopPolling();
         modalError.value = 'Plex sign-in timed out. Please try again.';
         return;
       }
+      pollInFlight = true;
       try {
         const res = await pollPlexPin(pin.pin_id);
         if (seq !== pollSeq || !props.open) return;
@@ -193,6 +199,8 @@ async function beginDiscovery(): Promise<void> {
       } catch (err) {
         stopPolling();
         modalError.value = errorMessage(err, 'Plex sign-in failed.');
+      } finally {
+        pollInFlight = false;
       }
     }, 2000);
   } catch (err) {
