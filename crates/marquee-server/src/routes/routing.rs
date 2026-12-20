@@ -394,7 +394,9 @@ async fn get_routing_settings(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<VersionsSettingsResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
+        principal.require_permission("system.settings")?;
+    }
     let settings = state.runtime.routing.get_settings().await?;
     Ok(Json(settings.into()))
 }
@@ -454,7 +456,9 @@ async fn list_routing_rules(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<RoutingRuleResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
+        principal.require_permission("system.settings")?;
+    }
     let rules = state.runtime.routing.list_rules().await?;
     Ok(Json(rules.into_iter().map(Into::into).collect()))
 }
@@ -655,7 +659,9 @@ async fn evaluate_routing(
     AuthUser(principal): AuthUser,
     Json(body): Json<EvaluateRoutingBody>,
 ) -> Result<Json<EvaluateRoutingResponse>, ApiError> {
-    principal.require_permission("library.view")?;
+    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
+        principal.require_permission("library.manage")?;
+    }
     if body.tag_ids.len() > MAX_ROUTING_VEC {
         return Err(ApiError::validation(
             "tag_ids",

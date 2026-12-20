@@ -172,13 +172,30 @@ impl InviteService {
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
             let status = compute_invite_status(&row, now);
+            let profile_overrides: Vec<UserProfileGrantOverrideSpec> =
+                serde_json::from_str(&row.profile_overrides_json).unwrap_or_default();
+            let quota_override: QuotaOverrideSpec =
+                serde_json::from_str(&row.quota_override_json).unwrap_or_default();
+            let grants_auto_approve = profile_overrides.iter().any(|ov| {
+                ov.effect == marquee_domain::PermissionEffect::Grant
+                    && ov.auto_approve == Some(true)
+            });
+            let grants_unlimited =
+                quota_override.movie_limit == Some(0) || quota_override.tv_limit == Some(0);
+            let actor_can_auto = actor_is_admin
+                || actor.has_permission("requests.auto_approve")
+                || (actor.has_permission("requests.manage")
+                    && actor.has_permission("library.manage"));
+            let actor_can_unlimited =
+                actor_is_admin || actor.has_permission("requests.unlimited");
             let can_reveal_code = roles_by_id.get(&row.role_id).is_some_and(|role| {
                 let rperms = perms_by_role
                     .get(&role.id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 actor_can_grant_role(actor_is_admin, &actor.permissions, role, rperms)
-            });
+            }) && (!grants_auto_approve || actor_can_auto)
+                && (!grants_unlimited || actor_can_unlimited);
             let code = if status == InviteStatus::Active && can_reveal_code {
                 row.code_enc.as_deref().and_then(|enc| {
                     let aad = user_invite_code_aad(row.id);
@@ -190,10 +207,6 @@ impl InviteService {
             } else {
                 None
             };
-            let profile_overrides: Vec<UserProfileGrantOverrideSpec> =
-                serde_json::from_str(&row.profile_overrides_json).unwrap_or_default();
-            let quota_override: QuotaOverrideSpec =
-                serde_json::from_str(&row.quota_override_json).unwrap_or_default();
             let created_by_username = row
                 .created_by_user_id
                 .as_ref()
@@ -293,6 +306,30 @@ impl InviteService {
             .expires_in_hours
             .map(|h| (now + Duration::hours(h)).fixed_offset());
         let actor_is_admin = actor.is_effective_admin();
+        if !actor_is_admin {
+            let actor_can_auto = actor.has_permission("requests.auto_approve")
+                || (actor.has_permission("requests.manage")
+                    && actor.has_permission("library.manage"));
+            if input.profile_overrides.iter().any(|ov| {
+                ov.effect == marquee_domain::PermissionEffect::Grant
+                    && ov.auto_approve == Some(true)
+            }) && !actor_can_auto
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot create an invite granting auto-approve without 'requests.auto_approve' permission"
+                        .into(),
+                ));
+            }
+            if (input.quota_override.movie_limit == Some(0)
+                || input.quota_override.tv_limit == Some(0))
+                && !actor.has_permission("requests.unlimited")
+            {
+                return Err(CoreError::Forbidden(
+                    "Cannot create an invite granting unlimited quota without 'requests.unlimited' permission"
+                        .into(),
+                ));
+            }
+        }
         let actor_perms = actor.permissions.clone();
         let actor_uid = actor.user_id.to_string();
         let actor_username = actor.username.clone();

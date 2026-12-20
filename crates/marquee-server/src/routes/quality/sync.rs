@@ -218,7 +218,7 @@ async fn list_sync_sources(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<ProfileSyncSourceResponse>>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rows = state.runtime.quality.list_sync_sources().await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
@@ -417,7 +417,7 @@ async fn get_bad_groups_feed(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<BadGroupsFeed>, ApiError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let feed = state.runtime.quality.get_bad_groups_feed().await?;
     Ok(Json(feed))
 }

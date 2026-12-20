@@ -412,6 +412,17 @@ impl RequestService {
                                     .to_string(),
                             ));
                         }
+                        let actor_holds_role = user_roles::Entity::find()
+                            .filter(user_roles::Column::UserId.eq(actor.user_id.to_string()))
+                            .filter(user_roles::Column::RoleId.eq(role.id))
+                            .one(tx)
+                            .await?
+                            .is_some();
+                        if actor_holds_role {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify request policy for a role you hold".to_string(),
+                            ));
+                        }
                         let role_perms = role_permissions::Entity::find()
                             .filter(role_permissions::Column::RoleId.eq(role.id))
                             .all(tx)
@@ -778,6 +789,11 @@ impl RequestService {
                     if let Some(ref actor) = actor_clone
                         && !actor.is_effective_admin()
                     {
+                        if target_user.id == actor.user_id.to_string() {
+                            return Err(CoreError::Forbidden(
+                                "Cannot modify your own request policy".to_string(),
+                            ));
+                        }
                         let target_principal =
                             crate::auth::load_principal_conn(tx, &target_user).await?;
                         if target_principal
