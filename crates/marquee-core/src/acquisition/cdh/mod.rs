@@ -1,8 +1,14 @@
 mod cycle;
+#[cfg(test)]
+mod cycle_tests;
 mod discovery;
+mod hygiene;
+mod import_exec;
 mod jobs;
 mod manual_import;
+mod polling;
 mod queue;
+mod transitions;
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -1,3 +1,4 @@
+mod discovery;
 mod forward_auth;
 mod grants;
 pub(crate) mod identity;

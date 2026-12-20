@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{
-    episodes, media_external_ids, media_items, media_request_seasons, media_requests,
+    episodes, libraries, media_external_ids, media_items, media_request_seasons, media_requests,
     quality_profiles, seasons, users, version_target_episodes, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
@@ -13,7 +13,7 @@ use marquee_domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde_json::json;
 
@@ -24,9 +24,8 @@ use super::policy::{
     resolve_principal_profile_grants_conn,
 };
 use super::types::{
-    ApproveRequestInput, CreateRequestInput, DeclineRequestInput, GrantedProfileOption,
-    MediaRequestView, RequestFilter, RequestOptionsView, RequestSeasonView, RequestSummaryView,
-    SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
+    ApproveRequestInput, CreateRequestInput, DeclineRequestInput, MediaRequestView, RequestFilter,
+    RequestSeasonView, RequestSummaryView,
 };
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
@@ -78,10 +77,224 @@ fn normalize_seasons(raw: &[i32]) -> Result<Vec<i32>, CoreError> {
     Ok(set.into_iter().collect())
 }
 
-struct SeasonMetaEntry {
-    name: Option<String>,
-    episode_count: Option<i32>,
-    air_date: Option<String>,
+fn tally_status(summary: &mut RequestSummaryView, status: &str) {
+    summary.total += 1;
+    match RequestStatus::from_str(status) {
+        Ok(RequestStatus::Pending) => summary.pending += 1,
+        Ok(RequestStatus::Approved) => summary.approved += 1,
+        Ok(RequestStatus::Processing) => summary.processing += 1,
+        Ok(RequestStatus::PartiallyAvailable) => summary.partially_available += 1,
+        Ok(RequestStatus::Available) => summary.available += 1,
+        Ok(RequestStatus::Declined) => summary.declined += 1,
+        Ok(RequestStatus::Cancelled) => summary.cancelled += 1,
+        Ok(RequestStatus::Failed) => summary.failed += 1,
+        Err(_) => {}
+    }
+}
+
+pub(super) async fn update_request_seasons_status_tx<C: ConnectionTrait>(
+    conn: &C,
+    request_id: i64,
+    status: RequestStatus,
+    now: DateTime<FixedOffset>,
+) -> Result<(), CoreError> {
+    let srows = media_request_seasons::Entity::find()
+        .filter(media_request_seasons::Column::RequestId.eq(request_id))
+        .all(conn)
+        .await?;
+    for srow in srows {
+        let mut sa: media_request_seasons::ActiveModel = srow.into();
+        sa.status = Set(status.as_str().to_string());
+        sa.updated_at = Set(now);
+        sa.update(conn).await?;
+    }
+    Ok(())
+}
+
+async fn validate_target_library_tx<C: ConnectionTrait>(
+    conn: &C,
+    lib_id: i64,
+    media_type: MediaType,
+) -> Result<(), CoreError> {
+    let Some(lib) = libraries::Entity::find_by_id(lib_id).one(conn).await? else {
+        return Err(CoreError::validation(
+            format!("Target library {lib_id} does not exist"),
+            Some("target_library_id"),
+        ));
+    };
+    if lib.media_type != media_type.as_str() {
+        return Err(CoreError::validation(
+            format!(
+                "Target library '{}' expects '{}', incompatible with '{}'",
+                lib.name,
+                lib.media_type,
+                media_type.as_str()
+            ),
+            Some("target_library_id"),
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_quality_profile_tx<C: ConnectionTrait>(
+    conn: &C,
+    pid: QualityProfileId,
+    media_type: MediaType,
+) -> Result<(), CoreError> {
+    let Some(prof) = quality_profiles::Entity::find_by_id(pid.as_i64())
+        .one(conn)
+        .await?
+    else {
+        return Err(CoreError::validation(
+            format!("Quality profile {} does not exist", pid.as_i64()),
+            Some("quality_profile_id"),
+        ));
+    };
+    if !profile_matches_media_type(&prof.media_type, media_type) {
+        return Err(CoreError::validation(
+            format!(
+                "Quality profile '{}' ({}) is incompatible with '{}'",
+                prof.name,
+                prof.media_type,
+                media_type.as_str()
+            ),
+            Some("quality_profile_id"),
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_no_conflict_or_already_available_tx<C: ConnectionTrait>(
+    conn: &C,
+    media_type: MediaType,
+    tmdb_id: i32,
+    profile_id: QualityProfileId,
+    existing_media_item_id: Option<i64>,
+    resolved_seasons: &[i32],
+) -> Result<(), CoreError> {
+    let active_same_profile = media_requests::Entity::find()
+        .filter(media_requests::Column::MediaType.eq(media_type.as_str()))
+        .filter(media_requests::Column::TmdbId.eq(tmdb_id))
+        .filter(media_requests::Column::QualityProfileId.eq(profile_id.as_i64()))
+        .filter(media_requests::Column::Status.is_in([
+            RequestStatus::Pending.as_str(),
+            RequestStatus::Approved.as_str(),
+            RequestStatus::Processing.as_str(),
+            RequestStatus::PartiallyAvailable.as_str(),
+            RequestStatus::Available.as_str(),
+        ]))
+        .all(conn)
+        .await?;
+
+    match media_type {
+        MediaType::Movie => {
+            if let Some(mid) = existing_media_item_id {
+                let available = version_targets::Entity::find()
+                    .filter(version_targets::Column::MediaItemId.eq(mid))
+                    .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .any(|t| t.file_count > 0);
+                if available {
+                    return Err(CoreError::Conflict(
+                        "This movie is already available in the selected quality profile"
+                            .to_string(),
+                    ));
+                }
+            }
+            if !active_same_profile.is_empty() {
+                return Err(CoreError::Conflict(
+                    "An active request already exists for this movie and quality profile"
+                        .to_string(),
+                ));
+            }
+        }
+        MediaType::Series | MediaType::Anime => {
+            let req_ids: Vec<i64> = active_same_profile.iter().map(|r| r.id).collect();
+            if !req_ids.is_empty() {
+                let existing_seasons: HashSet<i32> = media_request_seasons::Entity::find()
+                    .filter(media_request_seasons::Column::RequestId.is_in(req_ids))
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|s| s.season_number)
+                    .collect();
+                let overlap: Vec<i32> = resolved_seasons
+                    .iter()
+                    .copied()
+                    .filter(|sn| existing_seasons.contains(sn))
+                    .collect();
+                if !overlap.is_empty() {
+                    let joined = overlap
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(CoreError::Conflict(format!(
+                        "Season(s) {joined} already have an active request for this quality profile"
+                    )));
+                }
+            }
+
+            // Reject if any requested season is already 100% available across any target with this profile.
+            if let Some(mid) = existing_media_item_id {
+                let matching_targets = version_targets::Entity::find()
+                    .filter(version_targets::Column::MediaItemId.eq(mid))
+                    .filter(version_targets::Column::QualityProfileId.eq(profile_id.as_i64()))
+                    .all(conn)
+                    .await?;
+                if !matching_targets.is_empty() {
+                    let target_ids: Vec<i64> = matching_targets.iter().map(|t| t.id).collect();
+                    let all_eps = episodes::Entity::find()
+                        .filter(episodes::Column::MediaItemId.eq(mid))
+                        .all(conn)
+                        .await?;
+                    let vtes = version_target_episodes::Entity::find()
+                        .filter(version_target_episodes::Column::VersionTargetId.is_in(target_ids))
+                        .filter(version_target_episodes::Column::HasFile.eq(true))
+                        .all(conn)
+                        .await?;
+                    let mut have_by_target: HashMap<i64, HashSet<i64>> = HashMap::new();
+                    for v in vtes {
+                        have_by_target
+                            .entry(v.version_target_id)
+                            .or_default()
+                            .insert(v.episode_id);
+                    }
+                    let mut already_avail = Vec::new();
+                    for &sn in resolved_seasons {
+                        let s_eps: Vec<i64> = all_eps
+                            .iter()
+                            .filter(|e| e.season_number == sn)
+                            .map(|e| e.id)
+                            .collect();
+                        if !s_eps.is_empty()
+                            && matching_targets.iter().any(|vt| {
+                                have_by_target
+                                    .get(&vt.id)
+                                    .is_some_and(|have| s_eps.iter().all(|id| have.contains(id)))
+                            })
+                        {
+                            already_avail.push(sn);
+                        }
+                    }
+                    if !already_avail.is_empty() {
+                        let joined = already_avail
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(CoreError::Conflict(format!(
+                            "Season(s) {joined} are already available in the selected quality profile"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 struct MetadataSnapshot {
@@ -94,280 +307,6 @@ struct MetadataSnapshot {
 }
 
 impl RequestService {
-    /// Returns the granted quality profiles, current rolling quota status, library availability,
-    /// and (for TV/Anime) per-season status for `(media_type, tmdb_id)`. Uses `ReadDb` only.
-    pub async fn get_request_options(
-        &self,
-        principal: &AuthPrincipal,
-        media_type: MediaType,
-        tmdb_id: i32,
-    ) -> Result<RequestOptionsView, CoreError> {
-        if tmdb_id <= 0 {
-            return Err(CoreError::validation(
-                "tmdb_id must be a positive integer",
-                Some("tmdb_id"),
-            ));
-        }
-        if !principal.has_permission("requests.create")
-            && !principal.has_permission("requests.manage")
-        {
-            return Err(CoreError::Forbidden(
-                "Missing required permission 'requests.create'".to_string(),
-            ));
-        }
-
-        let settings = self.get_settings().await?;
-        let conn = self.db.read().conn();
-
-        let (grants, profile_names) =
-            resolve_principal_profile_grants_conn(conn, principal, media_type).await?;
-        let quota = compute_user_quota_conn(conn, principal, &settings, Utc::now()).await?;
-
-        // Check local catalog presence.
-        let provider = tmdb_provider_for(media_type);
-        let media_item_id = media_external_ids::Entity::find()
-            .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
-            .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
-            .one(conn)
-            .await?
-            .map(|row| MediaItemId::new(row.media_item_id));
-
-        let targets = if let Some(mid) = media_item_id {
-            version_targets::Entity::find()
-                .filter(version_targets::Column::MediaItemId.eq(mid.as_i64()))
-                .all(conn)
-                .await?
-        } else {
-            Vec::new()
-        };
-
-        // Active requests for this (media_type, tmdb_id) across all users (so duplicates are clear).
-        let active_reqs = media_requests::Entity::find()
-            .filter(media_requests::Column::MediaType.eq(media_type.as_str()))
-            .filter(media_requests::Column::TmdbId.eq(tmdb_id))
-            .filter(media_requests::Column::Status.is_in([
-                RequestStatus::Pending.as_str(),
-                RequestStatus::Approved.as_str(),
-                RequestStatus::Processing.as_str(),
-                RequestStatus::PartiallyAvailable.as_str(),
-                RequestStatus::Available.as_str(),
-            ]))
-            .order_by_desc(media_requests::Column::CreatedAt)
-            .all(conn)
-            .await?;
-
-        let active_req_ids: Vec<i64> = active_reqs.iter().map(|r| r.id).collect();
-        let active_req_seasons = if active_req_ids.is_empty() {
-            Vec::new()
-        } else {
-            media_request_seasons::Entity::find()
-                .filter(media_request_seasons::Column::RequestId.is_in(active_req_ids))
-                .all(conn)
-                .await?
-        };
-
-        let req_by_id: HashMap<i64, &media_requests::Model> =
-            active_reqs.iter().map(|r| (r.id, r)).collect();
-
-        // Map (profile_id, season_number) -> (request_id, status)
-        let mut active_season_req: HashMap<(i64, i32), (MediaRequestId, RequestStatus)> =
-            HashMap::new();
-        for sr in &active_req_seasons {
-            if let Some(parent) = req_by_id.get(&sr.request_id)
-                && let Ok(st) = RequestStatus::from_str(&sr.status)
-            {
-                active_season_req
-                    .entry((parent.quality_profile_id, sr.season_number))
-                    .or_insert((MediaRequestId::new(parent.id), st));
-            }
-        }
-
-        // Build per-profile options.
-        let mut profile_options = Vec::with_capacity(grants.len());
-        for g in &grants {
-            let pid = g.quality_profile_id.as_i64();
-            let matching_target = targets
-                .iter()
-                .find(|t| t.quality_profile_id == Some(pid));
-            let already_available = match media_type {
-                MediaType::Movie => matching_target.is_some_and(|t| t.file_count > 0),
-                MediaType::Series | MediaType::Anime => matching_target
-                    .is_some_and(|t| t.monitored_episode_count > 0 && t.missing_monitored_count == 0 && t.available_episode_count > 0),
-            };
-            let existing_req = active_reqs.iter().find(|r| r.quality_profile_id == pid);
-            let existing_request_status = existing_req
-                .and_then(|r| RequestStatus::from_str(&r.status).ok());
-            profile_options.push(GrantedProfileOption {
-                quality_profile_id: g.quality_profile_id,
-                name: profile_names
-                    .get(&pid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Profile #{pid}")),
-                auto_approve: g.auto_approve,
-                already_available,
-                already_requested: existing_req.is_some(),
-                existing_request_status,
-                existing_target_id: matching_target.map(|t| VersionTargetId::new(t.id)),
-            });
-        }
-
-        // Build per-season options for Series/Anime.
-        let seasons_out = if matches!(media_type, MediaType::Series | MediaType::Anime) {
-            // Merge local catalog seasons with optional TMDB seasons (strictly ReadDb + HTTP).
-            let mut season_meta: BTreeMap<i32, SeasonMetaEntry> = BTreeMap::new();
-
-            let mut episodes_by_season: HashMap<i32, Vec<i64>> = HashMap::new();
-            let mut have_by_target: HashMap<i64, HashSet<i64>> = HashMap::new();
-
-            if let Some(mid) = media_item_id {
-                let local_seasons = seasons::Entity::find()
-                    .filter(seasons::Column::MediaItemId.eq(mid.as_i64()))
-                    .order_by_asc(seasons::Column::SeasonNumber)
-                    .all(conn)
-                    .await?;
-                let local_eps = episodes::Entity::find()
-                    .filter(episodes::Column::MediaItemId.eq(mid.as_i64()))
-                    .all(conn)
-                    .await?;
-                for ep in local_eps {
-                    episodes_by_season
-                        .entry(ep.season_number)
-                        .or_default()
-                        .push(ep.id);
-                }
-                for s in local_seasons {
-                    let ep_cnt = episodes_by_season
-                        .get(&s.season_number)
-                        .map(|v| v.len() as i32);
-                    season_meta.insert(
-                        s.season_number,
-                        SeasonMetaEntry {
-                            name: s.name,
-                            episode_count: ep_cnt,
-                            air_date: s.air_date,
-                        },
-                    );
-                }
-                let target_ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
-                if !target_ids.is_empty() {
-                    let vtes = version_target_episodes::Entity::find()
-                        .filter(version_target_episodes::Column::VersionTargetId.is_in(target_ids))
-                        .filter(version_target_episodes::Column::HasFile.eq(true))
-                        .all(conn)
-                        .await?;
-                    for vte in vtes {
-                        have_by_target
-                            .entry(vte.version_target_id)
-                            .or_default()
-                            .insert(vte.episode_id);
-                    }
-                }
-            }
-
-            if season_meta.is_empty()
-                && let Ok(client) = self.settings.tmdb_client().await
-                && let Ok(tv) = client.tv_details(tmdb_id).await
-            {
-                for s in tv.seasons {
-                    season_meta.entry(s.season_number).or_insert(SeasonMetaEntry {
-                        name: s.name,
-                        episode_count: None,
-                        air_date: s.air_date,
-                    });
-                }
-            }
-
-            // Include any season numbers present in active requests even if TMDB wasn't reached.
-            for &(_, sn) in active_season_req.keys() {
-                season_meta.entry(sn).or_insert(SeasonMetaEntry {
-                    name: None,
-                    episode_count: None,
-                    air_date: None,
-                });
-            }
-
-            season_meta
-                .into_iter()
-                .map(|(sn, meta)| {
-                    let SeasonMetaEntry {
-                        name,
-                        episode_count,
-                        air_date,
-                    } = meta;
-                    let ep_ids = episodes_by_season
-                        .get(&sn)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let profiles = grants
-                        .iter()
-                        .map(|g| {
-                            let pid = g.quality_profile_id.as_i64();
-                            let target_opt = targets
-                                .iter()
-                                .find(|t| t.quality_profile_id == Some(pid));
-                            let (status, request_id) = if let Some(vt) = target_opt
-                                && !ep_ids.is_empty()
-                            {
-                                let have_set = have_by_target.get(&vt.id);
-                                let have = have_set
-                                    .map(|s| ep_ids.iter().filter(|id| s.contains(id)).count())
-                                    .unwrap_or(0);
-                                if have >= ep_ids.len() {
-                                    (SeasonRequestOptionStatus::Available, None)
-                                } else if let Some(&(rid, _)) = active_season_req.get(&(pid, sn)) {
-                                    (SeasonRequestOptionStatus::Requested, Some(rid))
-                                } else if have > 0 {
-                                    (SeasonRequestOptionStatus::PartiallyAvailable, None)
-                                } else {
-                                    (SeasonRequestOptionStatus::Unrequested, None)
-                                }
-                            } else if let Some(&(rid, st)) = active_season_req.get(&(pid, sn)) {
-                                let opt_st = match st {
-                                    RequestStatus::Available => {
-                                        SeasonRequestOptionStatus::Available
-                                    }
-                                    RequestStatus::PartiallyAvailable => {
-                                        SeasonRequestOptionStatus::PartiallyAvailable
-                                    }
-                                    _ => SeasonRequestOptionStatus::Requested,
-                                };
-                                (opt_st, Some(rid))
-                            } else {
-                                (SeasonRequestOptionStatus::Unrequested, None)
-                            };
-                            SeasonProfileStatus {
-                                quality_profile_id: g.quality_profile_id,
-                                status,
-                                request_id,
-                            }
-                        })
-                        .collect();
-                    SeasonRequestOption {
-                        season_number: sn,
-                        name,
-                        episode_count,
-                        air_date,
-                        profiles,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        Ok(RequestOptionsView {
-            requests_enabled: settings.enabled,
-            allow_requester_note: settings.allow_requester_note,
-            media_type,
-            tmdb_id,
-            in_library: media_item_id.is_some(),
-            media_item_id,
-            profiles: profile_options,
-            seasons: seasons_out,
-            quota,
-        })
-    }
-
     /// Creates a new media request, validating RBAC permissions, granted quality profile,
     /// duplicate/availability conflicts, and rolling-window quotas atomically inside `write_tx`.
     /// Auto-approved requests are fulfilled immediately after the initial commit.
@@ -508,28 +447,8 @@ impl RequestService {
                         )));
                     };
 
-                    // Validate optional pinned library exists & matches media_type.
                     if let Some(lib_id) = target_library_id {
-                        let Some(lib) = marquee_db::entities::libraries::Entity::find_by_id(lib_id)
-                            .one(tx)
-                            .await?
-                        else {
-                            return Err(CoreError::validation(
-                                format!("Target library {lib_id} does not exist"),
-                                Some("target_library_id"),
-                            ));
-                        };
-                        if lib.media_type != media_type.as_str() {
-                            return Err(CoreError::validation(
-                                format!(
-                                    "Target library '{}' expects '{}', cannot request '{}'",
-                                    lib.name,
-                                    lib.media_type,
-                                    media_type.as_str()
-                                ),
-                                Some("target_library_id"),
-                            ));
-                        }
+                        validate_target_library_tx(tx, lib_id, media_type).await?;
                     }
 
                     // 2. Duplicate / already-available checks.
@@ -541,129 +460,15 @@ impl RequestService {
                         .await?
                         .map(|r| r.media_item_id);
 
-                    let active_same_profile = media_requests::Entity::find()
-                        .filter(media_requests::Column::MediaType.eq(media_type.as_str()))
-                        .filter(media_requests::Column::TmdbId.eq(tmdb_id))
-                        .filter(
-                            media_requests::Column::QualityProfileId.eq(profile_id.as_i64()),
-                        )
-                        .filter(media_requests::Column::Status.is_in([
-                            RequestStatus::Pending.as_str(),
-                            RequestStatus::Approved.as_str(),
-                            RequestStatus::Processing.as_str(),
-                            RequestStatus::PartiallyAvailable.as_str(),
-                            RequestStatus::Available.as_str(),
-                        ]))
-                        .all(tx)
-                        .await?;
-
-                    match media_type {
-                        MediaType::Movie => {
-                            if let Some(mid) = existing_media_item_id {
-                                let available = version_targets::Entity::find()
-                                    .filter(version_targets::Column::MediaItemId.eq(mid))
-                                    .filter(
-                                        version_targets::Column::QualityProfileId
-                                            .eq(profile_id.as_i64()),
-                                    )
-                                    .all(tx)
-                                    .await?
-                                    .into_iter()
-                                    .any(|t| t.file_count > 0);
-                                if available {
-                                    return Err(CoreError::Conflict(
-                                        "This movie is already available in the selected quality profile".to_string(),
-                                    ));
-                                }
-                            }
-                            if !active_same_profile.is_empty() {
-                                return Err(CoreError::Conflict(
-                                    "An active request already exists for this movie and quality profile".to_string(),
-                                ));
-                            }
-                        }
-                        MediaType::Series | MediaType::Anime => {
-                            let req_ids: Vec<i64> =
-                                active_same_profile.iter().map(|r| r.id).collect();
-                            if !req_ids.is_empty() {
-                                let existing_seasons: HashSet<i32> =
-                                    media_request_seasons::Entity::find()
-                                        .filter(
-                                            media_request_seasons::Column::RequestId
-                                                .is_in(req_ids),
-                                        )
-                                        .all(tx)
-                                        .await?
-                                        .into_iter()
-                                        .map(|s| s.season_number)
-                                        .collect();
-                                let overlap: Vec<i32> = resolved_seasons
-                                    .iter()
-                                    .copied()
-                                    .filter(|sn| existing_seasons.contains(sn))
-                                    .collect();
-                                if !overlap.is_empty() {
-                                    let joined = overlap
-                                        .iter()
-                                        .map(|n| n.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    return Err(CoreError::Conflict(format!(
-                                        "Season(s) {joined} already have an active request for this quality profile"
-                                    )));
-                                }
-                            }
-
-                            // Also reject if every requested season is already 100% available in this profile.
-                            if let Some(mid) = existing_media_item_id
-                                && let Some(vt) = version_targets::Entity::find()
-                                    .filter(version_targets::Column::MediaItemId.eq(mid))
-                                    .filter(
-                                        version_targets::Column::QualityProfileId
-                                            .eq(profile_id.as_i64()),
-                                    )
-                                    .one(tx)
-                                    .await?
-                            {
-                                let all_eps = episodes::Entity::find()
-                                    .filter(episodes::Column::MediaItemId.eq(mid))
-                                    .all(tx)
-                                    .await?;
-                                let have_ids: HashSet<i64> = version_target_episodes::Entity::find()
-                                    .filter(
-                                        version_target_episodes::Column::VersionTargetId.eq(vt.id),
-                                    )
-                                    .filter(version_target_episodes::Column::HasFile.eq(true))
-                                    .all(tx)
-                                    .await?
-                                    .into_iter()
-                                    .map(|v| v.episode_id)
-                                    .collect();
-                                let mut already_avail = Vec::new();
-                                for &sn in &resolved_seasons {
-                                    let s_eps: Vec<&episodes::Model> = all_eps
-                                        .iter()
-                                        .filter(|e| e.season_number == sn)
-                                        .collect();
-                                    if !s_eps.is_empty()
-                                        && s_eps.iter().all(|e| have_ids.contains(&e.id))
-                                    {
-                                        already_avail.push(sn);
-                                    }
-                                }
-                                if !already_avail.is_empty() {
-                                    let joined = already_avail
-                                        .iter()
-                                        .map(|n| n.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    return Err(CoreError::Conflict(format!(
-                                        "Season(s) {joined} are already available in the selected quality profile"
-                                    )));
-                                }
-                            }
-                        }
-                    }
+                    ensure_no_conflict_or_already_available_tx(
+                        tx,
+                        media_type,
+                        tmdb_id,
+                        profile_id,
+                        existing_media_item_id,
+                        &resolved_seasons,
+                    )
+                    .await?;
 
                     // 3. Enforce rolling-window quota atomically inside write_tx.
                     let quota = compute_user_quota_conn(tx, &principal, &settings, now_utc).await?;
@@ -837,11 +642,22 @@ impl RequestService {
     }
 
     /// Status counts for dashboard / navigation badges (`ReadDb` only).
+    /// Queries only `(status, user_id)` in a single pass.
     pub async fn summary(
         &self,
         principal: &AuthPrincipal,
         mine_only: bool,
     ) -> Result<RequestSummaryView, CoreError> {
+        let (scope, mine) = self.summary_with_mine(principal).await?;
+        Ok(if mine_only { mine } else { scope })
+    }
+
+    /// Computes both the principal's visible scope summary and their own (`mine`) summary in a
+    /// single lightweight `ReadDb` query selecting only `(status, user_id)`.
+    pub async fn summary_with_mine(
+        &self,
+        principal: &AuthPrincipal,
+    ) -> Result<(RequestSummaryView, RequestSummaryView), CoreError> {
         let can_manage = principal.has_permission("requests.manage");
         if !can_manage && !principal.has_permission("requests.create") {
             return Err(CoreError::Forbidden(
@@ -850,28 +666,25 @@ impl RequestService {
         }
 
         let conn = self.db.read().conn();
-        let mut query = media_requests::Entity::find();
-        if !can_manage || mine_only {
-            query = query.filter(media_requests::Column::UserId.eq(principal.user_id.to_string()));
+        let uid_str = principal.user_id.to_string();
+        let mut query = media_requests::Entity::find()
+            .select_only()
+            .column(media_requests::Column::Status)
+            .column(media_requests::Column::UserId);
+        if !can_manage {
+            query = query.filter(media_requests::Column::UserId.eq(&uid_str));
         }
-        let rows = query.all(conn).await?;
+        let rows: Vec<(String, String)> = query.into_tuple().all(conn).await?;
 
-        let mut summary = RequestSummaryView::default();
-        for row in rows {
-            summary.total += 1;
-            match RequestStatus::from_str(&row.status) {
-                Ok(RequestStatus::Pending) => summary.pending += 1,
-                Ok(RequestStatus::Approved) => summary.approved += 1,
-                Ok(RequestStatus::Processing) => summary.processing += 1,
-                Ok(RequestStatus::PartiallyAvailable) => summary.partially_available += 1,
-                Ok(RequestStatus::Available) => summary.available += 1,
-                Ok(RequestStatus::Declined) => summary.declined += 1,
-                Ok(RequestStatus::Cancelled) => summary.cancelled += 1,
-                Ok(RequestStatus::Failed) => summary.failed += 1,
-                Err(_) => {}
+        let mut scope = RequestSummaryView::default();
+        let mut mine = RequestSummaryView::default();
+        for (status, row_uid) in rows {
+            tally_status(&mut scope, &status);
+            if !can_manage || row_uid == uid_str {
+                tally_status(&mut mine, &status);
             }
         }
-        Ok(summary)
+        Ok((scope, mine))
     }
 
     /// Approves a `pending` request (with optional profile/library/season overrides) and
@@ -919,50 +732,10 @@ impl RequestService {
                     let media_type = MediaType::from_str(&row.media_type)?;
 
                     if let Some(pid) = input.quality_profile_id {
-                        let Some(prof) = quality_profiles::Entity::find_by_id(pid.as_i64())
-                            .one(tx)
-                            .await?
-                        else {
-                            return Err(CoreError::validation(
-                                format!("Quality profile {} does not exist", pid.as_i64()),
-                                Some("quality_profile_id"),
-                            ));
-                        };
-                        if !profile_matches_media_type(&prof.media_type, media_type) {
-                            return Err(CoreError::validation(
-                                format!(
-                                    "Quality profile '{}' ({}) is incompatible with '{}'",
-                                    prof.name,
-                                    prof.media_type,
-                                    media_type.as_str()
-                                ),
-                                Some("quality_profile_id"),
-                            ));
-                        }
+                        validate_quality_profile_tx(tx, pid, media_type).await?;
                     }
-
                     if let Some(lib_id) = input.target_library_id {
-                        let Some(lib) =
-                            marquee_db::entities::libraries::Entity::find_by_id(lib_id.as_i64())
-                                .one(tx)
-                                .await?
-                        else {
-                            return Err(CoreError::validation(
-                                format!("Library {} does not exist", lib_id.as_i64()),
-                                Some("target_library_id"),
-                            ));
-                        };
-                        if lib.media_type != media_type.as_str() {
-                            return Err(CoreError::validation(
-                                format!(
-                                    "Library '{}' is for '{}', incompatible with '{}'",
-                                    lib.name,
-                                    lib.media_type,
-                                    media_type.as_str()
-                                ),
-                                Some("target_library_id"),
-                            ));
-                        }
+                        validate_target_library_tx(tx, lib_id.as_i64(), media_type).await?;
                     }
 
                     let req_title = row.title.clone();
@@ -1014,16 +787,13 @@ impl RequestService {
                             .await?;
                         }
                     } else {
-                        let srows = media_request_seasons::Entity::find()
-                            .filter(media_request_seasons::Column::RequestId.eq(id.as_i64()))
-                            .all(tx)
-                            .await?;
-                        for srow in srows {
-                            let mut sa: media_request_seasons::ActiveModel = srow.into();
-                            sa.status = Set(RequestStatus::Approved.as_str().to_string());
-                            sa.updated_at = Set(now);
-                            sa.update(tx).await?;
-                        }
+                        update_request_seasons_status_tx(
+                            tx,
+                            id.as_i64(),
+                            RequestStatus::Approved,
+                            now,
+                        )
+                        .await?;
                     }
 
                     OutboxDispatcher::enqueue_in_tx(
@@ -1099,16 +869,8 @@ impl RequestService {
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
-                    let srows = media_request_seasons::Entity::find()
-                        .filter(media_request_seasons::Column::RequestId.eq(id.as_i64()))
-                        .all(tx)
+                    update_request_seasons_status_tx(tx, id.as_i64(), RequestStatus::Declined, now)
                         .await?;
-                    for srow in srows {
-                        let mut sa: media_request_seasons::ActiveModel = srow.into();
-                        sa.status = Set(RequestStatus::Declined.as_str().to_string());
-                        sa.updated_at = Set(now);
-                        sa.update(tx).await?;
-                    }
 
                     OutboxDispatcher::enqueue_in_tx(
                         tx,
@@ -1200,16 +962,13 @@ impl RequestService {
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
-                    let srows = media_request_seasons::Entity::find()
-                        .filter(media_request_seasons::Column::RequestId.eq(id.as_i64()))
-                        .all(tx)
-                        .await?;
-                    for srow in srows {
-                        let mut sa: media_request_seasons::ActiveModel = srow.into();
-                        sa.status = Set(RequestStatus::Cancelled.as_str().to_string());
-                        sa.updated_at = Set(now);
-                        sa.update(tx).await?;
-                    }
+                    update_request_seasons_status_tx(
+                        tx,
+                        id.as_i64(),
+                        RequestStatus::Cancelled,
+                        now,
+                    )
+                    .await?;
 
                     Ok::<_, CoreError>((owner, RequestStatus::Cancelled))
                 })
@@ -1262,6 +1021,10 @@ impl RequestService {
                     active.failure_reason = Set(None);
                     active.updated_at = Set(now);
                     active.update(tx).await?;
+
+                    update_request_seasons_status_tx(tx, id.as_i64(), RequestStatus::Approved, now)
+                        .await?;
+
                     Ok::<_, CoreError>(())
                 })
             })

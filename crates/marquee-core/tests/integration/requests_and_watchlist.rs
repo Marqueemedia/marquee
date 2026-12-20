@@ -2611,3 +2611,449 @@ async fn plex_import_reuses_existing_plex_auth_and_media_server_tokens() {
         "Plex Media Server integration tokens must not cross over into Auth/Users/Requests discovery"
     );
 }
+
+#[tokio::test]
+async fn stage1a_multi_target_availability_batched_policies_and_summary_parity() {
+    let (_tmp, rt) = test_runtime_without_ffprobe("stage1a_requests.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+    let tv_profile = create_simple_profile(&rt, "TV 1080p", VirtualMediaType::Series).await;
+    let movie_profile = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Series,
+                        quality_profile_id: tv_profile,
+                        auto_approve: Some(false),
+                    },
+                    RoleProfileGrantSpec {
+                        media_type: MediaType::Movie,
+                        quality_profile_id: movie_profile,
+                        auto_approve: Some(false),
+                    },
+                ],
+                quota: QuotaOverrideSpec {
+                    movie_limit: Some(5),
+                    movie_window_days: Some(7),
+                    tv_limit: Some(4),
+                    tv_window_days: Some(7),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Multi-target series availability: target A has 0 files, target B (same profile) has all S1 episodes.
+    let lib_dir = tempfile::tempdir().unwrap();
+    let lib_id = create_test_library(
+        &rt,
+        "TV",
+        MediaType::Series,
+        Some(tv_profile),
+        vec![lib_dir.path().to_string_lossy().into_owned()],
+    )
+    .await;
+    let lib = rt.libraries.get(lib_id).await.unwrap();
+    let rf_id = lib.root_folders[0].id;
+
+    let series = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Multi Target Show".to_string(),
+            year: Some(2024),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "90123".to_string())],
+            aliases: Vec::new(),
+            genres: Vec::new(),
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            series.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 1,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Pilot".to_string()),
+                    overview: None,
+                    air_date: None,
+                    air_timestamp: None,
+                    runtime_mins: None,
+                }],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Target A: empty
+    let _target_a = rt
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Empty Copy".to_string(),
+            folder_path: "Multi Target Show (2024) - A".to_string(),
+            quality_profile_id: Some(tv_profile),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: Vec::new(),
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Target B: same quality_profile_id, has S01E01 available
+    let target_b = rt
+        .targets
+        .create_target(marquee_core::CreateVersionTargetInput {
+            media_item_id: series.id,
+            library_id: lib.id,
+            root_folder_id: rf_id,
+            label: "Available Copy".to_string(),
+            folder_path: "Multi Target Show (2024) - B".to_string(),
+            quality_profile_id: Some(tv_profile),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: marquee_domain::SourceKind::Manual,
+            tag_ids: Vec::new(),
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    let vte_rows = version_target_episodes::Entity::find()
+        .filter(version_target_episodes::Column::VersionTargetId.eq(target_b.summary.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(vte_rows.len(), 1);
+    let vte_vt_id = vte_rows[0].version_target_id;
+    let vte_ep_id = vte_rows[0].episode_id;
+    rt.db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = version_target_episodes::Entity::find_by_id((vte_vt_id, vte_ep_id))
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: version_target_episodes::ActiveModel = row.into();
+                am.has_file = Set(true);
+                am.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // get_request_options must see Season 1 as Available across target B even though target A is empty.
+    let opts = rt
+        .requests
+        .get_request_options(&requester, MediaType::Series, 90123)
+        .await
+        .unwrap();
+    let s1 = opts
+        .seasons
+        .iter()
+        .find(|s| s.season_number == 1)
+        .expect("Season 1 present");
+    assert_eq!(
+        s1.profiles[0].status,
+        marquee_core::SeasonRequestOptionStatus::Available
+    );
+
+    // create_request for Season 1 must be rejected as Conflict (already available in target B).
+    let err = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Series,
+                tmdb_id: 90123,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("Multi Target Show".to_string()),
+                year: Some(2024),
+                poster_url: None,
+                quality_profile_id: tv_profile,
+                target_library_id: None,
+                seasons: vec![1],
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, marquee_core::CoreError::Conflict(_)),
+        "expected Conflict when second target with same profile already has season, got {err:?}"
+    );
+
+    // 2. Create one movie request as requester and verify batched list_user_policies == get_user_policy
+    //    AND summary_with_mine returns accurate scope vs mine counts in a single query.
+    let _req = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 603,
+                tvdb_id: None,
+                imdb_id: None,
+                title: Some("The Matrix".to_string()),
+                year: Some(1999),
+                poster_url: None,
+                quality_profile_id: movie_profile,
+                target_library_id: None,
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+
+    let listed = rt.requests.list_user_policies().await.unwrap();
+    for user_pol in &listed {
+        let single = rt.requests.get_user_policy(user_pol.user_id).await.unwrap();
+        assert_eq!(user_pol.quota_usage.movie.limit, single.quota_usage.movie.limit);
+        assert_eq!(user_pol.quota_usage.movie.used, single.quota_usage.movie.used);
+        assert_eq!(
+            user_pol.quota_usage.movie.unlimited,
+            single.quota_usage.movie.unlimited
+        );
+        assert_eq!(user_pol.quota_usage.tv.limit, single.quota_usage.tv.limit);
+        assert_eq!(user_pol.quota_usage.tv.used, single.quota_usage.tv.used);
+        assert_eq!(user_pol.quota_usage.tv.unlimited, single.quota_usage.tv.unlimited);
+    }
+
+    let (admin_scope, admin_mine) = rt.requests.summary_with_mine(&admin).await.unwrap();
+    assert_eq!(admin_scope.total, 1);
+    assert_eq!(admin_scope.pending, 1);
+    assert_eq!(admin_mine.total, 0);
+    assert_eq!(admin_mine.pending, 0);
+
+    let (req_scope, req_mine) = rt.requests.summary_with_mine(&requester).await.unwrap();
+    assert_eq!(req_scope.total, 1);
+    assert_eq!(req_scope.pending, 1);
+    assert_eq!(req_mine.total, 1);
+    assert_eq!(req_mine.pending, 1);
+}
+
+#[tokio::test]
+async fn stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_token() {
+    use marquee_core::{CreateInviteInput, GrantExternalUserInput, SaveRoleInput};
+    use marquee_db::entities::user_identities;
+
+    let (_tmp, rt) = test_runtime_without_ffprobe("stage1b_invites_grants.sqlite", false).await;
+    let (admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let movie_profile = create_simple_profile(&rt, "Movies 1080p", VirtualMediaType::Movie).await;
+
+    // Create a custom non-system role with only `requests.create` (subset of moderator's permissions).
+    let custom_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "VIP Requester".to_string(),
+                description: None,
+                permissions: vec!["requests.create".to_string()],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Create a limited moderator who holds `requests.manage` + `requests.create`
+    // but does NOT hold `requests.auto_approve`, `library.manage`, or `requests.unlimited`.
+    let mod_role = rt
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "Request Moderator".to_string(),
+                description: None,
+                permissions: vec![
+                    "requests.manage".to_string(),
+                    "requests.create".to_string(),
+                ],
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.iam
+        .create_user(
+            CreateUserInput {
+                username: "mod_user".to_string(),
+                email: Some("mod@example.test".to_string()),
+                password: Some("password1234".to_string()),
+                role_ids: vec![mod_role.id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (moderator, _) = rt
+        .auth
+        .login_local("mod_user", "password1234", None, None)
+        .await
+        .unwrap();
+
+    // Admin creates an invite for `VIP Requester` that grants `auto_approve` on `movie_profile`.
+    let auto_invite = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("VIP Auto".to_string()),
+                role_id: Some(custom_role.id),
+                allow_local: true,
+                allow_plex: false,
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: movie_profile,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(true),
+                }],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: false,
+                plex_auto_request_tv: false,
+                max_uses: Some(1),
+                expires_in_hours: None,
+                target_plex_id: None,
+                target_plex_username: None,
+                target_plex_email: None,
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    // Moderator must NOT be able to revoke an invite granting auto_approve they don't hold.
+    let err = rt
+        .invites
+        .revoke_invite(&moderator, auto_invite.id, AuditContext::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, marquee_core::CoreError::Forbidden(_)),
+        "moderator without auto_approve must not revoke auto_approve invite, got {err:?}"
+    );
+
+    // Admin CAN revoke it.
+    rt.invites
+        .revoke_invite(&admin, auto_invite.id, AuditContext::default())
+        .await
+        .unwrap();
+
+    // 2. Identity reassignment clears stored encrypted OAuth token so User B never inherits User A's token.
+    let now = Utc::now().fixed_offset();
+    let secret_key = rt.secret_key.clone();
+    let requester_uid = requester.user_id.to_string();
+    rt.db
+        .write_tx(|tx| {
+            let secret_key = secret_key.clone();
+            let requester_uid = requester_uid.clone();
+            Box::pin(async move {
+                let inserted = user_identities::ActiveModel {
+                    user_id: Set(requester_uid),
+                    provider: Set("plex".to_string()),
+                    provider_subject: Set("plex-sub-999".to_string()),
+                    metadata_json: Set(Some("{\"username\":\"alice_plex\"}".to_string())),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let aad = marquee_core::plex_identity_token_aad(inserted.id);
+                let enc = secret_key
+                    .encrypt_with_aad("secret-plex-oauth-token", aad.as_bytes())
+                    .unwrap();
+                let mut am: user_identities::ActiveModel = inserted.into();
+                am.access_token_enc = Set(Some(enc));
+                am.token_updated_at = Set(Some(now));
+                am.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Reassign `plex-sub-999` from `requester` to `moderator`.
+    rt.external_auth
+        .grant_external_user_access(
+            "plex",
+            GrantExternalUserInput {
+                external_id: "plex-sub-999".to_string(),
+                external_username: "alice_plex".to_string(),
+                external_email: None,
+                mode: "link".to_string(),
+                marquee_user_id: Some(moderator.user_id.to_string()),
+                role: None,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let reassigned = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .filter(user_identities::Column::ProviderSubject.eq("plex-sub-999"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("reassigned identity exists");
+    assert_eq!(reassigned.user_id, moderator.user_id.to_string());
+    assert!(
+        reassigned.access_token_enc.is_none(),
+        "reassigned identity must clear previous user's encrypted OAuth token"
+    );
+    assert!(reassigned.token_updated_at.is_none());
+}

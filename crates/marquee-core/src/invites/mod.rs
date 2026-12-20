@@ -1,3 +1,4 @@
+mod redeem;
 mod service;
 mod types;
 

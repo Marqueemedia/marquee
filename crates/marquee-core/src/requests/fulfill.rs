@@ -19,6 +19,7 @@ use serde_json::json;
 
 use super::RequestService;
 use super::reconcile::reconcile_requests_for_target_tx;
+use super::service::update_request_seasons_status_tx;
 use super::types::MediaRequestView;
 use crate::acquisition::JOB_TARGET_SEARCH;
 use crate::catalog::{
@@ -209,40 +210,49 @@ impl RequestService {
             Err(err) => {
                 let reason = err.to_string();
                 let now = Utc::now().fixed_offset();
-                self.db
+                let transitioned_to_failed = self
+                    .db
                     .write_tx(|tx| {
                         let reason = reason.clone();
                         Box::pin(async move {
+                            let lock_key = format!("marquee:req:id:{}", request_id.as_i64());
+                            marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
                             if let Some(row) =
                                 media_requests::Entity::find_by_id(request_id.as_i64())
                                     .one(tx)
                                     .await?
                             {
+                                let current = RequestStatus::from_str(&row.status)?;
+                                if !matches!(
+                                    current,
+                                    RequestStatus::Approved
+                                        | RequestStatus::Processing
+                                        | RequestStatus::Failed
+                                ) {
+                                    return Ok::<_, CoreError>(false);
+                                }
                                 let mut active: media_requests::ActiveModel = row.into();
                                 active.status = Set(RequestStatus::Failed.as_str().to_string());
                                 active.failure_reason = Set(Some(reason));
                                 active.updated_at = Set(now);
                                 active.update(tx).await?;
 
-                                let srows = media_request_seasons::Entity::find()
-                                    .filter(
-                                        media_request_seasons::Column::RequestId
-                                            .eq(request_id.as_i64()),
-                                    )
-                                    .all(tx)
-                                    .await?;
-                                for srow in srows {
-                                    let mut sa: media_request_seasons::ActiveModel = srow.into();
-                                    sa.status = Set(RequestStatus::Failed.as_str().to_string());
-                                    sa.updated_at = Set(now);
-                                    sa.update(tx).await?;
-                                }
+                                update_request_seasons_status_tx(
+                                    tx,
+                                    request_id.as_i64(),
+                                    RequestStatus::Failed,
+                                    now,
+                                )
+                                .await?;
+                                return Ok::<_, CoreError>(true);
                             }
-                            Ok::<_, CoreError>(())
+                            Ok::<_, CoreError>(false)
                         })
                     })
                     .await?;
-                if let Ok(uid) = req_row.user_id.parse::<UserId>() {
+                if transitioned_to_failed
+                    && let Ok(uid) = req_row.user_id.parse::<UserId>()
+                {
                     self.events.publish(DomainEvent::RequestUpdated {
                         request_id,
                         user_id: uid,
@@ -425,10 +435,24 @@ impl RequestService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let lock_key = format!("marquee:req:id:{req_id}");
+                    marquee_db::acquire_tx_advisory_locks(tx, &[lock_key.as_str()]).await?;
+
                     let Some(row) = media_requests::Entity::find_by_id(req_id).one(tx).await?
                     else {
                         return Err(CoreError::NotFound(format!("Request {req_id} not found")));
                     };
+                    let current = RequestStatus::from_str(&row.status)?;
+                    if !matches!(
+                        current,
+                        RequestStatus::Approved | RequestStatus::Processing | RequestStatus::Failed
+                    ) {
+                        return Err(CoreError::Conflict(format!(
+                            "Request {req_id} transitioned to '{}' during fulfillment",
+                            current.as_str()
+                        )));
+                    }
+
                     let mut active: media_requests::ActiveModel = row.into();
                     active.media_item_id = Set(Some(media_item_id.as_i64()));
                     active.version_target_id = Set(Some(target_id.as_i64()));
@@ -437,16 +461,8 @@ impl RequestService {
                     active.updated_at = Set(now);
                     active.update(tx).await?;
 
-                    let srows = media_request_seasons::Entity::find()
-                        .filter(media_request_seasons::Column::RequestId.eq(req_id))
-                        .all(tx)
+                    update_request_seasons_status_tx(tx, req_id, RequestStatus::Processing, now)
                         .await?;
-                    for srow in srows {
-                        let mut sa: media_request_seasons::ActiveModel = srow.into();
-                        sa.status = Set(RequestStatus::Processing.as_str().to_string());
-                        sa.updated_at = Set(now);
-                        sa.update(tx).await?;
-                    }
 
                     let changed = reconcile_requests_for_target_tx(tx, target_id).await?;
                     let final_st = changed
@@ -703,10 +719,9 @@ impl RequestService {
 
                 let detail = self.catalog.upsert_series(input).await?;
                 if !seasons_in.is_empty() {
-                    let _ = self
-                        .catalog
+                    self.catalog
                         .sync_seasons_and_episodes(detail.id, seasons_in, None)
-                        .await;
+                        .await?;
                 }
                 Ok((detail.id, detail.media_type))
             }

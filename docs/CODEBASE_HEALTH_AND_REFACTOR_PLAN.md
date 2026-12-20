@@ -1,0 +1,333 @@
+# Marquee v2.0 — Codebase Health Audit & Methodical Refactoring Plan
+
+**Audit Date:** 2026-12-20  
+**Baseline Commit:** `b59e59a` (`develop`)  
+**Total Tracked Source:** ~309,266 LOC (`crates/*/src`: 182,969 LOC · `ui/src` non-test: 70,473 LOC · tests: ~55,824 LOC)
+
+---
+
+## 1. Guiding Principles (How We Execute Each Stage)
+
+This is **not** a mechanical file-splitting exercise. Every stage follows a slow, methodical 5-step loop:
+
+1. **Audit & Trace:** Read the target files end-to-end before touching anything. Identify patched-on workarounds, duplicated logic, subtle bugs, race conditions, DB transaction boundaries held across I/O, RBAC/security edge cases, and dead code.
+2. **Refactor & Split:** Break monoliths along clean domain/feature seams (small, cohesive modules/components with clear ownership).
+3. **Rewrite & Harden:** Clean up inefficient or repeatedly patched logic rather than blindly copying messy code into smaller files. Verify all `AGENTS.md` invariants:
+   - Strict 6-crate DAG (`marquee-domain` → `marquee-db`/`marquee-integrations` → `marquee-core` → `marquee-arr-v3` → `marquee-server`).
+   - Compile-time `ReadDb` vs `WriteDb` separation; no write transactions held across HTTP or slow disk I/O.
+   - Dual SQLite + PostgreSQL compatibility.
+   - Zero mutable global state (`OnceLock`); all state owned by `AppRuntime`.
+   - `utoipa` OpenAPI + `ui/src/api/schema.d.ts` sync on any API change; mobile-first UI invariants (`390px` & `768px`, no hover-only actions, `text-base sm:text-sm`).
+4. **Cover & Verify:** Write or tighten targeted unit/integration tests for every refactored path and every bug discovered. Run full checks (`cargo test`, `cargo clippy`, `npm run typecheck`, `vitest`).
+5. **Log & Advance:** Record findings, bugs fixed, and line-count reductions in the **Progress Tracker** below before starting the next stage.
+
+---
+
+## 2. Stage Progress Tracker
+
+| Stage | Focus Area | Status | Bugs Found / Fixed | Notes |
+|---|---|---|---|---|
+| **Stage 1A** | Requests & Policies (Backend + `routes/requests/` split) | `[x]` Done | **6 fixed** | Split `routes/requests.rs` (2,031 L) into 7 files; extracted `options.rs`; fixed N+1 in `list_user_policies`, double scan in `summary`, multi-target Series availability, `retry_request` season reset, `fulfill.rs` lock/error propagation, and `/account/mdblist/sync` link guard |
+| **Stage 1B** | Invites & Plex Onboarding (`invites/service.rs` + `external_auth/grants.rs`) | `[x]` Done | **5 fixed** | Split `invites/service.rs` (1,325 L) → `service.rs` + `redeem.rs` and `external_auth/grants.rs` (1,067 L) → `discovery.rs` + `grants.rs`; fixed `revoke_invite` anti-escalation gap, OAuth token leak on identity reassignment, per-invite advisory locks, `updated_at` on Plex-targeted local signup, and 3→1 discovery settings query |
+| **Stage 2** | Requests & Auth Settings (Frontend) | `[x]` Done | **5 fixed** | Split `RequestsSettingsView.vue` (1,389 L → 451 L) into 6 modules and `AuthSettingsView.vue` (855 L → 319 L) + `useAuthSettings.ts`; fixed 5× per-row profile recompute, partial-failure Add User modal lockup, missing `:disabled` on defaults checkboxes, write-permission button guards, and OIDC/Forward-Auth failed-save rollback |
+| **Stage 3** | Acquisition CDH (`cdh/cycle.rs`) | `[x]` Done | **4 fixed** | Split `cdh/cycle.rs` (4,037 L) into 5 prod modules (284–664 L) + `cycle_tests.rs`; unified 8× duplicated failed-download client removal, optimized `has_non_terminal_sibling_for_external_id` to `select_only`, reduced `record_client_poll_status` from 2 queries to 1, eliminated duplicate client adapter builds |
+| **Stage 4** | Search, Delay Profiles, Target CRUD & Relocation | `[ ]` Not started | — | High-churn search/routing logic |
+| **Stage 5** | Arr v3 Activity Bridge (`marquee-arr-v3/src/activity.rs`) | `[ ]` Not started | — | 3,216 L, 607 L `run_command` |
+| **Stage 6** | Catalog Refresh, Library Scanner & Browse Read Models | `[ ]` Not started | — | 1,100 L `refresh_or_rematch_inner`, 761 L `browse` |
+| **Stage 7** | Integrations Monoliths (TMDB, Quality Sync, Anime, Indexers, Downloads) | `[ ]` Not started | — | 5 files between 1,439–2,562 L |
+| **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `Dashboard`) | `[ ]` Not started | — | 6–9 edits each, 790–990 L |
+| **Stage 9** | Oversized Integration Test Suites | `[ ]` Not started | — | 6 Rust test files (2.6k–6.3k L) + 2 UI specs |
+
+---
+
+## 3. Baseline Audit Findings
+
+### 3.1 Largest Rust Production Files
+
+| Total LOC | Prod LOC | Inline Tests | Fns | Largest Fn (LOC) | File |
+|---:|---:|---:|---:|---:|---|
+| 4,037 | 2,457 | 1,580 | 23 | 637 (`import_completed_tracked_download`) | `crates/marquee-core/src/acquisition/cdh/cycle.rs` |
+| 3,279 | 3,279 | 0 | — | — | `crates/marquee-db/src/migration/m20260101_000001_v2_initial.rs` *(squashed migration — leave as-is)* |
+| 3,216 | 3,152 | 64 | 55 | 607 (`run_command`) | `crates/marquee-arr-v3/src/activity.rs` |
+| 2,562 | 2,382 | 180 | 49 | 282 (`episode_group_type_label`) | `crates/marquee-integrations/src/metadata/tmdb.rs` |
+| 2,431 | 2,222 | 209 | 43 | 319 (`fetch_sync_bundle`) | `crates/marquee-integrations/src/quality_sync/sync.rs` |
+| 2,343 | 2,098 | 245 | 31 | 232 (`scan_library_with_progress`) | `crates/marquee-core/src/scanner/library_scan.rs` |
+| 2,031 | 2,031 | 0 | 62 | 85 (`from`) | `crates/marquee-server/src/routes/requests.rs` |
+| 1,879 | 1,608 | 271 | 17 | 283 (`bulk_update_targets`) | `crates/marquee-core/src/targets/crud.rs` |
+| 1,757 | 1,480 | 277 | 41 | 243 (`correlate_anime_episodes_detailed`) | `crates/marquee-integrations/src/metadata/anime.rs` |
+| 1,728 | 1,433 | 295 | 28 | 352 (`prefilter_sync_bundle_on_read`) | `crates/marquee-core/src/quality/sync.rs` |
+| 1,684 | 1,365 | 319 | 9 | **1,100** (`refresh_or_rematch_inner`) | `crates/marquee-core/src/catalog/refresh.rs` |
+| 1,638 | 1,538 | 100 | 34 | 289 (`search_indexer_inner`) | `crates/marquee-integrations/src/indexers/client.rs` |
+| 1,581 | 1,365 | 216 | 12 | 251 (`list_items`) | `crates/marquee-core/src/catalog/media_items.rs` |
+| 1,538 | 1,538 | 0 | 16 | 406 (`create_request`) | `crates/marquee-core/src/requests/service.rs` |
+| 1,534 | 1,479 | 55 | 13 | **761** (`browse`) | `crates/marquee-core/src/read_models/browse.rs` |
+| 1,519 | 1,457 | 62 | 16 | 311 (`transfer_target_files_on_disk`) | `crates/marquee-core/src/targets/relocation.rs` |
+| 1,501 | 1,501 | 0 | 28 | 253 (`request_media`) | `crates/marquee-server/src/routes/media/catalog.rs` |
+| 1,477 | 1,340 | 137 | 20 | 244 (`apply_backup_snapshot`) | `crates/marquee-core/src/system/backups.rs` |
+| 1,439 | 1,345 | 94 | 46 | 138 (`resolve_torrent_payload_with_proxy`) | `crates/marquee-integrations/src/downloads/mod.rs` |
+| 1,416 | 1,021 | 395 | 17 | 244 (`evaluate_routing_rules`) | `crates/marquee-domain/src/routing.rs` |
+| 1,409 | 1,409 | 0 | 26 | 162 (`compute_user_quota_conn`) | `crates/marquee-core/src/requests/policy.rs` |
+| 1,358 | 1,358 | 0 | 42 | 80 | `crates/marquee-server/src/routes/dashboard.rs` |
+| 1,356 | 1,117 | 239 | 7 | 274 (`search_target_with_query`) | `crates/marquee-core/src/acquisition/search/target_search.rs` |
+| 1,325 | 1,325 | 0 | 16 | 308 (`create_invite`) | `crates/marquee-core/src/invites/service.rs` |
+| 1,067 | 1,053 | 14 | 10 | 254 (`grant_external_user_access`) | `crates/marquee-core/src/external_auth/grants.rs` |
+
+### 3.2 Largest Frontend Production Files
+
+| Total LOC | `<script>` LOC | File |
+|---:|---:|---|
+| 1,389 | 632 | `ui/src/views/settings/RequestsSettingsView.vue` |
+| 987 | 575 | `ui/src/components/shell/GlobalSearch.vue` |
+| 870 | 407 | `ui/src/components/library/MassEditModal.vue` |
+| 868 | 454 | `ui/src/views/discover/DiscoverView.vue` |
+| 855 | 646 | `ui/src/views/settings/AuthSettingsView.vue` |
+| 841 | 385 | `ui/src/views/media/MediaDetailView.vue` |
+| 804 | — | `ui/src/components/media/add-media/useAddMediaRouting.ts` |
+| 791 | 448 | `ui/src/views/dashboard/DashboardView.vue` |
+| 778 | 387 | `ui/src/views/settings/QualitySettingsView.vue` |
+| 771 | 397 | `ui/src/views/settings/SecuritySettingsView.vue` |
+| 755 | 401 | `ui/src/views/settings/SystemSettingsView.vue` |
+| 743 | 446 | `ui/src/views/library/LibraryView.vue` |
+
+### 3.3 Highest-Churn / Repeatedly Patched Files (Last 60 Commits)
+
+| Edits | Churn (+/-) | Fix/Security Commits | File | Patch Pattern |
+|---:|---|---:|---|---|
+| 9 | +1,023 / -155 | 4 | `ui/src/views/discover/DiscoverView.vue` | Carousels, hero click, bookmark overlap, watchlist, import lists |
+| 8 | +2,061 / -672 | 5 | `ui/src/views/settings/RequestsSettingsView.vue` | Rewritten repeatedly for requester scoping, Plex import, invites, RBAC |
+| 8 | +2,061 / -30 | 3 | `crates/marquee-server/src/routes/requests.rs` | New endpoints bolted on across 6 distinct domains |
+| 7 | +1,421 / -65 | 4 | `crates/marquee-core/src/acquisition/search/target_search.rs` | Query sanitization, language handling, season packs, delay profiles |
+| 6 | +1,910 / -31 | 2 | `crates/marquee-core/src/targets/crud.rs` | Default libraries, custom labels, routing/audit fixes |
+| 6 | +1,556 / -37 | 2 | `crates/marquee-core/src/targets/relocation.rs` | Seed relocation, delay profiles, empty directory pruning |
+| 6 | +1,451 / -42 | 3 | `crates/marquee-core/src/requests/policy.rs` | Policy boundaries, anti-escalation, quota enforcement |
+| 6 | +1,351 / -26 | 4 | `crates/marquee-core/src/invites/service.rs` | Repeated RBAC/anti-escalation hardening, Plex-targeted invites |
+| 6 | +1,177 / -110 | 4 | `crates/marquee-core/src/external_auth/grants.rs` | Plex Auth vs Media Server token isolation, discovery client ID, Home users |
+| 6 | +1,224 / -66 | 4 | `crates/marquee-server/src/routes/media_management.rs` | Bulk organize, naming, audit fixes |
+
+### 3.4 Oversized Test Files
+
+| LOC | Recent Edits | File |
+|---:|---:|---|
+| 6,322 | 8 | `crates/marquee-core/tests/integration/acquisition.rs` |
+| 4,555 | — | `crates/marquee-core/tests/integration/catalog_quality_targets.rs` |
+| 4,181 | 8 | `crates/marquee-core/tests/integration/services_and_read_models.rs` |
+| 3,501 | — | `crates/marquee-core/tests/integration/scanner_and_importer.rs` |
+| 3,379 | — | `crates/marquee-server/tests/integration/arr_v3_ecosystem.rs` |
+| 2,613 | 10 | `crates/marquee-core/tests/integration/requests_and_watchlist.rs` |
+| 1,832 | 8 | `ui/src/__tests__/library-view.spec.ts` |
+| 1,832 | — | `ui/src/__tests__/media-detail-view.spec.ts` |
+
+---
+
+## 4. Detailed Stage-by-Stage Plan
+
+### Stage 1A — Requests & Policies (Backend) — ✅ Completed
+**Completed Changes:**
+- Split `crates/marquee-server/src/routes/requests.rs` (2,031 L) into `crates/marquee-server/src/routes/requests/`: `mod.rs` (122 L), `dto.rs` (729 L), `handlers.rs` (409 L), `policies.rs` (366 L), `account_links.rs` (259 L), `watchlist.rs` (158 L), `invites.rs` (113 L).
+- Extracted `crates/marquee-core/src/requests/options.rs` (328 L) out of `service.rs` (reduced from 1,538 L → 1,301 L).
+- Deduplicated `validate_and_dedup_role_grants` / `validate_and_dedup_user_overrides`, `update_settings` quota checks, `update_request_seasons_status_tx`, `validate_target_library_tx`, and extracted `ensure_actor_can_grant_policy_privileges` (ready for Stage 1B).
+
+**Bugs & Performance Issues Fixed:**
+- [x] **N+1 query explosion in `list_user_policies` (`policy.rs`):** Replaced per-user `load_principal_conn` + `compute_user_quota_conn` loop (~6N queries) with O(1) batched `ReadDb` queries sharing the pure `compute_quota_usage_from_recent` helper.
+- [x] **Double full-table scan in `GET /requests/summary` (`service.rs`):** Replaced two full-row `media_requests` scans with a single `select_only((status, user_id))` query in `summary_with_mine`.
+- [x] **Multi-target Series/Anime availability bug (`options.rs` & `service.rs`):** Replaced `.find(...)` / `.one(tx)` with checking **all** `version_targets` matching `quality_profile_id` so availability on a secondary target is accurately detected and blocks duplicate requests.
+- [x] **Swallowed error & missing concurrency guard in `fulfill.rs`:** Propagated `?` from `sync_seasons_and_episodes` instead of `let _ = ...`; added `marquee:req:id:{id}` advisory lock and status guard in both step 4 and the `Failed` catch-all so concurrently cancelled/declined requests cannot be resurrected or overwritten.
+- [x] **Unreset season status in `retry_request` (`service.rs`):** Reset `media_request_seasons.status` back to `Approved` alongside the parent request.
+- [x] **Missing link guard on `POST /account/mdblist/sync` (`account_links.rs`):** Now checks `link.linked` and returns `400 Bad Request` if MDBList is not linked.
+- [x] **Coverage:** Added `stage1a_multi_target_availability_batched_policies_and_summary_parity`; verified 11/11 core tests, HTTP RBAC/CSRF tests, 3/3 OpenAPI tests, and `cargo clippy --tests -- -D warnings`.
+
+---
+
+### Stage 1B — Invites & Plex Onboarding (Backend) — ✅ Completed
+**Completed Changes:**
+- Split `crates/marquee-core/src/invites/service.rs` (1,325 L) into `service.rs` (678 L, management & preview) + `redeem.rs` (690 L, local & Plex redemption).
+- Split `crates/marquee-core/src/external_auth/grants.rs` (1,067 L) into `discovery.rs` (658 L, Plex/Jellyfin user discovery & persisted credentials) + `grants.rs` (392 L, grant/reassign/revoke access).
+- Unified anti-escalation across `requests::policy` and `invites` via `ensure_actor_can_grant_policy_privileges` + `actor_can_manage_invite_privileges`; deduplicated `upsert_setting_tx` and `ensure_not_last_admin_if_sole_identity_tx`.
+
+**Bugs & Performance Issues Fixed:**
+- [x] **RBAC anti-escalation gap in `revoke_invite` (`invites/service.rs`):** Previously only checked role permissions and skipped `auto_approve` / `unlimited` quota overrides; now enforces full privilege ceiling consistently across `list_invites`, `create_invite`, and `revoke_invite`.
+- [x] **OAuth token leak on external identity reassignment (`external_auth/grants.rs`):** Reassigning a `user_identities` row from User A to User B via `mode: "link"` now clears `access_token_enc` and `token_updated_at` so User B never inherits User A's encrypted Plex OAuth token.
+- [x] **Per-invite PostgreSQL advisory locks (`invites/service.rs` & `invites/redeem.rs`):** Added `marquee:invite:{id}` advisory locking in `consume_invite_slot_tx` (with re-read) and `revoke_invite` to serialize concurrent redemptions/revocations.
+- [x] **Explicit `updated_at` on Plex-targeted local invite signup (`invites/redeem.rs`):** Set `updated_at: Set(now)` and `token_updated_at: Set(None)` consistently with `plex_invite_poll`.
+- [x] **Batched Plex discovery credential read (`external_auth/discovery.rs`):** Replaced 3 separate `settings::find_by_id` queries with a single `IN (...)` query.
+- [x] **Coverage:** Added `stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_token`; verified 12/12 core requests/invites tests, HTTP tests, unit tests, and `cargo clippy --tests -- -D warnings`.
+
+#### Stage 1 Spiderweb Follow-Up Notes (Cross-Cutting Callers to Review in Later Stages)
+Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,grants}`, and `routes/requests/` that touches Stage 1 tables/invariants:
+- **`crates/marquee-core/src/watchlist/mdblist_sync.rs`** *(6 hits)* & **`plex_sync.rs`** *(11 hits)* & **`service.rs`** *(5 hits)*:
+  - `mdblist_sync.rs:515` runs an N+1 `media_requests::find().one()` per watchlisted item (whereas `plex_sync.rs:559` batches with `is_in(tmdb_ints)`). Worth batching and aligning with `plex_sync.rs`.
+- **`crates/marquee-core/src/external_auth/plex.rs`** *(4 hits)* vs **`invites/redeem.rs`**:
+  - Both duplicate Plex OAuth PIN start / poll / `/api/v2/user` HTTP plumbing (`with_plex_headers`, `PlexPinResponseBody`, `PlexPinPollBody`, `PlexUser`). Good candidate to extract a small shared `external_auth/plex_oauth.rs` helper.
+- **`crates/marquee-core/src/targets/relocation.rs`** *(5 hits — review in **Stage 4**)*:
+  - Updates `media_requests.version_target_id` / `target_library_id` on target replacement, but swallows `let _ = reconcile_requests_for_target_tx(...)` at line 712 and does not publish `DomainEvent::RequestUpdated` for reconciled requests.
+- **`crates/marquee-core/src/read_models/discover_lookup.rs`** *(8 hits — review in **Stage 6**)*:
+  - Directly queries `media_requests` for Discover card request badges; verify multi-target availability & status precedence match `requests/options.rs`.
+- **`crates/marquee-server/src/routes/auth.rs`** *(4 hits)*:
+  - Hosts public invite redemption (`/auth/invites/{code}*`) and Plex/Jellyfin user grant routes; keep in sync with `routes/requests/invites.rs` and `external_auth/{discovery,grants}`.
+- **`crates/marquee-core/src/iam/roles.rs`** *(4 hits)*, **`catalog/merge.rs`** *(3 hits)*, **`scanner/target_scan.rs`** *(2 hits)*, **`importer/import_flow.rs`** *(1 hit)*:
+  - Cleanly cascade/reconcile `media_requests` and `role_request_*` on role/media lifecycle events; double-check during Stage 6.
+
+---
+
+### Stage 2 — Requests & Auth Settings (Frontend) — ✅ Completed
+**Completed Changes:**
+- Decomposed `ui/src/views/settings/RequestsSettingsView.vue` (1,389 L → 451 L) into:
+  - `ui/src/components/settings/requests/policyHelpers.ts` (149 L)
+  - `ui/src/components/settings/requests/RequesterUsersTab.vue` (356 L)
+  - `ui/src/components/settings/requests/RequestDefaultsAndRolesTab.vue` (233 L)
+  - `ui/src/components/settings/requests/AddRequesterUserModal.vue` (241 L)
+  - `ui/src/components/settings/requests/RolePolicyEditorModal.vue` (129 L)
+  - `ui/src/components/settings/requests/UserRequestPolicyModal.vue` (190 L)
+- Extracted `ui/src/components/settings/auth/useAuthSettings.ts` (710 L) out of `ui/src/views/settings/AuthSettingsView.vue` (855 L → 319 L).
+
+**Bugs & Performance Issues Fixed:**
+- [x] **5× redundant `summarizeEffectiveProfiles` per user row (`RequesterUsersTab.vue`):** Precomputed once per visible user via `effectiveProfilesByUserId` computed map instead of rebuilding Maps/Arrays 5× per row per render.
+- [x] **Partial-failure lockup in `AddRequesterUserModal.vue`:** When `createUser` succeeds but `putUserRequestPolicy` fails, the modal now closes, refreshes the roster, and surfaces a clear warning instead of leaving the user stuck on a duplicate-username error.
+- [x] **Missing `:disabled="!canEditSettings"` on Global Request Defaults checkboxes (`RequestDefaultsAndRolesTab.vue`):** All 4 checkboxes now honor `canEditSettings`.
+- [x] **Missing write-permission guards on Edit Access / Edit Policy buttons (`RequesterUsersTab.vue` & `RequestDefaultsAndRolesTab.vue`):** Now gated by `canWritePolicies`.
+- [x] **Missing failed-save rollback in `handleSaveOidc` / `handleSaveForward` (`useAuthSettings.ts`):** Now snapshots and restores prior `form` state if `save()` fails, matching `handleSavePlex` and `confirmRemoveSso`.
+- [x] **Verification:** `npm run typecheck` (all 3 tsconfigs) passed with 0 errors; **33/33** Vitest tests passed (`requests-and-watchlist.spec.ts`, `settings-system-and-security.spec.ts`, `confirm-dialogs.spec.ts`).
+
+#### Stage 2 Spiderweb Follow-Up Notes
+- **`ui/src/components/settings/auth/SsoProviderModal.vue`** (736 L) and **`PlexAuthModal.vue`** (~580 L): Still fairly large modals; worth revisiting in Stage 8 if needed.
+- **`ui/src/views/settings/MetadataSettingsView.vue` / `TmdbConfigModal.vue`:** Vitest run noted an unrelated pre-existing prop warning (`initialBaseUrl` undefined on `TmdbConfigModal`) — keep in mind for later UI polish.
+
+---
+
+### Stage 3 — Acquisition CDH (`cdh/cycle.rs`) — ✅ Completed
+**Completed Changes:**
+- Split `crates/marquee-core/src/acquisition/cdh/cycle.rs` (4,037 L) into 6 focused files under `crates/marquee-core/src/acquisition/cdh/`:
+  - `cycle.rs` (597 L — main `process_completed_downloads` orchestrator)
+  - `polling.rs` (284 L — queue polling, external ID matching, vanish grace)
+  - `hygiene.rs` (314 L — stall/slow classification, active torrent hygiene, packed archive handling)
+  - `transitions.rs` (664 L — CAS state transitions, sibling checks, unified failed removal, claim heartbeats, unpack wait, import retry, fallback search)
+  - `import_exec.rs` (657 L — pre-import relocation helper, output discovery, import loop, post-import seeding/cross-seed)
+  - `cycle_tests.rs` (1,584 L — all 13 unit tests)
+
+**Inefficiencies & Cleanup Items Fixed:**
+- [x] **Eliminated 8× copy-pasted failed-download client removal block (`transitions.rs`):** Unified into `try_remove_failed_from_client` enforcing Read-Only Safe Mode, `remove_failed`, and sibling protection in one place, and reusing an already-built `DownloadClient` adapter where available.
+- [x] **Optimized `has_non_terminal_sibling_for_external_id` (`transitions.rs`):** Switched from loading full `tracked_downloads::Model` rows to `select_only().column(Column::ExternalId)`.
+- [x] **Optimized `record_client_poll_status` (`polling.rs`):** Replaced 2-query `find_by_id` + `update` with a single `update_many`.
+- [x] **Extracted `maybe_relocate_before_import` and `heartbeat_and_release_claims` (`import_exec.rs`, `transitions.rs`):** Removed duplicated heartbeat transactions inside the multi-file import loop.
+- [x] **Verification:** **13/13** CDH unit tests passed, **25/25** acquisition integration tests passed, and `cargo clippy -p marquee-core --tests -- -D warnings` passed with 0 warnings.
+
+#### Stage 3 Spiderweb Follow-Up Notes
+- **`crates/marquee-core/src/acquisition/cdh/manual_import.rs`** (~950 L) & **`queue.rs`** (~800 L): Share `tracked_downloads` transition/sibling helpers (`transition_simple`, `has_non_terminal_sibling_for_external_id`); worth checking if manual-import cleanup can also reuse `try_remove_failed_from_client`.
+- **`crates/marquee-core/src/acquisition/cdh/transitions.rs::try_trigger_fallback_search`:** Calls `auto_search_and_grab_detailed` and updates `pending_delayed_grabs.fallback_triggered`; cross-check with Stage 4 (`target_search.rs` + delay profiles).
+
+---
+
+### Stage 4 — Acquisition Search, Delay Profiles, Target CRUD & Relocation
+**Target Files:**
+- `crates/marquee-core/src/acquisition/search/target_search.rs` (1,356 L)
+- `crates/marquee-core/src/targets/crud.rs` (1,879 L)
+- `crates/marquee-core/src/targets/relocation.rs` (1,519 L)
+- `crates/marquee-domain/src/routing.rs` (1,416 L)
+
+**Planned Structure:**
+- Split `target_search.rs` into query building/sanitization, candidate scoring/filtering, and delay-hold evaluation.
+- Split `targets/crud.rs` (`bulk_update_targets` is 283 L) into single-target CRUD vs bulk operations vs default-library resolution.
+- Split `targets/relocation.rs` (`transfer_target_files_on_disk` is 311 L) into planning/conflict detection, disk transfer/pruning, and DB commit/reconciliation.
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Audit repeated search query patches (punctuation sanitization, language tags, season packs, indexer capability filtering) to ensure a single clean pipeline instead of stacked special-cases.
+- [ ] Audit delay profile hold/release logic and routing rule evaluation for edge cases when libraries/profiles change mid-hold.
+- [ ] Audit directory pruning in `relocation.rs` for symlink/root-folder boundary safety (never prune library root).
+
+---
+
+### Stage 5 — Arr v3 Compatibility Bridge (`marquee-arr-v3/src/activity.rs`)
+**Target Files:**
+- `crates/marquee-arr-v3/src/activity.rs` (3,216 L, 55 fns, 607 L `run_command`)
+
+**Planned Structure:**
+- Convert `activity.rs` into `crates/marquee-arr-v3/src/activity/`:
+  - `mod.rs` (shared scope/visibility helpers)
+  - `commands.rs` (split `run_command` dispatch by command family)
+  - `queue.rs` (queue listing, details, synthetic IDs, delete/bulk delete)
+  - `history.rs` (history projection & event flattening)
+  - `manual_import.rs` / `wanted.rs` / `blocklist.rs` (as applicable per file sections)
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Verify strict `AGENTS.md` invariant: zero direct SeaORM queries in `marquee-arr-v3` (everything delegates to `marquee-core`).
+- [ ] Audit scope isolation (`Radarr` vs `Sonarr` vs `/arr/library/{library_id}`) across commands, queue, and history so scoped clients cannot leak or mutate out-of-scope items.
+- [ ] Verify `arr_v3_ecosystem.rs` integration tests pass cleanly.
+
+---
+
+### Stage 6 — Catalog Refresh, Library Scanner & Browse Read Models
+**Target Files:**
+- `crates/marquee-core/src/catalog/refresh.rs` (1,684 L — 1,100 L `refresh_or_rematch_inner`)
+- `crates/marquee-core/src/read_models/browse.rs` (1,534 L — 761 L `browse`)
+- `crates/marquee-core/src/scanner/library_scan.rs` (2,343 L)
+- `crates/marquee-core/src/catalog/media_items.rs` (1,581 L)
+- `crates/marquee-server/src/routes/media/catalog.rs` (1,501 L)
+
+**Planned Structure:**
+- Break `refresh_or_rematch_inner` (1,100 L) into distinct, testable phases: metadata fetch, movie/series/season/episode diff & upsert, artwork/alias sync, post-refresh hooks.
+- Break `browse` (761 L) into filter SQL builder, sort/pagination, facet aggregation, and DTO projection.
+- Split `library_scan.rs` into filesystem discovery, match resolution, and DB reconciliation/cleanup.
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Verify `refresh_or_rematch_inner` never holds a DB write transaction while fetching external metadata/artwork.
+- [ ] Check SQLite + PostgreSQL query parity and index usage in `browse.rs` (avoid N+1 queries or full-table scans on facets).
+- [ ] Audit `routes/media/catalog.rs` (`request_media` is 253 L) to ensure business logic lives in `marquee-core`, not the HTTP handler.
+
+---
+
+### Stage 7 — Integrations Monoliths
+**Target Files:**
+- `crates/marquee-integrations/src/metadata/tmdb.rs` (2,562 L)
+- `crates/marquee-integrations/src/quality_sync/sync.rs` (2,431 L) & `crates/marquee-core/src/quality/sync.rs` (1,728 L)
+- `crates/marquee-integrations/src/metadata/anime.rs` (1,757 L)
+- `crates/marquee-integrations/src/indexers/client.rs` (1,638 L)
+- `crates/marquee-integrations/src/downloads/mod.rs` (1,439 L)
+
+**Planned Structure:**
+- Split `tmdb.rs` into `tmdb/{mod.rs, dto.rs, movies.rs, tv.rs, discover.rs}`.
+- Split `quality_sync/sync.rs` into fetch/cache, parser/validator, and mapper modules.
+- Split `indexers/client.rs` into capability cache, query builder, and response parser (Torznab/Newznab).
+- Split `downloads/mod.rs` into trait definitions vs payload/magnet/torrent resolution helpers.
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Verify `HttpResilience` (timeouts, retries, rate limits, circuit breakers) is consistently applied everywhere.
+- [ ] Audit `downloads/mod.rs` torrent payload resolution & proxy handling for SSRF/size limits and error handling.
+- [ ] Audit `anime.rs` episode correlation edge cases (specials, absolute numbering, multi-cour splits).
+
+---
+
+### Stage 8 — Remaining Frontend Monoliths
+**Target Files:**
+- `ui/src/components/shell/GlobalSearch.vue` (987 L)
+- `ui/src/components/library/MassEditModal.vue` (870 L)
+- `ui/src/views/discover/DiscoverView.vue` (868 L)
+- `ui/src/views/media/MediaDetailView.vue` (841 L)
+- `ui/src/components/media/add-media/useAddMediaRouting.ts` (804 L)
+- `ui/src/views/dashboard/DashboardView.vue` (791 L)
+
+**Planned Structure:**
+- `GlobalSearch.vue`: extract `useGlobalSearch.ts` composable + `GlobalSearchResultsDropdown.vue`.
+- `MassEditModal.vue`: extract routing reconciliation preview/logic into `useMassEditRouting.ts` + `MassEditRoutingPreview.vue`.
+- `DiscoverView.vue`: extract carousel sections, hero banner, and import-list controls into `ui/src/components/discover/`.
+- `useAddMediaRouting.ts`: split pure routing preview calculations from reactive form/override state.
+- `MediaDetailView.vue` & `DashboardView.vue`: extract data-loading/action composables so the views focus on layout orchestration.
+
+**Deep Review & Bug-Hunting Checklist:**
+- [ ] Audit race conditions on fast typing / route transitions (`GlobalSearch.vue`, `DiscoverView.vue`).
+- [ ] Verify mobile responsiveness (`390px` & `768px`) and keyboard/focus accessibility.
+
+---
+
+### Stage 9 — Oversized Integration Test Suites
+**Target Files:**
+- `crates/marquee-core/tests/integration/acquisition.rs` (6,322 L)
+- `crates/marquee-core/tests/integration/catalog_quality_targets.rs` (4,555 L)
+- `crates/marquee-core/tests/integration/services_and_read_models.rs` (4,181 L)
+- `crates/marquee-core/tests/integration/scanner_and_importer.rs` (3,501 L)
+- `crates/marquee-server/tests/integration/arr_v3_ecosystem.rs` (3,379 L)
+- `crates/marquee-core/tests/integration/requests_and_watchlist.rs` (2,613 L)
+- `ui/src/__tests__/library-view.spec.ts` (1,832 L) & `media-detail-view.spec.ts` (1,832 L)
+
+**Planned Approach:**
+- Split each multi-thousand-line integration file into focused domain test files sharing common harness/fixtures (keeping test compile times fast by staying within the existing integration test binary targets rather than spawning dozens of new binaries).
+- Deduplicate repeated test setup helpers where appropriate.
