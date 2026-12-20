@@ -152,6 +152,7 @@ const heroMedia = computed<MediaItemDetailResponse | null>(() => {
     genres: d.genres.map((name, idx) => ({ id: String(idx), name })),
     external_ids: externalIds,
     aliases: [],
+    ratings: [],
     credits: mappedCredits.value,
     movie_details:
       d.media_type === 'movie'

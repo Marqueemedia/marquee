@@ -630,7 +630,7 @@ impl WatchlistService {
         created_count
     }
 
-    async fn default_granted_profile_id(
+    pub(super) async fn default_granted_profile_id(
         &self,
         principal: &crate::auth::AuthPrincipal,
         media_type: MediaType,

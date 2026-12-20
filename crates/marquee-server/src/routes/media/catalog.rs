@@ -264,6 +264,29 @@ impl From<MediaItemSummary> for MediaItemSummaryResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct MediaRatingResponse {
+    pub source: marquee_domain::RatingSource,
+    pub score: f64,
+    pub normalized_score: i32,
+    pub votes: Option<i32>,
+    pub url: Option<String>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+impl From<marquee_core::MediaRatingView> for MediaRatingResponse {
+    fn from(v: marquee_core::MediaRatingView) -> Self {
+        Self {
+            source: v.source,
+            score: v.score,
+            normalized_score: v.normalized_score,
+            votes: v.votes,
+            url: v.url,
+            fetched_at: v.fetched_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct MediaItemDetailResponse {
     pub id: MediaItemId,
     pub media_type: MediaType,
@@ -289,6 +312,7 @@ pub struct MediaItemDetailResponse {
     pub external_ids: Vec<ExternalIdDto>,
     pub aliases: Vec<MediaAliasDto>,
     pub genres: Vec<GenreResponse>,
+    pub ratings: Vec<MediaRatingResponse>,
     pub credits: Vec<MediaCreditResponse>,
     pub seasons: Vec<SeasonWithEpisodesResponse>,
     pub created_at: DateTime<Utc>,
@@ -322,6 +346,7 @@ impl From<MediaItemDetail> for MediaItemDetailResponse {
             external_ids: v.external_ids.into_iter().map(Into::into).collect(),
             aliases: v.aliases.into_iter().map(Into::into).collect(),
             genres: v.genres.into_iter().map(Into::into).collect(),
+            ratings: v.ratings.into_iter().map(Into::into).collect(),
             credits: v.credits.into_iter().map(Into::into).collect(),
             seasons: v.seasons.into_iter().map(Into::into).collect(),
             created_at: v.created_at,

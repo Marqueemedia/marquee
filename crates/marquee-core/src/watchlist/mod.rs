@@ -1,4 +1,5 @@
 mod jobs;
+mod mdblist_sync;
 mod plex_sync;
 mod service;
 mod types;
@@ -6,6 +7,10 @@ mod types;
 use std::sync::Arc;
 
 pub use jobs::PlexWatchlistSyncJobHandler;
+pub use mdblist_sync::{
+    JOB_MDBLIST_WATCHLIST_SYNC, MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult,
+    MdbListWatchlistSyncJobHandler, MdbListWatchlistSyncUserResult,
+};
 pub use types::{
     AddWatchlistItemInput, PlexWatchlistSyncBatchResult, PlexWatchlistSyncUserResult,
     WatchlistItemView,

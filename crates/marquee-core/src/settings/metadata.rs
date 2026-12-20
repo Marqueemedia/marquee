@@ -10,9 +10,10 @@ use marquee_db::entities::http_metadata_cache;
 use marquee_domain::EpisodeOrdering;
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use marquee_integrations::metadata::{
-    AnimeClient, DEFAULT_IMDB_RATINGS_URL, DEFAULT_TMDB_BASE_URL, DEFAULT_TVDB_BASE_URL,
-    ImdbRatingsClient, ImdbRatingsSyncResult, TmdbClient, TmdbPreferences, TmdbTestOutcome,
-    TvMazeClient, TvdbClient, TvdbTestOutcome,
+    AnimeClient, DEFAULT_IMDB_RATINGS_URL, DEFAULT_MDBLIST_BASE_URL, DEFAULT_TMDB_BASE_URL,
+    DEFAULT_TVDB_BASE_URL, ImdbRatingsClient, ImdbRatingsSyncResult, MdbListClient,
+    MdbListTestOutcome, TmdbClient, TmdbPreferences, TmdbTestOutcome, TvMazeClient, TvdbClient,
+    TvdbTestOutcome,
 };
 
 use crate::error::CoreError;
@@ -59,6 +60,10 @@ impl SettingsService {
                 .is_some_and(|s| !s.trim().is_empty()),
             has_tvdb_pin: secrets
                 .tvdb_pin
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_mdblist_api_key: secrets
+                .mdblist_api_key
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
         })
@@ -115,6 +120,15 @@ impl SettingsService {
             input.settings.tvdb_base_url =
                 validate_clean_url(&input.settings.tvdb_base_url, "tvdb_base_url")?;
         }
+        input.settings.mdblist_base_url = input.settings.mdblist_base_url.trim().to_string();
+        if !input.settings.mdblist_base_url.is_empty() {
+            input.settings.mdblist_base_url =
+                validate_clean_url(&input.settings.mdblist_base_url, "mdblist_base_url")?;
+        }
+        input.settings.mdblist_daily_request_budget =
+            input.settings.mdblist_daily_request_budget.clamp(50, 50_000);
+        input.settings.mdblist_ratings_ttl_days =
+            input.settings.mdblist_ratings_ttl_days.clamp(1, 90);
 
         let prev = self.get_metadata().await?;
         let mut secrets = self.get_metadata_secrets().await?;
@@ -170,6 +184,29 @@ impl SettingsService {
             ));
         }
 
+        let prev_mdblist_effective = if prev.settings.mdblist_base_url.trim().is_empty() {
+            DEFAULT_MDBLIST_BASE_URL
+        } else {
+            prev.settings.mdblist_base_url.trim()
+        };
+        let next_mdblist_effective = if input.settings.mdblist_base_url.is_empty() {
+            DEFAULT_MDBLIST_BASE_URL
+        } else {
+            input.settings.mdblist_base_url.as_str()
+        };
+        if input.mdblist_api_key.is_none()
+            && secrets
+                .mdblist_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !same_url_origin(prev_mdblist_effective, next_mdblist_effective)
+        {
+            return Err(CoreError::validation(
+                "Changing mdblist_base_url origin requires providing a new mdblist_api_key or clearing it explicitly",
+                Some("mdblist_api_key"),
+            ));
+        }
+
         let mut secrets_changed = false;
         if let Some(raw) = input.tmdb_api_key {
             let trimmed = raw.trim().to_string();
@@ -184,6 +221,11 @@ impl SettingsService {
         if let Some(raw) = input.tvdb_pin {
             let trimmed = raw.trim().to_string();
             secrets.tvdb_pin = (!trimmed.is_empty()).then_some(trimmed);
+            secrets_changed = true;
+        }
+        if let Some(raw) = input.mdblist_api_key {
+            let trimmed = raw.trim().to_string();
+            secrets.mdblist_api_key = (!trimmed.is_empty()).then_some(trimmed);
             secrets_changed = true;
         }
         if secrets_changed {
@@ -216,7 +258,82 @@ impl SettingsService {
                 .tvdb_pin
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
+            has_mdblist_api_key: secrets
+                .mdblist_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
         })
+    }
+
+    pub async fn mdblist_client(&self) -> Result<MdbListClient, CoreError> {
+        self.mdblist_client_with_key(None).await
+    }
+
+    pub async fn mdblist_client_with_key(
+        &self,
+        override_api_key: Option<&str>,
+    ) -> Result<MdbListClient, CoreError> {
+        let meta = self.get_metadata().await?;
+        let key = match override_api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => k.to_string(),
+            None => {
+                let secrets = self.get_metadata_secrets().await?;
+                secrets.mdblist_api_key.clone().ok_or_else(|| {
+                    CoreError::validation(
+                        "MDBList API key is not configured",
+                        Some("mdblist_api_key"),
+                    )
+                })?
+            }
+        };
+        MdbListClient::new(
+            self.http.clone(),
+            meta.settings.mdblist_base_url.trim(),
+            SecretString::from(key),
+        )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
+        .map_err(|e| CoreError::validation(e.to_string(), Some("mdblist_api_key")))
+    }
+
+    pub async fn test_mdblist_with_url(
+        &self,
+        override_api_key: Option<&str>,
+        override_base_url: Option<&str>,
+    ) -> Result<MdbListTestOutcome, CoreError> {
+        let meta = self.get_metadata().await?;
+        let secrets = self.get_metadata_secrets().await?;
+        let explicit_key = override_api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let using_saved_secret = explicit_key.is_none();
+        let key = explicit_key
+            .or(secrets.mdblist_api_key.clone())
+            .ok_or_else(|| {
+                CoreError::validation("MDBList API key is not configured", Some("mdblist_api_key"))
+            })?;
+        let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
+        if using_saved_secret && let Some(candidate_url) = override_url {
+            let saved_effective = if meta.settings.mdblist_base_url.trim().is_empty() {
+                DEFAULT_MDBLIST_BASE_URL
+            } else {
+                meta.settings.mdblist_base_url.trim()
+            };
+            if !same_url_origin(candidate_url, saved_effective) {
+                return Err(CoreError::validation(
+                    "Refusing to send stored MDBList API key to a different base URL origin; provide api_key explicitly",
+                    Some("mdblist_base_url"),
+                ));
+            }
+        }
+        let base_url = override_url.unwrap_or(meta.settings.mdblist_base_url.trim());
+        let client = MdbListClient::new(self.http.clone(), base_url, SecretString::from(key))
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
+            .map_err(|e| CoreError::validation(e.to_string(), Some("mdblist_api_key")))?;
+        client
+            .test_connection()
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
     }
 
     pub async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
@@ -790,6 +907,7 @@ mod tests {
                 tmdb_api_key: None,
                 tvdb_api_key: None,
                 tvdb_pin: None,
+                mdblist_api_key: None,
             })
             .await
             .unwrap();

@@ -8,13 +8,15 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::jobs::{DEDUP_ANIME_MAPPING_SYNC, DEDUP_IMDB_RATINGS_SYNC};
+use marquee_core::jobs::{
+    DEDUP_ANIME_MAPPING_SYNC, DEDUP_IMDB_RATINGS_SYNC, DEDUP_MDBLIST_RATINGS_SYNC,
+};
 use marquee_core::{
-    EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, MetadataSettings,
-    MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
+    EnqueueJobRequest, JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, JOB_MDBLIST_RATINGS_SYNC,
+    MetadataSettings, MetadataSettingsView, TvMazeTestOutcome, UpdateMetadataSettingsInput,
 };
 use marquee_domain::QueueClass;
-use marquee_integrations::{TmdbTestOutcome, TvdbTestOutcome};
+use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TvdbTestOutcome};
 
 use super::default_true_dto;
 use crate::error::{ApiError, ErrorEnvelope};
@@ -34,9 +36,14 @@ pub struct MetadataSettingsResponse {
     pub tvmaze_enabled: bool,
     pub tmdb_base_url: String,
     pub tvdb_base_url: String,
+    pub mdblist_base_url: String,
+    pub mdblist_ratings_sync_enabled: bool,
+    pub mdblist_daily_request_budget: i32,
+    pub mdblist_ratings_ttl_days: i32,
     pub has_tmdb_api_key: bool,
     pub has_tvdb_api_key: bool,
     pub has_tvdb_pin: bool,
+    pub has_mdblist_api_key: bool,
 }
 
 impl From<MetadataSettingsView> for MetadataSettingsResponse {
@@ -52,11 +59,24 @@ impl From<MetadataSettingsView> for MetadataSettingsResponse {
             tvmaze_enabled: v.settings.tvmaze_enabled,
             tmdb_base_url: v.settings.tmdb_base_url,
             tvdb_base_url: v.settings.tvdb_base_url,
+            mdblist_base_url: v.settings.mdblist_base_url,
+            mdblist_ratings_sync_enabled: v.settings.mdblist_ratings_sync_enabled,
+            mdblist_daily_request_budget: v.settings.mdblist_daily_request_budget,
+            mdblist_ratings_ttl_days: v.settings.mdblist_ratings_ttl_days,
             has_tmdb_api_key: v.has_tmdb_api_key,
             has_tvdb_api_key: v.has_tvdb_api_key,
             has_tvdb_pin: v.has_tvdb_pin,
+            has_mdblist_api_key: v.has_mdblist_api_key,
         }
     }
+}
+
+fn default_mdblist_budget_dto() -> i32 {
+    500
+}
+
+fn default_mdblist_ttl_dto() -> i32 {
+    14
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -75,12 +95,22 @@ pub struct UpdateMetadataSettingsBody {
     pub tmdb_base_url: String,
     #[serde(default)]
     pub tvdb_base_url: String,
+    #[serde(default)]
+    pub mdblist_base_url: String,
+    #[serde(default)]
+    pub mdblist_ratings_sync_enabled: bool,
+    #[serde(default = "default_mdblist_budget_dto")]
+    pub mdblist_daily_request_budget: i32,
+    #[serde(default = "default_mdblist_ttl_dto")]
+    pub mdblist_ratings_ttl_days: i32,
     #[schema(value_type = Option<String>)]
     pub tmdb_api_key: Option<SecretString>,
     #[schema(value_type = Option<String>)]
     pub tvdb_api_key: Option<SecretString>,
     #[schema(value_type = Option<String>)]
     pub tvdb_pin: Option<SecretString>,
+    #[schema(value_type = Option<String>)]
+    pub mdblist_api_key: Option<SecretString>,
 }
 
 impl fmt::Debug for UpdateMetadataSettingsBody {
@@ -99,6 +129,11 @@ impl fmt::Debug for UpdateMetadataSettingsBody {
                 &self.tvdb_api_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("tvdb_pin", &self.tvdb_pin.as_ref().map(|_| "[REDACTED]"))
+            .field("mdblist_base_url", &self.mdblist_base_url)
+            .field(
+                "mdblist_api_key",
+                &self.mdblist_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -187,6 +222,7 @@ async fn update_metadata(
     let tmdb_key_updated = body.tmdb_api_key.is_some();
     let tvdb_key_updated = body.tvdb_api_key.is_some();
     let tvdb_pin_updated = body.tvdb_pin.is_some();
+    let mdblist_key_updated = body.mdblist_api_key.is_some();
     let updated = state
         .runtime
         .settings
@@ -202,10 +238,15 @@ async fn update_metadata(
                 tvmaze_enabled: body.tvmaze_enabled,
                 tmdb_base_url: body.tmdb_base_url,
                 tvdb_base_url: body.tvdb_base_url,
+                mdblist_base_url: body.mdblist_base_url,
+                mdblist_ratings_sync_enabled: body.mdblist_ratings_sync_enabled,
+                mdblist_daily_request_budget: body.mdblist_daily_request_budget,
+                mdblist_ratings_ttl_days: body.mdblist_ratings_ttl_days,
             },
             tmdb_api_key: body.tmdb_api_key.map(|s| s.expose_secret().to_string()),
             tvdb_api_key: body.tvdb_api_key.map(|s| s.expose_secret().to_string()),
             tvdb_pin: body.tvdb_pin.map(|s| s.expose_secret().to_string()),
+            mdblist_api_key: body.mdblist_api_key.map(|s| s.expose_secret().to_string()),
         })
         .await?;
     state
@@ -217,10 +258,13 @@ async fn update_metadata(
             json!({
                 "tmdb_base_url": updated.settings.tmdb_base_url,
                 "tvdb_base_url": updated.settings.tvdb_base_url,
+                "mdblist_base_url": updated.settings.mdblist_base_url,
                 "tmdb_key_updated": tmdb_key_updated,
                 "tvdb_key_updated": tvdb_key_updated,
                 "tvdb_pin_updated": tvdb_pin_updated,
+                "mdblist_key_updated": mdblist_key_updated,
                 "tvmaze_enabled": updated.settings.tvmaze_enabled,
+                "mdblist_ratings_sync_enabled": updated.settings.mdblist_ratings_sync_enabled,
             }),
         )
         .await;
@@ -364,12 +408,74 @@ async fn trigger_imdb_ratings_sync(
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
 }
 
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/mdblist/test",
+    tag = "Settings",
+    request_body = Option<TestTmdbBody>,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "MDBList connection test succeeded", body = MdbListTestOutcome),
+        (status = 503, description = "MDBList unreachable or invalid key", body = ErrorEnvelope)
+    )
+)]
+async fn test_mdblist(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    body: Option<Json<Option<TestTmdbBody>>>,
+) -> Result<Json<MdbListTestOutcome>, ApiError> {
+    principal.require_permission("system.settings")?;
+    let (override_key, override_url) = match body {
+        Some(Json(Some(b))) => (
+            b.api_key.map(|s| s.expose_secret().to_string()),
+            b.base_url,
+        ),
+        _ => (None, None),
+    };
+    let res = state
+        .runtime
+        .settings
+        .test_mdblist_with_url(override_key.as_deref(), override_url.as_deref())
+        .await?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/settings/metadata/mdblist-ratings/sync",
+    tag = "Settings",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "MDBList aggregated ratings sync job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_mdblist_ratings_sync(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    principal.require_permission("system.settings")?;
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_MDBLIST_RATINGS_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(DEDUP_MDBLIST_RATINGS_SYNC.to_string()),
+            priority: 5,
+            payload: json!({}),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_metadata, update_metadata))
         .routes(routes!(test_tmdb))
         .routes(routes!(test_tvdb))
         .routes(routes!(test_tvmaze))
+        .routes(routes!(test_mdblist))
         .routes(routes!(trigger_anime_mapping_sync))
         .routes(routes!(trigger_imdb_ratings_sync))
+        .routes(routes!(trigger_mdblist_ratings_sync))
 }

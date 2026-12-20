@@ -3707,6 +3707,7 @@ async fn catalog_audit_rematch_collection_unlink_and_job_handlers() {
             tmdb_api_key: Some("test-key".to_string()),
             tvdb_api_key: None,
             tvdb_pin: None,
+            mdblist_api_key: None,
         })
         .await
         .unwrap();
@@ -4065,6 +4066,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             tmdb_api_key: Some("test-key".to_string()),
             tvdb_api_key: None,
             tvdb_pin: None,
+            mdblist_api_key: None,
         })
         .await
         .unwrap();

@@ -24,8 +24,8 @@ use crate::acquisition::{
 };
 use crate::auth::AuthService;
 use crate::catalog::{
-    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_METADATA_REFRESH,
-    MetadataRefreshJobHandler,
+    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_MDBLIST_RATINGS_SYNC,
+    JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler, MetadataRefreshJobHandler,
 };
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
@@ -34,6 +34,9 @@ use crate::external_auth::ExternalAuthService;
 use crate::iam::{
     AuditLogPruningJobHandler, IamService, JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP,
     SessionCleanupJobHandler,
+};
+use crate::import_lists::{
+    ImportListService, ImportListSyncJobHandler, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
 };
 use crate::importer::{
     ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
@@ -58,7 +61,8 @@ use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
 use crate::watchlist::{
-    JOB_PLEX_WATCHLIST_SYNC, PlexWatchlistSyncJobHandler, WatchlistService,
+    JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, MdbListWatchlistSyncJobHandler,
+    PlexWatchlistSyncJobHandler, WatchlistService,
 };
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
@@ -120,6 +124,7 @@ pub struct AppRuntime {
     pub read_models: ReadModelService,
     pub requests: RequestService,
     pub watchlist: WatchlistService,
+    pub import_lists: ImportListService,
     pub iam: IamService,
     pub external_auth: ExternalAuthService,
     pub invites: InviteService,
@@ -257,6 +262,19 @@ impl AppRuntime {
             http_resilience.clone(),
             events.clone(),
         );
+        let import_lists = ImportListService::new(
+            db.clone(),
+            secret_key.clone(),
+            settings.clone(),
+            catalog.clone(),
+            targets.clone(),
+            routing.clone(),
+            requests.clone(),
+            jobs.clone(),
+            http_factory.clone(),
+            http_resilience.clone(),
+            events.clone(),
+        );
         let iam = IamService::new(db.clone(), auth.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
@@ -316,6 +334,22 @@ impl AppRuntime {
             JOB_PLEX_WATCHLIST_SYNC,
             Arc::new(PlexWatchlistSyncJobHandler),
         );
+        jobs.register_handler_sync(
+            JOB_IMPORT_LIST_SYNC,
+            Arc::new(ImportListSyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_IMPORT_LIST_SYNC_ALL,
+            Arc::new(ImportListSyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_MDBLIST_RATINGS_SYNC,
+            Arc::new(MdbListRatingsSyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_MDBLIST_WATCHLIST_SYNC,
+            Arc::new(MdbListWatchlistSyncJobHandler),
+        );
 
         Self {
             db,
@@ -338,6 +372,7 @@ impl AppRuntime {
             read_models,
             requests,
             watchlist,
+            import_lists,
             iam,
             external_auth,
             invites,

@@ -995,6 +995,9 @@ pub(super) fn schedule_queue_class(task_key: &str) -> QueueClass {
         | "metadata_refresh"
         | "collection_sync"
         | "plex_watchlist_sync"
+        | "import_list_sync_all"
+        | "mdblist_ratings_sync"
+        | "mdblist_watchlist_sync"
         | "process_delayed_grabs" => QueueClass::ExternalApi,
         _ => QueueClass::Fast,
     }

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod events;
 pub mod iam;
+pub mod import_lists;
 pub mod integrations;
 pub mod jobs;
 pub mod libraries;

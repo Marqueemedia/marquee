@@ -1504,6 +1504,7 @@ mod tests {
                 tmdb_api_key: Some("tmdb-key".to_string()),
                 tvdb_api_key: Some("tvdb-key".to_string()),
                 tvdb_pin: None,
+                mdblist_api_key: None,
             })
             .await
             .unwrap();

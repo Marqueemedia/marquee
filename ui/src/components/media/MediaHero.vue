@@ -484,7 +484,7 @@ function triggerMenuAction(action: () => void): void {
 
           <!-- Metadata tokens + Inline Ratings -->
           <div
-            v-if="metaTokens.length || media.imdb_rating != null || media.tmdb_rating != null"
+            v-if="metaTokens.length || media.imdb_rating != null || media.tmdb_rating != null || (media.ratings && media.ratings.length > 0)"
             class="font-mono text-xs text-muted tabular-nums flex flex-wrap items-center gap-x-3 gap-y-1"
           >
             <span v-if="metaTokens.length" class="inline-flex flex-wrap items-center gap-x-2">
@@ -495,7 +495,7 @@ function triggerMenuAction(action: () => void): void {
             </span>
 
             <div
-              v-if="media.imdb_rating != null || media.tmdb_rating != null"
+              v-if="media.imdb_rating != null || media.tmdb_rating != null || (media.ratings && media.ratings.length > 0)"
               data-hero-ratings
               class="inline-flex flex-wrap items-center gap-x-3 gap-y-1"
             >
@@ -542,6 +542,42 @@ function triggerMenuAction(action: () => void): void {
                   ({{ formatVoteCount(media.tmdb_votes) }})
                 </span>
               </component>
+
+              <template v-for="r in media.ratings ?? []" :key="r.source">
+                <span
+                  :title="`${r.source} (${r.normalized_score}/100${r.votes ? `, ${r.votes.toLocaleString()} votes` : ''})`"
+                  class="inline-flex items-center gap-1 text-fg font-mono text-xs"
+                >
+                  <span class="font-semibold">
+                    {{
+                      r.source === 'rt_critics' || r.source === 'rt_audience' || r.source === 'trakt' || r.source === 'mdblist'
+                        ? `${Math.round(r.score)}%`
+                        : r.source === 'metacritic'
+                          ? `${Math.round(r.score)}`
+                          : r.score.toFixed(1)
+                    }}
+                  </span>
+                  <span class="text-muted">
+                    {{
+                      r.source === 'rt_critics'
+                        ? 'RT'
+                        : r.source === 'rt_audience'
+                          ? 'Audience'
+                          : r.source === 'metacritic'
+                            ? 'MC'
+                            : r.source === 'letterboxd'
+                              ? 'LB'
+                              : r.source === 'trakt'
+                                ? 'Trakt'
+                                : r.source === 'mal'
+                                  ? 'MAL'
+                                  : r.source === 'rogerebert'
+                                    ? 'Ebert'
+                                    : 'MDBList'
+                    }}
+                  </span>
+                </span>
+              </template>
             </div>
           </div>
 

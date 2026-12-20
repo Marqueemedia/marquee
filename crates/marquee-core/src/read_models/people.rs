@@ -764,6 +764,7 @@ mod tests {
                 tmdb_api_key: Some("test-key".to_string()),
                 tvdb_api_key: None,
                 tvdb_pin: None,
+                mdblist_api_key: None,
             })
             .await
             .unwrap();

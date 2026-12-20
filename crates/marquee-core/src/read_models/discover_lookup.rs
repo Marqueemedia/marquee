@@ -2,11 +2,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 use marquee_db::entities::{
-    media_aliases, media_external_ids, media_items, media_requests, user_watchlist_items,
-    version_targets,
+    import_list_items, import_lists, media_aliases, media_external_ids, media_items,
+    media_requests, user_watchlist_items, version_targets,
 };
 use marquee_domain::{
-    ExternalIdProvider, MediaItemId, MediaType, QualityProfileId, RequestStatus, UserId,
+    ExternalIdProvider, ImportListId, MediaItemId, MediaType, QualityProfileId, RequestStatus,
+    UserId,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::metadata::TmdbDiscoverEntry;
@@ -19,7 +20,7 @@ use super::ReadModelService;
 use super::browse::sql_flexible_text_match;
 use super::types::{
     DiscoverCreditView, DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView,
-    LookupResultView,
+    DiscoverShelfCatalogEntry, LookupResultView,
 };
 use crate::error::CoreError;
 
@@ -47,6 +48,98 @@ fn request_status_rank(status: RequestStatus) -> u8 {
 }
 
 impl ReadModelService {
+    /// Returns all built-in Discover shelves plus enabled Import Lists marked `show_on_discover`.
+    /// Reads exclusively from `ReadDb` (zero network calls).
+    pub async fn list_discover_shelves_catalog(
+        &self,
+    ) -> Result<Vec<DiscoverShelfCatalogEntry>, CoreError> {
+        let mut out = vec![
+            DiscoverShelfCatalogEntry {
+                id: "watchlist".to_string(),
+                label: "Your Watchlist".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "trending".to_string(),
+                label: "Trending".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "digital".to_string(),
+                label: "Digital / Streaming".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "theaters".to_string(),
+                label: "In Theaters".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "physical".to_string(),
+                label: "4K Blu-ray / Physical".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "upcoming".to_string(),
+                label: "Upcoming".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+            DiscoverShelfCatalogEntry {
+                id: "tv".to_string(),
+                label: "New TV".to_string(),
+                builtin: true,
+                provider: None,
+                import_list_id: None,
+                last_synced_at: None,
+                item_count: None,
+            },
+        ];
+
+        let custom_rows = import_lists::Entity::find()
+            .filter(import_lists::Column::Enabled.eq(true))
+            .filter(import_lists::Column::ShowOnDiscover.eq(true))
+            .order_by_asc(import_lists::Column::DiscoverSortOrder)
+            .order_by_asc(import_lists::Column::Name)
+            .all(self.db.read().conn())
+            .await?;
+        for row in custom_rows {
+            out.push(DiscoverShelfCatalogEntry {
+                id: format!("list:{}", row.id),
+                label: row.name,
+                builtin: false,
+                provider: Some(row.provider),
+                import_list_id: Some(ImportListId::new(row.id)),
+                last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&chrono::Utc)),
+                item_count: Some(row.last_item_count),
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn discover_shelf(
         &self,
         shelf: &str,
@@ -62,18 +155,63 @@ impl ReadModelService {
         page: u32,
     ) -> Result<Vec<DiscoverEntryView>, CoreError> {
         let shelf = shelf.trim().to_ascii_lowercase();
-        if !ALLOWED_DISCOVER_SHELVES.contains(&shelf.as_str()) {
+        let custom_list_id = shelf
+            .strip_prefix("list:")
+            .and_then(|rest| rest.parse::<i64>().ok())
+            .filter(|&id| id > 0);
+        if custom_list_id.is_none() && !ALLOWED_DISCOVER_SHELVES.contains(&shelf.as_str()) {
             return Err(CoreError::validation(
-                "Invalid discover shelf name (expected one of: trending, digital, theaters, physical, upcoming, tv, watchlist)",
+                "Invalid discover shelf name (expected one of: trending, digital, theaters, physical, upcoming, tv, watchlist, or list:<id>)",
                 Some("shelf"),
             ));
         }
 
         let page = page.clamp(1, MAX_DISCOVER_PAGE);
 
-        // User-scoped "watchlist" shelf is served directly from ReadDb, never through the
-        // shared TMDB discover_cache.
-        let entries: Vec<TmdbDiscoverEntry> = if shelf == "watchlist" {
+        // User-scoped "watchlist" and custom "list:<id>" shelves are served directly from ReadDb,
+        // never through the shared TMDB discover_cache or live external HTTP calls.
+        let entries: Vec<TmdbDiscoverEntry> = if let Some(list_id) = custom_list_id {
+            let page_size: u64 = 20;
+            let offset = u64::from(page.saturating_sub(1)).saturating_mul(page_size);
+            let list_exists = import_lists::Entity::find_by_id(list_id)
+                .filter(import_lists::Column::Enabled.eq(true))
+                .filter(import_lists::Column::ShowOnDiscover.eq(true))
+                .one(self.db.read().conn())
+                .await?
+                .is_some();
+            if !list_exists {
+                return Ok(Vec::new());
+            }
+            let rows = import_list_items::Entity::find()
+                .filter(import_list_items::Column::ImportListId.eq(list_id))
+                .order_by_asc(import_list_items::Column::Rank)
+                .order_by_asc(import_list_items::Column::Id)
+                .offset(offset)
+                .limit(page_size)
+                .all(self.db.read().conn())
+                .await?;
+            rows.into_iter()
+                .map(|row| {
+                    let discover_mt = if row.media_type == "movie" {
+                        "movies".to_string()
+                    } else {
+                        "tv".to_string()
+                    };
+                    TmdbDiscoverEntry {
+                        tmdb_id: row.tmdb_id,
+                        media_type: discover_mt,
+                        title: row.title,
+                        year: row.year,
+                        release_date: None,
+                        overview: row.overview,
+                        poster_url: row.poster_url,
+                        backdrop_url: None,
+                        vote_average: row.vote_average,
+                        popularity: 0.0,
+                    }
+                })
+                .collect()
+        } else if shelf == "watchlist" {
             let Some(uid) = user_id else {
                 return Ok(Vec::new());
             };
@@ -1142,6 +1280,7 @@ mod tests {
                 tmdb_api_key: Some("test-key".to_string()),
                 tvdb_api_key: None,
                 tvdb_pin: None,
+                mdblist_api_key: None,
             })
             .await
             .unwrap();

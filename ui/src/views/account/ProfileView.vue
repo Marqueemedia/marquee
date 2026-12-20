@@ -6,6 +6,7 @@ import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
 import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
+import MdbListWatchlistAccountCard from '@/components/account/MdbListWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -211,6 +212,11 @@ onMounted(() => {
     </section>
 
     <PlexWatchlistAccountCard
+      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
+      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
+    />
+
+    <MdbListWatchlistAccountCard
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
     />

@@ -4,6 +4,8 @@ import {
   putMetadataSettings,
   syncAnimeMappings,
   syncImdbRatings,
+  syncMdbListRatings,
+  testMdbList,
   testTmdb,
   testTvMaze,
   testTvdb,
@@ -24,6 +26,7 @@ export function useMetadataSettingsForm() {
   const hasTmdbKey = ref(false);
   const hasTvdbKey = ref(false);
   const hasTvdbPin = ref(false);
+  const hasMdbListKey = ref(false);
 
   const savedBaseline = ref({
     language: 'en-US',
@@ -36,12 +39,17 @@ export function useMetadataSettingsForm() {
     tvmaze_enabled: true,
     tmdb_base_url: '',
     tvdb_base_url: '',
+    mdblist_base_url: '',
+    mdblist_ratings_sync_enabled: false,
+    mdblist_daily_request_budget: 500,
+    mdblist_ratings_ttl_days: 14,
   });
 
   const form = reactive({
     tmdb_api_key: '',
     tvdb_api_key: '',
     tvdb_pin: '',
+    mdblist_api_key: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
@@ -52,6 +60,10 @@ export function useMetadataSettingsForm() {
     tvmaze_enabled: true,
     tmdb_base_url: '',
     tvdb_base_url: '',
+    mdblist_base_url: '',
+    mdblist_ratings_sync_enabled: false,
+    mdblist_daily_request_budget: 500,
+    mdblist_ratings_ttl_days: 14,
   });
 
   async function load(): Promise<void> {
@@ -62,6 +74,7 @@ export function useMetadataSettingsForm() {
       hasTmdbKey.value = m.has_tmdb_api_key;
       hasTvdbKey.value = m.has_tvdb_api_key;
       hasTvdbPin.value = m.has_tvdb_pin;
+      hasMdbListKey.value = m.has_mdblist_api_key;
       form.language = m.language;
       form.region = m.region;
       form.prefer_english_titles = m.prefer_english_titles;
@@ -72,6 +85,10 @@ export function useMetadataSettingsForm() {
       form.tvmaze_enabled = m.tvmaze_enabled;
       form.tmdb_base_url = m.tmdb_base_url;
       form.tvdb_base_url = m.tvdb_base_url;
+      form.mdblist_base_url = m.mdblist_base_url ?? '';
+      form.mdblist_ratings_sync_enabled = m.mdblist_ratings_sync_enabled ?? false;
+      form.mdblist_daily_request_budget = m.mdblist_daily_request_budget ?? 500;
+      form.mdblist_ratings_ttl_days = m.mdblist_ratings_ttl_days ?? 14;
       savedBaseline.value = {
         language: m.language,
         region: m.region,
@@ -83,10 +100,15 @@ export function useMetadataSettingsForm() {
         tvmaze_enabled: m.tvmaze_enabled,
         tmdb_base_url: m.tmdb_base_url,
         tvdb_base_url: m.tvdb_base_url,
+        mdblist_base_url: m.mdblist_base_url ?? '',
+        mdblist_ratings_sync_enabled: m.mdblist_ratings_sync_enabled ?? false,
+        mdblist_daily_request_budget: m.mdblist_daily_request_budget ?? 500,
+        mdblist_ratings_ttl_days: m.mdblist_ratings_ttl_days ?? 14,
       };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
+      form.mdblist_api_key = '';
     } catch (err) {
       error.value = err instanceof ApiClientError ? err.message : 'Failed to load metadata settings.';
     } finally {
@@ -98,6 +120,7 @@ export function useMetadataSettingsForm() {
     clear_tmdb_key?: boolean;
     clear_tvdb_key?: boolean;
     clear_tvdb_pin?: boolean;
+    clear_mdblist_key?: boolean;
   }): Promise<boolean> {
     saving.value = true;
     error.value = '';
@@ -114,13 +137,21 @@ export function useMetadataSettingsForm() {
         tvmaze_enabled: form.tvmaze_enabled,
         tmdb_base_url: form.tmdb_base_url.trim(),
         tvdb_base_url: form.tvdb_base_url.trim(),
+        mdblist_base_url: form.mdblist_base_url.trim(),
+        mdblist_ratings_sync_enabled: form.mdblist_ratings_sync_enabled,
+        mdblist_daily_request_budget: Number(form.mdblist_daily_request_budget) || 500,
+        mdblist_ratings_ttl_days: Number(form.mdblist_ratings_ttl_days) || 14,
         tmdb_api_key: overrides?.clear_tmdb_key ? '' : form.tmdb_api_key.trim() || undefined,
         tvdb_api_key: overrides?.clear_tvdb_key ? '' : form.tvdb_api_key.trim() || undefined,
         tvdb_pin: overrides?.clear_tvdb_pin ? '' : form.tvdb_pin.trim() || undefined,
+        mdblist_api_key: overrides?.clear_mdblist_key
+          ? ''
+          : form.mdblist_api_key.trim() || undefined,
       });
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
       hasTvdbPin.value = saved.has_tvdb_pin;
+      hasMdbListKey.value = saved.has_mdblist_api_key;
       savedBaseline.value = {
         language: saved.language,
         region: saved.region,
@@ -132,10 +163,15 @@ export function useMetadataSettingsForm() {
         tvmaze_enabled: saved.tvmaze_enabled,
         tmdb_base_url: saved.tmdb_base_url,
         tvdb_base_url: saved.tvdb_base_url,
+        mdblist_base_url: saved.mdblist_base_url ?? '',
+        mdblist_ratings_sync_enabled: saved.mdblist_ratings_sync_enabled ?? false,
+        mdblist_daily_request_budget: saved.mdblist_daily_request_budget ?? 500,
+        mdblist_ratings_ttl_days: saved.mdblist_ratings_ttl_days ?? 14,
       };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
+      form.mdblist_api_key = '';
       feedback.value = 'Metadata provider settings saved.';
       return true;
     } catch (err) {
@@ -146,7 +182,7 @@ export function useMetadataSettingsForm() {
     }
   }
 
-  async function clearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): Promise<boolean> {
+  async function clearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist'): Promise<boolean> {
     saving.value = true;
     error.value = '';
     feedback.value = '';
@@ -157,13 +193,16 @@ export function useMetadataSettingsForm() {
         tmdb_api_key: kind === 'tmdb' ? '' : undefined,
         tvdb_api_key: kind === 'tvdb' ? '' : undefined,
         tvdb_pin: kind === 'tvdb_pin' ? '' : undefined,
+        mdblist_api_key: kind === 'mdblist' ? '' : undefined,
       });
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
       hasTvdbPin.value = saved.has_tvdb_pin;
+      hasMdbListKey.value = saved.has_mdblist_api_key;
       if (kind === 'tmdb') form.tmdb_api_key = '';
       if (kind === 'tvdb') form.tvdb_api_key = '';
       if (kind === 'tvdb_pin') form.tvdb_pin = '';
+      if (kind === 'mdblist') form.mdblist_api_key = '';
       feedback.value = 'Stored credential cleared.';
       return true;
     } catch (err) {
@@ -174,7 +213,7 @@ export function useMetadataSettingsForm() {
     }
   }
 
-  async function runTest(provider: 'tmdb' | 'tvdb' | 'tvmaze'): Promise<boolean> {
+  async function runTest(provider: 'tmdb' | 'tvdb' | 'tvmaze' | 'mdblist'): Promise<boolean> {
     testing.value = provider;
     error.value = '';
     feedback.value = '';
@@ -192,6 +231,18 @@ export function useMetadataSettingsForm() {
           base_url: form.tvdb_base_url.trim() || null,
         });
         feedback.value = `TVDB OK (${res.mode}, ${res.latency_ms}ms).`;
+      } else if (provider === 'mdblist') {
+        const res = await testMdbList({
+          api_key: form.mdblist_api_key.trim() || null,
+          base_url: form.mdblist_base_url.trim() || null,
+        });
+        const userPart = res.username ? `@${res.username}` : 'connected';
+        const tierPart = res.is_supporter ? 'Supporter' : 'Free';
+        const quotaPart =
+          res.api_requests_remaining != null && res.api_requests_limit != null
+            ? `, ${res.api_requests_remaining}/${res.api_requests_limit} remaining today`
+            : '';
+        feedback.value = `MDBList OK (${userPart}, ${tierPart}${quotaPart}, ${res.latency_ms}ms).`;
       } else {
         const res = await testTvMaze();
         feedback.value = `TVMaze OK (${res.latency_ms}ms).`;
@@ -233,6 +284,20 @@ export function useMetadataSettingsForm() {
     }
   }
 
+  async function handleSyncMdbListRatings(): Promise<void> {
+    testing.value = 'mdblist_ratings';
+    error.value = '';
+    feedback.value = '';
+    try {
+      const res = await syncMdbListRatings();
+      feedback.value = `MDBList ratings sync queued (job #${res.job_id}).`;
+    } catch (err) {
+      error.value = err instanceof ApiClientError ? err.message : 'MDBList ratings sync failed.';
+    } finally {
+      testing.value = null;
+    }
+  }
+
   return {
     loading,
     saving,
@@ -242,6 +307,7 @@ export function useMetadataSettingsForm() {
     hasTmdbKey,
     hasTvdbKey,
     hasTvdbPin,
+    hasMdbListKey,
     form,
     load,
     save,
@@ -249,5 +315,6 @@ export function useMetadataSettingsForm() {
     runTest,
     handleSyncAnime,
     handleSyncImdbRatings,
+    handleSyncMdbListRatings,
   };
 }

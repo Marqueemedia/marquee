@@ -26,6 +26,7 @@ export type TmdbTestOutcome = Schema<'TmdbTestOutcome'>;
 export type TestTvdbBody = Schema<'TestTvdbBody'>;
 export type TvdbTestOutcome = Schema<'TvdbTestOutcome'>;
 export type TvMazeTestResponse = Schema<'TvMazeTestResponse'>;
+export type MdbListTestOutcome = Schema<'MdbListTestOutcome'>;
 export type ExternalServerUserResponse = Schema<'ExternalServerUserResponse'>;
 export type ExternalLinkedUserResponse = Schema<'ExternalLinkedUserResponse'>;
 export type MarqueeUserOptionResponse = Schema<'MarqueeUserOptionResponse'>;
@@ -133,4 +134,14 @@ export function syncAnimeMappings(): Promise<AsyncJobAcceptedResponse> {
 /** Enqueues a sync of IMDb ratings from IMDb's public non-commercial dataset. 202 → `{ job_id }`. */
 export function syncImdbRatings(): Promise<AsyncJobAcceptedResponse> {
   return api.post('/api/v1/settings/metadata/imdb-ratings/sync');
+}
+
+/** Tests MDBList API key; omit `body` to test the saved key. */
+export function testMdbList(body?: TestTmdbBody | null): Promise<MdbListTestOutcome> {
+  return api.post('/api/v1/settings/metadata/mdblist/test', { body: body ?? null });
+}
+
+/** Enqueues a quota-safe sync of MDBList aggregated ratings. 202 → `{ job_id }`. */
+export function syncMdbListRatings(): Promise<AsyncJobAcceptedResponse> {
+  return api.post('/api/v1/settings/metadata/mdblist-ratings/sync');
 }

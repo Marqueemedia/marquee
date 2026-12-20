@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use chrono::Utc;
 use marquee_db::entities::{
     collection_parts, collections, episodes, genres, libraries, media_aliases, media_external_ids,
-    media_item_credits, media_item_genres, media_items, movie_details, people, seasons,
-    series_details, version_target_tags, version_targets,
+    media_item_credits, media_item_genres, media_items, media_ratings, movie_details, people,
+    seasons, series_details, version_target_tags, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
@@ -1295,6 +1295,28 @@ async fn hydrate_media_item_detail(
         None
     };
 
+    let rating_rows = media_ratings::Entity::find()
+        .filter(media_ratings::Column::MediaItemId.eq(row.id))
+        .order_by_asc(media_ratings::Column::Source)
+        .all(conn)
+        .await?;
+    let ratings = rating_rows
+        .into_iter()
+        .filter_map(|r| {
+            r.source
+                .parse::<marquee_domain::RatingSource>()
+                .ok()
+                .map(|source| super::types::MediaRatingView {
+                    source,
+                    score: r.score,
+                    normalized_score: r.normalized_score,
+                    votes: r.votes,
+                    url: r.url,
+                    fetched_at: r.fetched_at.with_timezone(&Utc),
+                })
+        })
+        .collect();
+
     Ok(MediaItemDetail {
         id: MediaItemId::new(row.id),
         media_type,
@@ -1333,6 +1355,7 @@ async fn hydrate_media_item_detail(
         external_ids,
         aliases,
         genres: genre_list,
+        ratings,
         credits,
         seasons,
         created_at: row.created_at.with_timezone(&Utc),

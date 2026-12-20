@@ -1849,6 +1849,137 @@ async fn revoke_invite(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MdbListAccountLinkStatusResponse {
+    pub linked: bool,
+    pub username: Option<String>,
+    pub token_stale: bool,
+    pub auto_request_enabled: bool,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+impl From<marquee_core::MdbListAccountLinkStatus> for MdbListAccountLinkStatusResponse {
+    fn from(v: marquee_core::MdbListAccountLinkStatus) -> Self {
+        Self {
+            linked: v.linked,
+            username: v.username,
+            token_stale: v.token_stale,
+            auto_request_enabled: v.auto_request_enabled,
+            last_synced_at: v.last_synced_at,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateAccountMdbListBody {
+    /// Optional personal MDBList API key. Provide to link/rotate; omit to update only `auto_request_enabled`.
+    #[schema(value_type = Option<String>)]
+    pub api_key: Option<secrecy::SecretString>,
+    pub auto_request_enabled: Option<bool>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/account/mdblist",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 200, description = "Current user MDBList watchlist link status", body = MdbListAccountLinkStatusResponse))
+)]
+async fn get_account_mdblist_status(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
+    let status = state
+        .runtime
+        .watchlist
+        .get_mdblist_link_status(principal.user_id)
+        .await?;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/account/mdblist",
+    tag = "Account",
+    request_body = UpdateAccountMdbListBody,
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "MDBList account linked or updated", body = MdbListAccountLinkStatusResponse),
+        (status = 400, description = "Invalid API key or request", body = ErrorEnvelope)
+    )
+)]
+async fn put_account_mdblist(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Json(body): Json<UpdateAccountMdbListBody>,
+) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
+    use secrecy::ExposeSecret;
+    let status = if let Some(key) = body.api_key.as_ref().map(|s| s.expose_secret().trim()).filter(|s| !s.is_empty()) {
+        state
+            .runtime
+            .watchlist
+            .link_mdblist_account(principal.user_id, key, body.auto_request_enabled)
+            .await?
+    } else if let Some(auto_req) = body.auto_request_enabled {
+        state
+            .runtime
+            .watchlist
+            .update_mdblist_auto_request(principal.user_id, auto_req)
+            .await?
+    } else {
+        return Err(ApiError::BadRequest(
+            "Provide api_key or auto_request_enabled".to_string(),
+        ));
+    };
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/account/mdblist",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 204, description = "MDBList account unlinked and synced watchlist cleared"))
+)]
+async fn unlink_account_mdblist(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<StatusCode, ApiError> {
+    state
+        .runtime
+        .watchlist
+        .unlink_mdblist_account(principal.user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/mdblist/sync",
+    tag = "Account",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses((status = 202, description = "Personal MDBList watchlist sync job queued", body = AsyncJobAcceptedResponse))
+)]
+async fn trigger_account_mdblist_sync(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: marquee_core::JOB_MDBLIST_WATCHLIST_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(format!("mdblist_watchlist_sync:{}", principal.user_id)),
+            priority: 5,
+            payload: serde_json::json!({ "user_id": principal.user_id.to_string() }),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_requests, create_request))
@@ -1874,6 +2005,12 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(get_account_plex_status, unlink_account_plex))
         .routes(routes!(start_account_plex_link))
         .routes(routes!(poll_account_plex_link))
+        .routes(routes!(
+            get_account_mdblist_status,
+            put_account_mdblist,
+            unlink_account_mdblist
+        ))
+        .routes(routes!(trigger_account_mdblist_sync))
         .routes(routes!(list_invites, create_invite))
         .routes(routes!(revoke_invite))
 }

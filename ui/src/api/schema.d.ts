@@ -4,6 +4,38 @@
  */
 
 export interface paths {
+    "/api/v1/account/mdblist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_account_mdblist_status"];
+        put: operations["put_account_mdblist"];
+        post?: never;
+        delete: operations["unlink_account_mdblist"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/mdblist/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_account_mdblist_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/account/plex": {
         parameters: {
             query?: never;
@@ -508,6 +540,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["get_discover_shelf"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/shelves/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_discover_shelves_catalog"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1134,6 +1182,102 @@ export interface paths {
         get: operations["get_user_request_policy"];
         put: operations["put_user_request_policy"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_import_lists"];
+        put?: never;
+        post: operations["create_import_list"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/providers/mdblist/browse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["browse_mdblist_lists"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/sync-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_all_import_lists"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_import_list"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_import_list"];
+        put: operations["update_import_list"];
+        post?: never;
+        delete: operations["delete_import_list"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/import-lists/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sync_import_list"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3316,6 +3460,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/metadata/mdblist-ratings/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_mdblist_ratings_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/metadata/mdblist/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_mdblist"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/metadata/tmdb/test": {
         parameters: {
             query?: never;
@@ -4321,6 +4497,33 @@ export interface components {
         CreateBackupBody: {
             label?: string | null;
         };
+        CreateImportListBody: {
+            action?: components["schemas"]["ImportListAction"];
+            config: unknown;
+            /** Format: int32 */
+            discover_sort_order?: number;
+            enabled?: boolean;
+            /** Format: int32 */
+            max_items_per_sync?: number;
+            media_filter?: components["schemas"]["ImportListMediaFilter"];
+            /** Format: double */
+            min_rating?: number | null;
+            /** Format: int32 */
+            min_year?: number | null;
+            monitored?: boolean;
+            name: string;
+            provider: components["schemas"]["ImportListProviderType"];
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            request_user_id?: components["schemas"]["UserId"] | null;
+            root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            search_on_add?: boolean;
+            secret_override?: string | null;
+            show_on_discover?: boolean;
+            /** Format: int32 */
+            sync_interval_minutes?: number;
+            tag_ids?: components["schemas"]["TagId"][];
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+        };
         CreateInviteBody: {
             allow_local?: boolean;
             allow_plex?: boolean;
@@ -4598,6 +4801,17 @@ export interface components {
             poster_url?: string | null;
             /** Format: int32 */
             season_number: number;
+        };
+        DiscoverShelfCatalogEntryResponse: {
+            builtin: boolean;
+            id: string;
+            import_list_id?: components["schemas"]["ImportListId"] | null;
+            /** Format: int32 */
+            item_count?: number | null;
+            label: string;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            provider?: string | null;
         };
         DiscoveredPlexConnection: {
             local: boolean;
@@ -5088,6 +5302,57 @@ export interface components {
             transfer_outcome: string;
         };
         /** @enum {string} */
+        ImportListAction: "browse_only" | "add_to_library" | "create_request";
+        /** @example 1 */
+        ImportListId: string;
+        /** @enum {string} */
+        ImportListMediaFilter: "all" | "movie" | "series" | "anime";
+        /** @enum {string} */
+        ImportListProviderType: "mdblist";
+        ImportListResponse: {
+            action: components["schemas"]["ImportListAction"];
+            config: unknown;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int32 */
+            discover_sort_order: number;
+            enabled: boolean;
+            has_secret_override: boolean;
+            id: components["schemas"]["ImportListId"];
+            /** Format: int32 */
+            last_item_count: number;
+            last_sync_error?: string | null;
+            last_sync_status?: string | null;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            /** Format: int32 */
+            max_items_per_sync: number;
+            media_filter: components["schemas"]["ImportListMediaFilter"];
+            /** Format: double */
+            min_rating?: number | null;
+            /** Format: int32 */
+            min_year?: number | null;
+            monitored: boolean;
+            name: string;
+            provider: components["schemas"]["ImportListProviderType"];
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            request_user_id?: components["schemas"]["UserId"] | null;
+            root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            search_on_add: boolean;
+            show_on_discover: boolean;
+            /** Format: int32 */
+            sync_interval_minutes: number;
+            tag_ids: components["schemas"]["TagId"][];
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        ImportListTestResponse: {
+            fetched_count: number;
+            ok: boolean;
+            sample_titles: string[];
+        };
+        /** @enum {string} */
         ImportModeDto: "auto" | "hardlink_or_copy" | "copy" | "move";
         IndexerCapabilities: {
             categories: components["schemas"]["IndexerCategory"][];
@@ -5359,6 +5624,43 @@ export interface components {
             /** Format: int32 */
             score: number;
         };
+        MdbListAccountLinkStatusResponse: {
+            auto_request_enabled: boolean;
+            /** Format: date-time */
+            last_synced_at?: string | null;
+            linked: boolean;
+            token_stale: boolean;
+            username?: string | null;
+        };
+        MdbListSummary: {
+            description?: string | null;
+            dynamic: boolean;
+            /** Format: int64 */
+            id: number;
+            is_private: boolean;
+            /** Format: int32 */
+            item_count?: number | null;
+            media_type?: string | null;
+            name: string;
+            slug?: string | null;
+            url?: string | null;
+            user_name?: string | null;
+        };
+        MdbListTestOutcome: {
+            /** Format: int64 */
+            api_requests_limit?: number | null;
+            /** Format: int64 */
+            api_requests_remaining?: number | null;
+            /** Format: int64 */
+            api_requests_used?: number | null;
+            is_supporter: boolean;
+            /** Format: int64 */
+            latency_ms: number;
+            ok: boolean;
+            /** Format: int64 */
+            user_id?: number | null;
+            username?: string | null;
+        };
         MediaAliasDto: {
             alias: string;
             language?: string | null;
@@ -5430,6 +5732,7 @@ export interface components {
             original_language?: string | null;
             overview?: string | null;
             poster_url?: string | null;
+            ratings: components["schemas"]["MediaRatingResponse"][];
             /** Format: int32 */
             runtime_mins?: number | null;
             seasons: components["schemas"]["SeasonWithEpisodesResponse"][];
@@ -5567,6 +5870,18 @@ export interface components {
             recycle_bin_enabled: boolean;
             recycle_bin_path?: string | null;
         };
+        MediaRatingResponse: {
+            /** Format: date-time */
+            fetched_at: string;
+            /** Format: int32 */
+            normalized_score: number;
+            /** Format: double */
+            score: number;
+            source: components["schemas"]["RatingSource"];
+            url?: string | null;
+            /** Format: int32 */
+            votes?: number | null;
+        };
         /** @example 1 */
         MediaRequestId: string;
         MediaRequestResponse: {
@@ -5652,12 +5967,19 @@ export interface components {
         MetadataSettingsResponse: {
             anime_mapping_sync_enabled: boolean;
             default_episode_ordering: string;
+            has_mdblist_api_key: boolean;
             has_tmdb_api_key: boolean;
             has_tvdb_api_key: boolean;
             has_tvdb_pin: boolean;
             imdb_ratings_sync_enabled: boolean;
             include_adult: boolean;
             language: string;
+            mdblist_base_url: string;
+            /** Format: int32 */
+            mdblist_daily_request_budget: number;
+            mdblist_ratings_sync_enabled: boolean;
+            /** Format: int32 */
+            mdblist_ratings_ttl_days: number;
             prefer_english_titles: boolean;
             region: string;
             tmdb_base_url: string;
@@ -6675,6 +6997,8 @@ export interface components {
             /** Format: int32 */
             tv_window_days?: number | null;
         };
+        /** @enum {string} */
+        RatingSource: "rt_critics" | "rt_audience" | "metacritic" | "letterboxd" | "trakt" | "mal" | "rogerebert" | "mdblist";
         ReconcileApplyBody: {
             items: components["schemas"]["ReconcileApplyItemBody"][];
         };
@@ -6866,7 +7190,7 @@ export interface components {
             tv_window_days: number;
         };
         /** @enum {string} */
-        RequestSource: "manual" | "plex_watchlist";
+        RequestSource: "manual" | "plex_watchlist" | "mdblist_watchlist" | "import_list";
         /** @enum {string} */
         RequestStatus: "pending" | "approved" | "processing" | "partially_available" | "available" | "declined" | "cancelled" | "failed";
         RequestSummaryResponse: {
@@ -7482,6 +7806,12 @@ export interface components {
             secret?: string | null;
             username?: string | null;
         };
+        TestImportListBody: {
+            config: unknown;
+            provider: components["schemas"]["ImportListProviderType"];
+            saved_list_id?: components["schemas"]["ImportListId"] | null;
+            secret_override?: string | null;
+        };
         TestIndexerConfigBody: {
             additional_params?: string | null;
             allow_insecure_tls?: boolean;
@@ -7646,6 +7976,11 @@ export interface components {
             unmatched_files: components["schemas"]["UnmatchedFileResponse"][];
             unmatched_items: components["schemas"]["UnmatchedItemResponse"][];
         };
+        UpdateAccountMdbListBody: {
+            /** @description Optional personal MDBList API key. Provide to link/rotate; omit to update only `auto_request_enabled`. */
+            api_key?: string | null;
+            auto_request_enabled?: boolean | null;
+        };
         UpdateApiKeyBody: {
             /** Format: date-time */
             expires_at?: string | null;
@@ -7732,6 +8067,32 @@ export interface components {
             timezone: string;
             trusted_proxies?: string[] | null;
         };
+        UpdateImportListBody: {
+            action?: components["schemas"]["ImportListAction"];
+            config: unknown;
+            /** Format: int32 */
+            discover_sort_order?: number;
+            enabled?: boolean;
+            /** Format: int32 */
+            max_items_per_sync?: number;
+            media_filter?: components["schemas"]["ImportListMediaFilter"];
+            /** Format: double */
+            min_rating?: number | null;
+            /** Format: int32 */
+            min_year?: number | null;
+            monitored?: boolean;
+            name: string;
+            quality_profile_id?: components["schemas"]["QualityProfileId"] | null;
+            request_user_id?: components["schemas"]["UserId"] | null;
+            root_folder_id?: components["schemas"]["RootFolderId"] | null;
+            search_on_add?: boolean;
+            secret_override?: string | null;
+            show_on_discover?: boolean;
+            /** Format: int32 */
+            sync_interval_minutes?: number;
+            tag_ids?: components["schemas"]["TagId"][];
+            target_library_id?: components["schemas"]["LibraryId"] | null;
+        };
         UpdateLibraryBody: {
             default_minimum_availability?: components["schemas"]["MinimumAvailability"] | null;
             default_monitor_preset?: components["schemas"]["MonitorPreset"] | null;
@@ -7785,6 +8146,13 @@ export interface components {
             imdb_ratings_sync_enabled?: boolean;
             include_adult: boolean;
             language: string;
+            mdblist_api_key?: string | null;
+            mdblist_base_url?: string;
+            /** Format: int32 */
+            mdblist_daily_request_budget?: number;
+            mdblist_ratings_sync_enabled?: boolean;
+            /** Format: int32 */
+            mdblist_ratings_ttl_days?: number;
             prefer_english_titles: boolean;
             region: string;
             tmdb_api_key?: string | null;
@@ -8191,7 +8559,7 @@ export interface components {
             year?: number | null;
         };
         /** @enum {string} */
-        WatchlistSource: "local" | "plex";
+        WatchlistSource: "local" | "plex" | "mdblist";
     };
     responses: never;
     parameters: never;
@@ -8201,6 +8569,97 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_account_mdblist_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current user MDBList watchlist link status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MdbListAccountLinkStatusResponse"];
+                };
+            };
+        };
+    };
+    put_account_mdblist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAccountMdbListBody"];
+            };
+        };
+        responses: {
+            /** @description MDBList account linked or updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MdbListAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Invalid API key or request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    unlink_account_mdblist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MDBList account unlinked and synced watchlist cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    trigger_account_mdblist_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal MDBList watchlist sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
     get_account_plex_status: {
         parameters: {
             query?: never;
@@ -9569,6 +10028,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_discover_shelves_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available built-in and custom Discover shelves */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverShelfCatalogEntryResponse"][];
                 };
             };
         };
@@ -11093,6 +11572,274 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_import_lists: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured import lists */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListResponse"][];
+                };
+            };
+        };
+    };
+    create_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateImportListBody"];
+            };
+        };
+        responses: {
+            /** @description Import list created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    browse_mdblist_lists: {
+        parameters: {
+            query?: {
+                /** @description `"user"` (your own lists) or `"top"` (popular public lists). */
+                scope?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available MDBList lists for selection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MdbListSummary"][];
+                };
+            };
+            /** @description MDBList API key not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sync_all_import_lists: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import lists sweep job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    test_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestImportListBody"];
+            };
+        };
+        responses: {
+            /** @description Import list test succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListTestResponse"];
+                };
+            };
+            /** @description Invalid configuration */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Provider unreachable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list ID */
+                id: components["schemas"]["ImportListId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import list details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list ID */
+                id: components["schemas"]["ImportListId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateImportListBody"];
+            };
+        };
+        responses: {
+            /** @description Import list updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportListResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list ID */
+                id: components["schemas"]["ImportListId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import list deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sync_import_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import list ID */
+                id: components["schemas"]["ImportListId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import list sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
                 };
             };
         };
@@ -16288,6 +17035,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    trigger_mdblist_ratings_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MDBList aggregated ratings sync job queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
+                };
+            };
+        };
+    };
+    test_mdblist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TestTmdbBody"] | null;
+            };
+        };
+        responses: {
+            /** @description MDBList connection test succeeded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MdbListTestOutcome"];
+                };
+            };
+            /** @description MDBList unreachable or invalid key */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
