@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use marquee_domain::{
     CollisionAssessment, CollisionLevel, GenreId, HdrMatchMode, ImportConflictPolicy, LibraryId,
     MediaItemId, MediaType, QualityProfileId, RootFolderId, RoutingConditions,
-    RoutingEvaluationResult, RoutingRuleId, RoutingRuleSpec, RoutingStage, SiblingTargetInfo,
-    TagId, VersionFolderLayout, VersionTargetId,
+    RoutingEvaluationResult, RoutingMode, RoutingRuleId, RoutingRuleSpec, RoutingStage,
+    SiblingTargetInfo, TagId, VersionFolderLayout, VersionTargetId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +161,7 @@ pub struct EvaluateRoutingOutput {
 pub struct ReconcilePreviewFilter {
     pub library_id: Option<LibraryId>,
     pub media_type: Option<MediaType>,
+    pub include_pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +171,7 @@ pub struct ReconcileItemPreview {
     pub title: String,
     pub year: Option<i32>,
     pub media_type: MediaType,
+    pub routing_mode: RoutingMode,
     pub current_library_id: LibraryId,
     pub current_library_name: String,
     pub current_root_folder_id: RootFolderId,

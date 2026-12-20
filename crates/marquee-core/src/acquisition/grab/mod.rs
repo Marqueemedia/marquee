@@ -8,7 +8,9 @@ pub use types::{
 };
 
 pub(crate) use types::model_to_tracked_view;
-pub(crate) use validation::{build_claim_keys, select_download_client_by_tags};
+pub(crate) use validation::{
+    build_claim_keys, select_delay_profile, select_download_client_by_tags,
+};
 
 use std::collections::HashMap;
 

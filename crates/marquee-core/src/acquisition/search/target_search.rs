@@ -26,9 +26,10 @@ use marquee_integrations::indexers::{
 };
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::acquisition::grab::select_download_client_by_tags;
+use crate::acquisition::grab::{select_delay_profile, select_download_client_by_tags};
 use crate::acquisition::{AcquisitionService, SQL_IN_CHUNK_SIZE, classify_indexer_error};
 use crate::error::CoreError;
+use crate::quality::PreferredProtocol;
 use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::matching::{
@@ -203,7 +204,24 @@ impl AcquisitionService {
             .flatten()
             .map(|(_, v)| v)
             .unwrap_or_default();
-        let preferred_protocol = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let global_protocol_override = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let protocol_ranking = match global_protocol_override {
+            Some(pref) => ProtocolRanking::Override(pref),
+            None => {
+                let delay_profiles = self.quality.list_delay_profiles().await.unwrap_or_default();
+                match select_delay_profile(&delay_profiles, &ctx.tag_ids)
+                    .map(|dp| dp.preferred_protocol)
+                {
+                    Some(PreferredProtocol::Usenet) => {
+                        ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet)
+                    }
+                    Some(PreferredProtocol::Torrent) => {
+                        ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent)
+                    }
+                    _ => ProtocolRanking::None,
+                }
+            }
+        };
         let seadex_entry = if auto_cfg.seadex_enabled {
             self.resolve_seadex_entry_for_item(&ctx.item, Some(&ctx.ext_ids))
                 .await
@@ -332,7 +350,7 @@ impl AcquisitionService {
             &prefer_freeleech_map,
             season,
             episode,
-            preferred_protocol,
+            protocol_ranking,
         );
 
         Ok(TargetSearchResult {
@@ -1028,12 +1046,23 @@ fn build_search_query_params(
     query_params
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolRanking {
+    None,
+    /// Global Hybrid Protocol Override (`prefer_usenet` / `prefer_torrent`):
+    /// strictly prioritizes accepted releases of this protocol before fallback protocol releases.
+    Override(DownloadProtocol),
+    /// Score Only mode deferred to the target's Delay Profile:
+    /// breaks ties after quality tier and Custom Format score.
+    Tiebreaker(DownloadProtocol),
+}
+
 fn sort_evaluated_releases(
     evaluated: &mut [EvaluatedReleaseView],
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
     _season: Option<i32>,
     episode: Option<i32>,
-    preferred_protocol: Option<DownloadProtocol>,
+    protocol_ranking: ProtocolRanking,
 ) {
     evaluated.sort_by(|a, b| {
         let pack_cmp = if episode.is_none() {
@@ -1041,8 +1070,17 @@ fn sort_evaluated_releases(
         } else {
             std::cmp::Ordering::Equal
         };
+        let proto_override_cmp = match protocol_ranking {
+            ProtocolRanking::Override(pref) => {
+                let a_pref = a.protocol == pref;
+                let b_pref = b.protocol == pref;
+                b_pref.cmp(&a_pref)
+            }
+            _ => std::cmp::Ordering::Equal,
+        };
         b.accepted
             .cmp(&a.accepted)
+            .then(proto_override_cmp)
             .then(pack_cmp)
             .then_with(|| {
                 a.quality_rank
@@ -1050,13 +1088,13 @@ fn sort_evaluated_releases(
                     .cmp(&b.quality_rank.unwrap_or(usize::MAX))
             })
             .then_with(|| b.custom_format_score.cmp(&a.custom_format_score))
-            .then_with(|| match preferred_protocol {
-                Some(pref) => {
+            .then_with(|| match protocol_ranking {
+                ProtocolRanking::Tiebreaker(pref) => {
                     let a_pref = a.protocol == pref;
                     let b_pref = b.protocol == pref;
                     b_pref.cmp(&a_pref)
                 }
-                None => std::cmp::Ordering::Equal,
+                _ => std::cmp::Ordering::Equal,
             })
             .then_with(|| {
                 let a_fl = prefer_freeleech_map
@@ -1115,35 +1153,37 @@ mod tests {
     }
 
     #[test]
-    fn sort_evaluated_releases_honors_protocol_preference_on_equal_score() {
+    fn sort_evaluated_releases_honors_protocol_override_and_tiebreaker() {
         let fl_map = HashMap::new();
-        let mut usenet_first = vec![
+
+        // Tiebreaker (Score Only -> Delay Profile preference): wins on equal score
+        let mut usenet_tie = vec![
             sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(500)),
             sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
         ];
         sort_evaluated_releases(
-            &mut usenet_first,
+            &mut usenet_tie,
             &fl_map,
             None,
             None,
-            Some(DownloadProtocol::Usenet),
+            ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
         );
-        assert_eq!(usenet_first[0].protocol, DownloadProtocol::Usenet);
+        assert_eq!(usenet_tie[0].protocol, DownloadProtocol::Usenet);
 
-        let mut torrent_first = vec![
+        let mut torrent_tie = vec![
             sample_release("Movie.Usenet", DownloadProtocol::Usenet, None),
             sample_release("Movie.Torrent", DownloadProtocol::Torrent, Some(1)),
         ];
         sort_evaluated_releases(
-            &mut torrent_first,
+            &mut torrent_tie,
             &fl_map,
             None,
             None,
-            Some(DownloadProtocol::Torrent),
+            ProtocolRanking::Tiebreaker(DownloadProtocol::Torrent),
         );
-        assert_eq!(torrent_first[0].protocol, DownloadProtocol::Torrent);
+        assert_eq!(torrent_tie[0].protocol, DownloadProtocol::Torrent);
 
-        // Higher quality rank still wins over protocol preference
+        // In Tiebreaker mode, higher quality rank still wins over protocol preference
         let mut quality_wins = vec![
             sample_release("Movie.Usenet.720p", DownloadProtocol::Usenet, None),
             sample_release("Movie.Torrent.1080p", DownloadProtocol::Torrent, Some(50)),
@@ -1155,9 +1195,42 @@ mod tests {
             &fl_map,
             None,
             None,
-            Some(DownloadProtocol::Usenet),
+            ProtocolRanking::Tiebreaker(DownloadProtocol::Usenet),
         );
         assert_eq!(quality_wins[0].title, "Movie.Torrent.1080p");
+
+        // In Global Override mode, accepted Usenet strictly outranks higher-quality/higher-CF Torrent
+        let mut override_usenet = vec![
+            sample_release("Movie.Torrent.1080p", DownloadProtocol::Torrent, Some(500)),
+            sample_release("Movie.Usenet.720p", DownloadProtocol::Usenet, None),
+        ];
+        override_usenet[0].quality_rank = Some(1);
+        override_usenet[0].custom_format_score = 500;
+        override_usenet[1].quality_rank = Some(3);
+        override_usenet[1].custom_format_score = 0;
+        sort_evaluated_releases(
+            &mut override_usenet,
+            &fl_map,
+            None,
+            None,
+            ProtocolRanking::Override(DownloadProtocol::Usenet),
+        );
+        assert_eq!(override_usenet[0].title, "Movie.Usenet.720p");
+
+        // Rejected Usenet never outranks accepted Torrent even under Global Override
+        let mut fallback_to_torrent = vec![
+            sample_release("Movie.Usenet.Rejected", DownloadProtocol::Usenet, None),
+            sample_release("Movie.Torrent.Accepted", DownloadProtocol::Torrent, Some(10)),
+        ];
+        fallback_to_torrent[0].accepted = false;
+        sort_evaluated_releases(
+            &mut fallback_to_torrent,
+            &fl_map,
+            None,
+            None,
+            ProtocolRanking::Override(DownloadProtocol::Usenet),
+        );
+        assert_eq!(fallback_to_torrent[0].title, "Movie.Torrent.Accepted");
     }
 
     #[test]
@@ -1249,17 +1322,35 @@ mod tests {
 
         // Whole-series search (season: None, episode: None) prefers season packs first
         let mut series_search = make_pair();
-        sort_evaluated_releases(&mut series_search, &fl_map, None, None, None);
+        sort_evaluated_releases(
+            &mut series_search,
+            &fl_map,
+            None,
+            None,
+            ProtocolRanking::None,
+        );
         assert!(series_search[0].is_season_pack);
 
         // Full-season search (season: Some(1), episode: None) prefers season packs first
         let mut season_search = make_pair();
-        sort_evaluated_releases(&mut season_search, &fl_map, Some(1), None, None);
+        sort_evaluated_releases(
+            &mut season_search,
+            &fl_map,
+            Some(1),
+            None,
+            ProtocolRanking::None,
+        );
         assert!(season_search[0].is_season_pack);
 
         // Single-episode search (season: Some(1), episode: Some(1)) does not force season pack ahead
         let mut episode_search = make_pair();
-        sort_evaluated_releases(&mut episode_search, &fl_map, Some(1), Some(1), None);
+        sort_evaluated_releases(
+            &mut episode_search,
+            &fl_map,
+            Some(1),
+            Some(1),
+            ProtocolRanking::None,
+        );
         assert!(!episode_search[0].is_season_pack);
     }
 }

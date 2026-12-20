@@ -20,7 +20,9 @@ use sea_orm::{
 };
 use secrecy::ExposeSecret;
 
+use crate::acquisition::search::parse_protocol_preference;
 use crate::error::CoreError;
+use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::super::{AcquisitionService, SQL_IN_CHUNK_SIZE, aad_pending_grab, clean_opt, validate_required_name};
 use super::types::{
@@ -28,8 +30,9 @@ use super::types::{
     TrackedDownloadView, model_to_delayed_view,
 };
 use super::validation::{
-    build_claim_keys, compute_delay_minutes, dedup_episode_ids, episodes_overlap,
-    load_and_validate_target_and_episodes, select_delay_profile, validate_grab_download_url,
+    build_claim_keys, compute_delay_minutes, dedup_episode_ids, effective_preferred_protocol,
+    episodes_overlap, load_and_validate_target_and_episodes, select_delay_profile,
+    should_keep_existing_delayed_hold, validate_grab_download_url,
 };
 
 const DELAYED_GRAB_MAX_RETRIES: i32 = 5;
@@ -124,11 +127,23 @@ impl AcquisitionService {
             .bypass_if_above_cf_score
             .is_some_and(|threshold| cf_score >= threshold);
 
-        let delay_mins = if highest_quality_bypass || cf_bypass {
-            0i64
-        } else {
-            compute_delay_minutes(dp, req.protocol)
-        };
+        let auto_cfg: AutomationSettings = self
+            .config_store
+            .get_json(CONFIG_KEY_AUTOMATION)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let global_override = parse_protocol_preference(&auto_cfg.protocol_preference);
+        let effective_pref = effective_preferred_protocol(dp, global_override);
+
+        let delay_mins = compute_delay_minutes(
+            dp,
+            req.protocol,
+            global_override,
+            highest_quality_bypass || cf_bypass,
+        );
 
         let now = Utc::now();
         let published_at = req.published_at.unwrap_or(now);
@@ -245,10 +260,18 @@ impl AcquisitionService {
                             })
                             .unwrap_or(usize::MAX);
                         let prev_cf = prev.custom_format_score.unwrap_or(0);
+                        let prev_proto = prev.protocol.parse::<DownloadProtocol>().ok();
                         // Existing hold is strictly better or equal -> keep existing hold intact.
-                        if prev_rank < cand_tier_rank
-                            || (prev_rank == cand_tier_rank && prev_cf >= cf_score)
-                        {
+                        if should_keep_existing_delayed_hold(
+                            prev_proto,
+                            prev_rank,
+                            prev_cf,
+                            req.protocol,
+                            cand_tier_rank,
+                            cf_score,
+                            global_override,
+                            effective_pref,
+                        ) {
                             return Ok::<_, CoreError>(model_to_delayed_view(
                                 prev,
                                 prev_eps.into_iter().map(EpisodeId::new).collect(),

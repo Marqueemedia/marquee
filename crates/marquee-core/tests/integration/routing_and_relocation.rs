@@ -1907,8 +1907,8 @@ async fn relocation_blocks_submitting_and_relocating_downloads_on_moving_and_rep
         }
     };
 
-    // 1. Active download in "submitting" and "relocating" on moving target blocks move_target.
-    for state in ["submitting", "relocating"] {
+    // 1. Active import/relocation in "importing" and "relocating" blocks move_target.
+    for state in ["importing", "relocating"] {
         let td_id = insert_td(moving.summary.id.as_i64(), state).await;
         let err = rt
             .targets

@@ -1051,6 +1051,7 @@ async fn import_3000_movies_and_50_shows_with_multi_library_routing_and_versions
         .preview_reconcile(ReconcilePreviewFilter {
             library_id: None,
             media_type: Some(MediaType::Movie),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2344,6 +2345,7 @@ async fn series_multi_version_routing_retag_and_reconcile_permutations() {
         .preview_reconcile(ReconcilePreviewFilter {
             library_id: None,
             media_type: Some(MediaType::Series),
+            ..Default::default()
         })
         .await
         .unwrap();

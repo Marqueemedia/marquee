@@ -122,7 +122,7 @@ function formatDelayProfileSummary(dp: DelayProfileResponse): string {
           v-if="protocolPreference !== 'none'"
           class="border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn rounded-ui"
         >
-          Note: A non-default global protocol preference overrides per-profile protocol priority below during automatic RSS grabs.
+          Note: A non-default global protocol preference overrides per-profile protocol priority below during searches and automatic grabs.
         </p>
       </div>
     </div>
@@ -176,6 +176,13 @@ function formatDelayProfileSummary(dp: DelayProfileResponse): string {
               class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-fg rounded-chip"
             >
               #{{ tagNameMap[String(tid)] ?? tid }}
+            </span>
+          </div>
+          <div v-else-if="!dp.is_default" class="flex flex-wrap gap-1 pt-0.5">
+            <span
+              class="px-1.5 py-0.5 font-mono text-[10px] border border-border bg-bg text-muted rounded-chip"
+            >
+              All titles (Global)
             </span>
           </div>
         </div>

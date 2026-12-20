@@ -21,7 +21,7 @@ use marquee_core::{
 use marquee_domain::{
     CollisionAssessment, CollisionLevel, GenreId, ImportConflictPolicy, JobId, LibraryId,
     MediaItemId, MediaType, QualityProfileId, QueueClass, RootFolderId, RoutingConditions,
-    RoutingEvaluationResult, RoutingRuleId, RoutingStage, SiblingTargetInfo, TagId,
+    RoutingEvaluationResult, RoutingMode, RoutingRuleId, RoutingStage, SiblingTargetInfo, TagId,
     VersionFolderLayout, VersionTargetId,
 };
 
@@ -294,6 +294,8 @@ impl From<RoutingSuggestion> for RoutingSuggestionResponse {
 pub struct ReconcilePreviewQuery {
     pub library_id: Option<LibraryId>,
     pub media_type: Option<MediaType>,
+    #[serde(default)]
+    pub include_pinned: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -303,6 +305,7 @@ pub struct ReconcileItemPreviewResponse {
     pub title: String,
     pub year: Option<i32>,
     pub media_type: MediaType,
+    pub routing_mode: RoutingMode,
     pub current_library_id: LibraryId,
     pub current_library_name: String,
     pub current_root_folder_id: RootFolderId,
@@ -333,6 +336,7 @@ impl From<ReconcileItemPreview> for ReconcileItemPreviewResponse {
             title: v.title,
             year: v.year,
             media_type: v.media_type,
+            routing_mode: v.routing_mode,
             current_library_id: v.current_library_id,
             current_library_name: v.current_library_name,
             current_root_folder_id: v.current_root_folder_id,
@@ -721,6 +725,7 @@ async fn preview_reconcile(
         .preview_reconcile(ReconcilePreviewFilter {
             library_id: q.library_id,
             media_type: q.media_type,
+            include_pinned: q.include_pinned,
         })
         .await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))

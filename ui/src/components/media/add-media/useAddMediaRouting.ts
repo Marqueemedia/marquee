@@ -499,8 +499,13 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       draft.profileId = String(lib.default_quality_profile_id);
     }
     draft.monitorPreset = (lib.default_monitor_preset ?? 'all') as MonitorPreset;
-    draft.routingOverridden = true;
-    draft.routingMode = 'pinned';
+    // Only pin when overriding an actively matched routing rule; selecting a library
+    // when no rule matched keeps the target in 'auto' so future routing rules apply.
+    const matchedRule = draft.routingEval?.evaluation.matched_rule_id;
+    if (matchedRule) {
+      draft.routingOverridden = true;
+      draft.routingMode = 'pinned';
+    }
     recomputeAutoLabels();
     recomputeAutoFolderPaths();
   }
@@ -509,8 +514,10 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
     const draft = drafts.value.find((d) => d.key === draftKey);
     if (!draft || draft.created) return;
     draft.rootFolderId = nextRootFolderId;
-    draft.routingOverridden = true;
-    draft.routingMode = 'pinned';
+    if (draft.routingEval?.evaluation.matched_rule_id) {
+      draft.routingOverridden = true;
+      draft.routingMode = 'pinned';
+    }
   }
 
   function updateDraftProfile(draftKey: string, nextProfileId: string): void {

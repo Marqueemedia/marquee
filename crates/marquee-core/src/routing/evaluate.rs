@@ -6,7 +6,7 @@ use marquee_db::entities::{
 };
 use marquee_domain::{
     CompiledRoutingRuleset, GenreId, LibraryId, MediaItemId, MediaType, QualityProfileId,
-    RootFolderId, RoutingEvalContext, RoutingRuleId, RoutingRuleSpec, RoutingStage,
+    RootFolderId, RoutingEvalContext, RoutingMode, RoutingRuleId, RoutingRuleSpec, RoutingStage,
     SiblingTargetInfo, TagId, VersionTargetId, assess_target_collision, evaluate_routing_rules,
     profile_strict_resolutions,
 };
@@ -160,7 +160,10 @@ impl RoutingService {
             rules.iter().map(|r| (r.id, r)).collect();
 
         let conn = self.db.read().conn();
-        let mut cond = Condition::all().add(version_targets::Column::RoutingMode.eq("auto"));
+        let mut cond = Condition::all();
+        if !filter.include_pinned {
+            cond = cond.add(version_targets::Column::RoutingMode.eq("auto"));
+        }
         if let Some(lid) = filter.library_id {
             cond = cond.add(version_targets::Column::LibraryId.eq(lid.as_i64()));
         }
@@ -375,12 +378,17 @@ impl RoutingService {
             });
             let suggested_folder_path = collision.suggested_folder_path.clone();
 
+            let routing_mode = target
+                .routing_mode
+                .parse::<RoutingMode>()
+                .unwrap_or(RoutingMode::Auto);
             previews.push(ReconcileItemPreview {
                 version_target_id: VersionTargetId::new(target.id),
                 media_item_id: MediaItemId::new(target.media_item_id),
                 title: item.title.clone(),
                 year: item.year,
                 media_type,
+                routing_mode,
                 current_library_id: LibraryId::new(target.library_id),
                 current_library_name: libs_map
                     .get(&target.library_id)

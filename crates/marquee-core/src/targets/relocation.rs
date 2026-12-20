@@ -43,14 +43,11 @@ const SIDECAR_EXTENSIONS: &[&str] = &[
     "srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "nfo", "jpg", "jpeg", "png", "webp",
 ];
 
-const ACTIVE_DOWNLOAD_STATES: [&str; 6] = [
-    "submitting",
-    "queued",
-    "downloading",
-    "relocating",
-    "completed",
-    "importing",
-];
+/// Download states that are actively writing to the library folder on disk.
+/// Moves are blocked only in these states; `submitting`, `queued`, and `downloading`
+/// downloads live inside the download client and will read the target's updated destination
+/// from the database when they finish and enter import.
+const MOVE_BLOCKING_DOWNLOAD_STATES: [&str; 2] = ["relocating", "importing"];
 
 fn collect_matching_sidecars(media_file: &Path) -> Vec<PathBuf> {
     let Some(parent) = media_file.parent() else {
@@ -468,14 +465,15 @@ impl TargetService {
             ));
         }
 
-        let active_downloads = tracked_downloads::Entity::find()
+        let active_imports = tracked_downloads::Entity::find()
             .filter(tracked_downloads::Column::VersionTargetId.eq(target.id))
-            .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
+            .filter(tracked_downloads::Column::State.is_in(MOVE_BLOCKING_DOWNLOAD_STATES))
             .count(conn)
             .await?;
-        if active_downloads > 0 {
+        if active_imports > 0 {
             return Err(CoreError::Conflict(
-                "Cannot move version target while an active download is in progress".to_string(),
+                "Cannot move version target while an import or relocation is in progress"
+                    .to_string(),
             ));
         }
 
@@ -822,14 +820,14 @@ async fn resolve_move_collision(
                     replace_target_id.as_i64()
                 )));
             };
-            let rep_active_downloads = tracked_downloads::Entity::find()
+            let rep_active_imports = tracked_downloads::Entity::find()
                 .filter(tracked_downloads::Column::VersionTargetId.eq(rep_model.id))
-                .filter(tracked_downloads::Column::State.is_in(ACTIVE_DOWNLOAD_STATES))
+                .filter(tracked_downloads::Column::State.is_in(MOVE_BLOCKING_DOWNLOAD_STATES))
                 .count(conn)
                 .await?;
-            if rep_active_downloads > 0 {
+            if rep_active_imports > 0 {
                 return Err(CoreError::Conflict(format!(
-                    "Cannot replace destination target {} while an active download is in progress",
+                    "Cannot replace destination target {} while an import or relocation is in progress",
                     rep_model.id
                 )));
             }

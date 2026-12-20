@@ -7043,6 +7043,7 @@ export interface components {
             matched_rule_name: string;
             media_item_id: components["schemas"]["MediaItemId"];
             media_type: components["schemas"]["MediaType"];
+            routing_mode: components["schemas"]["RoutingMode"];
             suggested_folder_path?: string | null;
             suggested_label?: string | null;
             title: string;
@@ -15975,6 +15976,7 @@ export interface operations {
             query?: {
                 library_id?: components["schemas"]["LibraryId"] | null;
                 media_type?: components["schemas"]["MediaType"] | null;
+                include_pinned?: boolean;
             };
             header?: never;
             path?: never;

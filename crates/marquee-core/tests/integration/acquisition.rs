@@ -854,6 +854,64 @@ async fn delay_profile_hold_supersede_bypass_and_process_due_grab() {
         .unwrap();
     assert_eq!(cancelled.state, DelayedGrabState::Cancelled);
 
+    // Highest-quality fallback Torrent still waits for fallback_protocol_delay_mins (120m)
+    // because Usenet is preferred (bypass only waives quality patience, not protocol wait).
+    let highest_fallback_out = rt
+        .acquisition
+        .hold_or_grab_release(GrabReleaseRequest {
+            version_target_id: target3.summary.id,
+            episode_ids: vec![],
+            release_title: "Memento.2000.2160p.UHD.BluRay.REMUX.DV.HEVC-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            quality: Some("Remux-2160p".to_string()),
+            custom_format_score: Some(500),
+            size_bytes: None,
+            published_at: Some(Utc::now()),
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: false,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    let fallback_hold = match highest_fallback_out {
+        GrabOutcome::Delayed(d) => d,
+        GrabOutcome::Grabbed(_) => {
+            panic!("expected fallback Torrent to still wait for fallback_protocol_delay_mins")
+        }
+    };
+    let _ = rt
+        .acquisition
+        .cancel_delayed_grab(fallback_hold.id)
+        .await
+        .unwrap();
+
+    // When preferred_protocol is None (no protocol wait), bypass_if_highest_quality grabs
+    // Remux-2160p immediately despite torrent_delay_mins = 60.
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: "Default".to_string(),
+                priority: default_dp.priority,
+                enabled: true,
+                is_default: true,
+                preferred_protocol: PreferredProtocol::None,
+                usenet_delay_mins: 60,
+                torrent_delay_mins: 60,
+                fallback_protocol_delay_mins: 0,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: Some(1000),
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
     let highest_out = rt
         .acquisition
         .hold_or_grab_release(GrabReleaseRequest {

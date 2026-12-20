@@ -112,36 +112,106 @@ pub(crate) async fn load_and_validate_target_and_episodes(
     Ok((target, item))
 }
 
+/// Selects the highest-priority enabled Delay Profile for a target (input is pre-sorted
+/// by `priority ASC, id ASC`):
+/// 1. First enabled tagged profile whose tags overlap `target_tags`.
+/// 2. Otherwise, first enabled untagged profile (respecting `priority ASC, id ASC` across
+///    both user-added untagged profiles and `Default`).
 pub(crate) fn select_delay_profile<'a>(
     profiles: &'a [DelayProfileView],
     target_tags: &[TagId],
 ) -> Option<&'a DelayProfileView> {
-    if let Some(tagged) = profiles.iter().find(|p| {
-        p.enabled
-            && !p.is_default
-            && !p.tag_ids.is_empty()
-            && p.tag_ids.iter().any(|t| target_tags.contains(t))
-    }) {
+    if !target_tags.is_empty()
+        && let Some(tagged) = profiles.iter().find(|p| {
+            p.enabled
+                && !p.is_default
+                && !p.tag_ids.is_empty()
+                && p.tag_ids.iter().any(|t| target_tags.contains(t))
+        })
+    {
         return Some(tagged);
     }
-    profiles.iter().find(|p| p.enabled && p.is_default)
+    profiles
+        .iter()
+        .find(|p| p.enabled && (p.is_default || p.tag_ids.is_empty()))
 }
 
-pub(crate) fn compute_delay_minutes(dp: &DelayProfileView, protocol: DownloadProtocol) -> i64 {
-    let proto_delay = match protocol {
-        DownloadProtocol::Usenet => i64::from(dp.usenet_delay_mins.max(0)),
-        DownloadProtocol::Torrent => i64::from(dp.torrent_delay_mins.max(0)),
+pub(crate) fn effective_preferred_protocol(
+    dp: &DelayProfileView,
+    global_override: Option<DownloadProtocol>,
+) -> PreferredProtocol {
+    match global_override {
+        Some(DownloadProtocol::Usenet) => PreferredProtocol::Usenet,
+        Some(DownloadProtocol::Torrent) => PreferredProtocol::Torrent,
+        None => dp.preferred_protocol,
+    }
+}
+
+pub(crate) fn compute_delay_minutes(
+    dp: &DelayProfileView,
+    protocol: DownloadProtocol,
+    global_override: Option<DownloadProtocol>,
+    bypass_quality_wait: bool,
+) -> i64 {
+    let quality_delay = if bypass_quality_wait {
+        0
+    } else {
+        match protocol {
+            DownloadProtocol::Usenet => i64::from(dp.usenet_delay_mins.max(0)),
+            DownloadProtocol::Torrent => i64::from(dp.torrent_delay_mins.max(0)),
+        }
     };
+    let effective_pref = effective_preferred_protocol(dp, global_override);
     let is_fallback = matches!(
-        (&dp.preferred_protocol, protocol),
+        (effective_pref, protocol),
         (PreferredProtocol::Usenet, DownloadProtocol::Torrent)
             | (PreferredProtocol::Torrent, DownloadProtocol::Usenet)
     );
     if is_fallback {
-        proto_delay.max(i64::from(dp.fallback_protocol_delay_mins.max(0)))
+        quality_delay.max(i64::from(dp.fallback_protocol_delay_mins.max(0)))
     } else {
-        proto_delay
+        quality_delay
     }
+}
+
+/// Returns `true` when an existing pending delayed hold should be kept instead of
+/// superseded by a newly arrived candidate hold.
+pub(crate) fn should_keep_existing_delayed_hold(
+    prev_protocol: Option<DownloadProtocol>,
+    prev_rank: usize,
+    prev_cf: i32,
+    cand_protocol: DownloadProtocol,
+    cand_rank: usize,
+    cand_cf: i32,
+    global_override: Option<DownloadProtocol>,
+    effective_pref: PreferredProtocol,
+) -> bool {
+    if let Some(pref) = global_override {
+        let prev_is_pref = prev_protocol == Some(pref);
+        let cand_is_pref = cand_protocol == pref;
+        if prev_is_pref != cand_is_pref {
+            return prev_is_pref;
+        }
+    }
+    if prev_rank != cand_rank {
+        return prev_rank < cand_rank;
+    }
+    if prev_cf != cand_cf {
+        return prev_cf > cand_cf;
+    }
+    let pref_proto = match effective_pref {
+        PreferredProtocol::Usenet => Some(DownloadProtocol::Usenet),
+        PreferredProtocol::Torrent => Some(DownloadProtocol::Torrent),
+        PreferredProtocol::None => None,
+    };
+    if let Some(pref) = pref_proto {
+        let prev_is_pref = prev_protocol == Some(pref);
+        let cand_is_pref = cand_protocol == pref;
+        if cand_is_pref && !prev_is_pref {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn episodes_overlap(a: &[i64], b: &[i64]) -> bool {
@@ -314,5 +384,123 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    fn sample_delay_profile(
+        id: i64,
+        priority: i32,
+        is_default: bool,
+        enabled: bool,
+        preferred_protocol: PreferredProtocol,
+        tag_ids: Vec<i64>,
+    ) -> DelayProfileView {
+        let now = chrono::Utc::now();
+        DelayProfileView {
+            id: marquee_domain::DelayProfileId::new(id),
+            name: format!("DP-{id}"),
+            priority,
+            enabled,
+            is_default,
+            preferred_protocol,
+            usenet_delay_mins: 30,
+            torrent_delay_mins: 60,
+            fallback_protocol_delay_mins: 120,
+            min_usenet_age_mins: 15,
+            bypass_if_highest_quality: true,
+            bypass_if_above_cf_score: None,
+            tag_ids: tag_ids.into_iter().map(TagId::new).collect(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn select_delay_profile_prefers_tagged_then_untagged_by_priority_then_default() {
+        // Pre-sorted by priority ASC, id ASC (matching list_delay_profiles)
+        let profiles = vec![
+            sample_delay_profile(1, 10, false, true, PreferredProtocol::Usenet, vec![]),
+            sample_delay_profile(2, 20, false, true, PreferredProtocol::Torrent, vec![7]),
+            sample_delay_profile(3, 100, true, true, PreferredProtocol::Usenet, vec![]),
+        ];
+
+        // Target with tag 7 matches tagged profile 2 over untagged profile 1
+        let selected_tagged = select_delay_profile(&profiles, &[TagId::new(7)]).unwrap();
+        assert_eq!(selected_tagged.id.as_i64(), 2);
+
+        // Target without matching tags matches higher-priority untagged profile 1 over Default 3
+        let selected_untagged = select_delay_profile(&profiles, &[]).unwrap();
+        assert_eq!(selected_untagged.id.as_i64(), 1);
+
+        // If untagged custom profile has lower priority (200) than Default (100), Default wins
+        let default_first = vec![
+            sample_delay_profile(3, 100, true, true, PreferredProtocol::Usenet, vec![]),
+            sample_delay_profile(1, 200, false, true, PreferredProtocol::Torrent, vec![]),
+        ];
+        let selected_default = select_delay_profile(&default_first, &[]).unwrap();
+        assert_eq!(selected_default.id.as_i64(), 3);
+    }
+
+    #[test]
+    fn compute_delay_minutes_honors_global_override_and_preserves_fallback_wait_on_bypass() {
+        let dp = sample_delay_profile(1, 100, true, true, PreferredProtocol::Torrent, vec![]);
+
+        // Global override Usenet First overrides dp.preferred_protocol (Torrent)
+        assert_eq!(
+            compute_delay_minutes(&dp, DownloadProtocol::Usenet, Some(DownloadProtocol::Usenet), false),
+            30
+        );
+        assert_eq!(
+            compute_delay_minutes(&dp, DownloadProtocol::Torrent, Some(DownloadProtocol::Usenet), false),
+            120
+        );
+
+        // Quality bypass zeroes quality wait for preferred protocol,
+        // but still enforces fallback_protocol_delay_mins for fallback protocol
+        assert_eq!(
+            compute_delay_minutes(&dp, DownloadProtocol::Usenet, Some(DownloadProtocol::Usenet), true),
+            0
+        );
+        assert_eq!(
+            compute_delay_minutes(&dp, DownloadProtocol::Torrent, Some(DownloadProtocol::Usenet), true),
+            120
+        );
+    }
+
+    #[test]
+    fn should_keep_existing_delayed_hold_honors_global_override_and_tiebreaker() {
+        // Under Global Override Usenet, Usenet supersedes Torrent even with lower quality/CF
+        assert!(!should_keep_existing_delayed_hold(
+            Some(DownloadProtocol::Torrent),
+            1,
+            500,
+            DownloadProtocol::Usenet,
+            3,
+            0,
+            Some(DownloadProtocol::Usenet),
+            PreferredProtocol::Usenet,
+        ));
+        // Under Global Override Usenet, Torrent cannot supersede Usenet even with higher quality
+        assert!(should_keep_existing_delayed_hold(
+            Some(DownloadProtocol::Usenet),
+            3,
+            0,
+            DownloadProtocol::Torrent,
+            1,
+            500,
+            Some(DownloadProtocol::Usenet),
+            PreferredProtocol::Usenet,
+        ));
+        // Under Score Only (no global override) with Usenet preferred in Delay Profile:
+        // equal quality & CF -> Usenet supersedes Torrent
+        assert!(!should_keep_existing_delayed_hold(
+            Some(DownloadProtocol::Torrent),
+            2,
+            100,
+            DownloadProtocol::Usenet,
+            2,
+            100,
+            None,
+            PreferredProtocol::Usenet,
+        ));
     }
 }
