@@ -174,30 +174,33 @@ pub(crate) fn compute_delay_minutes(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DelayedHoldCandidate {
+    pub protocol: Option<DownloadProtocol>,
+    pub quality_rank: usize,
+    pub cf_score: i32,
+}
+
 /// Returns `true` when an existing pending delayed hold should be kept instead of
 /// superseded by a newly arrived candidate hold.
 pub(crate) fn should_keep_existing_delayed_hold(
-    prev_protocol: Option<DownloadProtocol>,
-    prev_rank: usize,
-    prev_cf: i32,
-    cand_protocol: DownloadProtocol,
-    cand_rank: usize,
-    cand_cf: i32,
+    existing: DelayedHoldCandidate,
+    incoming: DelayedHoldCandidate,
     global_override: Option<DownloadProtocol>,
     effective_pref: PreferredProtocol,
 ) -> bool {
     if let Some(pref) = global_override {
-        let prev_is_pref = prev_protocol == Some(pref);
-        let cand_is_pref = cand_protocol == pref;
+        let prev_is_pref = existing.protocol == Some(pref);
+        let cand_is_pref = incoming.protocol == Some(pref);
         if prev_is_pref != cand_is_pref {
             return prev_is_pref;
         }
     }
-    if prev_rank != cand_rank {
-        return prev_rank < cand_rank;
+    if existing.quality_rank != incoming.quality_rank {
+        return existing.quality_rank < incoming.quality_rank;
     }
-    if prev_cf != cand_cf {
-        return prev_cf > cand_cf;
+    if existing.cf_score != incoming.cf_score {
+        return existing.cf_score > incoming.cf_score;
     }
     let pref_proto = match effective_pref {
         PreferredProtocol::Usenet => Some(DownloadProtocol::Usenet),
@@ -205,8 +208,8 @@ pub(crate) fn should_keep_existing_delayed_hold(
         PreferredProtocol::None => None,
     };
     if let Some(pref) = pref_proto {
-        let prev_is_pref = prev_protocol == Some(pref);
-        let cand_is_pref = cand_protocol == pref;
+        let prev_is_pref = existing.protocol == Some(pref);
+        let cand_is_pref = incoming.protocol == Some(pref);
         if cand_is_pref && !prev_is_pref {
             return false;
         }
@@ -468,37 +471,32 @@ mod tests {
 
     #[test]
     fn should_keep_existing_delayed_hold_honors_global_override_and_tiebreaker() {
+        let cand = |protocol: DownloadProtocol, quality_rank: usize, cf_score: i32| {
+            DelayedHoldCandidate {
+                protocol: Some(protocol),
+                quality_rank,
+                cf_score,
+            }
+        };
         // Under Global Override Usenet, Usenet supersedes Torrent even with lower quality/CF
         assert!(!should_keep_existing_delayed_hold(
-            Some(DownloadProtocol::Torrent),
-            1,
-            500,
-            DownloadProtocol::Usenet,
-            3,
-            0,
+            cand(DownloadProtocol::Torrent, 1, 500),
+            cand(DownloadProtocol::Usenet, 3, 0),
             Some(DownloadProtocol::Usenet),
             PreferredProtocol::Usenet,
         ));
         // Under Global Override Usenet, Torrent cannot supersede Usenet even with higher quality
         assert!(should_keep_existing_delayed_hold(
-            Some(DownloadProtocol::Usenet),
-            3,
-            0,
-            DownloadProtocol::Torrent,
-            1,
-            500,
+            cand(DownloadProtocol::Usenet, 3, 0),
+            cand(DownloadProtocol::Torrent, 1, 500),
             Some(DownloadProtocol::Usenet),
             PreferredProtocol::Usenet,
         ));
         // Under Score Only (no global override) with Usenet preferred in Delay Profile:
         // equal quality & CF -> Usenet supersedes Torrent
         assert!(!should_keep_existing_delayed_hold(
-            Some(DownloadProtocol::Torrent),
-            2,
-            100,
-            DownloadProtocol::Usenet,
-            2,
-            100,
+            cand(DownloadProtocol::Torrent, 2, 100),
+            cand(DownloadProtocol::Usenet, 2, 100),
             None,
             PreferredProtocol::Usenet,
         ));

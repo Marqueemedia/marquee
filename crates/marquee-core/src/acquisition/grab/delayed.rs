@@ -30,9 +30,9 @@ use super::types::{
     TrackedDownloadView, model_to_delayed_view,
 };
 use super::validation::{
-    build_claim_keys, compute_delay_minutes, dedup_episode_ids, effective_preferred_protocol,
-    episodes_overlap, load_and_validate_target_and_episodes, select_delay_profile,
-    should_keep_existing_delayed_hold, validate_grab_download_url,
+    DelayedHoldCandidate, build_claim_keys, compute_delay_minutes, dedup_episode_ids,
+    effective_preferred_protocol, episodes_overlap, load_and_validate_target_and_episodes,
+    select_delay_profile, should_keep_existing_delayed_hold, validate_grab_download_url,
 };
 
 const DELAYED_GRAB_MAX_RETRIES: i32 = 5;
@@ -263,12 +263,16 @@ impl AcquisitionService {
                         let prev_proto = prev.protocol.parse::<DownloadProtocol>().ok();
                         // Existing hold is strictly better or equal -> keep existing hold intact.
                         if should_keep_existing_delayed_hold(
-                            prev_proto,
-                            prev_rank,
-                            prev_cf,
-                            req.protocol,
-                            cand_tier_rank,
-                            cf_score,
+                            DelayedHoldCandidate {
+                                protocol: prev_proto,
+                                quality_rank: prev_rank,
+                                cf_score: prev_cf,
+                            },
+                            DelayedHoldCandidate {
+                                protocol: Some(req.protocol),
+                                quality_rank: cand_tier_rank,
+                                cf_score,
+                            },
                             global_override,
                             effective_pref,
                         ) {
