@@ -52,6 +52,7 @@ async fn setup_two_movie_libraries(
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })
@@ -78,6 +79,7 @@ async fn setup_two_movie_libraries(
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })
@@ -879,6 +881,7 @@ async fn target_service_security_and_safety_guards() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
             root_folders: vec![],
         })
@@ -1095,6 +1098,7 @@ async fn routing_audit_auto_priority_after_delete_and_condition_normalization() 
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![lib_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1235,6 +1239,7 @@ async fn filesystem_safety_audit_regressions() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1257,6 +1262,7 @@ async fn filesystem_safety_audit_regressions() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_4k_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

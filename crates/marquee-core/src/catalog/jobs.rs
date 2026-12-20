@@ -458,6 +458,7 @@ impl JobHandler for CollectionSyncJobHandler {
                     .collect();
                 let libs = libraries::Entity::find()
                     .filter(libraries::Column::MediaType.eq(MediaType::Movie.as_str()))
+                    .order_by_desc(libraries::Column::IsDefault)
                     .order_by_asc(libraries::Column::Id)
                     .all(conn)
                     .await?;
@@ -1035,6 +1036,7 @@ mod tests {
                 scan_label_mode: marquee_domain::ScanLabelMode::Auto,
                 scan_custom_label: None,
                 enabled: true,
+                is_default: false,
                 default_tag_ids: Vec::new(),
             })
             .await

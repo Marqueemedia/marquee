@@ -64,6 +64,7 @@ async fn create_library_with_root(
             default_use_season_folders: use_season_folders,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })

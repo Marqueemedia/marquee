@@ -422,6 +422,7 @@ async fn automation_settings_enforces_max_concurrent_downloads_and_sweep_control
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_path.to_string_lossy().to_string()],
             default_tag_ids: Vec::new(),
         })
@@ -756,6 +757,7 @@ async fn bulk_edit_endpoint_updates_quality_profile_and_persists_before_bulk_sea
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

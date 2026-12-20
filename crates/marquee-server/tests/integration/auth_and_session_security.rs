@@ -533,6 +533,7 @@ async fn backup_restore_requires_interactive_admin_session_and_import_blocks_sym
                 default_use_season_folders: true,
                 monitor_on_scan: false,
                 enabled: true,
+                is_default: false,
                 root_folders: vec![allowed_root.to_string_lossy().to_string()],
                 default_tag_ids: vec![],
             })

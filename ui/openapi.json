@@ -18911,6 +18911,24 @@
                 "type": "null"
               }
             ]
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -18961,6 +18979,9 @@
             "type": "boolean"
           },
           "enabled": {
+            "type": "boolean"
+          },
+          "is_default": {
             "type": "boolean"
           },
           "media_type": {
@@ -22743,6 +22764,7 @@
           "default_use_season_folders",
           "monitor_on_scan",
           "enabled",
+          "is_default",
           "root_folders",
           "default_tags",
           "created_at",
@@ -22783,6 +22805,9 @@
           },
           "id": {
             "$ref": "#/components/schemas/LibraryId"
+          },
+          "is_default": {
+            "type": "boolean"
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
@@ -28165,7 +28190,8 @@
           "status",
           "role_name",
           "allow_local",
-          "allow_plex"
+          "allow_plex",
+          "is_plex_targeted"
         ],
         "properties": {
           "allow_local": {
@@ -28180,6 +28206,9 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "is_plex_targeted": {
+            "type": "boolean"
           },
           "label": {
             "type": [
@@ -28199,6 +28228,18 @@
           },
           "status": {
             "$ref": "#/components/schemas/PublicInviteStatusDto"
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "valid": {
             "type": "boolean"
@@ -33023,6 +33064,12 @@
               "null"
             ]
           },
+          "is_default": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "monitor_on_scan": {
             "type": [
               "boolean",
@@ -34331,6 +34378,24 @@
           },
           "status": {
             "$ref": "#/components/schemas/InviteStatusDto"
+          },
+          "target_plex_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_plex_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "uses_count": {
             "type": "integer",

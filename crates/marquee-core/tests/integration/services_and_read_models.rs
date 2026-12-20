@@ -419,6 +419,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -559,6 +560,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2779,6 +2781,7 @@ async fn part_3b_media_server_notification_library_and_outbox_hardening() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })
@@ -2815,6 +2818,7 @@ async fn backup_restore_semantic_validation_and_library_root_boundaries() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3637,6 +3641,7 @@ async fn browse_has_versions_filter() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_hd.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3658,6 +3663,7 @@ async fn browse_has_versions_filter() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_4k.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -4033,4 +4039,143 @@ async fn browse_has_versions_filter() {
     // Arrival (7.9) first, then Dune (8.0), Ex Machina still NULLS LAST
     assert_eq!(rated_asc.items[0].title, "Arrival");
     assert_eq!(rated_asc.items.last().unwrap().title, "Ex Machina");
+}
+
+#[tokio::test]
+async fn default_library_per_media_type_lifecycle() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. First movie library auto-becomes default even when is_default = false
+    let movies = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create Movies");
+    assert!(movies.is_default);
+
+    // 2. Second movie library (alphabetically earlier) does NOT hijack default
+    let movies_4k = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "4K Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create 4K Movies");
+    assert!(!movies_4k.is_default);
+
+    // 3. Series library has its own independent default
+    let series = runtime
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Series".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("create TV Series");
+    assert!(series.is_default);
+    assert!(runtime.libraries.get(movies.id).await.unwrap().is_default);
+
+    // 4. Promoting 4K Movies atomically demotes Movies
+    let promoted = runtime
+        .libraries
+        .update(
+            movies_4k.id,
+            marquee_core::UpdateLibraryInput {
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("promote 4K Movies");
+    assert!(promoted.is_default);
+    assert!(!runtime.libraries.get(movies.id).await.unwrap().is_default);
+
+    // 5. Disabling the default library promotes the remaining enabled movie library
+    let disabled = runtime
+        .libraries
+        .update(
+            movies_4k.id,
+            marquee_core::UpdateLibraryInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("disable 4K Movies");
+    assert!(!disabled.is_default);
+    assert!(runtime.libraries.get(movies.id).await.unwrap().is_default);
+
+    // 6. Setting is_default = true on a disabled library is rejected
+    let err = runtime
+        .libraries
+        .update(
+            movies_4k.id,
+            marquee_core::UpdateLibraryInput {
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, marquee_core::CoreError::Validation { .. }));
+
+    // 7. Re-enable 4K Movies, then delete Movies -> 4K Movies auto-promoted
+    runtime
+        .libraries
+        .update(
+            movies_4k.id,
+            marquee_core::UpdateLibraryInput {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("re-enable 4K Movies");
+    assert!(!runtime.libraries.get(movies_4k.id).await.unwrap().is_default);
+
+    runtime.libraries.delete(movies.id).await.expect("delete Movies");
+    assert!(runtime.libraries.get(movies_4k.id).await.unwrap().is_default);
 }

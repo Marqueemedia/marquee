@@ -743,6 +743,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/movies".to_string()],
             default_tag_ids: vec![tag_lib.id],
         })
@@ -763,6 +764,7 @@ async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions()
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv".to_string()],
             default_tag_ids: vec![],
         })
@@ -1071,6 +1073,7 @@ async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill()
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv".to_string()],
             default_tag_ids: vec![],
         })
@@ -1564,6 +1567,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/mov-h".to_string()],
             default_tag_ids: vec![],
         })
@@ -1584,6 +1588,7 @@ async fn catalog_like_escaping_collection_validation_and_target_path_confinement
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv-h".to_string()],
             default_tag_ids: vec![],
         })
@@ -1886,6 +1891,7 @@ async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv-h".to_string()],
             default_tag_ids: vec![],
         })
@@ -2055,6 +2061,7 @@ async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv".to_string()],
             default_tag_ids: vec![],
         })
@@ -2652,6 +2659,7 @@ async fn update_media_item_edits_unmatched_item_in_place_and_update_target_appli
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv".to_string()],
             default_tag_ids: vec![],
         })
@@ -3064,6 +3072,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/mov-audit".to_string()],
             default_tag_ids: vec![],
         })
@@ -3085,6 +3094,7 @@ async fn catalog_audit_hardening_validation_genres_unmatched_and_backfill() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec!["/media/tv-audit".to_string()],
             default_tag_ids: vec![],
         })
@@ -3863,6 +3873,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![rf1_path.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3885,6 +3896,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![rf2_path.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -4220,6 +4232,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![rf_a.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -4240,6 +4253,7 @@ async fn library_delete_cleans_orphans_and_rematch_reclaims_ghost_orphans() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![rf_b.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

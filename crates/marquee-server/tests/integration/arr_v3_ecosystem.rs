@@ -245,6 +245,7 @@ async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_1080.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -266,6 +267,7 @@ async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_4k.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -287,6 +289,7 @@ async fn seerr_bazarr_maintainerr_library_scoped_multi_version_and_commands() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_tv.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -598,6 +601,7 @@ async fn arr_v3_routing_precedence_scoped_vs_unified() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![std_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -619,6 +623,7 @@ async fn arr_v3_routing_precedence_scoped_vs_unified() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![uhd_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -802,6 +807,7 @@ async fn arr_v3_scope_isolation_and_custom_format_parity() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -823,6 +829,7 @@ async fn arr_v3_scope_isolation_and_custom_format_parity() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -1084,6 +1091,7 @@ async fn arr_v3_part_5_hardening_and_parity() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -1105,6 +1113,7 @@ async fn arr_v3_part_5_hardening_and_parity() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -1544,6 +1553,7 @@ async fn wave_1b_arr_v3_rbac_and_scope_isolation() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1564,6 +1574,7 @@ async fn wave_1b_arr_v3_rbac_and_scope_isolation() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1839,6 +1850,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -1860,6 +1872,7 @@ async fn wave_3a_arr_v3_ecosystem_parity() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await
@@ -2789,6 +2802,7 @@ async fn seerr_case_insensitive_routes_and_preset_scopes() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })
@@ -2889,6 +2903,7 @@ async fn arr_v3_presets_exclusions_commands_and_calendar_parity() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movie_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3075,6 +3090,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movie_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3095,6 +3111,7 @@ async fn nzb360_dashboard_widgets_payload_contract() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

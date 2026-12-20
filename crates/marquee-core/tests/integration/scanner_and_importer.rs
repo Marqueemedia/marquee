@@ -115,6 +115,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -136,6 +137,7 @@ async fn scanner_indexes_movie_and_series_detects_unmatched_and_prunes_missing()
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -427,6 +429,7 @@ async fn importer_hardlink_sidecar_upgrade_recycle_bin_outbox_and_history() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -610,6 +613,7 @@ async fn importer_series_multi_episode_and_organize_preview_apply() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -820,6 +824,7 @@ async fn importer_enforces_read_only_mode_hygiene_and_path_confinement() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -975,6 +980,7 @@ async fn job_handlers_run_library_scan_and_recycle_bin_cleanup() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1195,6 +1201,7 @@ async fn fs_scanner_importer_hardening() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1312,6 +1319,7 @@ async fn fs_scanner_importer_hardening() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1440,6 +1448,7 @@ async fn standalone_movie_organize_and_minimum_free_space_guard() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movie_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1544,6 +1553,7 @@ async fn scanner_shared_folder_sibling_targets_do_not_steal_each_others_files() 
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1716,6 +1726,7 @@ async fn routing_rule_blocks_standalone_root_folder_delete_and_counts_tag_usage(
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1914,6 +1925,7 @@ async fn scan_library_best_match_assigns_matching_simple_profiles_to_multi_versi
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -1996,6 +2008,7 @@ async fn rescan_media_item_job_only_scans_that_items_targets_without_duplicating
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2123,6 +2136,7 @@ async fn delete_standalone_and_multi_version_movie_files_removes_from_disk_and_s
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2227,6 +2241,7 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![nested_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2248,6 +2263,7 @@ async fn scan_library_does_not_duplicate_targets_owned_by_another_library_with_n
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![parent_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2319,6 +2335,7 @@ async fn organize_skips_unmatched_tv_files_and_relocates_matching_sidecars() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2491,6 +2508,7 @@ async fn bulk_organize_preview_paginates_and_apply_coalesces_refreshes() {
             name: "Bulk Movies".to_string(),
             media_type: MediaType::Movie,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_quality_profile_id: None,
             default_monitor_preset: MonitorPreset::All,
@@ -2693,6 +2711,7 @@ async fn scanner_protects_library_from_unmounted_nas_sentinels_io_errors_and_mas
             name: "NAS Movies".to_string(),
             media_type: MediaType::Movie,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_quality_profile_id: None,
             default_monitor_preset: MonitorPreset::All,
@@ -2892,6 +2911,7 @@ async fn scanner_disables_pruning_on_directory_walk_error() {
             name: "TV NAS".to_string(),
             media_type: MediaType::Series,
             enabled: true,
+            is_default: false,
             root_folders: vec![root.to_string_lossy().to_string()],
             default_quality_profile_id: None,
             default_monitor_preset: MonitorPreset::All,
@@ -3062,6 +3082,7 @@ async fn importer_blocks_symlinks_data_dir_system_paths_and_non_video_files() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3264,6 +3285,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![auto_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3319,6 +3341,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![libname_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3364,6 +3387,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![default_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3402,6 +3426,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![],
             default_tag_ids: vec![],
         })
@@ -3437,6 +3462,7 @@ async fn library_scan_respects_scan_label_mode_auto_library_name_and_default() {
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![custom_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

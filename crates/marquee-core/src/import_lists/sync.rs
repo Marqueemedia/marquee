@@ -543,6 +543,7 @@ impl ImportListService {
         let conn = self.db.read().conn();
         let all_libs = libraries::Entity::find()
             .filter(libraries::Column::Enabled.eq(true))
+            .order_by_desc(libraries::Column::IsDefault)
             .order_by_asc(libraries::Column::Id)
             .all(conn)
             .await?;

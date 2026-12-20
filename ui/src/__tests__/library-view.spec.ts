@@ -254,6 +254,7 @@ describe('LibraryView', () => {
         name: '4K Movies',
         media_type: 'movie',
         enabled: true,
+        is_default: true,
         root_folders: [{ id: '1', library_id: '1', path: '/mnt/media/4k', is_default: true, created_at: '2026-01-01T00:00:00Z' }],
         default_tags: [],
         default_monitor_preset: 'all',

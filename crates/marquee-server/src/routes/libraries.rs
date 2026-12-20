@@ -77,6 +77,7 @@ pub struct LibraryResponse {
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
     pub enabled: bool,
+    pub is_default: bool,
     pub root_folders: Vec<RootFolderResponse>,
     pub default_tags: Vec<LibraryTagResponse>,
     pub created_at: DateTime<Utc>,
@@ -99,6 +100,7 @@ impl From<LibraryView> for LibraryResponse {
             default_use_season_folders: v.default_use_season_folders,
             monitor_on_scan: v.monitor_on_scan,
             enabled: v.enabled,
+            is_default: v.is_default,
             root_folders: v.root_folders.into_iter().map(Into::into).collect(),
             default_tags: v.default_tags.into_iter().map(Into::into).collect(),
             created_at: v.created_at,
@@ -140,6 +142,8 @@ pub struct CreateLibraryBody {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
     pub root_folders: Vec<String>,
     #[serde(default)]
     pub default_tag_ids: Vec<TagId>,
@@ -164,6 +168,7 @@ pub struct UpdateLibraryBody {
     pub default_use_season_folders: Option<bool>,
     pub monitor_on_scan: Option<bool>,
     pub enabled: Option<bool>,
+    pub is_default: Option<bool>,
     pub default_tag_ids: Option<Vec<TagId>>,
 }
 
@@ -242,6 +247,7 @@ async fn create_library(
             default_use_season_folders: body.default_use_season_folders,
             monitor_on_scan: body.monitor_on_scan,
             enabled: body.enabled,
+            is_default: body.is_default,
             root_folders: body.root_folders,
             default_tag_ids: body.default_tag_ids,
         })
@@ -328,6 +334,7 @@ async fn update_library(
                 default_use_season_folders: body.default_use_season_folders,
                 monitor_on_scan: body.monitor_on_scan,
                 enabled: body.enabled,
+                is_default: body.is_default,
                 default_tag_ids: body.default_tag_ids,
             },
         )

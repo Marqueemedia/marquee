@@ -14,6 +14,7 @@ import {
   listVirtualLibraries,
   scanAllLibraries,
   scanLibrary,
+  updateLibrary,
   updateVirtualLibrary,
   type LibraryResponse,
   type VirtualLibraryResponse,
@@ -42,6 +43,7 @@ const cancellingJobId = ref<string | null>(null);
 const cancelScanTarget = ref<TrackedJob | null>(null);
 const cancelScanError = ref<string | null>(null);
 const scanningAll = ref(false);
+const settingDefaultId = ref<string | null>(null);
 
 const libraries = ref<LibraryResponse[]>([]);
 const virtualLibraries = ref<VirtualLibraryResponse[]>([]);
@@ -144,6 +146,21 @@ async function onLibrarySaved(): Promise<void> {
   if (libEditing.value) {
     const refreshed = libraries.value.find((l) => String(l.id) === String(libEditing.value?.id));
     if (refreshed) libEditing.value = refreshed;
+  }
+}
+
+async function handleSetDefault(lib: LibraryResponse): Promise<void> {
+  if (!canManage.value || !lib.enabled || lib.is_default) return;
+  settingDefaultId.value = String(lib.id);
+  error.value = '';
+  try {
+    await updateLibrary(String(lib.id), { is_default: true });
+    feedback.value = `Set "${lib.name}" as the default ${lib.media_type} library.`;
+    await Promise.all([loadAll(), shell.refreshLibraries()]);
+  } catch (err) {
+    error.value = err instanceof ApiClientError ? err.message : 'Failed to set default library.';
+  } finally {
+    settingDefaultId.value = null;
   }
 }
 
@@ -355,11 +372,13 @@ onMounted(() => {
       :profiles="profiles"
       :loading="loading"
       :scanning-all="scanningAll"
+      :setting-default-id="settingDefaultId"
       :can-manage="canManage"
       :can-delete="canDelete"
       @scan-all="handleScanAll"
       @create="openCreateLibrary"
       @scan="handleScan"
+      @set-default="handleSetDefault"
       @edit="openEditLibrary"
       @delete="
         (lib) =>

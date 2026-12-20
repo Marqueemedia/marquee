@@ -1651,6 +1651,7 @@ mod tests {
                 default_use_season_folders: false,
                 monitor_on_scan: true,
                 enabled: true,
+                is_default: false,
                 root_folders: vec![movies_dir.to_string_lossy().to_string()],
                 default_tag_ids: vec![],
             })
@@ -1805,6 +1806,7 @@ mod tests {
                 default_use_season_folders: false,
                 monitor_on_scan: true,
                 enabled: true,
+                is_default: false,
                 root_folders: vec![movies_dir.to_string_lossy().to_string()],
                 default_tag_ids: vec![],
             })

@@ -397,7 +397,9 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       (opts.libraryId.value
         ? matching.find((l) => String(l.id) === opts.libraryId.value)
         : null) ??
+      matching.find((l) => l.is_default && !existingSet.has(String(l.id))) ??
       matching.find((l) => !existingSet.has(String(l.id))) ??
+      matching.find((l) => l.is_default) ??
       matching[0]!;
 
     opts.minimumAvailability.value = (preferred.default_minimum_availability ??
@@ -437,7 +439,9 @@ export function useAddMediaRouting(opts: UseAddMediaRoutingOptions) {
       ...existingLibraryIds.value,
     ]);
     const unusedLib =
+      matching.find((l) => l.is_default && !usedLibIds.has(String(l.id))) ??
       matching.find((l) => !usedLibIds.has(String(l.id))) ??
+      matching.find((l) => l.is_default && !drafts.value.some((d) => d.libraryId === String(l.id))) ??
       matching.find((l) => !drafts.value.some((d) => d.libraryId === String(l.id))) ??
       null;
 

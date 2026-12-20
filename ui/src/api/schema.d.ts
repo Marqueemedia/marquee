@@ -4548,6 +4548,7 @@ export interface components {
             default_tag_ids?: components["schemas"]["TagId"][];
             default_use_season_folders?: boolean;
             enabled?: boolean;
+            is_default?: boolean;
             media_type: components["schemas"]["MediaType"];
             monitor_on_scan?: boolean;
             name: string;
@@ -5527,6 +5528,7 @@ export interface components {
             default_use_season_folders: boolean;
             enabled: boolean;
             id: components["schemas"]["LibraryId"];
+            is_default: boolean;
             media_type: components["schemas"]["MediaType"];
             monitor_on_scan: boolean;
             name: string;
@@ -8106,6 +8108,7 @@ export interface components {
             default_tag_ids?: components["schemas"]["TagId"][] | null;
             default_use_season_folders?: boolean | null;
             enabled?: boolean | null;
+            is_default?: boolean | null;
             monitor_on_scan?: boolean | null;
             name?: string | null;
             scan_custom_label?: string | null;

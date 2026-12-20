@@ -116,6 +116,7 @@ async fn setup_movie_target(
             default_use_season_folders: false,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![root_path.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -2349,6 +2350,7 @@ async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -3775,6 +3777,7 @@ async fn delayed_grab_validates_inputs_and_avoids_destructive_partial_supersede(
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -5458,6 +5461,7 @@ async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_over
             default_use_season_folders: true,
             monitor_on_scan: false,
             enabled: true,
+            is_default: false,
             root_folders: vec![tv_root.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })
@@ -5996,6 +6000,7 @@ async fn target_preferred_language_and_edition_strict_search_and_fallback() {
             default_use_season_folders: true,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders: vec![movies_dir.to_string_lossy().to_string()],
             default_tag_ids: vec![],
         })

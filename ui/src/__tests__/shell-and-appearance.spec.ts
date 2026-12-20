@@ -57,6 +57,7 @@ function seedAdminAuth() {
       default_use_season_folders: true,
       monitor_on_scan: false,
       enabled: true,
+      is_default: true,
       root_folders: [],
       default_tags: [],
       created_at: '2026-01-01T00:00:00Z',

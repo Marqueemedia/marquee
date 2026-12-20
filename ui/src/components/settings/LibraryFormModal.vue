@@ -60,6 +60,7 @@ const form = reactive({
   default_use_season_folders: true,
   monitor_on_scan: false,
   enabled: true,
+  is_default: false,
 });
 
 const compatibleProfiles = computed(() =>
@@ -87,6 +88,15 @@ watch(
       !compatibleProfiles.value.some((p) => String(p.id) === form.scan_quality_profile_id)
     ) {
       form.scan_quality_profile_id = '';
+    }
+  },
+);
+
+watch(
+  () => form.enabled,
+  (enabled) => {
+    if (!enabled) {
+      form.is_default = false;
     }
   },
 );
@@ -130,6 +140,7 @@ watch(
       form.default_use_season_folders = lib.default_use_season_folders;
       form.monitor_on_scan = lib.monitor_on_scan;
       form.enabled = lib.enabled;
+      form.is_default = Boolean(lib.is_default);
       stagedFolders.value = [];
     } else {
       form.name = preset?.name ?? '';
@@ -144,6 +155,7 @@ watch(
       form.default_use_season_folders = true;
       form.monitor_on_scan = false;
       form.enabled = true;
+      form.is_default = false;
       scanOnAdd.value = true;
       stagedFolders.value = preset?.root_folder ? [normalizeFolderPath(preset.root_folder)] : [];
     }
@@ -265,6 +277,7 @@ async function submit(): Promise<void> {
         default_use_season_folders: form.default_use_season_folders,
         monitor_on_scan: form.monitor_on_scan,
         enabled: form.enabled,
+        is_default: form.enabled ? form.is_default : false,
       });
       emit('saved', saved);
       emit('close');
@@ -291,6 +304,7 @@ async function submit(): Promise<void> {
         default_use_season_folders: form.default_use_season_folders,
         monitor_on_scan: form.monitor_on_scan,
         enabled: form.enabled,
+        is_default: form.enabled ? form.is_default : false,
         root_folders: rootFolders,
       });
       if (scanOnAdd.value && rootFolders.length > 0) {
@@ -623,6 +637,27 @@ async function submit(): Promise<void> {
         <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
           <input v-model="form.enabled" type="checkbox" class="accent-[var(--accent)]" />
           <span>Enabled</span>
+        </label>
+        <label
+          class="inline-flex items-center gap-2 text-xs text-fg"
+          :class="form.enabled ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'"
+        >
+          <input
+            v-model="form.is_default"
+            type="checkbox"
+            class="accent-[var(--accent)]"
+            :disabled="!form.enabled"
+          />
+          <span>
+            Default for
+            {{
+              form.media_type === 'movie'
+                ? 'Movies'
+                : form.media_type === 'series'
+                  ? 'TV Series'
+                  : 'Anime'
+            }}
+          </span>
         </label>
         <label
           v-if="!editing"

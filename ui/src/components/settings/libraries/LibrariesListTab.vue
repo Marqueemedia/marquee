@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Folder, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { Folder, Pencil, Plus, RefreshCw, Star, Trash2 } from 'lucide-vue-next';
 import type { LibraryResponse } from '@/api/libraries';
 import type { QualityProfileResponse } from '@/api/quality';
 import { useJobsStore } from '@/stores/jobs';
@@ -9,6 +9,7 @@ const props = defineProps<{
   profiles: QualityProfileResponse[];
   loading: boolean;
   scanningAll: boolean;
+  settingDefaultId?: string | null;
   canManage: boolean;
   canDelete: boolean;
 }>();
@@ -17,6 +18,7 @@ const emit = defineEmits<{
   scanAll: [];
   create: [];
   scan: [lib: LibraryResponse];
+  setDefault: [lib: LibraryResponse];
   edit: [lib: LibraryResponse];
   delete: [lib: LibraryResponse];
 }>();
@@ -86,12 +88,28 @@ function scanLabelModeText(lib: LibraryResponse): string {
             <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-border bg-card text-muted rounded-chip">
               {{ lib.media_type }}
             </span>
+            <span
+              v-if="lib.is_default"
+              class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-card text-accent rounded-chip"
+            >
+              Default
+            </span>
             <span v-if="!lib.enabled" class="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-warn-soft text-warn rounded-chip">
               Disabled
             </span>
           </div>
 
-          <div class="flex items-center gap-1.5 shrink-0">
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              v-if="canManage && lib.enabled && !lib.is_default"
+              type="button"
+              class="btn btn-sm"
+              :disabled="settingDefaultId === String(lib.id)"
+              @click="emit('setDefault', lib)"
+            >
+              <Star class="h-3.5 w-3.5" />
+              <span>Set Default</span>
+            </button>
             <button
               v-if="canManage"
               type="button"

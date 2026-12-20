@@ -130,6 +130,7 @@ pub struct LibraryView {
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
     pub enabled: bool,
+    pub is_default: bool,
     pub root_folders: Vec<RootFolderView>,
     pub default_tags: Vec<LibraryTagRef>,
     pub created_at: DateTime<Utc>,
@@ -150,6 +151,7 @@ pub struct CreateLibraryInput {
     pub default_use_season_folders: bool,
     pub monitor_on_scan: bool,
     pub enabled: bool,
+    pub is_default: bool,
     pub root_folders: Vec<String>,
     pub default_tag_ids: Vec<TagId>,
 }
@@ -167,6 +169,7 @@ pub struct UpdateLibraryInput {
     pub default_use_season_folders: Option<bool>,
     pub monitor_on_scan: Option<bool>,
     pub enabled: Option<bool>,
+    pub is_default: Option<bool>,
     pub default_tag_ids: Option<Vec<TagId>>,
 }
 
@@ -213,6 +216,13 @@ impl LibraryService {
 
     pub async fn create(&self, input: CreateLibraryInput) -> Result<LibraryView, CoreError> {
         let name = validate_library_name(&input.name)?;
+
+        if input.is_default && !input.enabled {
+            return Err(CoreError::validation(
+                "A disabled library cannot be set as the default",
+                Some("is_default"),
+            ));
+        }
 
         if input.scan_quality_profile_mode == ScanProfileMode::Explicit
             && input.scan_quality_profile_id.is_none()
@@ -292,9 +302,33 @@ impl LibraryService {
                         "scan_quality_profile_id",
                     )
                     .await?;
+                    let media_type_str = input.media_type.as_str();
+                    let has_existing_default = libraries::Entity::find()
+                        .filter(libraries::Column::MediaType.eq(media_type_str))
+                        .filter(libraries::Column::IsDefault.eq(true))
+                        .one(tx)
+                        .await?
+                        .is_some();
+                    let effective_is_default = if input.enabled {
+                        input.is_default || !has_existing_default
+                    } else {
+                        false
+                    };
+                    if effective_is_default && has_existing_default {
+                        libraries::Entity::update_many()
+                            .col_expr(
+                                libraries::Column::IsDefault,
+                                sea_orm::sea_query::Expr::value(false),
+                            )
+                            .filter(libraries::Column::MediaType.eq(media_type_str))
+                            .filter(libraries::Column::IsDefault.eq(true))
+                            .exec(tx)
+                            .await?;
+                    }
+
                     let lib = libraries::ActiveModel {
                         name: Set(name.clone()),
-                        media_type: Set(input.media_type.as_str().to_string()),
+                        media_type: Set(media_type_str.to_string()),
                         default_quality_profile_id: Set(input
                             .default_quality_profile_id
                             .map(QualityProfileId::as_i64)),
@@ -318,6 +352,7 @@ impl LibraryService {
                         default_use_season_folders: Set(input.default_use_season_folders),
                         monitor_on_scan: Set(input.monitor_on_scan),
                         enabled: Set(input.enabled),
+                        is_default: Set(effective_is_default),
                         created_at: Set(now),
                         updated_at: Set(now),
                         ..Default::default()
@@ -437,6 +472,46 @@ impl LibraryService {
                         ));
                     }
 
+                    let effective_enabled = input.enabled.unwrap_or(existing.enabled);
+                    if input.is_default == Some(true) && !effective_enabled {
+                        return Err(CoreError::validation(
+                            "A disabled library cannot be set as the default",
+                            Some("is_default"),
+                        ));
+                    }
+                    let was_default = existing.is_default;
+                    let was_enabled = existing.enabled;
+                    let media_type_str = existing.media_type.clone();
+                    let next_is_default = if !effective_enabled {
+                        false
+                    } else if let Some(explicit) = input.is_default {
+                        explicit
+                    } else if !was_enabled && effective_enabled {
+                        let has_other_default = libraries::Entity::find()
+                            .filter(libraries::Column::MediaType.eq(&media_type_str))
+                            .filter(libraries::Column::IsDefault.eq(true))
+                            .filter(libraries::Column::Id.ne(id.as_i64()))
+                            .one(tx)
+                            .await?
+                            .is_some();
+                        !has_other_default
+                    } else {
+                        was_default
+                    };
+
+                    if next_is_default && !was_default {
+                        libraries::Entity::update_many()
+                            .col_expr(
+                                libraries::Column::IsDefault,
+                                sea_orm::sea_query::Expr::value(false),
+                            )
+                            .filter(libraries::Column::MediaType.eq(&media_type_str))
+                            .filter(libraries::Column::IsDefault.eq(true))
+                            .filter(libraries::Column::Id.ne(id.as_i64()))
+                            .exec(tx)
+                            .await?;
+                    }
+
                     let mut active: libraries::ActiveModel = existing.into();
                     if let Some(raw_name) = input.name {
                         let clean = validate_library_name(&raw_name)?;
@@ -475,6 +550,9 @@ impl LibraryService {
                     if let Some(enabled) = input.enabled {
                         active.enabled = Set(enabled);
                     }
+                    if next_is_default != was_default {
+                        active.is_default = Set(next_is_default);
+                    }
                     active.updated_at = Set(now);
 
                     active.update(tx).await.map_err(|e| {
@@ -489,6 +567,11 @@ impl LibraryService {
                             CoreError::from(e)
                         }
                     })?;
+
+                    if was_default && !effective_enabled {
+                        promote_fallback_default_library(tx, &media_type_str, Some(id.as_i64()))
+                            .await?;
+                    }
 
                     if let Some(tag_ids_raw) = input.default_tag_ids {
                         let tag_ids: Vec<i64> = tag_ids_raw
@@ -519,6 +602,16 @@ impl LibraryService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    let Some(existing) = libraries::Entity::find_by_id(id.as_i64()).one(tx).await?
+                    else {
+                        return Err(CoreError::NotFound(format!(
+                            "Library {} not found",
+                            id.as_i64()
+                        )));
+                    };
+                    let was_default = existing.is_default;
+                    let media_type_str = existing.media_type;
+
                     // Collect media_items referenced by this library before deleting its targets
                     // so we can clean up items that no longer belong to any library.
                     let affected_item_ids: Vec<i64> = version_targets::Entity::find()
@@ -543,6 +636,10 @@ impl LibraryService {
                             "Library {} not found",
                             id.as_i64()
                         )));
+                    }
+
+                    if was_default {
+                        promote_fallback_default_library(tx, &media_type_str, None).await?;
                     }
 
                     // Remove orphaned media_items that have no remaining version_targets in any
@@ -717,6 +814,35 @@ impl LibraryService {
     }
 }
 
+async fn promote_fallback_default_library(
+    tx: &sea_orm::DatabaseTransaction,
+    media_type: &str,
+    exclude_id: Option<i64>,
+) -> Result<(), CoreError> {
+    let has_default = libraries::Entity::find()
+        .filter(libraries::Column::MediaType.eq(media_type))
+        .filter(libraries::Column::IsDefault.eq(true))
+        .one(tx)
+        .await?
+        .is_some();
+    if has_default {
+        return Ok(());
+    }
+    let mut query = libraries::Entity::find()
+        .filter(libraries::Column::MediaType.eq(media_type))
+        .filter(libraries::Column::Enabled.eq(true))
+        .order_by_asc(libraries::Column::Id);
+    if let Some(ex) = exclude_id {
+        query = query.filter(libraries::Column::Id.ne(ex));
+    }
+    if let Some(next_lib) = query.one(tx).await? {
+        let mut active: libraries::ActiveModel = next_lib.into();
+        active.is_default = Set(true);
+        active.update(tx).await?;
+    }
+    Ok(())
+}
+
 async fn ensure_quality_profile_exists(
     tx: &sea_orm::DatabaseTransaction,
     profile_id: Option<QualityProfileId>,
@@ -865,6 +991,7 @@ async fn hydrate_libraries<C: ConnectionTrait>(
             default_use_season_folders: l.default_use_season_folders,
             monitor_on_scan: l.monitor_on_scan,
             enabled: l.enabled,
+            is_default: l.is_default,
             root_folders: roots_by_lib.remove(&l.id).unwrap_or_default(),
             default_tags,
             created_at: l.created_at.with_timezone(&Utc),

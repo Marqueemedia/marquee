@@ -250,6 +250,7 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
             default_use_season_folders: false,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             default_tag_ids: vec![],
         })
         .await

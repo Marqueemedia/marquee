@@ -143,6 +143,7 @@ async fn create_test_library(
             default_use_season_folders: media_type != MediaType::Movie,
             monitor_on_scan: true,
             enabled: true,
+            is_default: false,
             root_folders,
             default_tag_ids: Vec::new(),
         })
