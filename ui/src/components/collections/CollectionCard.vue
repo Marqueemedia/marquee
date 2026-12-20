@@ -17,16 +17,22 @@ export interface CollectionSettingsPayload {
   search_on_add: boolean;
 }
 
-const props = defineProps<{
-  collection: CollectionSummaryResponse;
-  movieLibraries: LibraryResponse[];
-  profiles: QualityProfileResponse[];
-  canManage: boolean;
-  settingsOpen: boolean;
-  saving: boolean;
-  syncing: boolean;
-  addingMissing: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    collection: CollectionSummaryResponse;
+    movieLibraries: LibraryResponse[];
+    profiles: QualityProfileResponse[];
+    canManage: boolean;
+    canRequest?: boolean;
+    settingsOpen: boolean;
+    saving: boolean;
+    syncing: boolean;
+    addingMissing: boolean;
+  }>(),
+  {
+    canRequest: false,
+  },
+);
 
 const emit = defineEmits<{
   toggleSettings: [];
@@ -111,7 +117,12 @@ function partChips(part: CollectionPartResponse): ObiVersionChip[] {
   if (part.excluded) {
     return [{ label: 'Excluded', status: 'muted' }];
   }
-  return [{ label: props.canManage ? '+ Add' : 'Missing', status: 'accent' }];
+  return [
+    {
+      label: props.canManage ? '+ Add' : props.canRequest ? '+ Request' : 'Missing',
+      status: 'accent',
+    },
+  ];
 }
 
 function submitSettings(): void {
@@ -301,6 +312,7 @@ function submitSettings(): void {
             :year="part.year"
             :poster-url="part.poster_url"
             media-type="movie"
+            :show-monitored-dot="Boolean(part.media_item_id)"
             :status="partStatus(part)"
             :versions="partChips(part)"
             @select="emit('selectPart', part)"

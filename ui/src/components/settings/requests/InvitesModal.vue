@@ -11,6 +11,7 @@ import {
 } from 'lucide-vue-next';
 import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPicker.vue';
+import QuotaLimitEditor from '@/components/settings/requests/QuotaLimitEditor.vue';
 import { getAuthProviders } from '@/api/auth';
 import type { QualityProfileResponse } from '@/api/quality';
 import {
@@ -18,6 +19,7 @@ import {
   listInvites,
   revokeInvite,
   type RoleRequestPolicyResponse,
+  type TvQuotaMode,
   type UserInviteResponse,
   type UserProfileGrantOverrideSpec,
 } from '@/api/requests';
@@ -25,11 +27,17 @@ import { errorMessage, resolveBasePath } from '@/lib/api';
 import { copyToClipboard } from '@/lib/clipboard';
 import { useConnectionOrigin } from '@/composables/useConnectionOrigin';
 
-const props = defineProps<{
-  open: boolean;
-  profiles: QualityProfileResponse[];
-  rolePolicies: RoleRequestPolicyResponse[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    profiles: QualityProfileResponse[];
+    rolePolicies: RoleRequestPolicyResponse[];
+    tvQuotaMode?: TvQuotaMode;
+  }>(),
+  {
+    tvQuotaMode: 'series',
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -247,12 +255,19 @@ watch(
           </div>
 
           <div class="space-y-1">
-            <label class="text-xs font-medium text-fg">Assigned Role</label>
-            <select v-model="draft.roleId" class="field w-full text-base sm:text-sm">
+            <label class="text-xs font-medium text-fg">Requester Role</label>
+            <select
+              v-if="rolePolicies.length > 1"
+              v-model="draft.roleId"
+              class="field w-full text-base sm:text-sm"
+            >
               <option v-for="r in rolePolicies" :key="String(r.role_id)" :value="String(r.role_id)">
                 {{ r.role_name }}
               </option>
             </select>
+            <div v-else class="field w-full text-base sm:text-sm bg-obi text-fg flex items-center">
+              {{ selectedRole?.role_name ?? 'Requester' }}
+            </div>
           </div>
         </div>
 
@@ -317,23 +332,16 @@ watch(
           />
         </div>
 
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <div class="space-y-1">
-            <label class="text-[11px] text-muted">Movie Cap</label>
-            <input v-model="draft.movie_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-muted">Movie Days</label>
-            <input v-model="draft.movie_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-muted">TV Cap</label>
-            <input v-model="draft.tv_limit" type="number" min="0" placeholder="Inherit" class="field text-base sm:text-sm" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-[11px] text-muted">TV Days</label>
-            <input v-model="draft.tv_window_days" type="number" min="1" max="365" placeholder="Inherit" class="field text-base sm:text-sm" />
-          </div>
+        <div class="space-y-1.5">
+          <div class="micro-label">REQUEST LIMITS</div>
+          <QuotaLimitEditor
+            v-model:movie-limit="draft.movie_limit"
+            v-model:movie-window-days="draft.movie_window_days"
+            v-model:tv-limit="draft.tv_limit"
+            v-model:tv-window-days="draft.tv_window_days"
+            :tv-quota-mode="tvQuotaMode"
+            :inherit-label="`Uses ${selectedRole?.role_name ?? 'Requester'} / global default`"
+          />
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3 pt-1">

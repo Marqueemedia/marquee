@@ -516,6 +516,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discover/{media_type}/{tmdb_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_discover_detail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/blocklist": {
         parameters: {
             query?: never;
@@ -4516,12 +4532,72 @@ export interface components {
             media_type?: string;
             payload: string;
         };
+        DiscoverCreditResponse: {
+            /** Format: int32 */
+            billing_order: number;
+            character_name?: string | null;
+            /** @description `"cast"` or `"crew"` */
+            credit_type: string;
+            department?: string | null;
+            job?: string | null;
+            name: string;
+            profile_url?: string | null;
+            /** Format: int32 */
+            tmdb_person_id: number;
+        };
+        DiscoverDetailResponse: {
+            available_profile_ids: components["schemas"]["QualityProfileId"][];
+            backdrop_url?: string | null;
+            collection_name?: string | null;
+            /** Format: int32 */
+            collection_tmdb_id?: number | null;
+            content_rating?: string | null;
+            credits: components["schemas"]["DiscoverCreditResponse"][];
+            digital_release_date?: string | null;
+            genres: string[];
+            imdb_id?: string | null;
+            in_cinemas_date?: string | null;
+            in_library: boolean;
+            in_watchlist: boolean;
+            media_item_id?: components["schemas"]["MediaItemId"] | null;
+            media_type: components["schemas"]["MediaType"];
+            network_name?: string | null;
+            original_language?: string | null;
+            original_title?: string | null;
+            overview?: string | null;
+            physical_release_date?: string | null;
+            poster_url?: string | null;
+            request_status?: components["schemas"]["RequestStatus"] | null;
+            /** Format: int32 */
+            runtime_mins?: number | null;
+            seasons: components["schemas"]["DiscoverSeasonSummaryResponse"][];
+            status: string;
+            title: string;
+            /** Format: int32 */
+            tmdb_id: number;
+            /** Format: double */
+            tmdb_rating?: number | null;
+            /** Format: int32 */
+            tmdb_votes?: number | null;
+            /** Format: int32 */
+            tvdb_id?: number | null;
+            /** Format: int32 */
+            year?: number | null;
+        };
         DiscoverEntryResponse: components["schemas"]["TmdbDiscoverEntry"] & {
             available_profile_ids: components["schemas"]["QualityProfileId"][];
             in_library: boolean;
             in_watchlist: boolean;
             media_item_id?: components["schemas"]["MediaItemId"] | null;
             request_status?: components["schemas"]["RequestStatus"] | null;
+        };
+        DiscoverSeasonSummaryResponse: {
+            air_date?: string | null;
+            name?: string | null;
+            overview?: string | null;
+            poster_url?: string | null;
+            /** Format: int32 */
+            season_number: number;
         };
         DiscoveredPlexConnection: {
             local: boolean;
@@ -9487,6 +9563,40 @@ export interface operations {
                 };
             };
             /** @description TMDB API key not configured */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_discover_detail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media type: `movie` or `series` (`tv`) */
+                media_type: string;
+                /** @description TMDB title ID */
+                tmdb_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rich TMDB title details cross-referenced against local library, watchlist, and user requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscoverDetailResponse"];
+                };
+            };
+            /** @description Invalid media type, TMDB ID, or TMDB API key not configured */
             400: {
                 headers: {
                     [name: string]: unknown;

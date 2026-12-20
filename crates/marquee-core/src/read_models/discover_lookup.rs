@@ -10,14 +10,17 @@ use marquee_domain::{
 };
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::metadata::TmdbDiscoverEntry;
-use sea_orm::sea_query::{Expr, Func, LikeExpr, Query};
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
     ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 
 use super::ReadModelService;
-use super::browse::escape_like_contains;
-use super::types::{DiscoverEntryView, LookupResultView};
+use super::browse::sql_flexible_text_match;
+use super::types::{
+    DiscoverCreditView, DiscoverDetailView, DiscoverEntryView, DiscoverSeasonSummaryView,
+    LookupResultView,
+};
 use crate::error::CoreError;
 
 const LOCAL_LOOKUP_LIMIT: u64 = 25;
@@ -274,6 +277,242 @@ impl ReadModelService {
                 }
             })
             .collect())
+    }
+
+    /// Fetch rich TMDB hero details (overview, backdrop, cast/crew, seasons, ratings) for a
+    /// discover/unowned title and cross-reference against local library, user watchlist, and requests.
+    pub async fn discover_detail_for_user(
+        &self,
+        user_id: Option<UserId>,
+        media_type: &str,
+        tmdb_id: i32,
+    ) -> Result<DiscoverDetailView, CoreError> {
+        if tmdb_id <= 0 {
+            return Err(CoreError::validation(
+                "tmdb_id must be a positive integer",
+                Some("tmdb_id"),
+            ));
+        }
+
+        let normalized_kind = match media_type.trim().to_ascii_lowercase().as_str() {
+            "movie" | "movies" => "movie",
+            "series" | "tv" | "anime" => "series",
+            _ => {
+                return Err(CoreError::validation(
+                    "Invalid media_type (expected movie or series)",
+                    Some("media_type"),
+                ));
+            }
+        };
+
+        let meta = self.settings.get_metadata().await?;
+        let base_suffix = if meta.settings.tmdb_base_url.trim().is_empty() {
+            String::new()
+        } else {
+            let trimmed = meta.settings.tmdb_base_url.trim();
+            let capped: String = trimmed.chars().take(64).collect();
+            format!(":{capped}")
+        };
+        let cache_key = format!(
+            "tmdb:detail:{normalized_kind}:{tmdb_id}:{}:{}{base_suffix}",
+            meta.settings.language, meta.settings.region
+        );
+
+        let mut detail = if let Some(cached) = self.discover_detail_cache.get(&cache_key).await {
+            cached
+        } else {
+            let client = self.settings.tmdb_client().await?;
+            let fetched = if normalized_kind == "movie" {
+                let d = client
+                    .movie_details(tmdb_id)
+                    .await
+                    .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+                DiscoverDetailView {
+                    tmdb_id: d.tmdb_id,
+                    media_type: MediaType::Movie,
+                    title: d.title,
+                    original_title: d.original_title,
+                    year: d.year,
+                    overview: d.overview,
+                    status: d.status,
+                    poster_url: d.poster_url,
+                    backdrop_url: d.backdrop_url,
+                    runtime_mins: d.runtime_mins,
+                    genres: d.genres,
+                    content_rating: d.content_rating,
+                    tmdb_rating: d.vote_average,
+                    tmdb_votes: d.vote_count,
+                    imdb_id: d.imdb_id,
+                    tvdb_id: None,
+                    original_language: d.original_language,
+                    network_name: None,
+                    in_cinemas_date: d.in_cinemas_date,
+                    digital_release_date: d.digital_release_date,
+                    physical_release_date: d.physical_release_date,
+                    collection_tmdb_id: d.collection_tmdb_id,
+                    collection_name: d.collection_name,
+                    seasons: Vec::new(),
+                    credits: d
+                        .credits
+                        .into_iter()
+                        .map(|c| DiscoverCreditView {
+                            tmdb_person_id: c.tmdb_id,
+                            name: c.name,
+                            profile_url: c.profile_url,
+                            credit_type: c.credit_type,
+                            department: c.department,
+                            job: c.job,
+                            character_name: c.character_name,
+                            billing_order: c.billing_order,
+                        })
+                        .collect(),
+                    in_library: false,
+                    media_item_id: None,
+                    in_watchlist: false,
+                    request_status: None,
+                    available_profile_ids: Vec::new(),
+                }
+            } else {
+                let d = client
+                    .tv_details(tmdb_id)
+                    .await
+                    .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+                DiscoverDetailView {
+                    tmdb_id: d.tmdb_id,
+                    media_type: MediaType::Series,
+                    title: d.title,
+                    original_title: d.original_name,
+                    year: d.year,
+                    overview: d.overview,
+                    status: d.status,
+                    poster_url: d.poster_url,
+                    backdrop_url: d.backdrop_url,
+                    runtime_mins: d.runtime_mins,
+                    genres: d.genres,
+                    content_rating: d.content_rating,
+                    tmdb_rating: d.vote_average,
+                    tmdb_votes: d.vote_count,
+                    imdb_id: d.imdb_id,
+                    tvdb_id: d.tvdb_id,
+                    original_language: d.original_language,
+                    network_name: d.network_name,
+                    in_cinemas_date: None,
+                    digital_release_date: None,
+                    physical_release_date: None,
+                    collection_tmdb_id: None,
+                    collection_name: None,
+                    seasons: d
+                        .seasons
+                        .into_iter()
+                        .map(|s| DiscoverSeasonSummaryView {
+                            season_number: s.season_number,
+                            name: s.name,
+                            overview: s.overview,
+                            poster_url: s.poster_url,
+                            air_date: s.air_date,
+                        })
+                        .collect(),
+                    credits: d
+                        .credits
+                        .into_iter()
+                        .map(|c| DiscoverCreditView {
+                            tmdb_person_id: c.tmdb_id,
+                            name: c.name,
+                            profile_url: c.profile_url,
+                            credit_type: c.credit_type,
+                            department: c.department,
+                            job: c.job,
+                            character_name: c.character_name,
+                            billing_order: c.billing_order,
+                        })
+                        .collect(),
+                    in_library: false,
+                    media_item_id: None,
+                    in_watchlist: false,
+                    request_status: None,
+                    available_profile_ids: Vec::new(),
+                }
+            };
+            self.discover_detail_cache
+                .insert(cache_key, fetched.clone())
+                .await;
+            fetched
+        };
+
+        // Always cross-reference live local library, watchlist, and request status from ReadDb.
+        let conn = self.db.read().conn();
+        let provider = if normalized_kind == "movie" {
+            ExternalIdProvider::TmdbMovie.as_str()
+        } else {
+            ExternalIdProvider::TmdbTv.as_str()
+        };
+        let ext_row = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::Provider.eq(provider))
+            .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
+            .one(conn)
+            .await?;
+
+        if let Some(ext) = ext_row {
+            detail.in_library = true;
+            detail.media_item_id = Some(MediaItemId::new(ext.media_item_id));
+            let targets = version_targets::Entity::find()
+                .filter(version_targets::Column::MediaItemId.eq(ext.media_item_id))
+                .all(conn)
+                .await?;
+            let mut avail_profiles: BTreeSet<i64> = BTreeSet::new();
+            for vt in targets {
+                if (vt.file_count > 0 || vt.available_episode_count > 0)
+                    && let Some(pid) = vt.quality_profile_id
+                {
+                    avail_profiles.insert(pid);
+                }
+            }
+            detail.available_profile_ids = avail_profiles
+                .into_iter()
+                .map(QualityProfileId::new)
+                .collect();
+        }
+
+        if let Some(uid) = user_id {
+            let wl_types: &[&str] = if normalized_kind == "movie" {
+                &["movie"]
+            } else {
+                &["series", "anime"]
+            };
+            let wl_row = user_watchlist_items::Entity::find()
+                .filter(user_watchlist_items::Column::UserId.eq(uid.to_string()))
+                .filter(user_watchlist_items::Column::TmdbId.eq(tmdb_id))
+                .filter(user_watchlist_items::Column::MediaType.is_in(wl_types.iter().copied()))
+                .one(conn)
+                .await?;
+            detail.in_watchlist = wl_row.is_some();
+
+            let req_rows = media_requests::Entity::find()
+                .filter(media_requests::Column::UserId.eq(uid.to_string()))
+                .filter(media_requests::Column::TmdbId.eq(tmdb_id))
+                .filter(media_requests::Column::MediaType.is_in(wl_types.iter().copied()))
+                .all(conn)
+                .await?;
+            let mut best_status: Option<RequestStatus> = None;
+            for req in req_rows {
+                let Ok(status) = RequestStatus::from_str(&req.status) else {
+                    continue;
+                };
+                if !status.is_active() {
+                    continue;
+                }
+                let replace = match best_status {
+                    None => true,
+                    Some(existing) => request_status_rank(status) > request_status_rank(existing),
+                };
+                if replace {
+                    best_status = Some(status);
+                }
+            }
+            detail.request_status = best_status;
+        }
+
+        Ok(detail)
     }
 
     /// Lookup movies by search term, TMDB ID, or IMDb ID (checks local catalog and optionally TMDB).
@@ -785,31 +1024,27 @@ async fn search_local_media_items(
     media_types: &[&str],
     term: &str,
 ) -> Result<Vec<media_items::Model>, CoreError> {
-    use sea_orm::sea_query::ExprTrait as _;
-    let pattern = escape_like_contains(&term.to_lowercase());
     let alias_subquery = Query::select()
         .column(media_aliases::Column::MediaItemId)
         .from(media_aliases::Entity)
-        .and_where(
-            Expr::expr(Func::lower(Expr::col(
-                media_aliases::Column::NormalizedAlias,
-            )))
-            .like(LikeExpr::new(&pattern).escape('\\')),
-        )
+        .and_where(sql_flexible_text_match(
+            Expr::col(media_aliases::Column::NormalizedAlias),
+            term,
+        ))
         .to_owned();
 
     let rows = media_items::Entity::find()
         .filter(media_items::Column::MediaType.is_in(media_types.iter().copied()))
         .filter(
             Condition::any()
-                .add(
-                    Expr::expr(Func::lower(Expr::col(media_items::Column::Title)))
-                        .like(LikeExpr::new(&pattern).escape('\\')),
-                )
-                .add(
-                    Expr::expr(Func::lower(Expr::col(media_items::Column::SortTitle)))
-                        .like(LikeExpr::new(&pattern).escape('\\')),
-                )
+                .add(sql_flexible_text_match(
+                    Expr::col(media_items::Column::Title),
+                    term,
+                ))
+                .add(sql_flexible_text_match(
+                    Expr::col(media_items::Column::SortTitle),
+                    term,
+                ))
                 .add(media_items::Column::Id.in_subquery(alias_subquery)),
         )
         .order_by_asc(media_items::Column::SortTitle)

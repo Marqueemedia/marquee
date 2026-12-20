@@ -239,12 +239,12 @@ export function useMediaDetail(
       return;
     }
     const numericId = Number(itemId);
-    if (append) loadingMoreHistory.value = true;
+    loadingMoreHistory.value = true;
     try {
       const res = await listHistory({
         media_item_id: Number.isFinite(numericId) ? numericId : undefined,
         page,
-        page_size: 25,
+        page_size: 10,
       });
       if (seq !== historySeq || idRef.value !== itemId) return;
       itemHistory.value = append ? [...itemHistory.value, ...res.items] : res.items;

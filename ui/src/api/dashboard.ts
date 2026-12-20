@@ -11,6 +11,9 @@ export type WantedItemResponse = Schema<'WantedItemResponse'>;
 export type CalendarEntryResponse = Schema<'CalendarEntryResponse'>;
 export type CalendarFeedTokenResponse = Schema<'CalendarFeedTokenResponse'>;
 export type DiscoverEntryResponse = Schema<'DiscoverEntryResponse'>;
+export type DiscoverDetailResponse = Schema<'DiscoverDetailResponse'>;
+export type DiscoverCreditResponse = Schema<'DiscoverCreditResponse'>;
+export type DiscoverSeasonSummaryResponse = Schema<'DiscoverSeasonSummaryResponse'>;
 export type TmdbDiscoverEntry = Schema<'TmdbDiscoverEntry'>;
 
 export type WantedQuery = NonNullable<QueryParams<Operation<'/api/v1/wanted/missing', 'get'>>>;
@@ -52,4 +55,15 @@ export function getDiscoverShelves(
   signal?: AbortSignal,
 ): Promise<DiscoverEntryResponse[]> {
   return api.get('/api/v1/discover/shelves', { query, signal });
+}
+
+export function getDiscoverDetail(
+  mediaType: 'movie' | 'series',
+  tmdbId: number | string,
+  signal?: AbortSignal,
+): Promise<DiscoverDetailResponse> {
+  return api.get('/api/v1/discover/{media_type}/{tmdb_id}', {
+    path: { media_type: mediaType, tmdb_id: Number(tmdbId) },
+    signal,
+  });
 }

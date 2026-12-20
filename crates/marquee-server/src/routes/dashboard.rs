@@ -15,7 +15,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
     BrowseFacets, BrowseSortField, BrowseTargetCard, CalendarEntryView, DashboardRecentActivity,
-    DashboardSummary, DiscoverEntryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
+    DashboardSummary, DiscoverCreditView, DiscoverDetailView, DiscoverEntryView,
+    DiscoverSeasonSummaryView, FacetBucket, LibraryBrowseQuery, LibraryBrowseResponse,
     SaveVirtualLibraryInput, ScrubberBucket, SortDirection, VirtualLibraryRules,
     VirtualLibraryView, WantedFilter, WantedItemView, WantedPageResponse,
 };
@@ -625,6 +626,126 @@ impl From<DiscoverEntryView> for DiscoverEntryResponse {
     }
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscoverCreditResponse {
+    pub tmdb_person_id: i32,
+    pub name: String,
+    pub profile_url: Option<String>,
+    /// `"cast"` or `"crew"`
+    pub credit_type: String,
+    pub department: Option<String>,
+    pub job: Option<String>,
+    pub character_name: Option<String>,
+    pub billing_order: i32,
+}
+
+impl From<DiscoverCreditView> for DiscoverCreditResponse {
+    fn from(v: DiscoverCreditView) -> Self {
+        Self {
+            tmdb_person_id: v.tmdb_person_id,
+            name: v.name,
+            profile_url: v.profile_url,
+            credit_type: v.credit_type,
+            department: v.department,
+            job: v.job,
+            character_name: v.character_name,
+            billing_order: v.billing_order,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscoverSeasonSummaryResponse {
+    pub season_number: i32,
+    pub name: Option<String>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub air_date: Option<String>,
+}
+
+impl From<DiscoverSeasonSummaryView> for DiscoverSeasonSummaryResponse {
+    fn from(v: DiscoverSeasonSummaryView) -> Self {
+        Self {
+            season_number: v.season_number,
+            name: v.name,
+            overview: v.overview,
+            poster_url: v.poster_url,
+            air_date: v.air_date,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiscoverDetailResponse {
+    pub tmdb_id: i32,
+    pub media_type: MediaType,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub overview: Option<String>,
+    pub status: String,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub content_rating: Option<String>,
+    pub tmdb_rating: Option<f64>,
+    pub tmdb_votes: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub tvdb_id: Option<i32>,
+    pub original_language: Option<String>,
+    pub network_name: Option<String>,
+    pub in_cinemas_date: Option<String>,
+    pub digital_release_date: Option<String>,
+    pub physical_release_date: Option<String>,
+    pub collection_tmdb_id: Option<i32>,
+    pub collection_name: Option<String>,
+    pub seasons: Vec<DiscoverSeasonSummaryResponse>,
+    pub credits: Vec<DiscoverCreditResponse>,
+    pub in_library: bool,
+    pub media_item_id: Option<MediaItemId>,
+    pub in_watchlist: bool,
+    pub request_status: Option<RequestStatus>,
+    pub available_profile_ids: Vec<QualityProfileId>,
+}
+
+impl From<DiscoverDetailView> for DiscoverDetailResponse {
+    fn from(v: DiscoverDetailView) -> Self {
+        Self {
+            tmdb_id: v.tmdb_id,
+            media_type: v.media_type,
+            title: v.title,
+            original_title: v.original_title,
+            year: v.year,
+            overview: v.overview,
+            status: v.status,
+            poster_url: v.poster_url,
+            backdrop_url: v.backdrop_url,
+            runtime_mins: v.runtime_mins,
+            genres: v.genres,
+            content_rating: v.content_rating,
+            tmdb_rating: v.tmdb_rating,
+            tmdb_votes: v.tmdb_votes,
+            imdb_id: v.imdb_id,
+            tvdb_id: v.tvdb_id,
+            original_language: v.original_language,
+            network_name: v.network_name,
+            in_cinemas_date: v.in_cinemas_date,
+            digital_release_date: v.digital_release_date,
+            physical_release_date: v.physical_release_date,
+            collection_tmdb_id: v.collection_tmdb_id,
+            collection_name: v.collection_name,
+            seasons: v.seasons.into_iter().map(Into::into).collect(),
+            credits: v.credits.into_iter().map(Into::into).collect(),
+            in_library: v.in_library,
+            media_item_id: v.media_item_id,
+            in_watchlist: v.in_watchlist,
+            request_status: v.request_status,
+            available_profile_ids: v.available_profile_ids,
+        }
+    }
+}
+
 const MAX_VL_LIST: usize = 200;
 const MAX_FILTER_TEXT_LEN: usize = 256;
 
@@ -1136,6 +1257,36 @@ async fn get_discover_shelf(
     Ok(Json(entries.into_iter().map(Into::into).collect()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/discover/{media_type}/{tmdb_id}",
+    tag = "Discover",
+    params(
+        ("media_type" = String, Path, description = "Media type: `movie` or `series` (`tv`)"),
+        ("tmdb_id" = i32, Path, description = "TMDB title ID")
+    ),
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Rich TMDB title details cross-referenced against local library, watchlist, and user requests", body = DiscoverDetailResponse),
+        (status = 400, description = "Invalid media type, TMDB ID, or TMDB API key not configured", body = ErrorEnvelope)
+    )
+)]
+async fn get_discover_detail(
+    State(state): State<Arc<ServerState>>,
+    AuthUser(principal): AuthUser,
+    Path((media_type, tmdb_id)): Path<(String, i32)>,
+) -> Result<Json<DiscoverDetailResponse>, ApiError> {
+    if !principal.has_permission("library.view") && !principal.has_permission("requests.create") {
+        principal.require_permission("library.view")?;
+    }
+    let detail = state
+        .runtime
+        .read_models
+        .discover_detail_for_user(Some(principal.user_id), &media_type, tmdb_id)
+        .await?;
+    Ok(Json(detail.into()))
+}
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_dashboard))
@@ -1153,4 +1304,5 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(rotate_calendar_feed_token))
         .routes(routes!(get_calendar_ics))
         .routes(routes!(get_discover_shelf))
+        .routes(routes!(get_discover_detail))
 }

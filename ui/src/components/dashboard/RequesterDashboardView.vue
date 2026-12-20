@@ -15,7 +15,6 @@ import {
   Tv,
   XCircle,
 } from 'lucide-vue-next';
-import RequestMediaModal from '@/components/media/RequestMediaModal.vue';
 import ObiPosterPlate from '@/components/primitives/ObiPosterPlate.vue';
 import { getDiscoverShelves, type DiscoverEntryResponse } from '@/api/dashboard';
 import { browseLibrary, type BrowseTargetCardResponse } from '@/api/libraries';
@@ -58,25 +57,6 @@ const discoverItems = ref<DiscoverEntryResponse[]>([]);
 const recentItems = ref<BrowseTargetCardResponse[]>([]);
 const discoverShelf = ref<'trending' | 'tv'>('trending');
 
-const requestModal = ref<{
-  open: boolean;
-  mediaType: 'movie' | 'series' | 'anime';
-  tmdbId: number;
-  title: string;
-  year: number | null;
-  posterUrl: string | null;
-  inWatchlist: boolean;
-}>({
-  open: false,
-  mediaType: 'movie',
-  tmdbId: 0,
-  title: '',
-  year: null,
-  posterUrl: null,
-  inWatchlist: false,
-});
-
-const canRequest = computed(() => auth.canCreateRequests);
 const canViewLibrary = computed(() => auth.hasPermission('library.view'));
 let discoverSeq = 0;
 
@@ -131,40 +111,30 @@ async function switchDiscover(shelf: 'trending' | 'tv'): Promise<void> {
   }
 }
 
-function openRequestForDiscover(entry: DiscoverEntryResponse): void {
+function openDiscoverHero(entry: DiscoverEntryResponse): void {
   if (entry.in_library && entry.media_item_id && canViewLibrary.value) {
     void router.push(`/media/${entry.media_item_id}`);
     return;
   }
-  if (!canRequest.value) return;
   const mediaType = entry.media_type === 'tv' ? 'series' : 'movie';
-  const year = entry.release_date ? Number(entry.release_date.slice(0, 4)) || null : entry.year ?? null;
-  requestModal.value = {
-    open: true,
-    mediaType,
-    tmdbId: entry.tmdb_id,
-    title: entry.title,
-    year,
-    posterUrl: entry.poster_url ?? null,
-    inWatchlist: entry.in_watchlist,
-  };
+  void router.push(`/discover/${mediaType}/${entry.tmdb_id}`);
 }
 
-function openWatchlistCard(item: WatchlistItemResponse): void {
+function openWatchlistHero(item: WatchlistItemResponse): void {
   if (item.in_library && item.media_item_id && canViewLibrary.value) {
     void router.push(`/media/${item.media_item_id}`);
     return;
   }
-  if (!canRequest.value) return;
-  requestModal.value = {
-    open: true,
-    mediaType: item.media_type,
-    tmdbId: item.tmdb_id,
-    title: item.title,
-    year: item.year ?? null,
-    posterUrl: item.poster_url ?? null,
-    inWatchlist: true,
-  };
+  const mediaType = item.media_type === 'movie' ? 'movie' : 'series';
+  void router.push(`/discover/${mediaType}/${item.tmdb_id}`);
+}
+
+function requestDetailPath(req: MediaRequestResponse): string {
+  if (req.media_item_id && canViewLibrary.value) {
+    return `/media/${req.media_item_id}`;
+  }
+  const mediaType = req.media_type === 'movie' ? 'movie' : 'series';
+  return `/discover/${mediaType}/${req.tmdb_id}`;
 }
 
 async function toggleDiscoverBookmark(entry: DiscoverEntryResponse, ev: Event): Promise<void> {
@@ -379,6 +349,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
                 :year="item.year ?? null"
                 :poster-url="item.poster_url ?? null"
                 :media-type="item.media_type"
+                :show-monitored-dot="false"
                 :status="item.in_library ? 'ok' : item.request_status ? 'warn' : 'accent'"
                 :versions="[
                   {
@@ -390,7 +361,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
                     status: item.in_library ? 'ok' : item.request_status ? 'warn' : 'accent',
                   },
                 ]"
-                @select="openWatchlistCard(item)"
+                @select="openWatchlistHero(item)"
               />
             </div>
           </div>
@@ -419,10 +390,9 @@ useSseEvent('watchlist.updated', () => void loadHome());
               :key="String(req.id)"
               class="flex items-start gap-3 rounded-lg border border-border bg-bg p-2.5"
             >
-              <component
-                :is="req.media_item_id && canViewLibrary ? RouterLink : 'div'"
-                :to="req.media_item_id && canViewLibrary ? `/media/${req.media_item_id}` : undefined"
-                class="h-16 w-11 shrink-0 overflow-hidden rounded border border-border bg-card flex items-center justify-center"
+              <RouterLink
+                :to="requestDetailPath(req)"
+                class="h-16 w-11 shrink-0 overflow-hidden rounded border border-border bg-card flex items-center justify-center hover:border-accent/60 transition-colors"
               >
                 <img
                   v-if="req.poster_url"
@@ -432,17 +402,15 @@ useSseEvent('watchlist.updated', () => void loadHome());
                 />
                 <Film v-else-if="req.media_type === 'movie'" class="h-4 w-4 text-muted" />
                 <Tv v-else class="h-4 w-4 text-muted" />
-              </component>
+              </RouterLink>
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex items-center justify-between gap-2">
                   <RouterLink
-                    v-if="req.media_item_id && canViewLibrary"
-                    :to="`/media/${req.media_item_id}`"
+                    :to="requestDetailPath(req)"
                     class="truncate text-xs font-semibold text-fg hover:text-accent"
                   >
                     {{ req.title }}
                   </RouterLink>
-                  <span v-else class="truncate text-xs font-semibold text-fg">{{ req.title }}</span>
                   <span
                     class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
                     :class="requestStatusTone(req.status)"
@@ -504,7 +472,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
               <button
                 type="button"
                 :aria-label="entry.in_watchlist ? `Remove ${entry.title} from watchlist` : `Add ${entry.title} to watchlist`"
-                class="absolute top-1.5 right-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
+                class="absolute top-1.5 left-1.5 z-10 flex h-7 w-7 items-center justify-center rounded-full border backdrop-blur-sm cursor-pointer transition-colors"
                 :class="
                   entry.in_watchlist
                     ? 'border-accent bg-accent text-accent-fg'
@@ -520,6 +488,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
                 :year="entry.release_date ? Number(entry.release_date.slice(0, 4)) : entry.year ?? null"
                 :poster-url="entry.poster_url"
                 :media-type="entry.media_type === 'tv' ? 'series' : 'movie'"
+                :show-monitored-dot="false"
                 :status="entry.in_library ? 'ok' : entry.request_status ? 'warn' : 'accent'"
                 :versions="[
                   {
@@ -531,7 +500,7 @@ useSseEvent('watchlist.updated', () => void loadHome());
                     status: entry.in_library ? 'ok' : entry.request_status ? 'warn' : 'accent',
                   },
                 ]"
-                @select="openRequestForDiscover(entry)"
+                @select="openDiscoverHero(entry)"
               />
             </div>
           </div>
@@ -564,18 +533,5 @@ useSseEvent('watchlist.updated', () => void loadHome());
         </div>
       </section>
     </template>
-
-    <RequestMediaModal
-      :open="requestModal.open"
-      :media-type="requestModal.mediaType"
-      :tmdb-id="requestModal.tmdbId"
-      :title="requestModal.title"
-      :year="requestModal.year"
-      :poster-url="requestModal.posterUrl"
-      :initial-in-watchlist="requestModal.inWatchlist"
-      @close="requestModal.open = false"
-      @requested="() => { void loadHome(); }"
-      @watchlist-changed="() => { void loadHome(); }"
-    />
   </div>
 </template>

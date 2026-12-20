@@ -1031,12 +1031,12 @@ fn build_search_query_params(
 fn sort_evaluated_releases(
     evaluated: &mut [EvaluatedReleaseView],
     prefer_freeleech_map: &HashMap<i64, FreeleechMode>,
-    season: Option<i32>,
+    _season: Option<i32>,
     episode: Option<i32>,
     preferred_protocol: Option<DownloadProtocol>,
 ) {
     evaluated.sort_by(|a, b| {
-        let pack_cmp = if season.is_some() && episode.is_none() {
+        let pack_cmp = if episode.is_none() {
             b.is_season_pack.cmp(&a.is_season_pack)
         } else {
             std::cmp::Ordering::Equal
@@ -1231,5 +1231,35 @@ mod tests {
         assert_eq!(anime_q.absolute_episode, Some(14));
         assert_eq!(anime_q.air_date, None);
         assert!(!anime_q.supplement_low_yield);
+    }
+
+    #[test]
+    fn sort_evaluated_releases_prefers_season_packs_for_full_series_and_full_season_only() {
+        let fl_map = HashMap::new();
+        let make_pair = || {
+            let mut single = sample_release("Show.S01E01.1080p", DownloadProtocol::Torrent, Some(200));
+            single.custom_format_score = 250;
+            single.is_season_pack = false;
+
+            let mut pack = sample_release("Show.S01.1080p", DownloadProtocol::Torrent, Some(20));
+            pack.custom_format_score = 100;
+            pack.is_season_pack = true;
+            vec![single, pack]
+        };
+
+        // Whole-series search (season: None, episode: None) prefers season packs first
+        let mut series_search = make_pair();
+        sort_evaluated_releases(&mut series_search, &fl_map, None, None, None);
+        assert!(series_search[0].is_season_pack);
+
+        // Full-season search (season: Some(1), episode: None) prefers season packs first
+        let mut season_search = make_pair();
+        sort_evaluated_releases(&mut season_search, &fl_map, Some(1), None, None);
+        assert!(season_search[0].is_season_pack);
+
+        // Single-episode search (season: Some(1), episode: Some(1)) does not force season pack ahead
+        let mut episode_search = make_pair();
+        sort_evaluated_releases(&mut episode_search, &fl_map, Some(1), Some(1), None);
+        assert!(!episode_search[0].is_season_pack);
     }
 }

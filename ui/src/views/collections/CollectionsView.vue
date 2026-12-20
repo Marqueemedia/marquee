@@ -33,6 +33,7 @@ const auth = useAuthStore();
 const jobs = useJobsStore();
 const shell = useShellStore();
 const canManage = computed(() => auth.hasPermission('library.manage') && auth.canWrite);
+const canRequest = computed(() => auth.canCreateRequests && !canManage.value);
 
 const loading = ref(true);
 const syncingAll = ref(false);
@@ -278,22 +279,26 @@ function handlePartClick(part: CollectionPartResponse, col: CollectionSummaryRes
     void router.push(`/media/${part.media_item_id}`);
     return;
   }
-  if (part.excluded || !canManage.value) return;
-  addSeed.value = {
-    selection: {
-      media_type: 'movie',
-      title: part.title,
-      year: part.year ?? null,
-      overview: null,
-      poster_url: part.poster_url ?? null,
-      tmdb_id: part.tmdb_movie_id,
-      tvdb_id: null,
-      imdb_id: null,
-      local_media_item_id: null,
-    },
-    libraryId: col.library_id ? String(col.library_id) : undefined,
-  };
-  addModalOpen.value = true;
+  if (part.excluded) return;
+  if (canManage.value) {
+    addSeed.value = {
+      selection: {
+        media_type: 'movie',
+        title: part.title,
+        year: part.year ?? null,
+        overview: null,
+        poster_url: part.poster_url ?? null,
+        tmdb_id: part.tmdb_movie_id,
+        tvdb_id: null,
+        imdb_id: null,
+        local_media_item_id: null,
+      },
+      libraryId: col.library_id ? String(col.library_id) : undefined,
+    };
+    addModalOpen.value = true;
+    return;
+  }
+  void router.push(`/discover/movie/${part.tmdb_movie_id}`);
 }
 
 useSseEvent('job.completed', (ev) => {
@@ -390,9 +395,12 @@ onMounted(() => {
       class="border border-dashed border-border rounded-ui py-12 px-4 text-center space-y-2 text-sm text-muted"
     >
       <template v-if="total === 0">
-        <p>
+        <p v-if="canManage">
           No movie collections discovered yet. Scan or add TMDB-matched movies, then click
           <strong class="text-fg">Sync Collections</strong> to discover franchises from your library.
+        </p>
+        <p v-else>
+          No movie collections are available yet.
         </p>
         <button
           v-if="canManage"
@@ -417,6 +425,7 @@ onMounted(() => {
         :movie-libraries="movieLibraries"
         :profiles="profiles"
         :can-manage="canManage"
+        :can-request="canRequest"
         :settings-open="settingsOpenId === String(col.id)"
         :saving="savingId === String(col.id)"
         :syncing="syncingId === String(col.id)"

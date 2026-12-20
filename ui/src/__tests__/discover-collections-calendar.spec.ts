@@ -203,6 +203,7 @@ function makeRouter() {
     history: createMemoryHistory(),
     routes: [
       { path: '/discover', component: DiscoverView },
+      { path: '/discover/:mediaType/:tmdbId', component: { template: '<div data-discover-hero />' } },
       { path: '/collections', component: CollectionsView },
       { path: '/calendar', component: CalendarView },
       { path: '/media/:id', component: { template: '<div />' } },
@@ -288,6 +289,37 @@ describe('Discover, Collections & Calendar views', () => {
 
     expect(mediaApi.syncCollections).toHaveBeenCalledTimes(1);
     expect(wrapper.text()).toContain('job #99');
+  });
+
+  it('CollectionsView lets Requester click missing movie to open its Discover hero page', async () => {
+    const router = makeRouter();
+    await router.push('/collections');
+    await router.isReady();
+
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u2',
+      username: 'requester',
+      email: null,
+      roles: ['Requester'],
+      permissions: ['library.view', 'calendar.view', 'requests.create'],
+      read_only_mode: false,
+    };
+
+    const wrapper = mount(CollectionsView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Dune Collection');
+    expect(wrapper.text()).toContain('+ Request');
+
+    const missingCard = wrapper
+      .findAll('article[role="button"]')
+      .find((el) => el.text().includes('Dune: Part Two'));
+    expect(missingCard).toBeDefined();
+    await missingCard!.trigger('click');
+    await flushPromises();
+
+    expect(router.currentRoute.value.fullPath).toBe('/discover/movie/693134');
   });
 
   it('AddMediaModal sanitizes colons in folder_path and passes search_on_add to createTarget', async () => {

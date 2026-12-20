@@ -1714,4 +1714,116 @@ describe('MediaDetailView', () => {
 
     wrapper.unmount();
   });
+
+  it('TargetQueueStrip collapses 3+ active downloads into a summary bar and expands into a bounded list', async () => {
+    const { default: TargetQueueStrip } = await import(
+      '@/components/media/target/TargetQueueStrip.vue'
+    );
+    const makeEntry = (i: number, pct: number) => ({
+      item: {
+        client_id: '1',
+        external_id: `ext-${i}`,
+        title: `Vampirina.S01E0${i}.1080p.WEB-DL`,
+        progress_pct: pct,
+        is_stalled: false,
+      },
+      tracked_download: null,
+    });
+
+    const wrapper = mount(TargetQueueStrip, {
+      props: {
+        queueEntries: [makeEntry(1, 100), makeEntry(2, 50), makeEntry(3, 0)] as never,
+        delayedGrabs: [],
+        canGrab: true,
+      },
+      global: {
+        stubs: { RouterLink: { template: '<a><slot /></a>' } },
+      },
+    });
+
+    // Collapsed by default so a big batch of episode downloads doesn't create a wall
+    expect(wrapper.text()).toContain('3 Active Downloads');
+    expect(wrapper.text()).toContain('50% avg');
+    expect(wrapper.text()).not.toContain('Vampirina.S01E01.1080p.WEB-DL');
+
+    // Expand to reveal bounded scrollable list
+    const showBtn = wrapper.findAll('button').find((b) => b.text().includes('Show'));
+    expect(showBtn).toBeDefined();
+    await showBtn!.trigger('click');
+
+    expect(wrapper.text()).toContain('Vampirina.S01E01.1080p.WEB-DL');
+    expect(wrapper.text()).toContain('Vampirina.S01E03.1080p.WEB-DL');
+    expect(wrapper.html()).toContain('max-h-64');
+  });
+
+  it('MediaActivityHistory defaults to collapsed accordion and paginates Previous / Next', async () => {
+    const { default: MediaActivityHistory } = await import(
+      '@/components/media/detail/MediaActivityHistory.vue'
+    );
+    const wrapper = mount(MediaActivityHistory, {
+      props: {
+        items: [
+          {
+            id: '1',
+            event_type: 'grabbed',
+            source_title: 'Vampirina.S01E01.1080p.WEB-DL',
+            quality: 'WEBDL-1080p',
+            indexer_name: 'BTN',
+            created_at: '2026-12-20T05:00:00Z',
+          } as never,
+        ],
+        total: 25,
+        page: 1,
+        pageSize: 10,
+        hasMore: true,
+        loadingMore: false,
+      },
+    });
+
+    // Defaulted to closed
+    expect(wrapper.text()).toContain('ACTIVITY HISTORY');
+    expect(wrapper.text()).toContain('25');
+    expect(wrapper.text()).not.toContain('Vampirina.S01E01.1080p.WEB-DL');
+
+    // Expand accordion
+    await wrapper.find('button').trigger('click');
+    expect(wrapper.text()).toContain('Vampirina.S01E01.1080p.WEB-DL');
+    expect(wrapper.text()).toContain('Page 1 / 3');
+
+    const nextBtn = wrapper.findAll('button').find((b) => b.text().includes('Next'));
+    expect(nextBtn).toBeDefined();
+    await nextBtn!.trigger('click');
+    expect(wrapper.emitted('changePage')?.[0]).toEqual([2]);
+  });
+
+  it('shows persistent Move now banner when getTarget returns a routing_suggestion', async () => {
+    getTargetMock.mockResolvedValueOnce({
+      ...sampleTarget,
+      routing_suggestion: {
+        matched_rule_id: '9',
+        matched_rule_name: 'Kid TV Shows',
+        dest_library_id: '3',
+        dest_library_name: 'Kid TV Shows',
+        dest_root_folder_id: '30',
+        dest_root_folder_path: '/data/media/kids-tv',
+        suggested_label: null,
+        suggested_folder_path: null,
+        collision_level: 'none',
+        auto_move_job_id: null,
+      },
+    } as never);
+
+    const { wrapper } = await mountDetail();
+    expect(wrapper.text()).toContain('Matches routing rule');
+    expect(wrapper.text()).toContain('Kid TV Shows');
+    expect(wrapper.text()).toContain('Move now');
+
+    const dismissBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Dismiss');
+    expect(dismissBtn).toBeDefined();
+    await dismissBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('Matches routing rule');
+
+    wrapper.unmount();
+  });
 });
