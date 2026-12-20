@@ -365,7 +365,7 @@ impl TargetService {
             transfer.transferred_pairs,
             plan.old_target_dir,
             plan.old_root_path,
-            transfer.files_moved > 0,
+            plan.dest_target_dir,
         )
         .await;
 
@@ -1233,6 +1233,65 @@ async fn transfer_target_files_on_disk(
     .map_err(|e| CoreError::Internal(anyhow::anyhow!("move_target transfer panicked: {e}")))?
 }
 
+/// Recursively removes empty non-symlink subdirectories under `dir` (bottom-up),
+/// never touching `protected_dir` or any ancestor of `protected_dir`, and never
+/// descending outside `stop_at_root`. Then prunes empty ancestors up to `stop_at_root`.
+fn prune_empty_relocated_dir(dir: &Path, stop_at_root: &Path, protected_dir: Option<&Path>) {
+    let Ok(root_canon) = std::fs::canonicalize(stop_at_root) else {
+        return;
+    };
+    let Ok(dir_canon) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
+        return;
+    }
+    let protected_canon = protected_dir.and_then(|p| std::fs::canonicalize(p).ok());
+    if let Some(ref prot) = protected_canon
+        && (*prot == dir_canon || prot.starts_with(&dir_canon))
+    {
+        return;
+    }
+    prune_empty_children_recursive(&dir_canon, &root_canon, protected_canon.as_deref(), 0);
+    let _ = prune_empty_dirs_up_to(&dir_canon, &root_canon);
+}
+
+fn prune_empty_children_recursive(
+    dir: &Path,
+    root_canon: &Path,
+    protected_canon: Option<&Path>,
+    depth: usize,
+) {
+    if depth >= 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(child_canon) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !child_canon.starts_with(root_canon) {
+            continue;
+        }
+        if let Some(prot) = protected_canon
+            && (prot == child_canon || prot.starts_with(&child_canon))
+        {
+            continue;
+        }
+        prune_empty_children_recursive(&child_canon, root_canon, protected_canon, depth + 1);
+        let _ = std::fs::remove_dir(&child_canon);
+    }
+}
+
 async fn post_commit_move_cleanup(
     cfg: &marquee_domain::naming::MediaManagementConfig,
     replaced_target: Option<ReplacedTargetFiles>,
@@ -1240,7 +1299,7 @@ async fn post_commit_move_cleanup(
     transferred_pairs: Vec<(PathBuf, PathBuf)>,
     old_target_dir: PathBuf,
     old_root_path: PathBuf,
-    moved_any: bool,
+    dest_target_dir: PathBuf,
 ) {
     let recycle_bin_opt = cfg
         .recycle_bin_path
@@ -1331,12 +1390,25 @@ async fn post_commit_move_cleanup(
                     }
                 }
                 if delete_empty_folders && !rep_standalone {
-                    let _ = prune_empty_dirs_up_to(&rep_dir, &rep_root);
+                    prune_empty_relocated_dir(&rep_dir, &rep_root, Some(&dest_target_dir));
                 }
             }
         }
-        if delete_empty_folders && moved_any && old_target_dir.is_dir() {
-            let _ = prune_empty_dirs_up_to(&old_target_dir, &old_root_path);
+        if delete_empty_folders {
+            let mut src_parents: HashSet<PathBuf> = HashSet::new();
+            for (src, _) in &transferred_pairs {
+                if let Some(parent) = src.parent() {
+                    src_parents.insert(parent.to_path_buf());
+                }
+            }
+            for parent in src_parents {
+                if parent.is_dir() {
+                    prune_empty_relocated_dir(&parent, &old_root_path, Some(&dest_target_dir));
+                }
+            }
+            if old_target_dir.is_dir() {
+                prune_empty_relocated_dir(&old_target_dir, &old_root_path, Some(&dest_target_dir));
+            }
         }
     })
     .await;
@@ -1404,6 +1476,44 @@ mod tests {
 
         let err = append_rollback_warning(CoreError::Conflict("Commit failed".into()), &failures);
         assert!(err.to_string().contains("partial disk rollback failed"));
+    }
+
+    #[test]
+    fn prune_empty_relocated_dir_cleans_season_subfolders_and_empty_targets_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let old_root = tmp.path().join("old_root");
+        let new_root = tmp.path().join("new_root");
+        std::fs::create_dir_all(&old_root).unwrap();
+        std::fs::create_dir_all(&new_root).unwrap();
+
+        // 1. Empty show folder containing empty Season 01 / Season 02 subfolders -> all pruned
+        let old_show = old_root.join("Show (2024)");
+        std::fs::create_dir_all(old_show.join("Season 01")).unwrap();
+        std::fs::create_dir_all(old_show.join("Season 02")).unwrap();
+        let new_show = new_root.join("Show (2024)");
+        std::fs::create_dir_all(&new_show).unwrap();
+
+        prune_empty_relocated_dir(&old_show, &old_root, Some(&new_show));
+        assert!(!old_show.exists(), "empty show + season folders should be pruned");
+        assert!(old_root.exists(), "library root must never be pruned");
+        assert!(new_show.exists(), "destination folder must remain intact");
+
+        // 2. Non-empty folder (leftover unrelated file) is preserved while empty sibling season is pruned
+        let keep_show = old_root.join("Keep (2024)");
+        std::fs::create_dir_all(keep_show.join("Season 01")).unwrap();
+        std::fs::create_dir_all(keep_show.join("Season 02")).unwrap();
+        std::fs::write(keep_show.join("Season 02/extra.txt"), b"keep").unwrap();
+
+        prune_empty_relocated_dir(&keep_show, &old_root, Some(&new_show));
+        assert!(!keep_show.join("Season 01").exists());
+        assert!(keep_show.join("Season 02/extra.txt").exists());
+
+        // 3. Protected destination dir (same folder move) is never deleted even if empty
+        let same_dir = old_root.join("Same (2024)");
+        std::fs::create_dir_all(same_dir.join("Season 01")).unwrap();
+        prune_empty_relocated_dir(&same_dir, &old_root, Some(&same_dir));
+        assert!(same_dir.exists(), "protected destination dir must not be pruned");
+        assert!(same_dir.join("Season 01").exists());
     }
 }
 
