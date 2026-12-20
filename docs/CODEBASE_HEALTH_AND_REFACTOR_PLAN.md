@@ -40,7 +40,7 @@ This is **not** a mechanical file-splitting exercise. Every stage follows a slow
 | **Stage 7B** | Quality Sync Pipeline (`integrations/quality_sync/sync.rs` + `core/quality/sync.rs`) | `[x]` Done | **2 unified / hardened** | Split `integrations/quality_sync/sync.rs` (2,431 L) into `sync/{mod,dto,fetch,mapper}.rs` and `core/quality/sync.rs` (1,728 L) into `sync/{mod,prefilter,apply}.rs` with `AGENTS.md` Section 3 `//!`/`///` docs; unified duplicated GitHub HEAD ETag probing (`check_or_fetch_github_head_etag`) and chunked `collect_recompute_profile_ids_in_tx` (`500` + `select_only`) |
 | **Stage 7C** | Indexers & Download Payloads (`indexers/client.rs` + `downloads/mod.rs` + 7 client headers) | `[x]` Done | **2 unified / migrated** | Split `indexers/client.rs` (1,638 L) into `client/{mod,query,xml}.rs` and `downloads/mod.rs` (1,439 L) into `mod.rs` + `{payload,infohash,path_mapping}.rs`; unified torrent/NZB prefetch (`prefetch_payload_bytes`), migrated all `acquisition/` `is_blackhole` branches to `ClientCapabilities` & `client_external_ids_match`, and added `//!` API/quirk headers to all 7 client adapters |
 | **Stage 8** | Remaining Frontend Monoliths (`GlobalSearch`, `MassEdit`, `Discover`, `MediaDetail`, `useAddMediaRouting`, `Dashboard`) | `[x]` Done | **2 hardened / deduped** | Split all 6 remaining frontend monoliths into focused composables & subcomponents (`useGlobalSearch.ts`, `GlobalSearchResultsDropdown.vue`, `useMassEditRouting.ts`, `MassEditRoutingPreview.vue`, `useDiscoverShelves.ts`, `DiscoverPosterCard.vue`, `DiscoverShelfSection.vue`, `addMediaRoutingHelpers.ts`, `useMediaWatchlist.ts`, `MediaDetailStatusBanners.vue`, `useDashboardData.ts`) with `AGENTS.md` Section 3 JSDoc headers; hardened `GlobalSearch` against stale route-transition requests & unified Discover grid/rail cards |
-| **Stage 9** | Oversized Integration Test Suites | `[ ]` Not started | — | 6 Rust test files (2.6k–6.3k L) + 2 UI specs |
+| **Stage 9** | Oversized Integration Test Suites | `[x]` Done | **8 suites split** | Split all 6 oversized Rust integration suites (24.9k L → 16 domain submodules + 6 shared fixture `mod.rs` files within existing Cargo binaries) and both oversized UI specs (`library-view.spec.ts` → +`mass-edit-and-inspector.spec.ts`, `media-detail-view.spec.ts` → +`media-detail-tv-and-actions.spec.ts`); verified 111/111 `marquee-core` + 10/10 `arr_v3_ecosystem` + 22/22 UI specs (170/170 tests) + `clippy -D warnings` (0 warnings) |
 
 ---
 
@@ -449,16 +449,30 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 
 ---
 
-### Stage 9 — Oversized Integration Test Suites
+### Stage 9 — Oversized Integration Test Suites *(Completed)*
 **Target Files:**
-- `crates/marquee-core/tests/integration/acquisition.rs` (6,322 L)
-- `crates/marquee-core/tests/integration/catalog_quality_targets.rs` (4,555 L)
-- `crates/marquee-core/tests/integration/services_and_read_models.rs` (4,181 L)
-- `crates/marquee-core/tests/integration/scanner_and_importer.rs` (3,501 L)
-- `crates/marquee-server/tests/integration/arr_v3_ecosystem.rs` (3,379 L)
-- `crates/marquee-core/tests/integration/requests_and_watchlist.rs` (2,613 L)
-- `ui/src/__tests__/library-view.spec.ts` (1,832 L) & `media-detail-view.spec.ts` (1,832 L)
+- `crates/marquee-core/tests/integration/acquisition.rs` (6,322 L → deleted)
+- `crates/marquee-core/tests/integration/catalog_quality_targets.rs` (4,555 L → deleted)
+- `crates/marquee-core/tests/integration/services_and_read_models.rs` (4,181 L → deleted)
+- `crates/marquee-core/tests/integration/scanner_and_importer.rs` (3,501 L → deleted)
+- `crates/marquee-core/tests/integration/requests_and_watchlist.rs` (3,059 L → deleted)
+- `crates/marquee-server/tests/integration/arr_v3_ecosystem.rs` (3,379 L → deleted)
+- `ui/src/__tests__/library-view.spec.ts` (1,832 L → 934 L)
+- `ui/src/__tests__/media-detail-view.spec.ts` (1,832 L → 996 L)
 
-**Planned Approach:**
-- Split each multi-thousand-line integration file into focused domain test files sharing common harness/fixtures (keeping test compile times fast by staying within the existing integration test binary targets rather than spawning dozens of new binaries).
+**Delivered Structure (all Rust test modules stay within existing Cargo integration test binaries with `//!` headers):**
+- `crates/marquee-core/tests/integration/acquisition/`: `mod.rs` (192 L, shared runtime/target/qBit fixtures), `clients_and_security.rs` (897 L), `search_and_grab.rs` (2,193 L), `delayed_grabs.rs` (1,544 L), `cdh.rs` (1,497 L).
+- `crates/marquee-core/tests/integration/catalog_quality_targets/`: `mod.rs` (42 L), `quality_and_targets.rs` (1,454 L), `catalog_and_metadata.rs` (1,845 L), `rematch_and_lifecycle.rs` (1,216 L).
+- `crates/marquee-core/tests/integration/services_and_read_models/`: `mod.rs` (40 L), `read_models.rs` (1,366 L), `iam_and_auth.rs` (1,831 L), `integrations_and_system.rs` (951 L).
+- `crates/marquee-core/tests/integration/scanner_and_importer/`: `mod.rs` (99 L), `scanner.rs` (1,748 L), `importer_and_organize.rs` (1,647 L).
+- `crates/marquee-core/tests/integration/requests_and_watchlist/`: `mod.rs` (162 L), `requests_and_quotas.rs` (1,357 L), `watchlist_and_invites.rs` (1,545 L).
+- `crates/marquee-server/tests/integration/arr_v3_ecosystem/`: `mod.rs` (43 L), `core_parity.rs` (1,491 L), `ecosystem_and_rbac.rs` (1,851 L).
+- **UI Specs:** Split `ui/src/__tests__/library-view.spec.ts` (1,832 L) into `library-view.spec.ts` (934 L, 11 tests) + `ui/src/__tests__/mass-edit-and-inspector.spec.ts` (1,078 L, 12 tests), and `ui/src/__tests__/media-detail-view.spec.ts` (1,832 L) into `media-detail-view.spec.ts` (996 L, 14 tests) + `ui/src/__tests__/media-detail-tv-and-actions.spec.ts` (1,154 L, 11 tests).
+
+**Verification:**
+- `cargo clippy --workspace --tests -- -D warnings`: **0 warnings**
+- `cargo test -p marquee-core --test integration`: **111/111 passed**
+- `cargo test -p marquee-server --test integration arr_v3_ecosystem`: **10/10 passed**
+- `cd ui && npm run typecheck`: **0 errors**
+- `cd ui && npm test -- --run`: **22/22 test files passed (170/170 tests)**
 - Deduplicate repeated test setup helpers where appropriate.

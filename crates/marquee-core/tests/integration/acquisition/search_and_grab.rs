@@ -1,0 +1,2193 @@
+//! Interactive/auto search, scoring, tag routing, protocol filtering, RSS sync, and claim-locking grab tests.
+
+use super::*;
+
+#[tokio::test]
+async fn unified_grab_claim_locking_prevents_double_grab_and_releases_on_failure() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+
+    let add_calls = Arc::new(AtomicUsize::new(0));
+    struct ConditionalAddResponder(Arc<AtomicUsize>);
+    impl Respond for ConditionalAddResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First submit fails (client HTTP 500) so claim lock must be released
+                ResponseTemplate::new(500).set_body_string("client unavailable")
+            } else {
+                ResponseTemplate::new(200).set_body_string("Ok.")
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ConditionalAddResponder(add_calls.clone()))
+        .mount(&qbit_srv)
+        .await;
+
+    let dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. First grab fails on client submit -> claim deleted & failure history written
+    let failed = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.1080p.BluRay.x264-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: Some("Manual".to_string()),
+            download_client_id: Some(dc.id),
+            quality: None,
+            custom_format_score: None,
+            size_bytes: Some(1_000_000),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await;
+    assert!(failed.is_err());
+
+    let claims_after_fail = active_download_claims::Entity::find()
+        .count(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(claims_after_fail, 0);
+
+    // 2. Second grab succeeds -> state=queued, claim locked, notification outbox queued
+    let grabbed = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.2160p.UHD.BluRay.REMUX.DV.HEVC-GRP".to_string(),
+            download_url: "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: Some("Manual".to_string()),
+            download_client_id: Some(dc.id),
+            quality: None,
+            custom_format_score: Some(500),
+            size_bytes: Some(2_000_000),
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grabbed.state, DownloadState::Queued);
+    assert_eq!(
+        grabbed.external_id.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    // 3. Concurrent double-grab for same target rejected immediately with Conflict before touching client
+    let dup = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: target.summary.id,
+            episode_ids: vec![],
+            release_title: "Inception.2010.1080p.WEB-DL-ALT".to_string(),
+            download_url: "magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            protocol: DownloadProtocol::Torrent,
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: Some(dc.id),
+            quality: None,
+            custom_format_score: None,
+            size_bytes: None,
+            published_at: None,
+            info_hash: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await;
+    assert!(matches!(dup, Err(CoreError::Conflict(_))));
+    assert_eq!(add_calls.load(Ordering::SeqCst), 2);
+
+    let history = rt
+        .acquisition
+        .list_activity_history(
+            ActivityHistoryFilter {
+                version_target_id: Some(target.summary.id),
+                ..Default::default()
+            },
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.items.len(), 2);
+    assert!(history.items.iter().any(|h| h.event_type == ActivityEventType::Grabbed));
+    assert!(history.items.iter().any(|h| h.event_type == ActivityEventType::Failed));
+
+    let outbox_count = outbox_events::Entity::find()
+        .count(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(outbox_count, 1);
+}
+#[tokio::test]
+async fn search_scoring_release_profile_filtering_and_rss_sync() {
+    let (dir, rt) = test_runtime().await;
+    let movies_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+    let (_, _, _, target) = setup_movie_target(&rt, &movies_root).await;
+
+    // Require "REMUX" or ignore "CAMRip" via ReleaseProfile
+    rt.quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: "No Mini-Encodes".to_string(),
+            enabled: true,
+            required: vec![],
+            ignored: vec!["CAMRip".to_string(), "/YIFY$/i".to_string()],
+            indexer_id: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Disable default delay profile so RSS sync grabs immediately
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.into_iter().find(|d| d.is_default).unwrap();
+    rt.quality
+        .update_delay_profile(
+            default_dp.id,
+            SaveDelayProfileInput {
+                name: default_dp.name,
+                priority: default_dp.priority,
+                enabled: false,
+                is_default: true,
+                preferred_protocol: default_dp.preferred_protocol,
+                usenet_delay_mins: 0,
+                torrent_delay_mins: 0,
+                fallback_protocol_delay_mins: 0,
+                min_usenet_age_mins: 0,
+                bypass_if_highest_quality: true,
+                bypass_if_above_cf_score: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let qbit_srv = MockServer::start().await;
+    mount_qbit_auth_and_version(&qbit_srv, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&qbit_srv)
+        .await;
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: qbit_srv.uri(),
+            username: None,
+            secret: Some("tok".to_string()),
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let idx_srv = MockServer::start().await;
+    let search_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.BluRay.x264-YIFY</title>
+      <guid>g1</guid>
+      <enclosure url="magnet:?xt=urn:btih:0000000000000000000000000000000000000001" length="1500000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="100" />
+    </item>
+    <item>
+      <title>Inception.2010.2160p.UHD.BluRay.REMUX.DV.TrueHD.HEVC-FraMeSToR</title>
+      <guid>g2</guid>
+      <enclosure url="magnet:?xt=urn:btih:0000000000000000000000000000000000000002" length="55000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="15" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(search_xml))
+        .mount(&idx_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(search_xml))
+        .mount(&idx_srv)
+        .await;
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Tracker1".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 2,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. Interactive search ranks accepted DV Remux first and rejects YIFY via release profile
+    let search_res = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(search_res.releases.len(), 2);
+    assert!(search_res.releases[0].accepted);
+    assert_eq!(search_res.releases[0].quality, "Remux-2160p");
+    assert_eq!(search_res.releases[0].custom_format_score, 500);
+    assert!(!search_res.releases[1].accepted);
+    assert!(
+        search_res.releases[1]
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("No Mini-Encodes"))
+    );
+
+    // 2. RSS Sync job picks up g2 automatically and skips on 2nd run via last_rss_guid sentinel
+    let job = rt
+        .jobs
+        .enqueue(marquee_core::EnqueueJobRequest {
+            kind: JOB_RSS_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some("rss_sync".to_string()),
+            priority: 1,
+            payload: json!({}),
+            max_attempts: 1,
+            created_by_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rt.jobs.dispatch_due_once(&rt).await.unwrap(), 1);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let j = rt.jobs.get(job.job_id).await.unwrap();
+        if !matches!(j.state, JobState::Queued | JobState::Running) {
+            assert_eq!(j.state, JobState::Succeeded);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let summary2 = rt.acquisition.rss_sync(CancellationToken::new()).await.unwrap();
+    assert_eq!(summary2.releases_fetched, 0);
+}
+#[tokio::test]
+async fn search_redaction_tv_rejection_season_pack_upgrade_and_rss_watermark() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, _item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+    let dl_server = MockServer::start().await;
+    mount_qbit_auth_and_version(&dl_server, "v5.0.3").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "qBit RSS".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dl_server.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 6. Search serialization redaction, TV-as-movie rejection, season-pack per-episode upgrade, RSS watermark & sweep rotation
+    let tv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV 1080p".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-720p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "Bluray-480p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let tv_root = dir.path().join("tv_root");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Library".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let tv_item = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Foundation".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "93740".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            tv_item.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 1".to_string()),
+                        overview: None,
+                        air_date: Some("2021-09-24".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Ep 2".to_string()),
+                        overview: None,
+                        air_date: Some("2021-10-01".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    },
+                ],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+    let tv_detail = rt.catalog.get_item(tv_item.id).await.unwrap();
+    let ep1_id = tv_detail.seasons[0].episodes[0].id;
+    let tv_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: tv_item.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Foundation (2021)".to_string(),
+            quality_profile_id: Some(tv_prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    // Attach Bluray-720p to Ep 1, leave Ep 2 missing
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: tv_target.summary.id,
+            relative_path: "Season 01/Foundation S01E01 Bluray-720p.mkv".to_string(),
+            size_bytes: 1_500_000_000,
+            part_number: None,
+            resolution: Some("720p".to_string()),
+            video_codec: Some("x264".to_string()),
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            audio_languages: None,
+            subtitle_languages: None,
+            release_group: None,
+            quality_source: Some("Bluray".to_string()),
+            quality_tier: Some("Bluray-720p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some("Foundation.S01E01.720p.BluRay.x264.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![ep1_id],
+        })
+        .await
+        .unwrap();
+
+    // Add a second missing movie target so missing_upgrade_sweep(1) demonstrates rotation
+    let dune_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Dune".to_string(),
+            year: Some(2021),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(155),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "438631".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    let dune_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: dune_item.id,
+            library_id: target.summary.library_id,
+            root_folder_id: target.summary.root_folder_id,
+            label: "Default".to_string(),
+            folder_path: "Dune (2021)".to_string(),
+            quality_profile_id: target.summary.quality_profile_id,
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Delete old indexers so only our search/RSS mock indexer runs
+    for old_idx in rt.acquisition.list_indexers().await.unwrap() {
+        rt.acquisition.delete_indexer(old_idx.id).await.unwrap();
+    }
+
+    let search_idx = MockServer::start().await;
+    let search_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/database">
+  <channel>
+    <item>
+      <title>Foundation.S01.720p.BluRay.x264-PACK</title>
+      <guid>pack-720</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=720" length="3000000000" type="application/x-bittorrent" />
+      <pubDate>Wed, 01 Dec 2026 10:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="25" />
+    </item>
+    <item>
+      <title>Foundation.S01.480p.BluRay.x264-DOWNGRADE</title>
+      <guid>pack-480</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=480" length="500000000" type="application/x-bittorrent" />
+      <pubDate>Wed, 02 Dec 2026 12:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="25" />
+    </item>
+  </channel>
+</rss>"#
+        .replace("SITE", &search_idx.uri());
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "tvsearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(search_body))
+        .mount(&search_idx)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#,
+        ))
+        .mount(&search_idx)
+        .await;
+
+    // RSS feed checks both out-of-order published_at watermark AND TV-as-movie rejection
+    let rss_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/database">
+  <channel>
+    <item>
+      <title>Dune.S01E01.2160p.WEB-DL-TVFAKE</title>
+      <guid>rss-older-first</guid>
+      <enclosure url="SITE/dl?apikey=TOP_SECRET&amp;id=tvfake" length="6000000000" type="application/x-bittorrent" />
+      <pubDate>Tue, 01 Dec 2026 08:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="20" />
+    </item>
+    <item>
+      <title>Foundation.S01E02.1080p.BluRay.x264-NEWEST</title>
+      <guid>rss-newest-second</guid>
+      <enclosure url="magnet:?xt=urn:btih:6666666666666666666666666666666666666666" length="3500000000" type="application/x-bittorrent" />
+      <pubDate>Wed, 02 Dec 2026 18:00:00 +0000</pubDate>
+      <torznab:attr name="seeders" value="20" />
+    </item>
+  </channel>
+</rss>"#
+        .replace("SITE", &search_idx.uri());
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("t", "search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss_body))
+        .mount(&search_idx)
+        .await;
+
+    let idx_3h = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Search/RSS 3H".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: search_idx.uri(),
+            api_key: Some("TOP_SECRET".to_string()),
+            categories: vec![2000, 5000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // EvaluatedReleaseView JSON omits raw download_url & pack upgrade per-ep check works
+    let search_res = rt
+        .acquisition
+        .search_target(tv_target.summary.id, Some(1), None, false)
+        .await
+        .unwrap();
+    let pack_720 = search_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "pack-720")
+        .unwrap();
+    let pack_480 = search_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "pack-480")
+        .unwrap();
+    assert!(
+        pack_720.accepted,
+        "720p pack covers missing Ep2 without downgrading Ep1"
+    );
+    assert!(
+        !pack_480.accepted,
+        "480p pack must be rejected as downgrade of Ep1"
+    );
+    let serialized = serde_json::to_string(pack_720).unwrap();
+    assert!(!serialized.contains("TOP_SECRET"));
+    assert!(serialized.contains("download_url_redacted"));
+
+    // RSS rejects Dune.S01E01 for movie target and picks max published_at GUID watermark
+    let rss_res = rt
+        .acquisition
+        .rss_sync(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rss_res.releases_fetched, 2);
+    assert_eq!(
+        rss_res.grabs_triggered + rss_res.delayed_grabs,
+        1,
+        "Only Foundation S01E02 should grab; Dune S01E01 must be rejected for movie target (summary={rss_res:?})"
+    );
+    let idx_db_after = indexers::Entity::find_by_id(idx_3h.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        idx_db_after.last_rss_guid.as_deref(),
+        Some("rss-newest-second")
+    );
+
+    // missing_upgrade_sweep(1) updates last_searched_at and rotates across all eligible targets without starvation!
+    let eligible = version_targets::Entity::find()
+        .filter(version_targets::Column::Monitored.eq(true))
+        .filter(
+            sea_orm::Condition::any()
+                .add(version_targets::Column::MissingMonitoredCount.gt(0))
+                .add(version_targets::Column::CutoffMet.eq(false)),
+        )
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(eligible.len() >= 2);
+    for _ in 0..eligible.len() {
+        let sweep = rt
+            .acquisition
+            .missing_upgrade_sweep(1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(sweep.targets_checked, 1);
+    }
+    let tv_t_after = version_targets::Entity::find_by_id(tv_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    let dune_t_after = version_targets::Entity::find_by_id(dune_target.summary.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tv_t_after.last_searched_at.is_some());
+    assert!(dune_t_after.last_searched_at.is_some());
+}
+#[tokio::test]
+async fn indexer_and_download_client_tags_route_search_and_grab() {
+    let (dir, rt) = test_runtime().await;
+    let mock = MockServer::start().await;
+
+    let anime_tag = rt.tags.create("anime-routing").await.unwrap();
+    let other_tag = rt.tags.create("other-routing").await.unwrap();
+
+    // Three blackhole torrent clients: untagged priority 1, anime-tagged priority 5, other-tagged priority 1
+    let bh_untagged_dir = dir.path().join("bh-untagged");
+    let bh_anime_dir = dir.path().join("bh-anime");
+    let bh_other_dir = dir.path().join("bh-other");
+    std::fs::create_dir_all(&bh_untagged_dir).unwrap();
+    std::fs::create_dir_all(&bh_anime_dir).unwrap();
+    std::fs::create_dir_all(&bh_other_dir).unwrap();
+
+    let untagged_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Untagged".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_untagged_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let anime_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Anime".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_anime_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 5,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![anime_tag.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(anime_client.tag_ids, vec![anime_tag.id]);
+
+    let _other_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "BH Other".into(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: bh_other_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: None,
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![other_tag.id],
+        })
+        .await
+        .unwrap();
+
+    // Two indexers: one tagged `anime-routing`, one tagged `other-routing`
+    let xml_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+  <item>
+    <title>Inception.2010.1080p.WEB-DL.x264-ANIME</title>
+    <guid>guid-anime-1</guid>
+    <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link>
+    <size>2000000000</size>
+    <torznab:attr name="seeders" value="25"/>
+  </item>
+</channel></rss>"#;
+    let xml_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+  <item>
+    <title>Inception.2010.1080p.WEB-DL.x264-OTHER</title>
+    <guid>guid-other-1</guid>
+    <link>magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</link>
+    <size>2000000000</size>
+    <torznab:attr name="seeders" value="25"/>
+  </item>
+</channel></rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/anime/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml_a))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/other/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(xml_b))
+        .mount(&mock)
+        .await;
+
+    let anime_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Anime Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: format!("{}/anime", mock.uri()),
+            api_key: Some("key-a".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![anime_tag.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(anime_idx.tag_ids, vec![anime_tag.id]);
+
+    let _other_idx = rt
+        .acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Other Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: format!("{}/other", mock.uri()),
+            api_key: Some("key-b".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![other_tag.id],
+        })
+        .await
+        .unwrap();
+
+    // Verify TagService reports indexer & download_client usage counts
+    let tag_summaries = rt.tags.list().await.unwrap();
+    let anime_summary = tag_summaries.iter().find(|t| t.id == anime_tag.id).unwrap();
+    assert_eq!(anime_summary.indexers, 1);
+    assert_eq!(anime_summary.download_clients, 1);
+    assert_eq!(anime_summary.total_usages, 2);
+
+    // Setup movie library, quality profile, and two targets: one tagged `anime-routing`, one untagged
+    let lib_root = dir.path().join("movies-tag-test");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (lib, item, prof, untagged_target) = setup_movie_target(&rt, &lib_root).await;
+
+    let anime_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Anime Tagged".into(),
+            edition: None,
+            preferred_language: None,
+            folder_path: lib_root
+                .join("Inception (2010) [Anime]")
+                .to_string_lossy()
+                .to_string(),
+            quality_profile_id: Some(prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![anime_tag.id],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Search on anime_target must ONLY query `Anime Indexer`, NOT `Other Indexer`
+    let anime_search = rt
+        .acquisition
+        .search_target(anime_target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(anime_search.indexers_queried, 1);
+    assert_eq!(anime_search.releases.len(), 1);
+    assert_eq!(anime_search.releases[0].indexer_id, anime_idx.id);
+
+    // Search on untagged_target must query 0 indexers since both indexers are tagged
+    let untagged_search = rt
+        .acquisition
+        .search_target(untagged_target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(untagged_search.indexers_queried, 0);
+
+    // Grab on anime_target (no explicit client_id) must route to `BH Anime` (priority 5) over `BH Untagged` (priority 1)
+    let grab_anime = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: anime_target.summary.id,
+            episode_ids: vec![],
+            indexer_id: Some(anime_idx.id),
+            indexer_name: Some("Anime Indexer".into()),
+            download_client_id: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Inception.2010.1080p.WEB-DL.x264-ANIME".into(),
+            download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            info_hash: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            size_bytes: Some(2_000_000_000),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            published_at: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grab_anime.client_id, anime_client.id);
+
+    // Grab on untagged_target must route to `BH Untagged` (never `BH Other` or `BH Anime`)
+    let grab_untagged = rt
+        .acquisition
+        .grab_release(GrabReleaseRequest {
+            version_target_id: untagged_target.summary.id,
+            episode_ids: vec![],
+            indexer_id: None,
+            indexer_name: None,
+            download_client_id: None,
+            protocol: DownloadProtocol::Torrent,
+            release_title: "Inception.2010.1080p.WEB-DL.x264-UNTAGGED".into(),
+            download_url: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc".into(),
+            info_hash: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+            size_bytes: Some(2_000_000_000),
+            quality: Some("WEBDL-1080p".into()),
+            custom_format_score: Some(0),
+            published_at: None,
+            is_season_pack: false,
+            bypass_delay: true,
+            fallback_triggered: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grab_untagged.client_id, untagged_client.id);
+}
+#[tokio::test]
+async fn interactive_search_allows_targets_without_quality_profile_and_exposes_leechers() {
+    let (dir, rt) = test_runtime().await;
+
+    let srv = MockServer::start().await;
+    let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL.DDP5.1.H.264-GRP</title>
+      <guid>urn:guid:no-profile-1</guid>
+      <link>https://tracker.local/dl/no-profile-1.torrent</link>
+      <enclosure url="https://tracker.local/dl/no-profile-1.torrent" length="8500000000" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="2000" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="peers" value="31" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(rss))
+        .mount(&srv)
+        .await;
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Unscored Test Indexer".into(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: srv.uri(),
+            api_key: Some("k".into()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 10,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".into()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let lib_root = dir.path().join("movies-no-profile");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (lib, item, _prof, _default_target) = setup_movie_target(&rt, &lib_root).await;
+
+    let unscored_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: item.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Scanned Unscored".into(),
+            edition: None,
+            preferred_language: None,
+            folder_path: lib_root
+                .join("Inception (2010) [Scanned]")
+                .to_string_lossy()
+                .to_string(),
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: MonitorPreset::All,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Interactive search succeeds without a quality profile and returns unscored releases with leechers
+    let interactive_res = rt
+        .acquisition
+        .search_target(unscored_target.summary.id, None, None, true)
+        .await
+        .expect("interactive search without profile should succeed");
+    assert!(!interactive_res.has_quality_profile);
+    assert_eq!(interactive_res.releases.len(), 1);
+    let rel = &interactive_res.releases[0];
+    assert!(rel.accepted);
+    assert_eq!(rel.quality, "WEBDL-1080p");
+    assert_eq!(rel.quality_rank, None);
+    assert_eq!(rel.custom_format_score, 0);
+    assert_eq!(rel.seeders, Some(25));
+    assert_eq!(rel.leechers, Some(6));
+    assert_eq!(rel.peers, Some(31));
+
+    // Automatic search still requires a quality profile
+    let auto_err = rt
+        .acquisition
+        .search_target(unscored_target.summary.id, None, None, false)
+        .await
+        .expect_err("automatic search without profile should still fail");
+    assert!(auto_err.to_string().contains("quality_profile_id"));
+}
+#[tokio::test]
+async fn wave2a_effective_profile_size_limits_and_bad_groups_enabled_toggle() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, _item, prof, _target) = setup_movie_target(&rt, dir.path()).await;
+
+    // 1. get_effective_domain_profile merges global quality_definitions MB/min size limits.
+    let eff = rt
+        .quality
+        .get_effective_domain_profile(prof.id)
+        .await
+        .unwrap();
+    let bluray_tier = eff
+        .qualities
+        .iter()
+        .find(|q| q.name == "Bluray-1080p")
+        .unwrap();
+    assert!(
+        bluray_tier.min_mb_per_min.is_some_and(|v| v > 0.0),
+        "global quality_definitions min_mb_per_min must be merged into effective profile"
+    );
+
+    // 2. active_bad_groups returns populated list by default, and empty when bad_groups_enabled=false.
+    assert!(!rt.quality.active_bad_groups().await.is_empty());
+
+    let auto = marquee_core::AutomationSettings {
+        bad_groups_enabled: false,
+        ..Default::default()
+    };
+    rt.config_store
+        .set_json(marquee_core::CONFIG_KEY_AUTOMATION, &auto, 1)
+        .await
+        .unwrap();
+    assert!(
+        rt.quality.active_bad_groups().await.is_empty(),
+        "active_bad_groups must return empty when AutomationSettings.bad_groups_enabled is false"
+    );
+}
+#[tokio::test]
+async fn wave2a_auto_search_stops_protocol_fanout_and_skips_partial_episode_overlap() {
+    let (dir, rt) = test_runtime().await;
+    let (_lib, _item, _prof, target) = setup_movie_target(&rt, dir.path()).await;
+
+    // 1. Broken client protocol fan-out cap: 4 accepted torrent releases, failing client -> stops after 2 attempts.
+    let fail_adds = Arc::new(AtomicUsize::new(0));
+    let fail_adds_cb = Arc::clone(&fail_adds);
+    let dl_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&dl_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(move |_req: &Request| {
+            fail_adds_cb.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(500).set_body_string("down")
+        })
+        .mount(&dl_server)
+        .await;
+    let _dc = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Broken qBit Fanout".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: dl_server.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let idx_srv = MockServer::start().await;
+    let movie_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.BluRay.x264-GRP1</title>
+      <guid>m1</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:1000000000000000000000000000000000000001" length="12000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="40" />
+    </item>
+    <item>
+      <title>Inception.2010.1080p.BluRay.x264-GRP2</title>
+      <guid>m2</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:1000000000000000000000000000000000000002" length="12000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="30" />
+    </item>
+    <item>
+      <title>Inception.2010.1080p.BluRay.x264-GRP3</title>
+      <guid>m3</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:1000000000000000000000000000000000000003" length="12000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="20" />
+    </item>
+    <item>
+      <title>Inception.2010.1080p.BluRay.x264-GRP4</title>
+      <guid>m4</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:1000000000000000000000000000000000000004" length="12000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="10" />
+    </item>
+  </channel>
+</rss>"#;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(movie_xml))
+        .mount(&idx_srv)
+        .await;
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Fanout Idx".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000, 5000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let outcome = rt
+        .acquisition
+        .auto_search_and_grab_detailed(target.summary.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.grabbed, 0);
+    assert_eq!(
+        fail_adds.load(Ordering::SeqCst),
+        2,
+        "broken-client protocol failure cap must stop fan-out after 2 consecutive failures"
+    );
+    assert_eq!(outcome.grab_errors.len(), 2);
+
+    // 2. Partial episode overlap guard: S01E01E02 grabbed first -> overlapping S01E02E03 is skipped,
+    //    while disjoint S01E03 is grabbed!
+    let tv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "TV 1080p Overlap".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "WEBDL-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let tv_root = dir.path().join("tv_overlap_root");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Overlap".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(tv_prof.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![tv_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            external_ids: vec![],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: Some("Season 1".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: (1..=3)
+                    .map(|n| UpsertEpisodeInput {
+                        episode_number: n,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some(format!("Ep {n}")),
+                        overview: None,
+                        air_date: Some("2022-02-18".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(50),
+                    })
+                    .collect(),
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+    let tv_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "Severance (2022)".to_string(),
+            quality_profile_id: Some(tv_prof.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Replace failing client with a healthy client and indexer returning overlapping multi-ep releases.
+    let ok_adds = Arc::new(AtomicUsize::new(0));
+    let ok_adds_cb = Arc::clone(&ok_adds);
+    let ok_dl = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .mount(&ok_dl)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(move |_req: &Request| {
+            ok_adds_cb.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string("Ok.")
+        })
+        .mount(&ok_dl)
+        .await;
+    for old_dc in rt.acquisition.list_download_clients().await.unwrap() {
+        rt.acquisition.delete_download_client(old_dc.id).await.unwrap();
+    }
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Healthy qBit Overlap".to_string(),
+            client_type: DownloadClientType::Qbittorrent,
+            base_url: ok_dl.uri(),
+            username: Some("admin".to_string()),
+            secret: Some("pass".to_string()),
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: false,
+            remove_failed: false,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    for old_idx in rt.acquisition.list_indexers().await.unwrap() {
+        rt.acquisition.delete_indexer(old_idx.id).await.unwrap();
+    }
+    let tv_idx_srv = MockServer::start().await;
+    let tv_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Severance.S01E01E02.1080p.WEB-DL.x264-GRP</title>
+      <guid>ep12</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:2000000000000000000000000000000000000001" length="4000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="50" />
+    </item>
+    <item>
+      <title>Severance.S01E02E03.1080p.WEB-DL.x264-GRP</title>
+      <guid>ep23</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:2000000000000000000000000000000000000002" length="4000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="40" />
+    </item>
+    <item>
+      <title>Severance.S01E03.1080p.WEB-DL.x264-GRP</title>
+      <guid>ep3</guid>
+      <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:2000000000000000000000000000000000000003" length="2000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="30" />
+    </item>
+  </channel>
+</rss>"#;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(tv_xml))
+        .mount(&tv_idx_srv)
+        .await;
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "TV Overlap Idx".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: tv_idx_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![5000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tv_out = rt
+        .acquisition
+        .auto_search_and_grab_detailed(tv_target.summary.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        tv_out.grabbed, 2,
+        "should grab S01E01E02 and S01E03 while skipping overlapping S01E02E03"
+    );
+    assert_eq!(ok_adds.load(Ordering::SeqCst), 2);
+    assert!(
+        tv_out.grab_errors.is_empty(),
+        "overlapping S01E02E03 must be skipped cleanly without conflict errors: {:?}",
+        tv_out.grab_errors
+    );
+}
+#[tokio::test]
+async fn protocol_aware_indexer_filtering_skips_indexers_without_enabled_download_client() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, rt) = test_runtime().await;
+    let lib_root = dir.path().join("movies_proto_filter");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let (_lib, _item, _prof, target) = setup_movie_target(&rt, &lib_root).await;
+
+    let tor_hits = Arc::new(AtomicUsize::new(0));
+    let nzb_hits = Arc::new(AtomicUsize::new(0));
+
+    let tor_srv = MockServer::start().await;
+    {
+        let hits = tor_hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL.x264-TOR</title>
+      <guid>tor-guid-1</guid>
+      <link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111</link>
+      <enclosure url="magnet:?xt=urn:btih:1111111111111111111111111111111111111111" length="5000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="20" />
+    </item>
+  </channel>
+</rss>"#,
+                )
+            })
+            .mount(&tor_srv)
+            .await;
+    }
+
+    let nzb_srv = MockServer::start().await;
+    {
+        let hits = nzb_hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL.x264-NZB</title>
+      <guid>nzb-guid-1</guid>
+      <link>https://nzb.local/get/1.nzb</link>
+      <enclosure url="https://nzb.local/get/1.nzb" length="5000000000" type="application/x-nzb" />
+    </item>
+  </channel>
+</rss>"#,
+                )
+            })
+            .mount(&nzb_srv)
+            .await;
+    }
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Torrent Tracker".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: tor_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 1,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Usenet Indexer".to_string(),
+            protocol: IndexerProtocol::Newznab,
+            base_url: nzb_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: true,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 2,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. With ZERO download clients enabled:
+    //    - Auto search skips all indexers (0 hits)
+    //    - RSS sync skips all indexers (0 hits)
+    //    - Interactive search still previews both enabled indexers for onboarding
+    let auto_zero = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(auto_zero.indexers_queried, 0);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(nzb_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        auto_zero
+            .indexer_telemetry
+            .iter()
+            .filter(|t| t.status == "skipped")
+            .count(),
+        2
+    );
+
+    let rss_zero = rt
+        .acquisition
+        .rss_sync(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rss_zero.indexers_polled, 0);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(nzb_hits.load(Ordering::SeqCst), 0);
+
+    let interactive_zero = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(interactive_zero.indexers_queried, 2);
+    assert!(tor_hits.load(Ordering::SeqCst) >= 1);
+    assert!(nzb_hits.load(Ordering::SeqCst) >= 1);
+
+    // 2. Enable ONLY a Usenet client (+ keep a disabled Torrent client):
+    //    - Auto search, interactive search, and RSS sync MUST only query Usenet (0 new torrent hits!)
+    let nzb_dir = dir.path().join("nzb_blackhole");
+    let tor_dir = dir.path().join("tor_blackhole");
+    std::fs::create_dir_all(&nzb_dir).unwrap();
+    std::fs::create_dir_all(&tor_dir).unwrap();
+
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Usenet BH".to_string(),
+            client_type: DownloadClientType::UsenetBlackhole,
+            base_url: nzb_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: Some("anime".to_string()),
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let tor_client = rt
+        .acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Torrent BH".to_string(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: tor_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: Some("tv".to_string()),
+            category_anime: Some("anime".to_string()),
+            priority: 1,
+            enabled: false,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    tor_hits.store(0, Ordering::SeqCst);
+    nzb_hits.store(0, Ordering::SeqCst);
+
+    let auto_usenet_only = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(auto_usenet_only.indexers_queried, 1);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(nzb_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        auto_usenet_only
+            .indexer_telemetry
+            .iter()
+            .any(|t| t.indexer_name == "Torrent Tracker" && t.status == "skipped")
+    );
+
+    let before_interactive_nzb = nzb_hits.load(Ordering::SeqCst);
+    let interactive_usenet_only = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(interactive_usenet_only.indexers_queried, 1);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 0);
+    let after_interactive_nzb = nzb_hits.load(Ordering::SeqCst);
+    assert!(after_interactive_nzb > before_interactive_nzb);
+
+    let rss_usenet_only = rt
+        .acquisition
+        .rss_sync(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(rss_usenet_only.indexers_polled, 1);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(nzb_hits.load(Ordering::SeqCst), after_interactive_nzb + 1);
+
+    // 3. Enable the Torrent client -> both indexers are queried again!
+    rt.acquisition
+        .update_download_client(
+            tor_client.id,
+            SaveDownloadClientInput {
+                name: "Torrent BH".to_string(),
+                client_type: DownloadClientType::TorrentBlackhole,
+                base_url: tor_dir.to_string_lossy().to_string(),
+                username: None,
+                secret: None,
+                category_movies: Some("movies".to_string()),
+                category_tv: Some("tv".to_string()),
+                category_anime: Some("anime".to_string()),
+                priority: 1,
+                enabled: true,
+                remove_completed: true,
+                remove_failed: true,
+                add_paused: false,
+                ignore_tls_errors: false,
+                seed_relocate_path: None,
+                tag_ids: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let before_both_nzb = nzb_hits.load(Ordering::SeqCst);
+    let both_search = rt
+        .acquisition
+        .search_target(target.summary.id, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(both_search.indexers_queried, 2);
+    assert_eq!(tor_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(nzb_hits.load(Ordering::SeqCst), before_both_nzb + 1);
+}
+#[tokio::test]
+async fn target_preferred_language_and_edition_strict_search_and_fallback() {
+    let (tmp, rt) = test_runtime().await;
+    let movies_dir = tmp.path().join("movies");
+    std::fs::create_dir_all(&movies_dir).unwrap();
+
+    // Simple Mode profile configured as `english_only` — proves a target with
+    // `preferred_language = Some("French")` can reuse the same profile without duplication.
+    let profile = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "1080p English Only".to_string(),
+            media_type: VirtualMediaType::Movie,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            upgrade_allowed: true,
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: marquee_domain::quality::default_all_tiers(true),
+            format_scores: BTreeMap::new(),
+            mode: ProfileMode::Simple,
+            simple_config: Some(marquee_domain::quality::SimpleProfileConfig {
+                enabled: true,
+                language: "english_only".to_string(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(profile.id),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_dir.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let movie = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Kingdom of Heaven".to_string(),
+            year: Some(2005),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(144),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "1495".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    // Version 1: French audio target (reusing english_only profile!)
+    let french_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "French".to_string(),
+            folder_path: "Kingdom of Heaven (2005) [French]".to_string(),
+            quality_profile_id: Some(profile.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: Some("fr".to_string()), // normalizes to "French"
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        french_target.summary.preferred_language.as_deref(),
+        Some("French")
+    );
+
+    // Version 2: Director's Cut target
+    let dc_target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: movie.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            label: "Director's Cut".to_string(),
+            folder_path: "Kingdom of Heaven (2005) {edition-Director's Cut}".to_string(),
+            quality_profile_id: Some(profile.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: Some("Director's Cut".to_string()),
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Mock Torznab indexer:
+    // - ID search (`tmdbid=1495`) returns only plain English theatrical + bare MULTI (no French, no DC)
+    // - Targeted text search `Kingdom of Heaven 2005 French` returns a TRUEFRENCH + VOSTFR release
+    // - Targeted text search `Kingdom of Heaven 2005 Directors Cut` returns a Directors Cut release
+    let idx_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("tmdbid", "1495"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Kingdom.of.Heaven.2005.1080p.BluRay.x264-GRP</title>
+      <guid>en-theatrical</guid>
+      <enclosure url="magnet:?xt=urn:btih:3000000000000000000000000000000000000001" length="8000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="50" />
+    </item>
+    <item>
+      <title>Kingdom.of.Heaven.2005.MULTI.1080p.BluRay.x264-GRP</title>
+      <guid>bare-multi</guid>
+      <enclosure url="magnet:?xt=urn:btih:3000000000000000000000000000000000000002" length="8500000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="40" />
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&idx_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("q", "Kingdom of Heaven 2005 French"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Kingdom.of.Heaven.2005.VOSTFR.1080p.BluRay.x264-GRP</title>
+      <guid>vostfr</guid>
+      <enclosure url="magnet:?xt=urn:btih:3000000000000000000000000000000000000003" length="8000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+    </item>
+    <item>
+      <title>Kingdom.of.Heaven.2005.MULTI.VFF.1080p.BluRay.x264-GRP</title>
+      <guid>multi-vff</guid>
+      <enclosure url="magnet:?xt=urn:btih:3000000000000000000000000000000000000004" length="9000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="30" />
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&idx_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("q", "Kingdom of Heaven 2005 Directors Cut"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Kingdom.of.Heaven.2005.Directors.Cut.1080p.BluRay.x264-GRP</title>
+      <guid>directors-cut</guid>
+      <enclosure url="magnet:?xt=urn:btih:3000000000000000000000000000000000000005" length="11000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="35" />
+    </item>
+  </channel>
+</rss>"#,
+        ))
+        .mount(&idx_srv)
+        .await;
+
+    rt.acquisition
+        .create_indexer(SaveIndexerInput {
+            name: "Targeted Idx".to_string(),
+            protocol: IndexerProtocol::Torznab,
+            base_url: idx_srv.uri(),
+            api_key: Some("k".to_string()),
+            categories: vec![2000],
+            enabled: true,
+            enable_rss: false,
+            enable_interactive_search: true,
+            enable_automatic_search: true,
+            priority: 1,
+            rate_limit_per_min: 60,
+            minimum_seeders: 0,
+            use_proxy: false,
+            download_client_id: None,
+            api_path: Some("/api".to_string()),
+            additional_params: None,
+            retention_days: None,
+            allow_insecure_tls: false,
+            seed_ratio_limit: None,
+            seed_time_limit_mins: None,
+            season_pack_seed_time_mins: None,
+            freeleech_mode: FreeleechMode::None,
+            skip_stalled_strikes: false,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Need a torrent client so the torrent indexer is eligible.
+    let tor_dir = tmp.path().join("tor-bh");
+    std::fs::create_dir_all(&tor_dir).unwrap();
+    rt.acquisition
+        .create_download_client(SaveDownloadClientInput {
+            name: "Torrent BH".to_string(),
+            client_type: DownloadClientType::TorrentBlackhole,
+            base_url: tor_dir.to_string_lossy().to_string(),
+            username: None,
+            secret: None,
+            category_movies: Some("movies".to_string()),
+            category_tv: None,
+            category_anime: None,
+            priority: 1,
+            enabled: true,
+            remove_completed: true,
+            remove_failed: true,
+            add_paused: false,
+            ignore_tls_errors: false,
+            seed_relocate_path: None,
+            tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. French target: ID search hits are rejected (plain English + bare MULTI),
+    // secondary text query fetches French hits, VOSTFR is rejected, MULTI.VFF is accepted!
+    let fr_res = rt
+        .acquisition
+        .search_target(french_target.summary.id, None, None, false)
+        .await
+        .unwrap();
+    let accepted_fr: Vec<&str> = fr_res
+        .releases
+        .iter()
+        .filter(|r| r.accepted)
+        .map(|r| r.guid.as_str())
+        .collect();
+    assert_eq!(accepted_fr, vec!["multi-vff"]);
+    let bare_multi = fr_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "bare-multi")
+        .unwrap();
+    assert!(!bare_multi.accepted);
+    assert!(bare_multi
+        .rejection_reasons
+        .iter()
+        .any(|r| r.contains("Target requires language 'French'")));
+    let vostfr = fr_res.releases.iter().find(|r| r.guid == "vostfr").unwrap();
+    assert!(!vostfr.accepted);
+
+    // 2. Director's Cut target: theatrical hits are rejected, secondary text query finds Directors.Cut!
+    let dc_res = rt
+        .acquisition
+        .search_target(dc_target.summary.id, None, None, false)
+        .await
+        .unwrap();
+    let accepted_dc: Vec<&str> = dc_res
+        .releases
+        .iter()
+        .filter(|r| r.accepted)
+        .map(|r| r.guid.as_str())
+        .collect();
+    assert_eq!(accepted_dc, vec!["directors-cut"]);
+    let theatrical = dc_res
+        .releases
+        .iter()
+        .find(|r| r.guid == "en-theatrical")
+        .unwrap();
+    assert!(!theatrical.accepted);
+    assert!(theatrical
+        .rejection_reasons
+        .iter()
+        .any(|r| r.contains("Target requires edition 'Director's Cut'")));
+}

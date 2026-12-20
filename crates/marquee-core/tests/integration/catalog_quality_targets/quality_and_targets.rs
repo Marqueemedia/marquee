@@ -1,0 +1,1454 @@
+//! Quality profile CRUD/sync, release profiles, target multi-version rollups, and monitoring preset tests.
+
+use super::*;
+
+#[tokio::test]
+async fn quality_service_crud_cache_invalidation_presets_and_sync_persistence() {
+    let (_dir, rt) = test_runtime().await;
+
+    // 1. Seeded quality definitions & size limit presets
+    let defs = rt.quality.list_quality_definitions().await.unwrap();
+    assert_eq!(defs.len(), 16);
+    let compact_defs = rt.quality.apply_size_limit_preset("compact").await.unwrap();
+    let remux_def = compact_defs
+        .iter()
+        .find(|d| d.quality_name == "Remux-2160p")
+        .unwrap();
+    assert_eq!(remux_def.min_mb_per_min, 150.0);
+
+    let err_bounds = rt
+        .quality
+        .update_quality_definition(
+            remux_def.id,
+            UpdateQualityDefinitionInput {
+                title: Some("Remux UHD".to_string()),
+                min_mb_per_min: 100.0,
+                max_mb_per_min: Some(50.0),
+                preferred_mb_per_min: None,
+            },
+        )
+        .await;
+    assert!(matches!(err_bounds, Err(CoreError::Validation { .. })));
+
+    // 2. Custom Format CRUD + CompiledRuleset caching & epoch invalidation
+    let ruleset1 = rt.quality.compiled_ruleset().await.unwrap();
+    let ruleset2 = rt.quality.compiled_ruleset().await.unwrap();
+    assert!(Arc::ptr_eq(&ruleset1, &ruleset2));
+
+    let hdr_cf = rt
+        .quality
+        .create_custom_format(SaveCustomFormatInput {
+            name: "HDR10".to_string(),
+            description: Some("HDR10 releases".to_string()),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "HDR10".to_string(),
+                condition_type: "hdr".to_string(),
+                pattern: "^HDR10$".to_string(),
+                negate: false,
+                required: true,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(hdr_cf.compile_warnings.is_empty());
+
+    let ruleset3 = rt.quality.compiled_ruleset().await.unwrap();
+    assert!(!Arc::ptr_eq(&ruleset2, &ruleset3));
+    assert_eq!(
+        ruleset3.custom_formats.len(),
+        ruleset2.custom_formats.len() + 1
+    );
+
+    // 3. Advanced & Simple QualityProfile CRUD + validation
+    let adv_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "HD Bluray + WEB".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 500,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: Some("WEB 1080p".to_string()),
+                },
+            ],
+            format_scores: BTreeMap::from([(hdr_cf.id, 500)]),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let simple_prof = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Simple 4K HDR".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "WEBDL-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "WEBDL-2160p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: Some(SimpleProfileConfig::default()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(simple_prof.mode, ProfileMode::Simple);
+    assert!(simple_prof.simple_config.is_some());
+
+    let eval = rt
+        .quality
+        .score_release_for_profile(
+            adv_prof.id,
+            "Movie.2024.1080p.BluRay.HDR10.x264-GRP",
+            &ScoreContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(eval.accepted);
+    assert_eq!(eval.custom_format_score, 500);
+
+    // 4. Release Profiles + Delay Profiles (default guard & promotion) + TagSummary counts
+    let t_anime = rt.tags.create("anime").await.unwrap();
+    let bad_rp = rt
+        .quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: "InvalidRegex".to_string(),
+            enabled: true,
+            required: vec!["/[unclosed/".to_string()],
+            ignored: vec![],
+            indexer_id: None,
+            tag_ids: vec![],
+        })
+        .await;
+    assert!(matches!(bad_rp, Err(CoreError::Validation { .. })));
+
+    let rp = rt
+        .quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: "Prefer x265".to_string(),
+            enabled: true,
+            required: vec!["x265".to_string(), "  x265  ".to_string()],
+            ignored: vec!["CAM".to_string()],
+            indexer_id: None,
+            tag_ids: vec![t_anime.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(rp.required, vec!["x265"]);
+
+    let ruleset4 = rt.quality.compiled_ruleset().await.unwrap();
+    assert_eq!(ruleset4.release_profiles.len(), 1);
+
+    let dps = rt.quality.list_delay_profiles().await.unwrap();
+    let default_dp = dps.iter().find(|d| d.is_default).unwrap();
+    assert!(matches!(
+        rt.quality.delete_delay_profile(default_dp.id).await,
+        Err(CoreError::Validation { .. })
+    ));
+
+    let promoted_dp = rt
+        .quality
+        .create_delay_profile(SaveDelayProfileInput {
+            name: "Usenet First".to_string(),
+            priority: 10,
+            enabled: true,
+            is_default: true,
+            preferred_protocol: PreferredProtocol::Usenet,
+            usenet_delay_mins: 60,
+            torrent_delay_mins: 180,
+            fallback_protocol_delay_mins: 30,
+            min_usenet_age_mins: 0,
+            bypass_if_highest_quality: true,
+            bypass_if_above_cf_score: Some(1000),
+            tag_ids: vec![t_anime.id],
+        })
+        .await
+        .unwrap();
+    assert!(promoted_dp.is_default);
+    let old_dp_reloaded = rt.quality.get_delay_profile(default_dp.id).await.unwrap();
+    assert!(!old_dp_reloaded.is_default);
+
+    let tag_usages = rt
+        .tags
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == t_anime.id)
+        .unwrap();
+    assert_eq!(tag_usages.delay_profiles, 1);
+    assert_eq!(tag_usages.release_profiles, 1);
+    assert_eq!(tag_usages.total_usages, 2);
+
+    // 5. Sync Sources + idempotent apply_sync_bundle
+    let src = rt
+        .quality
+        .create_sync_source(SaveProfileSyncSourceInput {
+            name: "TRaSH Movies".to_string(),
+            kind: "trash".to_string(),
+            repo_url: "https://github.com/TRaSH-Guides/Guides".to_string(),
+            branch: "master".to_string(),
+            media_type: "movies".to_string(),
+            enabled: true,
+            selected_profiles: vec![],
+            sync_policy: "overwrite".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let bundle = QualitySyncResult {
+        kind: "trash".to_string(),
+        skipped_not_modified: false,
+        etag: Some("\"sha-1\"".to_string()),
+        custom_formats: vec![SyncedCustomFormat {
+            external_id: "trash:cf-dv".to_string(),
+            name: "DV".to_string(),
+            description: Some("Dolby Vision".to_string()),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "DV".to_string(),
+                condition_type: "hdr".to_string(),
+                pattern: "^DV$".to_string(),
+                negate: false,
+                required: true,
+            }],
+            source: "trash".to_string(),
+            trash_scores: BTreeMap::new(),
+        }],
+        profiles: vec![SyncedQualityProfile {
+            external_id: "trash:prof-uhd".to_string(),
+            external_slug: None,
+            name: "TRaSH UHD".to_string(),
+            media_type: "movies".to_string(),
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 500,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "Bluray-2160p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::from([("trash:cf-dv".to_string(), 1500)]),
+            trash_score_set: None,
+            format_items: BTreeMap::new(),
+            source: "trash".to_string(),
+        }],
+        warnings: vec![],
+    };
+
+    let apply1 = rt
+        .quality
+        .apply_sync_bundle(Some(src.id), &bundle)
+        .await
+        .unwrap();
+    assert_eq!(apply1.custom_formats_upserted, 1);
+    assert_eq!(apply1.profiles_upserted, 1);
+
+    let apply2 = rt
+        .quality
+        .apply_sync_bundle(Some(src.id), &bundle)
+        .await
+        .unwrap();
+    assert_eq!(apply2.custom_formats_upserted, 1);
+    let synced_src = rt
+        .quality
+        .list_sync_sources()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == src.id)
+        .unwrap();
+    assert_eq!(synced_src.last_status.as_deref(), Some("ok"));
+}
+#[tokio::test]
+async fn target_service_movie_multi_version_rollups_bulk_update_and_exclusions() {
+    let (_dir, rt) = test_runtime().await;
+
+    let cf_dv = rt
+        .quality
+        .create_custom_format(SaveCustomFormatInput {
+            name: "Dolby Vision".to_string(),
+            description: None,
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "DV".to_string(),
+                condition_type: "hdr".to_string(),
+                pattern: "^DV$".to_string(),
+                negate: false,
+                required: true,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let qp = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "1080p Target Profile".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::from([(cf_dv.id, 500)]),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+
+    let tag_4k = rt.tags.create("4k").await.unwrap();
+    let tag_lib = rt.tags.create("default-tag").await.unwrap();
+
+    let mov_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(qp.id),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/movies".to_string()],
+            default_tag_ids: vec![tag_lib.id],
+        })
+        .await
+        .unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Series".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(qp.id),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let mov_item = rt
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Arrival".to_string(),
+            year: Some(2016),
+            overview: None,
+            status: Some("released".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(116),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "329865".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    // Cross-library mismatch & wrong root folder rejected
+    let bad_cross = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov_item.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Bad".to_string(),
+            folder_path: "/media/tv/Arrival".to_string(),
+            quality_profile_id: Some(qp.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await;
+    assert!(matches!(bad_cross, Err(CoreError::Validation { .. })));
+
+    let bad_rf = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov_item.id,
+            library_id: mov_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "BadRF".to_string(),
+            folder_path: "/media/movies/Arrival".to_string(),
+            quality_profile_id: Some(qp.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await;
+    assert!(matches!(bad_rf, Err(CoreError::Validation { .. })));
+
+    // Two version targets on the same movie (multi-version!)
+    let vt_1080 = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov_item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "1080p".to_string(),
+            folder_path: "/media/movies/Arrival (2016)".to_string(),
+            quality_profile_id: Some(qp.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(vt_1080.summary.tag_ids, vec![tag_lib.id]);
+    assert_eq!(vt_1080.summary.missing_monitored_count, 1);
+
+    let vt_hdr = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: mov_item.id,
+            library_id: mov_lib.id,
+            root_folder_id: mov_lib.root_folders[0].id,
+            label: "HDR Edition".to_string(),
+            folder_path: "/media/movies/Arrival (2016) [HDR]".to_string(),
+            quality_profile_id: Some(qp.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: Some("IMAX".to_string()),
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: false,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![tag_4k.id],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    // Register below-cutoff movie file -> cutoff_met = false, missing = 0
+    let mov_file = rt
+        .targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: vt_1080.summary.id,
+            relative_path: "Arrival.2016.1080p.WEB-DL.mkv".to_string(),
+            size_bytes: 5_000_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("h264".to_string()),
+            hdr_format: None,
+            audio_codec: Some("eac3".to_string()),
+            audio_channels: Some("5.1".to_string()),
+            audio_languages: Some("eng".to_string()),
+            subtitle_languages: None,
+            release_group: Some("GRP".to_string()),
+            quality_source: Some("WEB-DL".to_string()),
+            quality_tier: Some("WEBDL-1080p".to_string()),
+            custom_format_score: Some(0),
+            edition: None,
+            original_filename: Some("Arrival.2016.1080p.WEB-DL.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let d1 = rt.targets.get_target(vt_1080.summary.id).await.unwrap();
+    assert_eq!(d1.summary.file_count, 1);
+    assert_eq!(d1.summary.missing_monitored_count, 0);
+    assert!(!d1.summary.cutoff_met);
+
+    // Updating the QualityProfile cutoff_format_score + upgrade_allowed = false triggers recompute_profile_cutoffs job!
+    rt.quality
+        .update_profile(
+            qp.id,
+            SaveQualityProfileInput {
+                name: "1080p Target Profile".to_string(),
+                media_type: VirtualMediaType::Any,
+                mode: ProfileMode::Advanced,
+                upgrade_allowed: false,
+                cutoff_quality: "Bluray-1080p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: qp.qualities.clone(),
+                format_scores: BTreeMap::from([(cf_dv.id, 500)]),
+                simple_config: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let executed = rt.jobs.dispatch_due_once(&rt).await.unwrap();
+    assert_eq!(executed, 1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let jobs_page = rt.jobs.list(PageRequest::default(), None, None).await.unwrap();
+        if !jobs_page
+            .items
+            .iter()
+            .any(|j| matches!(j.state, JobState::Queued | JobState::Running))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for recompute job to finish"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let d1_recomputed = rt.targets.get_target(vt_1080.summary.id).await.unwrap();
+    assert!(d1_recomputed.summary.cutoff_met);
+    let jobs_list = rt
+        .jobs
+        .list(PageRequest::default(), None, None)
+        .await
+        .unwrap();
+    assert!(jobs_list.items.iter().any(|j| j.state == JobState::Succeeded));
+
+    // Delete file -> rollups revert cleanly
+    rt.targets.remove_media_file(mov_file.id).await.unwrap();
+    let d1_removed = rt.targets.get_target(vt_1080.summary.id).await.unwrap();
+    assert_eq!(d1_removed.summary.file_count, 0);
+    assert_eq!(d1_removed.summary.missing_monitored_count, 1);
+
+    // Bulk update + list wanted
+    rt.targets
+        .bulk_update_targets(BulkUpdateTargetsInput {
+            target_ids: vec![vt_1080.summary.id, vt_hdr.summary.id],
+            label: None,
+            monitored: Some(true),
+            quality_profile_id: None,
+            root_folder_id: None,
+            minimum_availability: None,
+            add_tag_ids: vec![tag_4k.id],
+            remove_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let tagged_list = rt
+        .targets
+        .list_targets(
+            TargetListFilter {
+                tag_id: Some(tag_4k.id),
+                wanted_missing: true,
+                ..Default::default()
+            },
+            PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tagged_list.total, 2);
+
+    // Delete target with add_import_exclusion = true
+    rt.targets.delete_target(vt_hdr.summary.id, false, true).await.unwrap();
+    assert!(rt.targets.is_excluded(MediaType::Movie, 329865).await.unwrap());
+    assert!(matches!(
+        rt.targets
+            .add_import_exclusion(AddImportExclusionInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 329865,
+                title: "Arrival".to_string(),
+                year: Some(2016),
+            })
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    let excl_page = rt.targets.list_import_exclusions(PageRequest::default()).await.unwrap();
+    assert_eq!(excl_page.total, 1);
+    rt.targets
+        .remove_import_exclusion(excl_page.items[0].id)
+        .await
+        .unwrap();
+
+}
+#[tokio::test]
+async fn target_service_series_monitor_presets_multi_episode_and_sync_backfill() {
+    let (_dir, rt) = test_runtime().await;
+    let qp = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "1080p Target Profile".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![
+                QualityTierConfig {
+                    name: "Bluray-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+                QualityTierConfig {
+                    name: "WEBDL-1080p".to_string(),
+                    allowed: true,
+                    min_mb_per_min: None,
+                    max_mb_per_min: None,
+                    group: None,
+                },
+            ],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Series".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: Some(qp.id),
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Series presets + S01E01-E02 multi-episode file + backfill on sync_seasons_and_episodes
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "Severance".to_string(),
+            year: Some(2022),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(50),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            series_type: SeriesType::Standard,
+            broadcast_type: None,
+            network_name: Some("Apple TV+".to_string()),
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "95396".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: true,
+        })
+        .await
+        .unwrap();
+
+    let past_ts = Utc::now() - ChronoDuration::days(30);
+    let future_ts = Utc::now() + ChronoDuration::days(30);
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 0,
+                    name: Some("Specials".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Special".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: Some(past_ts),
+                        runtime_mins: None,
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![
+                        UpsertEpisodeInput {
+                            episode_number: 1,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Good News About Hell".to_string()),
+                            overview: None,
+                            air_date: None,
+                            air_timestamp: Some(past_ts),
+                            runtime_mins: Some(57),
+                        },
+                        UpsertEpisodeInput {
+                            episode_number: 2,
+                            absolute_number: None,
+                            scene_season_number: None,
+                            scene_episode_number: None,
+                            scene_absolute_number: None,
+                            title: Some("Half Loop".to_string()),
+                            overview: None,
+                            air_date: None,
+                            air_timestamp: Some(past_ts),
+                            runtime_mins: Some(55),
+                        },
+                    ],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: None,
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Hello, Ms. Cobel".to_string()),
+                        overview: None,
+                        air_date: None,
+                        air_timestamp: Some(future_ts),
+                        runtime_mins: Some(50),
+                    }],
+                },
+            ],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let show_detail = rt.catalog.get_item(show.id).await.unwrap();
+    let ep_s1e1 = show_detail.seasons[1].episodes[0].id;
+    let ep_s1e2 = show_detail.seasons[1].episodes[1].id;
+
+    let show_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Default".to_string(),
+            folder_path: "/media/tv/Severance".to_string(),
+            quality_profile_id: Some(qp.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::Pilot,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(show_vt.summary.monitored_episode_count, 1);
+
+    // Check remaining MonitorPresets
+    let fut = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::Future)
+        .await
+        .unwrap();
+    assert_eq!(fut.summary.monitored_episode_count, 1);
+    let latest = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::LatestSeason)
+        .await
+        .unwrap();
+    assert_eq!(latest.summary.monitored_episode_count, 1);
+    let first = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::FirstSeason)
+        .await
+        .unwrap();
+    assert_eq!(first.summary.monitored_episode_count, 2);
+
+    // Multi-episode file covers S01E01 + S01E02
+    rt.targets
+        .upsert_media_file(UpsertMediaFileInput {
+            version_target_id: show_vt.summary.id,
+            relative_path: "Season 01/Severance.S01E01-E02.1080p.BluRay.DV.mkv".to_string(),
+            size_bytes: 8_000_000_000,
+            part_number: None,
+            resolution: Some("1080p".to_string()),
+            video_codec: Some("hevc".to_string()),
+            hdr_format: Some("DV".to_string()),
+            audio_codec: Some("truehd".to_string()),
+            audio_channels: Some("7.1".to_string()),
+            audio_languages: Some("eng".to_string()),
+            subtitle_languages: None,
+            release_group: Some("GRP".to_string()),
+            quality_source: Some("BluRay".to_string()),
+            quality_tier: Some("Bluray-1080p".to_string()),
+            custom_format_score: Some(500),
+            edition: None,
+            original_filename: Some("Severance.S01E01-E02.1080p.BluRay.DV.mkv".to_string()),
+            media_info_json: None,
+            episode_ids: vec![ep_s1e1, ep_s1e2],
+        })
+        .await
+        .unwrap();
+    let after_multi = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    assert_eq!(after_multi.summary.available_episode_count, 2);
+    assert_eq!(after_multi.summary.missing_monitored_count, 0);
+    assert!(after_multi.summary.cutoff_met);
+
+    // Missing / Existing / None presets
+    let existing_mon = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::Existing)
+        .await
+        .unwrap();
+    assert_eq!(existing_mon.summary.monitored_episode_count, 2);
+    let missing_mon = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::Missing)
+        .await
+        .unwrap();
+    assert_eq!(missing_mon.summary.monitored_episode_count, 1);
+    let none_mon = rt
+        .targets
+        .apply_monitor_preset(show_vt.summary.id, MonitorPreset::None)
+        .await
+        .unwrap();
+    assert_eq!(none_mon.summary.monitored_episode_count, 0);
+
+    // Syncing new episode backfills version_target_episodes and recomputes rollups when preset = All
+    rt.targets
+        .update_target(
+            show_vt.summary.id,
+            UpdateVersionTargetInput {
+                monitor_preset: Some(MonitorPreset::All),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sync_backfill = rt
+        .catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 2,
+                name: Some("Season 2".to_string()),
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![UpsertEpisodeInput {
+                    episode_number: 2,
+                    absolute_number: None,
+                    scene_season_number: None,
+                    scene_episode_number: None,
+                    scene_absolute_number: None,
+                    title: Some("Goodbye, Mrs. Selvig".to_string()),
+                    overview: None,
+                    air_date: None,
+                    air_timestamp: Some(future_ts),
+                    runtime_mins: Some(50),
+                }],
+            }],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_backfill.target_episodes_added, 1);
+    assert_eq!(sync_backfill.targets_recomputed, 1);
+
+    rt.targets
+        .set_season_monitoring(show_vt.summary.id, 2, true)
+        .await
+        .unwrap();
+    let after_backfill = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    assert_eq!(after_backfill.episodes.len(), 5);
+}
+#[tokio::test]
+async fn quality_profile_validation_release_profile_tag_guard_and_sync_bundle_protection() {
+    let (_dir, rt) = test_runtime().await;
+
+    // 1. Unknown size limit preset is rejected (not silently mapped to trash) + preferred clamping
+    let invalid_preset = rt.quality.apply_size_limit_preset("unknown_preset").await;
+    assert!(matches!(invalid_preset, Err(CoreError::Validation { .. })));
+
+    let defs = rt.quality.list_quality_definitions().await.unwrap();
+    let web1080 = defs
+        .iter()
+        .find(|d| d.quality_name == "WEBDL-1080p")
+        .unwrap()
+        .clone();
+    rt.quality
+        .update_quality_definition(
+            web1080.id,
+            UpdateQualityDefinitionInput {
+                title: None,
+                min_mb_per_min: 1.0,
+                max_mb_per_min: Some(200.0),
+                preferred_mb_per_min: Some(150.0),
+            },
+        )
+        .await
+        .unwrap();
+    let compact_defs = rt.quality.apply_size_limit_preset("compact").await.unwrap();
+    let clamped = compact_defs
+        .into_iter()
+        .find(|d| d.quality_name == "WEBDL-1080p")
+        .unwrap();
+    if let (Some(max), Some(pref)) = (clamped.max_mb_per_min, clamped.preferred_mb_per_min) {
+        assert!(pref <= max && pref >= clamped.min_mb_per_min);
+    }
+
+    // 2. Simple -> Advanced clears simple_config + cutoff_quality must match configured tier/group
+    let bad_cutoff = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Bad Cutoff".to_string(),
+            media_type: VirtualMediaType::Movie,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Remux-2160p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "Bluray-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await;
+    assert!(matches!(bad_cutoff, Err(CoreError::Validation { .. })));
+
+    let simple_p = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Switchable Profile".to_string(),
+            media_type: VirtualMediaType::Any,
+            mode: ProfileMode::Simple,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 0,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "Bluray-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: Some(SimpleProfileConfig::default()),
+        })
+        .await
+        .unwrap();
+    assert!(simple_p.simple_config.is_some());
+
+    let switched = rt
+        .quality
+        .update_profile(
+            simple_p.id,
+            SaveQualityProfileInput {
+                name: "Switchable Profile".to_string(),
+                media_type: VirtualMediaType::Any,
+                mode: ProfileMode::Advanced,
+                upgrade_allowed: true,
+                cutoff_quality: "Bluray-1080p".to_string(),
+                min_format_score: 0,
+                cutoff_format_score: 0,
+                min_upgrade_increment: 1,
+                qualities: simple_p.qualities.clone(),
+                format_scores: BTreeMap::new(),
+                simple_config: Some(SimpleProfileConfig::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.mode, ProfileMode::Advanced);
+    assert!(switched.simple_config.is_none());
+
+    // 3. Tag deletion blocked when sole tag on enabled Release Profile & allowed when disabled/multi-tagged
+    let sole_tag = rt.tags.create("anime-sole").await.unwrap();
+    let rp = rt
+        .quality
+        .create_release_profile(SaveReleaseProfileInput {
+            name: "Anime Only".to_string(),
+            enabled: true,
+            required: vec!["subs".to_string()],
+            ignored: vec![],
+            indexer_id: None,
+            tag_ids: vec![sole_tag.id],
+        })
+        .await
+        .unwrap();
+    let _ = rt.quality.compiled_ruleset().await.unwrap();
+    let blocked_del = rt.tags.delete(sole_tag.id).await;
+    assert!(matches!(blocked_del, Err(CoreError::Conflict(_))));
+    rt.quality.delete_release_profile(rp.id).await.unwrap();
+    rt.tags.delete(sole_tag.id).await.unwrap();
+
+    // 4. apply_sync_bundle does not overwrite custom CF/profile with different source
+    let custom_cf = rt
+        .quality
+        .create_custom_format(SaveCustomFormatInput {
+            name: "Shared CF Name".to_string(),
+            description: Some("User custom CF".to_string()),
+            include_when_renaming: false,
+            conditions: vec![FormatCondition {
+                name: "x265".to_string(),
+                condition_type: "video_codec".to_string(),
+                pattern: "x265".to_string(),
+                negate: false,
+                required: true,
+            }],
+        })
+        .await
+        .unwrap();
+    let sync_res = rt
+        .quality
+        .apply_sync_bundle(
+            None,
+            &QualitySyncResult {
+                kind: "trash".to_string(),
+                skipped_not_modified: false,
+                etag: None,
+                custom_formats: vec![SyncedCustomFormat {
+                    external_id: "trash:shared-cf".to_string(),
+                    name: "Shared CF Name".to_string(),
+                    description: Some("Synced CF".to_string()),
+                    include_when_renaming: false,
+                    conditions: vec![FormatCondition {
+                        name: "x264".to_string(),
+                        condition_type: "video_codec".to_string(),
+                        pattern: "x264".to_string(),
+                        negate: false,
+                        required: true,
+                    }],
+                    source: "trash".to_string(),
+                    trash_scores: BTreeMap::new(),
+                }],
+                profiles: vec![],
+                warnings: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_res.custom_formats_upserted, 1);
+    let custom_cf_after = rt
+        .quality
+        .list_custom_formats()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == custom_cf.id)
+        .unwrap();
+    assert_eq!(custom_cf_after.source, "custom");
+    assert_eq!(custom_cf_after.description.as_deref(), Some("User custom CF"));
+
+}
+#[tokio::test]
+async fn series_anime_conflict_and_episode_sync_respects_cutoff() {
+    let (_dir, rt) = test_runtime().await;
+    let tv_lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV H".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::None,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/tv-h".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Series <-> Anime conflict when target exists, and sync_seasons_and_episodes(None) respects cutoff
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            series_type: SeriesType::Standard,
+            title: "Show Flip Guard".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "884422".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+    let prof_for_show = rt
+        .quality
+        .create_profile(SaveQualityProfileInput {
+            name: "Show Sync Cutoff".to_string(),
+            media_type: VirtualMediaType::Series,
+            mode: ProfileMode::Advanced,
+            upgrade_allowed: true,
+            cutoff_quality: "Bluray-1080p".to_string(),
+            min_format_score: 0,
+            cutoff_format_score: 100,
+            min_upgrade_increment: 1,
+            qualities: vec![QualityTierConfig {
+                name: "Bluray-1080p".to_string(),
+                allowed: true,
+                min_mb_per_min: None,
+                max_mb_per_min: None,
+                group: None,
+            }],
+            format_scores: BTreeMap::new(),
+            simple_config: None,
+        })
+        .await
+        .unwrap();
+    let show_vt = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: tv_lib.id,
+            root_folder_id: tv_lib.root_folders[0].id,
+            label: "Show".to_string(),
+            folder_path: "Show Flip Guard (2025)".to_string(),
+            quality_profile_id: Some(prof_for_show.id),
+            monitored: true,
+            monitor_preset: MonitorPreset::Future,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let today_str = Utc::now().format("%Y-%m-%d").to_string();
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![UpsertSeasonInput {
+                season_number: 1,
+                name: None,
+                overview: None,
+                poster_url: None,
+                air_date: None,
+                episodes: vec![
+                    UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Same Day".to_string()),
+                        overview: None,
+                        air_date: Some(today_str),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                    UpsertEpisodeInput {
+                        episode_number: 2,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("Bad Date".to_string()),
+                        overview: None,
+                        air_date: Some("TBA".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    },
+                ],
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    let show_detail = rt.targets.get_target(show_vt.summary.id).await.unwrap();
+    let ep1 = show_detail.episodes.iter().find(|e| e.episode_number == 1).unwrap();
+    let ep2 = show_detail.episodes.iter().find(|e| e.episode_number == 2).unwrap();
+    assert!(ep1.monitored, "same-day air_date should be monitored under MonitorPreset::Future");
+    assert!(!ep2.monitored, "unparseable air_date must not be treated as future");
+
+    // Flipping Series -> Anime rejected when targets exist
+    let flip = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Anime,
+            series_type: SeriesType::Anime,
+            title: "Show Flip Guard".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("ja".to_string()),
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::Absolute,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "884422".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await;
+    assert!(matches!(flip, Err(CoreError::Conflict(_))));
+}
+#[tokio::test]
+async fn monitoring_season_or_episode_promotes_unmonitored_parent_target_without_changing_siblings() {
+    let (_tmp, rt) = test_runtime().await;
+    let lib = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "TV Promo Test".to_string(),
+            media_type: MediaType::Series,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::None,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec!["/media/tv".to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let show = rt
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            series_type: SeriesType::Standard,
+            title: "Promo Show".to_string(),
+            year: Some(2025),
+            overview: None,
+            status: Some("continuing".to_string()),
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: Some(45),
+            content_rating: None,
+            original_language: Some("en".to_string()),
+            broadcast_type: None,
+            network_name: None,
+            episode_ordering: EpisodeOrdering::TmdbAired,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::TmdbTv, "991122".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .unwrap();
+
+    rt.catalog
+        .sync_seasons_and_episodes(
+            show.id,
+            vec![
+                UpsertSeasonInput {
+                    season_number: 1,
+                    name: Some("Season 1".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2025-01-01".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S1E1".to_string()),
+                        overview: None,
+                        air_date: Some("2026-12-15".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+                UpsertSeasonInput {
+                    season_number: 2,
+                    name: Some("Season 2".to_string()),
+                    overview: None,
+                    poster_url: None,
+                    air_date: Some("2026-12-01".to_string()),
+                    episodes: vec![UpsertEpisodeInput {
+                        episode_number: 1,
+                        absolute_number: None,
+                        scene_season_number: None,
+                        scene_episode_number: None,
+                        scene_absolute_number: None,
+                        title: Some("S2E1".to_string()),
+                        overview: None,
+                        air_date: Some("2026-12-16".to_string()),
+                        air_timestamp: None,
+                        runtime_mins: Some(45),
+                    }],
+                },
+            ],
+            Some(&rt.quality),
+        )
+        .await
+        .unwrap();
+
+    let target = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: show.id,
+            library_id: lib.id,
+            root_folder_id: lib.root_folders[0].id,
+            folder_path: "/media/tv/Promo Show".to_string(),
+            label: "Standard".to_string(),
+            edition: None,
+            preferred_language: None,
+            quality_profile_id: None,
+            monitored: false,
+            monitor_preset: MonitorPreset::None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+
+    assert!(!target.summary.monitored);
+    assert!(target.episodes.iter().all(|e| !e.monitored));
+
+    // Monitor Season 2 on an unmonitored parent target -> promotes parent, leaves Season 1 unmonitored.
+    let updated = rt
+        .targets
+        .set_season_monitoring(target.summary.id, 2, true)
+        .await
+        .unwrap();
+
+    assert!(updated.summary.monitored, "parent target must be promoted to monitored");
+    let s1 = updated.episodes.iter().find(|e| e.season_number == 1).unwrap();
+    let s2 = updated.episodes.iter().find(|e| e.season_number == 2).unwrap();
+    assert!(!s1.monitored, "sibling Season 1 must remain unmonitored");
+    assert!(s2.monitored, "Season 2 must be monitored");
+
+    // Calendar (include_unmonitored = false) must return only Season 2.
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let cal = rt.read_models.calendar(start, end, false).await.unwrap();
+    assert_eq!(cal.len(), 1);
+    assert_eq!(cal[0].season_number, Some(2));
+}

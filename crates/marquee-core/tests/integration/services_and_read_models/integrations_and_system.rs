@@ -1,0 +1,951 @@
+//! Media servers, notifications, outbox delivery, settings, logs, and backup/restore validation tests.
+
+use super::*;
+
+#[tokio::test]
+async fn media_server_and_notification_crud_and_outbox_delivery() {
+    let (runtime, _dir) = boot_runtime().await;
+    let mock = MockServer::start().await;
+
+    // Mock Jellyfin system info + libraries + refresh endpoint
+    Mock::given(method("GET"))
+        .and(path("/System/Info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ServerName": "Test Jellyfin",
+            "Version": "10.10.0"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/Library/VirtualFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "ItemId": "lib-1",
+                "Name": "Movies",
+                "CollectionType": "movies",
+                "Locations": ["/media/movies"]
+            }
+        ])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/Library/Media/Updated"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Mock generic webhook notification endpoint with HMAC signature header
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .and(header_exists("X-Marquee-Signature-256"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2) // 1 test + 1 outbox grab dispatch
+        .mount(&mock)
+        .await;
+
+    // 1. Media server CRUD + test
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Primary Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: mock.uri(),
+                api_token: Some("jf-super-secret-token".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![PathMapping {
+                    local_prefix: "/data/movies".to_string(),
+                    remote_prefix: "/media/movies".to_string(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("create media server");
+    assert!(srv.has_api_token);
+
+    let test_res = runtime
+        .media_servers
+        .test_connection(srv.id)
+        .await
+        .expect("test media server");
+    assert_eq!(test_res.server_name, "Test Jellyfin");
+
+    let refreshed_view = runtime.media_servers.get(srv.id).await.expect("get server");
+    assert_eq!(refreshed_view.last_status.as_deref(), Some("ok"));
+    assert_eq!(refreshed_view.server_name.as_deref(), Some("Test Jellyfin"));
+
+    // 2. Notification channel CRUD + secret preservation on partial update + test
+    let chan = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Ops Webhook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some(format!("{}/hook", mock.uri())),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig {
+                signing_secret: Some("hmac-secret-123".to_string()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("create notification channel");
+    assert!(chan.has_signing_secret);
+
+    // Partial update with secrets: None must preserve signing_secret
+    let updated_chan = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Ops Webhook v2".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: true,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some(format!("{}/hook", mock.uri())),
+                    ..Default::default()
+                },
+                secrets: None,
+            },
+        )
+        .await
+        .expect("update notification channel");
+    assert!(updated_chan.has_signing_secret);
+
+    runtime
+        .notifications
+        .test_channel(chan.id)
+        .await
+        .expect("test webhook channel");
+
+    // 3. Enqueue both outbox topics and process via default_outbox_handler()
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: Some("lib:1:/data/movies/Dune".to_string()),
+                        payload: json!({
+                            "path": "/data/movies/Dune",
+                            "event": "import",
+                        }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                        dedup_key: None,
+                        payload: json!({
+                            "event": "on_grab",
+                            "title": "Dune (2021)",
+                            "release_title": "Dune.2021.2160p.REMUX-FraMeSToR",
+                            "quality": "Remux-2160p",
+                        }),
+                    },
+                )
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("enqueue outbox");
+
+    let handler = runtime.default_outbox_handler();
+    let summary = runtime
+        .outbox
+        .process_batch(&*handler)
+        .await
+        .expect("process outbox");
+    assert_eq!(summary.sent, 2);
+    assert_eq!(summary.retried, 0);
+}
+#[tokio::test]
+async fn settings_and_system_backups_and_logs() {
+    let (runtime, dir) = boot_runtime().await;
+
+    // 1. General + Automation + Metadata settings (encrypted secrets)
+    let general = runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Marquee Lab".to_string(),
+            public_url: "https://marquee.example.com".to_string(),
+            timezone: "America/Toronto".to_string(),
+            language: "en".to_string(),
+            log_level: "debug".to_string(),
+            analytics_enabled: false,
+            ..Default::default()
+        })
+        .await
+        .expect("update general");
+    assert_eq!(general.instance_name, "Marquee Lab");
+
+    let auto = runtime
+        .settings
+        .update_automation(AutomationSettings {
+            rss_sync_interval_minutes: 20,
+            ..Default::default()
+        })
+        .await
+        .expect("update automation");
+    assert_eq!(auto.rss_sync_interval_minutes, 20);
+
+    let meta = runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: Default::default(),
+            tmdb_api_key: Some("tmdb-secret-key".to_string()),
+            tvdb_api_key: Some("tvdb-secret-key".to_string()),
+            tvdb_pin: None,
+            mdblist_api_key: None,
+        })
+        .await
+        .expect("update metadata");
+    assert!(meta.has_tmdb_api_key);
+    assert!(meta.has_tvdb_api_key);
+    assert!(!meta.has_tvdb_pin);
+
+    // 2. System status, health, diagnostics, fs browse
+    let status = runtime.system.status().await;
+    assert_eq!(status.database_backend, "sqlite");
+
+    let health = runtime.system.health().await.expect("health");
+    assert!(!health.is_empty());
+
+    let diag = runtime.system.diagnostics().await.expect("diagnostics");
+    assert_eq!(diag.database_backend, "sqlite");
+
+    let browse = runtime
+        .system
+        .browse_fs(Some(dir.path().to_str().unwrap()), true)
+        .await
+        .expect("browse_fs");
+    assert!(!browse.entries.is_empty());
+
+    // 3. Backups create/list/restore/delete (including requests.settings and encrypted quality github token)
+    runtime
+        .config_store
+        .set_json(
+            marquee_core::CONFIG_KEY_REQUESTS_SETTINGS,
+            &marquee_core::RequestSettings::default(),
+            1,
+        )
+        .await
+        .expect("save requests.settings");
+    runtime
+        .config_store
+        .set_secret(
+            "settings.quality.github_token",
+            &secrecy::SecretString::from("ghp_test_backup_token_12345".to_string()),
+            1,
+        )
+        .await
+        .expect("save quality github token");
+
+    let backup = runtime
+        .system
+        .create_backup(Some("pre-upgrade"))
+        .await
+        .expect("create backup");
+    assert!(backup.filename.contains("pre-upgrade"));
+    assert!(backup.size_bytes > 0);
+
+    let backups = runtime.system.list_backups().await.expect("list backups");
+    assert_eq!(backups.len(), 1);
+
+    // Overwrite general setting then restore from backup
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Changed".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("overwrite general");
+
+    let restored = runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore backup");
+    assert!(restored.settings_restored >= 3);
+
+    runtime
+        .system
+        .delete_backup(&backup.filename)
+        .await
+        .expect("delete backup");
+    assert!(runtime.system.list_backups().await.unwrap().is_empty());
+
+    // 4. Logs tail with URL secret redaction
+    let log_dir = runtime.system.log_dir().to_path_buf();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("marquee.log"),
+        "INFO starting up\nERROR failed fetching https://indexer.example/api?apikey=supersecret123\n",
+    )
+    .unwrap();
+    let tail = runtime
+        .system
+        .tail_logs(None, 50, Some("ERROR"))
+        .await
+        .expect("tail logs");
+    assert_eq!(tail.lines.len(), 1);
+    assert!(!tail.lines[0].contains("supersecret123"));
+}
+#[tokio::test]
+async fn system_and_settings_stage1c_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. GeneralSettings rejects embedded credentials in public_url and control chars in instance_name.
+    let bad_pub = runtime
+        .settings
+        .update_general(GeneralSettings {
+            public_url: "https://user:pass@marquee.example.com".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("embedded credentials in public_url must fail");
+    assert!(matches!(bad_pub, marquee_core::CoreError::Validation { .. }));
+
+    let bad_name = runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Marquee\nEvil".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("control chars in instance_name must fail");
+    assert!(matches!(bad_name, marquee_core::CoreError::Validation { .. }));
+
+    // Save valid general + encrypted auth secret so backup includes both plaintext and encrypted rows.
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Good Instance".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("save general");
+    let mut auth = runtime.settings.get_auth().await.unwrap().settings;
+    auth.plex.allowed_machine_ids = vec!["  ".to_string(), " mach-1 ".to_string()];
+    let saved_auth = runtime
+        .settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth.clone(),
+            oidc_client_secret: Some("top-secret-oidc".to_string()),
+        })
+        .await
+        .expect("save auth");
+    assert_eq!(saved_auth.settings.plex.allowed_machine_ids, vec!["mach-1"]);
+
+    // Custom forward_auth with empty user_header rejected when enabled.
+    let mut bad_fa = auth.clone();
+    bad_fa.forward_auth.enabled = true;
+    bad_fa.forward_auth.preset = "custom".to_string();
+    bad_fa.forward_auth.user_header = "   ".to_string();
+    assert!(matches!(
+        runtime
+            .settings
+            .update_auth(UpdateAuthSettingsInput {
+                settings: bad_fa,
+                oidc_client_secret: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 2. Automation & Metadata validation hardening.
+    assert!(matches!(
+        runtime
+            .settings
+            .update_automation(AutomationSettings {
+                max_stalled_mins: -5,
+                ..Default::default()
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .settings
+            .update_automation(AutomationSettings {
+                protocol_preference: "invalid_proto".to_string(),
+                ..Default::default()
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    assert!(matches!(
+        runtime
+            .settings
+            .update_metadata(UpdateMetadataSettingsInput {
+                settings: marquee_core::MetadataSettings {
+                    default_episode_ordering: "bogus_order".to_string(),
+                    ..Default::default()
+                },
+                tmdb_api_key: None,
+                tvdb_api_key: None,
+                tvdb_pin: None,
+                mdblist_api_key: None,
+            })
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    // 3. Concurrent `create_backup` calls within the same second produce distinct files.
+    let (b1, b2) = tokio::join!(
+        runtime.system.create_backup(Some("same")),
+        runtime.system.create_backup(Some("same")),
+    );
+    let b1 = b1.expect("backup 1");
+    let b2 = b2.expect("backup 2");
+    assert_ne!(b1.filename, b2.filename);
+    assert_eq!(runtime.system.list_backups().await.unwrap().len(), 2);
+
+    // 4. Hardened `restore_backup_bytes` rejects unsupported schema_version, plaintext secret overwrite,
+    //    and corrupt JSON for known settings keys without modifying the DB.
+    let bad_schema = serde_json::to_vec(&json!({
+        "schema_version": 999,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": []
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("bad-schema.json", &bad_schema)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let plaintext_secret = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": [{
+            "key": "settings.auth.secrets",
+            "schema_version": 1,
+            "value_text": "{\"oidc_client_secret\":\"leaked\"}",
+            "encrypted": false
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("plaintext-secret.json", &plaintext_secret)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
+    let corrupt_general = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": [{
+            "key": "settings.general",
+            "schema_version": 1,
+            "value_text": "{not valid json",
+            "encrypted": false
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("corrupt-general.json", &corrupt_general)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+    // Live settings must remain untouched after rejected restores.
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Good Instance"
+    );
+
+    // 5. Valid restore round-trip works for both plaintext and encrypted settings.
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Modified".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("modify general");
+    let restored = runtime
+        .system
+        .restore_backup(&b1.filename)
+        .await
+        .expect("restore valid backup");
+    assert!(restored.settings_restored >= 2);
+    assert_eq!(
+        runtime.settings.get_general().await.unwrap().instance_name,
+        "Good Instance"
+    );
+}
+#[tokio::test]
+async fn part_3b_media_server_notification_library_and_outbox_hardening() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Media server origin-change secret guard, embedded creds rejection, and Plex token type guard.
+    let bad_creds = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Bad Creds".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://user:pass@127.0.0.1:8096".to_string(),
+                api_token: Some("tok".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(
+        bad_creds,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "base_url"
+    ));
+
+    let bad_plex_tok = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Bad Plex Token".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:8096".to_string(),
+                api_token: None,
+                plex_discovery_token: Some("disc-tok".to_string()),
+                plex_machine_id: Some("machine-1".to_string()),
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            Some("user-1"),
+        )
+        .await;
+    assert!(matches!(
+        bad_plex_tok,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "plex_discovery_token"
+    ));
+
+    let srv = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Local Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:18096".to_string(),
+                api_token: Some("jf-secret-token".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Changing origin while preserving api_token (None) must fail.
+    let err_origin = runtime
+        .media_servers
+        .update(
+            srv.id,
+            SaveMediaServerInput {
+                name: "Local Jellyfin".to_string(),
+                server_type: MediaServerType::Jellyfin,
+                base_url: "http://127.0.0.1:28096".to_string(),
+                api_token: None,
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: false,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(
+        err_origin,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "api_token"
+    ));
+
+    // 2. Notification channel origin-change secret guard & public URL embedded-creds rejection.
+    let bad_notif_url = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Bad URL".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some("https://user:pass@hooks.example.com/hook".to_string()),
+                ..Default::default()
+            },
+            secrets: None,
+        })
+        .await;
+    assert!(matches!(
+        bad_notif_url,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "config.url"
+    ));
+
+    let chan = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Origin Guard Webhook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: false,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some("http://127.0.0.1:19001/hook".to_string()),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig {
+                signing_secret: Some("hmac-secret-xyz".to_string()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    // Changing origin while preserving signing_secret (secrets: None) must fail.
+    let err_notif_origin = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Origin Guard Webhook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: false,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("http://127.0.0.1:29001/hook".to_string()),
+                    ..Default::default()
+                },
+                secrets: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        err_notif_origin,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "secrets"
+    ));
+
+    // Explicitly clearing signing_secret via Some("") allows the origin change.
+    let cleared_chan = runtime
+        .notifications
+        .update(
+            chan.id,
+            SaveNotificationChannelInput {
+                name: "Origin Guard Webhook".to_string(),
+                channel_type: NotificationChannelType::Webhook,
+                enabled: false,
+                allow_insecure_tls: false,
+                on_grab: true,
+                on_import: true,
+                on_upgrade: true,
+                on_rename: false,
+                on_delete: false,
+                on_download_failed: true,
+                on_health_issue: true,
+                config: ChannelPublicConfig {
+                    url: Some("http://127.0.0.1:29001/hook".to_string()),
+                    ..Default::default()
+                },
+                secrets: Some(ChannelSecretConfig {
+                    signing_secret: Some(String::new()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!cleared_chan.has_signing_secret);
+
+    // 3. Targeted outbox retries for deleted/disabled media server & disabled notification channel succeed as no-ops.
+    let srv_id_raw = srv.id.as_i64();
+    let chan_id_raw = chan.id.as_i64();
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "server_id": 999999, "event": "import", "path": "/data/x" }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "server_id": srv_id_raw, "event": "import", "path": "/data/x" }),
+                    },
+                )
+                .await?;
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                        dedup_key: None,
+                        payload: json!({ "channel_id": chan_id_raw, "event": "on_grab", "title": "Test" }),
+                    },
+                )
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let handler = runtime.default_outbox_handler();
+    let batch = runtime.outbox.process_batch(&*handler).await.unwrap();
+    assert_eq!(batch.sent, 3);
+    assert_eq!(batch.retried, 0);
+
+    // 4. LibraryService attributes invalid scan_quality_profile_id accurately.
+    let bad_lib = runtime
+        .libraries
+        .create(marquee_core::CreateLibraryInput {
+            name: "Bad Scan QP".to_string(),
+            media_type: marquee_domain::MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: marquee_domain::ScanProfileMode::Explicit,
+            scan_quality_profile_id: Some(marquee_domain::QualityProfileId::new(999999)),
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: marquee_domain::MonitorPreset::All,
+            default_minimum_availability: marquee_domain::MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![],
+            default_tag_ids: vec![],
+        })
+        .await;
+    assert!(matches!(
+        bad_lib,
+        Err(marquee_core::CoreError::Validation { field: Some(ref f), .. }) if f == "scan_quality_profile_id"
+    ));
+}
+#[tokio::test]
+async fn backup_restore_semantic_validation_and_library_root_boundaries() {
+    let (runtime, data_dir) = boot_runtime().await;
+    let media_dir = tempfile::tempdir().unwrap();
+    let movies_root = media_dir.path().join("movies");
+    std::fs::create_dir_all(&movies_root).unwrap();
+
+    // 1. LibraryService with data_dir configured rejects root, system dirs, symlinks, and data_dir overlaps.
+    let lib_svc = runtime
+        .libraries
+        .clone()
+        .with_data_dir(data_dir.path().to_path_buf());
+    let valid_lib = lib_svc
+        .create(CreateLibraryInput {
+            name: "Bounded Movies".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: None,
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: marquee_domain::ScanLabelMode::Auto,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: true,
+            monitor_on_scan: false,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![movies_root.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .expect("sibling media dir outside data_dir must succeed");
+
+    for bad_root in [
+        "/".to_string(),
+        "/etc".to_string(),
+        "/proc/self".to_string(),
+        data_dir.path().to_string_lossy().to_string(),
+        data_dir.path().join("backups").to_string_lossy().to_string(),
+        data_dir
+            .path()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ] {
+        assert!(
+            matches!(
+                lib_svc.add_root_folder(valid_lib.id, &bad_root, false).await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "expected root folder '{bad_root}' to be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let symlink_root = media_dir.path().join("sym_movies");
+        std::os::unix::fs::symlink(&movies_root, &symlink_root).unwrap();
+        assert!(matches!(
+            lib_svc
+                .add_root_folder(valid_lib.id, symlink_root.to_str().unwrap(), false)
+                .await,
+            Err(marquee_core::CoreError::Validation { .. })
+        ));
+    }
+
+    // 2. Backup restore rejects unknown keys, plaintext prowlarr.api_key, >64 settings,
+    //    lockout auth settings, unknown roles, wildcard CIDRs, bad chmod, and conflicting recycle_bin_path.
+    let make_snapshot = |rows: serde_json::Value| {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "created_at": Utc::now(),
+            "marquee_version": "2.0.0",
+            "settings": rows
+        }))
+        .unwrap()
+    };
+
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "unknown-key.json",
+            json!([{ "key": "arbitrary.injected", "schema_version": 1, "value_text": "x", "encrypted": false }]),
+        ),
+        (
+            "plaintext-prowlarr.json",
+            json!([{ "key": "prowlarr.api_key", "schema_version": 1, "value_text": "plain-secret", "encrypted": false }]),
+        ),
+        (
+            "auth-lockout.json",
+            json!([{ "key": "settings.auth", "schema_version": 1, "value_text": "{\"local_auth_enabled\":false,\"session_lifetime_days\":30}", "encrypted": false }]),
+        ),
+        (
+            "auth-unknown-role.json",
+            json!([{ "key": "settings.auth", "schema_version": 1, "value_text": "{\"local_auth_enabled\":true,\"session_lifetime_days\":30,\"oidc\":{\"default_role\":\"NonExistentRole\"}}", "encrypted": false }]),
+        ),
+        (
+            "general-wildcard-cidr.json",
+            json!([{ "key": "settings.general", "schema_version": 1, "value_text": "{\"instance_name\":\"Bad\",\"trusted_proxies\":[\"0.0.0.0/0\"]}", "encrypted": false }]),
+        ),
+        (
+            "mm-bad-chmod.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": "{\"set_permissions\":true,\"chmod_folder\":\"4777\",\"chmod_file\":\"644\"}", "encrypted": false }]),
+        ),
+        (
+            "mm-recycle-overlap-root.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": serde_json::to_string(&json!({"recycle_bin_path": movies_root.to_string_lossy()})).unwrap(), "encrypted": false }]),
+        ),
+        (
+            "mm-recycle-in-data-dir.json",
+            json!([{ "key": "media_management", "schema_version": 1, "value_text": serde_json::to_string(&json!({"recycle_bin_path": data_dir.path().join("data").join("recycle").to_string_lossy()})).unwrap(), "encrypted": false }]),
+        ),
+    ];
+
+    for (fname, rows) in cases {
+        let payload = make_snapshot(rows);
+        assert!(
+            matches!(
+                runtime.system.restore_backup_bytes(fname, &payload).await,
+                Err(marquee_core::CoreError::Validation { .. })
+            ),
+            "expected backup '{fname}' to be rejected"
+        );
+    }
+
+    // Over 64 settings rejected
+    let too_many: Vec<serde_json::Value> = (0..65)
+        .map(|i| json!({ "key": format!("settings.k{i}"), "schema_version": 1, "value_text": "{}", "encrypted": false }))
+        .collect();
+    let too_many_payload = make_snapshot(serde_json::Value::Array(too_many));
+    assert!(matches!(
+        runtime
+            .system
+            .restore_backup_bytes("too-many.json", &too_many_payload)
+            .await,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+}
