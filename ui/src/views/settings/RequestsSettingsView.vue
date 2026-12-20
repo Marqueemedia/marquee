@@ -10,6 +10,7 @@ import {
   Link2,
   Loader2,
   Pencil,
+  RefreshCw,
   Save,
   Shield,
   Sliders,
@@ -25,6 +26,11 @@ import ProfileGrantsPicker from '@/components/settings/requests/ProfileGrantsPic
 import QuotaLimitEditor from '@/components/settings/requests/QuotaLimitEditor.vue';
 import { createUser } from '@/api/iam';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
+import {
+  grantExternalAuthUser,
+  listPlexAuthUsers,
+  type ExternalServerUserResponse,
+} from '@/api/settings';
 import {
   getRequestSettings,
   listInvites,
@@ -65,6 +71,12 @@ const rolePolicies = ref<RoleRequestPolicyResponse[]>([]);
 const userPolicies = ref<UserRequestPolicyResponse[]>([]);
 const activeInvitesCount = ref(0);
 const userSearch = ref('');
+
+// Discovered Plex server users (persisted from Plex Auth / Bulk Plex Import)
+const plexServerUsers = ref<ExternalServerUserResponse[]>([]);
+const loadingPlexUsers = ref(false);
+const plexRoleSelection = reactive<Record<string, string>>({});
+const importingPlexId = ref<string | null>(null);
 
 // Global defaults form
 const savingGeneral = ref(false);
@@ -146,6 +158,15 @@ const requesterRolePolicies = computed(() =>
   rolePolicies.value.filter(
     (rp) => !isPrivilegedRole(rp) && rp.permissions.includes('requests.create'),
   ),
+);
+
+const requesterRoleNames = computed(() => {
+  const names = requesterRolePolicies.value.map((r) => r.role_name);
+  return names.length > 0 ? names : ['Requester'];
+});
+
+const unlinkedPlexUsers = computed(() =>
+  plexServerUsers.value.filter((u) => !u.linked_user_id),
 );
 
 const privilegedRoleIds = computed(() => {
@@ -330,6 +351,56 @@ function authProviderLabel(provider: string): string {
   }
 }
 
+async function loadPlexUsers(): Promise<void> {
+  if (!canManageIamUsers.value || !auth.hasPermission('system.settings')) {
+    plexServerUsers.value = [];
+    return;
+  }
+  loadingPlexUsers.value = true;
+  try {
+    const res = await listPlexAuthUsers({});
+    plexServerUsers.value = res.server_users ?? [];
+    const defaultRole = requesterRoleNames.value.includes('Requester')
+      ? 'Requester'
+      : requesterRoleNames.value[0] ?? 'Requester';
+    for (const u of plexServerUsers.value) {
+      if (!plexRoleSelection[u.external_id] || !requesterRoleNames.value.includes(plexRoleSelection[u.external_id]!)) {
+        plexRoleSelection[u.external_id] = defaultRole;
+      }
+    }
+  } catch {
+    plexServerUsers.value = [];
+  } finally {
+    loadingPlexUsers.value = false;
+  }
+}
+
+async function importDiscoveredPlexUser(u: ExternalServerUserResponse): Promise<void> {
+  if (importingPlexId.value) return;
+  importingPlexId.value = u.external_id;
+  actionError.value = '';
+  feedback.value = '';
+  try {
+    const selected = plexRoleSelection[u.external_id];
+    const role = selected && requesterRoleNames.value.includes(selected)
+      ? selected
+      : requesterRoleNames.value[0] ?? 'Requester';
+    await grantExternalAuthUser('plex', {
+      external_id: u.external_id,
+      external_username: u.username,
+      external_email: u.email ?? null,
+      mode: 'create',
+      role,
+    });
+    feedback.value = `Imported Plex user "${u.username}" as ${role}.`;
+    await loadAll();
+  } catch (err) {
+    actionError.value = errorMessage(err, `Failed to import Plex user "${u.username}".`);
+  } finally {
+    importingPlexId.value = null;
+  }
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   loadError.value = '';
@@ -367,6 +438,7 @@ async function loadAll(): Promise<void> {
   } finally {
     loading.value = false;
   }
+  void loadPlexUsers();
 }
 
 async function saveGeneral(): Promise<void> {
@@ -757,6 +829,84 @@ onMounted(() => void loadAll());
             <Pencil class="h-3 w-3" />
             <span>Edit Access</span>
           </button>
+        </div>
+      </div>
+
+      <!-- Discovered Plex Server Users (persisted from Settings -> Auth / Import from Plex) -->
+      <div
+        v-if="canManageIamUsers && auth.hasPermission('system.settings') && unlinkedPlexUsers.length > 0"
+        data-requests-plex-users
+        class="space-y-2 pt-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="micro-label">DISCOVERED PLEX SERVER USERS</span>
+            <span class="px-1.5 py-0.5 font-mono text-[10px] tabular-nums border border-border bg-obi text-muted rounded-chip">
+              {{ unlinkedPlexUsers.length }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="loadingPlexUsers"
+            @click="loadPlexUsers"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingPlexUsers }" />
+            <span>Refresh Plex</span>
+          </button>
+        </div>
+
+        <div class="divide-y divide-border border border-border rounded-ui bg-card">
+          <div
+            v-for="pu in unlinkedPlexUsers"
+            :key="pu.external_id"
+            class="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0"
+          >
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-fg">{{ pu.username }}</span>
+                <span class="px-1.5 py-0.5 font-mono text-[10px] uppercase border border-accent/40 bg-bg text-accent rounded-chip">
+                  Plex
+                </span>
+                <span
+                  v-if="pu.is_owner"
+                  class="px-1.5 py-0.5 font-mono text-[10px] border border-ok/40 bg-ok-soft text-ok rounded-chip"
+                >
+                  Owner
+                </span>
+              </div>
+              <div v-if="pu.email" class="font-mono text-xs text-muted">{{ pu.email }}</div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <select
+                v-if="requesterRoleNames.length > 1"
+                v-model="plexRoleSelection[pu.external_id]"
+                :aria-label="`Requester role for Plex user ${pu.username}`"
+                class="field w-36 text-base sm:text-xs"
+              >
+                <option v-for="rn in requesterRoleNames" :key="rn" :value="rn">
+                  {{ rn }}
+                </option>
+              </select>
+              <span
+                v-else
+                class="rounded-chip border border-accent/30 bg-accent-soft px-2 py-0.5 font-mono text-[10px] font-medium text-accent"
+              >
+                {{ requesterRoleNames[0] }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="importingPlexId === pu.external_id"
+                @click="importDiscoveredPlexUser(pu)"
+              >
+                <Loader2 v-if="importingPlexId === pu.external_id" class="h-3.5 w-3.5 animate-spin" />
+                <UserPlus v-else class="h-3.5 w-3.5" />
+                <span>Import</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

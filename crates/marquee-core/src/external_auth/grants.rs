@@ -402,10 +402,13 @@ impl ExternalAuthService {
         (token, machine_id)
     }
 
-    /// Best-effort discovery of Plex server users using existing stored Plex credentials:
+    /// Best-effort discovery of Plex server users using stored Plex Auth credentials only:
     /// 1. Persisted encrypted Plex owner discovery token (`auth.plex.discovery_token_enc`)
     /// 2. The authenticated caller's stored Plex Auth token (`user_identities.access_token_enc`)
-    /// 3. Any configured Plex Media Server integration token (`media_servers.api_token_enc`)
+    ///
+    /// Note: Configured Plex Media Server integrations (`media_servers.api_token_enc`) are
+    /// intentionally NOT used here — Media Server connections are strictly for library update
+    /// notifications and are kept separate from Auth, Users & Roles, and Requests.
     async fn discover_plex_users_from_stored_connections(
         &self,
         caller_user_id: &str,
@@ -447,30 +450,8 @@ impl ExternalAuthService {
                 let aad = plex_identity_token_aad(ident.id);
                 if let Ok(tok) = self.secret_key.decrypt_with_aad(enc, aad.as_bytes()) {
                     let raw = tok.expose_secret().trim().to_string();
-                    if !raw.is_empty() {
-                        candidates.push(("user_plex_auth", raw));
-                    }
-                }
-            }
-        }
-
-        // 2. Configured Plex Media Server integrations (enabled servers first).
-        if let Ok(plex_servers) = media_servers::Entity::find()
-            .filter(media_servers::Column::ServerType.eq("plex"))
-            .order_by_desc(media_servers::Column::Enabled)
-            .order_by_asc(media_servers::Column::Id)
-            .all(conn)
-            .await
-        {
-            for srv in plex_servers {
-                if let Ok(tok) = decrypt_media_server_token(
-                    &self.secret_key,
-                    srv.id,
-                    srv.api_token_enc.as_deref(),
-                ) {
-                    let raw = tok.expose_secret().trim().to_string();
                     if !raw.is_empty() && !candidates.iter().any(|(_, existing)| existing == &raw) {
-                        candidates.push(("plex_media_server", raw));
+                        candidates.push(("user_plex_auth", raw));
                     }
                 }
             }

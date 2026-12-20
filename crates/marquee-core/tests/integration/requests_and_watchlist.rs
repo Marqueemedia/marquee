@@ -2554,8 +2554,8 @@ async fn plex_import_reuses_existing_plex_auth_and_media_server_tokens() {
             .any(|u| u.external_id == "2001" && u.username == "friend_bob" && !u.is_owner)
     );
 
-    // 2. For a caller WITHOUT a Plex user_identity, a configured Plex Media Server integration
-    //    must automatically supply the token for user discovery.
+    // 2. For a caller WITHOUT a Plex user_identity (and no persisted Plex Auth discovery token),
+    //    a configured Plex Media Server integration MUST NOT leak into Auth/Users/Requests discovery.
     let now = chrono::Utc::now().fixed_offset();
     let secret_key = rt.secret_key.clone();
     rt.db
@@ -2597,17 +2597,8 @@ async fn plex_import_reuses_existing_plex_auth_and_media_server_tokens() {
         .list_plex_auth_users(&store, &requester.user_id.to_string(), None, None)
         .await
         .unwrap();
-    assert_eq!(from_integration.server_users.len(), 2);
     assert!(
-        from_integration
-            .server_users
-            .iter()
-            .any(|u| u.external_id == "1002" && u.username == "server_owner_plex" && u.is_owner)
-    );
-    assert!(
-        from_integration
-            .server_users
-            .iter()
-            .any(|u| u.external_id == "2001" && u.username == "friend_bob")
+        from_integration.server_users.is_empty(),
+        "Plex Media Server integration tokens must not cross over into Auth/Users/Requests discovery"
     );
 }

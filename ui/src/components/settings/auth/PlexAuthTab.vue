@@ -31,6 +31,7 @@ const emit = defineEmits<{
 const plexPolling = ref(false);
 const plexAuthUrl = ref<string | null>(null);
 const plexDiscoveryToken = ref<string | null>(null);
+const plexConnected = ref(false);
 const plexServers = ref<DiscoveredPlexServer[]>([]);
 const selectedPlexMachineId = ref(props.initialMachineId);
 const serverUsers = ref<ExternalServerUserResponse[]>([]);
@@ -67,6 +68,15 @@ async function loadUsers(): Promise<void> {
       discovery_token: plexDiscoveryToken.value,
       machine_id: selectedPlexMachineId.value || null,
     });
+    // Once the backend persists the discovery token, clear the short-lived ephemeral
+    // token so future refreshes after 15 minutes use the persisted encrypted DB token.
+    if (plexDiscoveryToken.value) {
+      plexDiscoveryToken.value = null;
+      plexConnected.value = true;
+    }
+    if (res.server_users.length > 0) {
+      plexConnected.value = true;
+    }
     serverUsers.value = res.server_users;
     linkedUsers.value = res.linked_users;
     marqueeUsers.value = res.marquee_users;
@@ -119,30 +129,38 @@ async function beginDiscovery(): Promise<void> {
     window.open(pin.auth_url, '_blank', 'noopener,noreferrer');
 
     const startedAt = Date.now();
+    let pollInFlight = false;
     plexTimer = setInterval(async () => {
       if (isDisposed || seq !== plexSessionSeq) {
         stopPlexPolling();
         return;
       }
+      if (pollInFlight) return;
       if (Date.now() - startedAt > 180_000) {
         stopPlexPolling();
         emit('error', 'Plex sign-in timed out.');
         return;
       }
+      pollInFlight = true;
       try {
         const res = await pollPlexPin(pin.pin_id);
+        if (isDisposed || seq !== plexSessionSeq) return;
         if (res.status === 'authenticated') {
           stopPlexPolling();
           plexDiscoveryToken.value = res.discovery_token;
           plexServers.value = res.servers ?? [];
           if (plexServers.value.length > 0) {
             pickServer(plexServers.value[0]!);
+          } else {
+            void loadUsers();
           }
           emit('feedback', `Signed in to Plex — discovered ${plexServers.value.length} server(s).`);
         }
       } catch (err) {
         stopPlexPolling();
         emit('error', err instanceof ApiClientError ? err.message : 'Plex discovery failed.');
+      } finally {
+        pollInFlight = false;
       }
     }, 2000);
   } catch (err) {
@@ -215,21 +233,55 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
   <div v-if="canManageUsers" class="space-y-3 rounded-ui border border-border bg-obi/60 p-3.5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <div class="micro-label">PLEX SERVER USERS &amp; EXPLICIT ACCESS GRANTS</div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="micro-label">PLEX SERVER USERS &amp; EXPLICIT ACCESS GRANTS</span>
+          <span
+            v-if="serverUsers.length > 0"
+            class="px-1.5 py-0.5 font-mono text-[10px] border border-ok/40 bg-ok-soft text-ok rounded-chip"
+          >
+            Connected · {{ serverUsers.length }} user{{ serverUsers.length === 1 ? '' : 's' }}
+          </span>
+        </div>
         <p class="text-xs text-muted mt-0.5">
-          Sign in with your Plex admin account to pull users who have access to your server, then explicitly grant Marquee access per user.
+          <template v-if="serverUsers.length > 0">
+            Connected to Plex using your saved credentials. Grant Marquee access below or refresh anytime.
+          </template>
+          <template v-else>
+            Sign in with your Plex admin account to pull users who have access to your server, then explicitly grant Marquee access per user.
+          </template>
         </p>
       </div>
-      <button
-        type="button"
-        class="btn btn-sm btn-primary shrink-0"
-        :disabled="plexPolling"
-        @click="beginDiscovery"
-      >
-        <Loader2 v-if="plexPolling" class="h-3.5 w-3.5 animate-spin" />
-        <KeyRound v-else class="h-3.5 w-3.5" />
-        <span>{{ plexPolling ? 'Waiting for Plex…' : plexDiscoveryToken ? 'Re-authenticate Plex' : 'Sign in with Plex' }}</span>
-      </button>
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <button
+          v-if="serverUsers.length > 0 || plexServers.length > 0 || plexConnected"
+          type="button"
+          class="btn btn-sm"
+          :disabled="loadingUsers"
+          @click="loadUsers"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingUsers }" />
+          <span>Refresh Users</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="serverUsers.length > 0 || plexDiscoveryToken || plexConnected ? '' : 'btn-primary'"
+          :disabled="plexPolling"
+          @click="beginDiscovery"
+        >
+          <Loader2 v-if="plexPolling" class="h-3.5 w-3.5 animate-spin" />
+          <KeyRound v-else class="h-3.5 w-3.5" />
+          <span>
+            {{
+              plexPolling
+                ? 'Waiting for Plex…'
+                : serverUsers.length > 0 || plexDiscoveryToken || plexConnected
+                  ? 'Switch Plex Account'
+                  : 'Sign in with Plex'
+            }}
+          </span>
+        </button>
+      </div>
     </div>
 
     <div v-if="plexPolling && plexAuthUrl && isSafeHttpUrl(plexAuthUrl)" class="flex items-center justify-between gap-2 rounded-ui border border-border bg-bg px-3 py-2 text-xs">
@@ -251,10 +303,6 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       >
         <Server class="h-3.5 w-3.5" />
         <span>{{ srv.name }}</span>
-      </button>
-      <button type="button" class="btn btn-sm" :disabled="loadingUsers" @click="loadUsers">
-        <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingUsers }" />
-        <span>Refresh Users</span>
       </button>
     </div>
 

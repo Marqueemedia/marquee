@@ -514,6 +514,27 @@ pub async fn fetch_server_users(
     .await
 }
 
+#[derive(Debug, Deserialize)]
+struct PlexHomeUsersResponse {
+    #[serde(default)]
+    users: Vec<PlexHomeUserApi>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlexHomeUserApi {
+    id: i64,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    thumb: Option<String>,
+    #[serde(default)]
+    admin: bool,
+}
+
 /// Fetches the Plex server owner and all shared Plex users who have access to `machine_id`,
 /// using a directly supplied Plex authentication token (e.g. from a stored Plex Auth identity
 /// or configured Plex Media Server integration).
@@ -604,6 +625,64 @@ pub async fn fetch_server_users_with_token(
         }
     }
 
+    // 3. Fetch Plex Home / managed / family users via /api/v2/home/users (JSON).
+    // Plex Home users have access to the owner's server but may not appear with a `<Server>`
+    // child in `/api/users` XML.
+    let home_url = format!("{base}/api/v2/home/users");
+    if let Ok(home_res) = client
+        .get(&home_url)
+        .header("Accept", "application/json")
+        .header("X-Plex-Token", auth_token)
+        .header("X-Plex-Client-Identifier", client_identifier)
+        .send()
+        .await
+        && home_res.status().is_success()
+        && let Ok(home_data) =
+            read_limited_json::<PlexHomeUsersResponse>(home_res, DEFAULT_MAX_RESPONSE_BYTES).await
+    {
+        for hu in home_data.users {
+            let plex_id = hu.id.to_string();
+            if !seen_ids.insert(plex_id.clone()) {
+                continue;
+            }
+            let username = hu
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    hu.title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    hu.email
+                        .as_deref()
+                        .and_then(|e| e.split('@').next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("plex_{plex_id}"));
+            users.push(DiscoveredPlexUser {
+                plex_id,
+                username,
+                email: hu
+                    .email
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                thumb: hu
+                    .thumb
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                is_owner: hu.admin,
+            });
+        }
+    }
+
     // Owner first, then alphabetical by username.
     users.sort_by(|a, b| {
         b.is_owner
@@ -662,17 +741,19 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                                     .and_then(|em| em.split('@').next().map(str::to_string))
                             })
                             .unwrap_or_else(|| format!("plex_{id}"));
+                        let is_home = read_attr(e, "home").as_deref() == Some("1");
                         current = Some(PendingUser {
                             plex_id: id,
                             username,
                             email,
                             thumb: read_attr(e, "thumb"),
-                            has_target_server: false,
+                            has_target_server: is_home,
                         });
                     }
                 } else if tag.eq_ignore_ascii_case("Server")
                     && let Some(ref mut user) = current
-                    && read_attr(e, "machineIdentifier").as_deref() == Some(target_machine_id)
+                    && read_attr(e, "machineIdentifier")
+                        .is_some_and(|m| m.eq_ignore_ascii_case(target_machine_id))
                 {
                     user.has_target_server = true;
                 }
@@ -680,9 +761,32 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
             Ok(Event::Empty(ref e)) => {
                 let qname = e.name();
                 let tag = qname.as_ref();
-                if tag.eq_ignore_ascii_case("Server")
+                if tag.eq_ignore_ascii_case("User") {
+                    if read_attr(e, "home").as_deref() == Some("1")
+                        && let Some(id) = read_attr(e, "id")
+                        && out.len() < 10_000
+                    {
+                        let email = read_attr(e, "email");
+                        let username = read_attr(e, "username")
+                            .or_else(|| read_attr(e, "title"))
+                            .or_else(|| {
+                                email
+                                    .as_deref()
+                                    .and_then(|em| em.split('@').next().map(str::to_string))
+                            })
+                            .unwrap_or_else(|| format!("plex_{id}"));
+                        out.push(DiscoveredPlexUser {
+                            plex_id: id,
+                            username,
+                            email,
+                            thumb: read_attr(e, "thumb"),
+                            is_owner: false,
+                        });
+                    }
+                } else if tag.eq_ignore_ascii_case("Server")
                     && let Some(ref mut user) = current
-                    && read_attr(e, "machineIdentifier").as_deref() == Some(target_machine_id)
+                    && read_attr(e, "machineIdentifier")
+                        .is_some_and(|m| m.eq_ignore_ascii_case(target_machine_id))
                 {
                     user.has_target_server = true;
                 }
@@ -767,5 +871,24 @@ mod tests {
             store.resolve_token("user-b", "disc-1", Some("machine-1")).await,
             None
         );
+    }
+
+    #[test]
+    fn parse_plex_shared_users_xml_includes_home_users_and_shared_friends() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MediaContainer friendlyName="myPlex" identifier="com.plexapp.plugins.myplex">
+  <User id="101" title="Alice" username="alice_plex" email="alice@example.test" home="0">
+    <Server id="1" machineIdentifier="MACHINE-ABC" />
+  </User>
+  <User id="102" title="Bob" username="bob_plex" email="bob@example.test" home="0">
+    <Server id="2" machineIdentifier="OTHER-MACHINE" />
+  </User>
+  <User id="103" title="Kids Profile" home="1" />
+  <User id="104" title="Partner" username="partner" home="1"></User>
+</MediaContainer>"#;
+        let parsed = parse_plex_shared_users_xml(xml, "machine-abc");
+        let ids: Vec<&str> = parsed.iter().map(|u| u.plex_id.as_str()).collect();
+        assert_eq!(ids, vec!["101", "103", "104"]);
+        assert_eq!(parsed[1].username, "Kids Profile");
     }
 }
