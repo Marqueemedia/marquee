@@ -1,3 +1,13 @@
+//! Single-target filesystem scan, `ffprobe` metadata extraction, and DB reconciliation.
+//!
+//! Owns per-target lock acquisition, NAS/empty-root/walk-error pruning guards, sibling-target
+//! shared-folder isolation, file upsert/prune commits, rollup recomputation, and request
+//! reconciliation (`reconcile_requests_for_target_tx` + `DomainEvent::RequestUpdated`).
+//! Does *not* own library-wide folder discovery (`library_scan`) or media-item deletion.
+//! Invariants: filesystem walks and `ffprobe` run strictly outside DB write transactions;
+//! request reconciliation advances open requests forward and never regresses already-`available`
+//! requests when files are pruned.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

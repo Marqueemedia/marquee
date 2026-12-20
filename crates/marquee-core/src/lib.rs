@@ -178,9 +178,9 @@ pub use tags::{TagService, TagSummary};
 pub use targets::{
     AddImportExclusionInput, BulkUpdateTargetsInput, CreateVersionTargetInput, ImportExclusionView,
     JOB_TARGET_MOVE, MediaFileListFilter, MediaFileView, MoveCollisionAction, MoveTargetRequest,
-    MoveTargetResult, TargetEpisodeView, TargetListFilter, TargetMoveJobHandler, TargetService,
-    UpdateMediaFileInput, UpdateVersionTargetInput, UpsertMediaFileInput, VersionTargetDetail,
-    VersionTargetSummary,
+    MoveTargetResult, QuickAddMediaInput, QuickAddMediaResult, TargetEpisodeView, TargetListFilter,
+    TargetMoveJobHandler, TargetService, UpdateMediaFileInput, UpdateVersionTargetInput,
+    UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
 };
 pub use watchlist::{
     AddWatchlistItemInput, JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC,

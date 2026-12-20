@@ -4,11 +4,13 @@ mod delete;
 mod exclusions;
 mod files;
 mod monitoring;
+mod quick_add;
 mod relocation;
 mod relocation_disk;
 mod types;
 mod validation;
 
+pub use quick_add::{QuickAddMediaInput, QuickAddMediaResult};
 pub use relocation::TargetMoveJobHandler;
 pub use types::*;
 

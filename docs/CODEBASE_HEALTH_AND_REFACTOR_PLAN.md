@@ -338,9 +338,9 @@ Mapped every file outside `requests/`, `invites/`, `external_auth/{discovery,gra
 - [x] **`read_models/discover_lookup.rs` parity check:** Verified `available_profile_ids` aggregates across all targets per `media_item_id` (multi-target safe) and `request_status_rank` (`Available > PartiallyAvailable > Processing > Approved > Pending`) aligns with `requests/options.rs` and `RequestStatus::is_active()`.
 - [x] **`cdh/manual_import.rs` & `cdh/queue.rs` vs `try_remove_failed_from_client`:** Verified both have intentionally distinct semantics (`manual_import.rs` removes *completed* downloads with `ImportedSeeding` fallback on torrent error; `queue.rs` performs explicit user-initiated removal returning `BadRequest` on failure). Closed with no change needed.
 - [x] **`targets/delete.rs` `DomainEvent::RequestUpdated`:** Both `delete_media_item` and `delete_target` now query affected `media_requests` via `select_only` before deletion and emit deduplicated `DomainEvent::RequestUpdated` events after commit so SSE clients refresh detached requests immediately.
-- [ ] **Deferred Spiderweb Items (Tracked for Final Sweep):**
-  - `scanner/target_scan.rs`: verify request reconciliation edge cases on target prune/rescan.
-  - `routes/media/catalog/request_media.rs`: optional future extraction of admin quick-add orchestration into a `CatalogService`/`TargetService` facade method.
+- [x] **Final Spiderweb Sweep (Completed):**
+  - `scanner/target_scan.rs`: verified both `prune_missing_target_folder` and `commit_target_scan_changes` invoke `reconcile_requests_for_target_tx` inside the write TX and publish `DomainEvent::RequestUpdated` after commit, while `reconcile_requests_for_target_tx` intentionally advances open requests forward without regressing already-`available` requests on file prune; added `//!` header documenting ownership, TX boundaries, and reconciliation invariants.
+  - `routes/media/catalog/request_media.rs`: extracted admin quick-add orchestration (catalog upsert, routing evaluation, library/root fallback, target creation, optional search enqueue) into `AppRuntime::quick_add_media` (`crates/marquee-core/src/targets/quick_add.rs`), shrinking `request_media.rs` from 306 L to 93 L.
 
 **Documentation Backfill (`AGENTS.md` Section 3):**
 - [x] Added concise `//!` ownership/non-ownership/invariant headers across all 45 Stage 1–6 refactored Rust modules (`marquee-core`, `marquee-arr-v3`, `marquee-server`) and `///` contract docs on primary `marquee-core` entry points.
