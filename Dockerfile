@@ -32,6 +32,8 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Stage 3: Build Rust single binary with cached deps & embedded ui/dist
 # -----------------------------------------------------------------------------
 FROM chef AS rust-builder
+ARG CARGO_PROFILE_RELEASE_LTO=thin
+ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 COPY --from=planner /src/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
