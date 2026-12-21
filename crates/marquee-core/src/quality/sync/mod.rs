@@ -30,7 +30,7 @@ use super::types::{
     CatalogImportSummary, CatalogProfileEntryView, ProfileSyncSourceView,
     SaveProfileSyncSourceInput, SyncApplySummary,
 };
-use super::validation::validate_sync_source_input;
+use super::validation::{validate_catalog_target, validate_sync_source_input};
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 
@@ -543,9 +543,15 @@ impl QualityService {
         branch: &str,
         media_type: &str,
     ) -> Result<Vec<CatalogProfileEntryView>, CoreError> {
+        let target = validate_catalog_target(kind, repo_url, branch, media_type)?;
         let client = self.build_quality_sync_client().await?;
         let entries = client
-            .list_catalog_profiles(kind, repo_url.trim(), branch.trim(), media_type.trim())
+            .list_catalog_profiles(
+                &target.kind,
+                &target.repo_url,
+                &target.branch,
+                &target.media_type,
+            )
             .await
             .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
 
@@ -593,7 +599,13 @@ impl QualityService {
         media_type: &str,
         selected_urls: &[String],
     ) -> Result<CatalogImportSummary, CoreError> {
-        if selected_urls.is_empty() {
+        let target = validate_catalog_target(kind, repo_url, branch, media_type)?;
+        let clean_urls: Vec<String> = selected_urls
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if clean_urls.is_empty() {
             return Err(CoreError::validation(
                 "Select at least one profile to import",
                 Some("selected_urls"),
@@ -602,11 +614,11 @@ impl QualityService {
         let client = self.build_quality_sync_client().await?;
         let bundle = client
             .fetch_sync_bundle(
-                kind,
-                repo_url.trim(),
-                branch.trim(),
-                media_type.trim(),
-                selected_urls,
+                &target.kind,
+                &target.repo_url,
+                &target.branch,
+                &target.media_type,
+                &clean_urls,
                 None,
             )
             .await

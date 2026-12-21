@@ -24,6 +24,7 @@ use marquee_domain::{ProfileSyncSourceId, QueueClass};
 
 use super::{MAX_SELECTED_URLS, default_true, validate_vec_bound};
 use crate::error::ApiError;
+use crate::extractors::JsonObject;
 use crate::middleware::{AuthUser, ServerState};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -529,13 +530,16 @@ async fn get_sync_settings(
     tag = "Quality",
     request_body = UpdateQualitySyncSettingsBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Updated quality sync settings", body = QualitySyncSettingsResponse))
+    responses(
+        (status = 200, description = "Updated quality sync settings", body = QualitySyncSettingsResponse),
+        (status = 400, description = "Invalid quality sync settings payload", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn update_sync_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
-    Json(body): Json<UpdateQualitySyncSettingsBody>,
+    JsonObject(body): JsonObject<UpdateQualitySyncSettingsBody>,
 ) -> Result<Json<QualitySyncSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let configured = if body.clear_github_token {
@@ -569,7 +573,10 @@ async fn update_sync_settings(
     tag = "Quality",
     request_body = CatalogQueryBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Available profiles from a TRaSH Guides or Profilarr repository", body = [CatalogProfileEntryResponse]))
+    responses(
+        (status = 200, description = "Available profiles from a TRaSH Guides or Profilarr repository", body = [CatalogProfileEntryResponse]),
+        (status = 400, description = "Invalid catalog query parameters", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn list_catalog(
     State(state): State<Arc<ServerState>>,
@@ -591,7 +598,10 @@ async fn list_catalog(
     tag = "Quality",
     request_body = CatalogImportBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Selective import summary for TRaSH Guides / Profilarr profiles", body = CatalogImportResponse))
+    responses(
+        (status = 200, description = "Selective import summary for TRaSH Guides / Profilarr profiles", body = CatalogImportResponse),
+        (status = 400, description = "Invalid catalog import request", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn import_catalog(
     State(state): State<Arc<ServerState>>,

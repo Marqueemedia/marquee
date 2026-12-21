@@ -422,30 +422,32 @@ pub(super) fn validate_delay_profile_input(
     Ok(input)
 }
 
-pub(super) fn validate_sync_source_input(
-    mut input: SaveProfileSyncSourceInput,
-) -> Result<SaveProfileSyncSourceInput, CoreError> {
-    input.name = input.name.trim().to_string();
-    if input.name.is_empty() || input.name.len() > 128 {
-        return Err(CoreError::validation(
-            "Sync source name must be between 1 and 128 characters",
-            Some("name"),
-        ));
-    }
-    let kind = CatalogKind::parse(&input.kind)
-        .map_err(|e| CoreError::validation(e.to_string(), Some("kind")))?;
-    input.kind = kind.as_str().to_string();
+pub(super) struct ValidatedCatalogTarget {
+    pub kind: String,
+    pub repo_url: String,
+    pub branch: String,
+    pub media_type: String,
+}
 
-    let trimmed_url = input.repo_url.trim();
+pub(super) fn validate_catalog_target(
+    kind: &str,
+    repo_url: &str,
+    branch: &str,
+    media_type: &str,
+) -> Result<ValidatedCatalogTarget, CoreError> {
+    let kind = CatalogKind::parse(kind)
+        .map_err(|e| CoreError::validation(e.to_string(), Some("kind")))?;
+
+    let trimmed_url = repo_url.trim();
     if trimmed_url.is_empty() || trimmed_url.len() > 512 {
         return Err(CoreError::validation(
             "repo_url must be between 1 and 512 characters",
             Some("repo_url"),
         ));
     }
-    input.repo_url = validate_base_url(trimmed_url, trimmed_url)
+    let normalized_url = validate_base_url(trimmed_url, trimmed_url)
         .map_err(|e| CoreError::validation(e.to_string(), Some("repo_url")))?;
-    if let Ok(parsed) = url::Url::parse(&input.repo_url)
+    if let Ok(parsed) = url::Url::parse(&normalized_url)
         && (!parsed.username().is_empty() || parsed.password().is_some())
     {
         return Err(CoreError::validation(
@@ -453,22 +455,36 @@ pub(super) fn validate_sync_source_input(
             Some("repo_url"),
         ));
     }
-    if input.repo_url.len() > 512 {
+    if normalized_url.len() > 512 {
         return Err(CoreError::validation(
             "Normalized repo_url exceeds 512 characters",
             Some("repo_url"),
         ));
     }
 
-    input.branch = input.branch.trim().to_string();
-    if input.branch.is_empty() || input.branch.len() > 64 {
+    let branch = branch.trim().to_string();
+    if branch.is_empty() || branch.len() > 64 {
         return Err(CoreError::validation(
             "branch must be between 1 and 64 characters",
             Some("branch"),
         ));
     }
+    if branch.contains('\\')
+        || branch.contains('?')
+        || branch.contains('#')
+        || branch.contains("..")
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+        || branch
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(CoreError::validation(
+            "branch contains invalid reference characters",
+            Some("branch"),
+        ));
+    }
 
-    let media = match input.media_type.trim().to_ascii_lowercase().as_str() {
+    let media = match media_type.trim().to_ascii_lowercase().as_str() {
         "movie" | "movies" => "movie",
         "series" | "tv" => "series",
         "anime" => "anime",
@@ -479,7 +495,35 @@ pub(super) fn validate_sync_source_input(
             ));
         }
     };
-    input.media_type = media.to_string();
+
+    Ok(ValidatedCatalogTarget {
+        kind: kind.as_str().to_string(),
+        repo_url: normalized_url,
+        branch,
+        media_type: media.to_string(),
+    })
+}
+
+pub(super) fn validate_sync_source_input(
+    mut input: SaveProfileSyncSourceInput,
+) -> Result<SaveProfileSyncSourceInput, CoreError> {
+    input.name = input.name.trim().to_string();
+    if input.name.is_empty() || input.name.len() > 128 {
+        return Err(CoreError::validation(
+            "Sync source name must be between 1 and 128 characters",
+            Some("name"),
+        ));
+    }
+    let target = validate_catalog_target(
+        &input.kind,
+        &input.repo_url,
+        &input.branch,
+        &input.media_type,
+    )?;
+    input.kind = target.kind;
+    input.repo_url = target.repo_url;
+    input.branch = target.branch;
+    input.media_type = target.media_type;
 
     let policy = input.sync_policy.trim().to_ascii_lowercase();
     input.sync_policy = if policy.is_empty() {

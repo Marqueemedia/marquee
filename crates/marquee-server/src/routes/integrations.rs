@@ -778,7 +778,10 @@ async fn delete_notification(
     tag = "Notifications",
     request_body = SaveNotificationChannelBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Test notification sent for unsaved configuration"))
+    responses(
+        (status = 204, description = "Test notification sent for unsaved configuration"),
+        (status = 400, description = "Notification channel configuration is incomplete or invalid", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn test_unsaved_notification(
     State(state): State<Arc<ServerState>>,
@@ -801,7 +804,11 @@ async fn test_unsaved_notification(
     tag = "Notifications",
     params(("id" = NotificationChannelId, Path, description = "Notification channel ID")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "Test notification sent"))
+    responses(
+        (status = 204, description = "Test notification sent"),
+        (status = 400, description = "Notification channel configuration is incomplete or invalid", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Notification channel not found", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn test_notification(
     State(state): State<Arc<ServerState>>,

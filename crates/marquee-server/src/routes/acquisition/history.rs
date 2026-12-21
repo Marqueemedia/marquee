@@ -219,7 +219,11 @@ async fn list_blocklist(
     tag = "Downloads",
     request_body = AddBlocklistBody,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 201, description = "Blocklist entry added", body = BlocklistEntryResponse))
+    responses(
+        (status = 201, description = "Blocklist entry added", body = BlocklistEntryResponse),
+        (status = 400, description = "Invalid blocklist entry", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Referenced media item not found", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn add_blocklist(
     State(state): State<Arc<ServerState>>,

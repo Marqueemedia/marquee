@@ -48,6 +48,7 @@ pub(super) use marquee_domain::{
 };
 
 pub(super) use crate::error::ApiError;
+use crate::extractors::JsonObject;
 pub(super) use crate::middleware::{AuthUser, ServerState};
 pub(super) use crate::proxy::RequestContext;
 pub(super) use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -236,13 +237,16 @@ async fn get_hygiene(
     tag = "MediaManagement",
     request_body = HygienePolicy,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Download hygiene policy updated", body = HygienePolicy))
+    responses(
+        (status = 200, description = "Download hygiene policy updated", body = HygienePolicy),
+        (status = 400, description = "Invalid hygiene policy payload", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn update_hygiene(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     AuthUser(principal): AuthUser,
-    Json(pol): Json<HygienePolicy>,
+    JsonObject(pol): JsonObject<HygienePolicy>,
 ) -> Result<Json<HygienePolicy>, ApiError> {
     principal.require_permission("system.settings")?;
     validate_extension_list("blocked_extensions", &pol.blocked_extensions)?;

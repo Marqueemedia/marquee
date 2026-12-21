@@ -2495,6 +2495,26 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid blocklist entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Referenced media item not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -8681,6 +8701,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid hygiene policy payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10412,6 +10442,16 @@
         "responses": {
           "204": {
             "description": "Test notification sent for unsaved configuration"
+          },
+          "400": {
+            "description": "Notification channel configuration is incomplete or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10572,6 +10612,26 @@
         "responses": {
           "204": {
             "description": "Test notification sent"
+          },
+          "400": {
+            "description": "Notification channel configuration is incomplete or invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Notification channel not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10956,6 +11016,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid catalog query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10994,6 +11064,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CatalogImportResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid catalog import request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -12219,6 +12299,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/QualitySyncSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid quality sync settings payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -15611,8 +15701,16 @@
             "description": "Download backup JSON file",
             "content": {
               "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup filename",
+            "content": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }

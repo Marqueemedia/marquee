@@ -10696,6 +10696,24 @@ export interface operations {
                     "application/json": components["schemas"]["BlocklistEntryResponse"];
                 };
             };
+            /** @description Invalid blocklist entry */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Referenced media item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     clear_blocklist: {
@@ -14076,6 +14094,15 @@ export interface operations {
                     "application/json": components["schemas"]["HygienePolicy"];
                 };
             };
+            /** @description Invalid hygiene policy payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     import_file: {
@@ -15026,6 +15053,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Notification channel configuration is incomplete or invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_notification: {
@@ -15117,6 +15153,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Notification channel configuration is incomplete or invalid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Notification channel not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
         };
     };
@@ -15337,6 +15391,15 @@ export interface operations {
                     "application/json": components["schemas"]["CatalogProfileEntryResponse"][];
                 };
             };
+            /** @description Invalid catalog query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     import_catalog: {
@@ -15359,6 +15422,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CatalogImportResponse"];
+                };
+            };
+            /** @description Invalid catalog import request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -16072,6 +16144,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QualitySyncSettingsResponse"];
+                };
+            };
+            /** @description Invalid quality sync settings payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -18221,7 +18302,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": string;
+                    "application/json": unknown;
+                };
+            };
+            /** @description Invalid backup filename */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Not found */

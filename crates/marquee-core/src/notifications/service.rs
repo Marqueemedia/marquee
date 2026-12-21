@@ -33,7 +33,7 @@ use super::types::{
 use super::validation::{
     notification_url_origin_changed, preserves_any_stored_channel_credentials,
     preserves_stored_channel_credentials, redact_display_url, resolve_effective_public_config,
-    url_contains_secrets, validate_channel_input,
+    url_contains_secrets, validate_channel_input, validate_channel_ready_for_delivery,
 };
 
 const NOTIFICATION_SECRET_AAD: &[u8] = b"marquee:notification_channel:secret_config";
@@ -487,6 +487,11 @@ impl NotificationService {
             .one(self.db.read().conn())
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("Notification channel {id} not found")))?;
+        let channel_type = NotificationChannelType::from_str(&row.channel_type)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e.to_string())))?;
+        let public_config = self.decrypt_public_config_for_id(row.id, &row.config_json)?;
+        let secret_config = self.decrypt_secrets_for_id(row.id, row.secret_config_enc.as_deref())?;
+        validate_channel_ready_for_delivery(channel_type, &public_config, &secret_config)?;
         let payload = NotificationPayload::new(
             NotificationEvent::Test,
             "Marquee Test Notification",
@@ -561,6 +566,8 @@ impl NotificationService {
         } else {
             (input.config, input.secrets.unwrap_or_default())
         };
+
+        validate_channel_ready_for_delivery(input.channel_type, &effective_config, &secret_config)?;
 
         let channel = build_notification_channel(
             self.http.clone(),

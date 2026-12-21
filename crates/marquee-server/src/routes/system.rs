@@ -651,7 +651,8 @@ pub struct RestoreBackupUploadBody {
     params(("filename" = String, Path, description = "Backup snapshot filename")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Download backup JSON file", content_type = "application/json", body = String),
+        (status = 200, description = "Download backup JSON file", content_type = "application/json", body = Value),
+        (status = 400, description = "Invalid backup filename", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
 )]

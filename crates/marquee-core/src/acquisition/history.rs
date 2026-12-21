@@ -76,6 +76,17 @@ impl AcquisitionService {
                 let indexer_name = clean_opt(input.indexer_name.clone(), 128);
                 let download_id = clean_opt(input.download_id.clone(), 255);
                 Box::pin(async move {
+                    if let Some(media_id) = input.media_item_id
+                        && media_items::Entity::find_by_id(media_id.as_i64())
+                            .one(tx)
+                            .await?
+                            .is_none()
+                    {
+                        return Err(CoreError::NotFound(format!(
+                            "Media item {} not found",
+                            media_id.as_i64()
+                        )));
+                    }
                     download_blocklist::ActiveModel {
                         media_item_id: Set(input.media_item_id.map(MediaItemId::as_i64)),
                         indexer_name: Set(indexer_name),

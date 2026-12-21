@@ -1147,3 +1147,178 @@ async fn tvdb_only_rematch_and_sonarr_v3_lookup_add() {
     assert_eq!(added_json["tvdbId"], 81189);
     assert_eq!(added_json["title"], "Breaking Bad");
 }
+
+#[tokio::test]
+async fn schemathesis_regression_guards() {
+    let (_dir, _rt, app) = test_env().await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin cookie");
+    let hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // 1. POST /api/v1/downloads/blocklist with nonexistent media_item_id returns 404 (not 500 FK error)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "usenet",
+            "reason": "corrupt archive",
+            "release_title": "Test.Release.2026.1080p",
+            "media_item_id": "999999"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+    assert_eq!(body["code"], "not_found");
+
+    // Without media_item_id still succeeds with 201 Created
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/downloads/blocklist",
+        &hdrs,
+        Some(json!({
+            "protocol": "usenet",
+            "reason": "corrupt archive",
+            "release_title": "Test.Release.2026.1080p"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={body}");
+
+    // 2. Quality catalog endpoints reject invalid kind / repo_url / branch / media_type with 400 (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/quality/catalog",
+        &hdrs,
+        Some(json!({
+            "kind": "",
+            "repo_url": "",
+            "branch": "",
+            "media_type": ""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/quality/catalog/import",
+        &hdrs,
+        Some(json!({
+            "kind": "invalid_kind",
+            "repo_url": "https://github.com/TRaSH-Guides/Guides",
+            "branch": "master",
+            "media_type": "movie",
+            "selected_urls": ["https://example.invalid/profile.json"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    // 3. Notification test endpoints reject missing required delivery config with 400 (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        &hdrs,
+        Some(json!({
+            "name": "Incomplete ntfy",
+            "channel_type": "ntfy"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    let (st, _, _, created_notif) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &hdrs,
+        Some(json!({
+            "name": "Draft Discord",
+            "channel_type": "discord"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body={created_notif}");
+    let notif_id = created_notif["id"].as_str().unwrap();
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/notifications/{notif_id}/test"),
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "validation_error");
+
+    // 4. PUT /media-management/hygiene and PUT /quality/sync-settings reject JSON arrays ([]) with 400
+    let (st, _, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/media-management/hygiene",
+        &hdrs,
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "bad_request");
+
+    let (st, _, _, body) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/quality/sync-settings",
+        &hdrs,
+        Some(json!([])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+    assert_eq!(body["code"], "bad_request");
+
+    // Valid JSON objects still succeed with 200 OK
+    let (st, _, _, _) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/quality/sync-settings",
+        &hdrs,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. OpenAPI schema for backup download is not a JSON string (accepts the streamed JSON object)
+    let (st, _, _, spec) = send(&app, Method::GET, "/api/v1/openapi.json", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let dl_schema =
+        &spec["paths"]["/api/v1/system/backups/{filename}/download"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+    assert_ne!(
+        dl_schema.get("type").and_then(|v| v.as_str()),
+        Some("string"),
+        "backup download response schema should not declare string: {dl_schema}"
+    );
+}

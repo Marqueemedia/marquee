@@ -4,6 +4,7 @@
 //! binding, and redacted URL round-trip detection when editing existing notification channels.
 //! Does *not* own DB access (`service.rs`) or outbound HTTP delivery (`marquee-integrations`).
 
+use marquee_domain::NotificationChannelType;
 use marquee_integrations::http::{redact_url_secrets, same_url_origin};
 use marquee_integrations::notifications::{
     ChannelPublicConfig, ChannelSecretConfig, notification_channel_capabilities,
@@ -88,6 +89,101 @@ pub(super) fn validate_channel_input(
         ));
     }
     Ok(name)
+}
+
+/// Verifies that all delivery-required fields for `channel_type` are populated and well-formed
+/// before attempting a live test notification (preventing misconfigured channels from returning
+/// `503 Service Unavailable`).
+pub(super) fn validate_channel_ready_for_delivery(
+    channel_type: NotificationChannelType,
+    config: &ChannelPublicConfig,
+    secrets: &ChannelSecretConfig,
+) -> Result<(), CoreError> {
+    let caps = notification_channel_capabilities(channel_type);
+
+    if caps.requires_url {
+        let Some(url) = config.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let msg = match channel_type {
+                NotificationChannelType::Ntfy => "ntfy topic URL is required",
+                NotificationChannelType::Gotify => "Gotify server URL is required",
+                _ => "Webhook URL is required",
+            };
+            return Err(CoreError::validation(msg, Some("config.url")));
+        };
+        validate_webhook_url(url, "config.url", false)?;
+    }
+
+    if caps.requires_webhook_url_secret {
+        let Some(wh) = secrets
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            let msg = match channel_type {
+                NotificationChannelType::Discord => "Discord webhook URL is required",
+                _ => "Webhook URL secret is required",
+            };
+            return Err(CoreError::validation(msg, Some("secrets.webhook_url")));
+        };
+        validate_webhook_url(wh, "secrets.webhook_url", false)?;
+    }
+
+    if caps.requires_token {
+        let Some(token) = secrets
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            let msg = match channel_type {
+                NotificationChannelType::Gotify => "Gotify app token is required",
+                NotificationChannelType::Pushover => "Pushover API token is required",
+                NotificationChannelType::Telegram => "Telegram bot token is required",
+                _ => "API token is required",
+            };
+            return Err(CoreError::validation(msg, Some("secrets.token")));
+        };
+        if channel_type == NotificationChannelType::Telegram
+            && (token.contains("..")
+                || token.chars().any(|c| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '/' | '\\')
+                }))
+        {
+            return Err(CoreError::validation(
+                "Telegram bot token contains invalid URL characters",
+                Some("secrets.token"),
+            ));
+        }
+    }
+
+    if caps.requires_chat_id
+        && config
+            .chat_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(CoreError::validation(
+            "Telegram chat ID is required",
+            Some("config.chat_id"),
+        ));
+    }
+
+    if caps.requires_user_key
+        && secrets
+            .user_key
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(CoreError::validation(
+            "Pushover user key is required",
+            Some("secrets.user_key"),
+        ));
+    }
+
+    Ok(())
 }
 
 pub(super) fn notification_url_origin_changed(

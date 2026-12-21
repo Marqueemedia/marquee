@@ -6,6 +6,7 @@
 
 pub mod docs_ui;
 pub mod error;
+pub mod extractors;
 pub mod logging;
 pub mod middleware;
 pub mod proxy;
