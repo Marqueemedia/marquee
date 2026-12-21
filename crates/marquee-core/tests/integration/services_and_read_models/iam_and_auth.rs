@@ -529,10 +529,14 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
         marquee_core::CoreError::Validation { .. }
     ));
 
-    // AUD-B6-002: Jellyfin media server created with per-row AAD decrypts cleanly in list_jellyfin_auth_users.
+    // AUD-B6-002: Jellyfin media server created with per-row AAD decrypts cleanly in list_jellyfin_auth_users
+    // using the modern Jellyfin 10.11/12+ Authorization: MediaBrowser header.
     Mock::given(method("GET"))
         .and(path("/Users"))
-        .and(wiremock::matchers::header("X-Emby-Token", "jf-row-aad-secret"))
+        .and(wiremock::matchers::header_regex(
+            "Authorization",
+            r#"^MediaBrowser .*Token="jf-row-aad-secret""#,
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             {
                 "Id": "jf-user-1",

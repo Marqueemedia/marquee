@@ -21,13 +21,8 @@ use marquee_db::entities::{
     job_schedules, roles, user_calendar_tokens, user_roles, users,
 };
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
-use marquee_integrations::http::{
-    HttpClientFactory, is_ssrf_blocked_error, redact_urls_in_text, same_url_origin,
-    validate_base_url,
-};
-use marquee_integrations::resilience::{
-    HttpResilience, is_permanent_http_status, parse_rate_limit_retry_after,
-};
+use marquee_integrations::http::{HttpClientFactory, same_url_origin, validate_base_url};
+use marquee_integrations::resilience::HttpResilience;
 
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
@@ -1218,52 +1213,28 @@ impl OutboxHandler for CrossSeedOutboxHandler {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let body = build_cross_seed_payload(payload);
-
-        let client = self
-            .http
-            .get_or_build_no_redirects(false, None)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed building Cross-Seed HTTP client: {e}"))?;
-        let mut req = client
-            .post(&validated_url)
-            .timeout(std::time::Duration::from_secs(10))
-            .json(&body);
-        if let Some(key) = secrets
+        let api_key = secrets
             .cross_seed_api_key
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            req = req.header("X-Api-Key", key);
-        }
+            .filter(|s| !s.is_empty());
 
-        let send_res = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(OutboxDispatchError::transient("Cross-Seed dispatch cancelled", None).into());
-            }
-            r = req.send() => r,
-        };
-        let res = send_res.map_err(|e| {
-            let clean = e.without_url();
-            let msg = format!(
-                "Cross-Seed webhook request failed: {}",
-                redact_urls_in_text(&clean.to_string())
-            );
-            if is_ssrf_blocked_error(&clean) {
-                anyhow::Error::new(OutboxDispatchError::permanent(msg))
+        marquee_integrations::send_cross_seed_webhook(
+            &self.http,
+            &validated_url,
+            api_key,
+            false,
+            &body,
+            cancel,
+        )
+        .await
+        .map_err(|err| {
+            if err.permanent {
+                anyhow::Error::new(OutboxDispatchError::permanent(err.message))
             } else {
-                anyhow::Error::new(OutboxDispatchError::transient(msg, None))
+                anyhow::Error::new(OutboxDispatchError::transient(err.message, err.retry_after))
             }
         })?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let msg = format!("Cross-Seed webhook returned HTTP {status}");
-            if is_permanent_http_status(status) {
-                return Err(OutboxDispatchError::permanent(msg).into());
-            }
-            let retry_after = parse_rate_limit_retry_after(res.headers());
-            return Err(OutboxDispatchError::transient(msg, retry_after).into());
-        }
         tracing::info!(path, "dispatched Cross-Seed webhook");
         Ok(())
     }

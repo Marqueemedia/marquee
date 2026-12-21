@@ -191,7 +191,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/media-servers',
         labelKey: 'nav.settingsPages.mediaServers.label',
         descKey: 'nav.settingsPages.mediaServers.desc',
-        keywords: ['plex', 'jellyfin', 'emby', 'media servers', 'refresh'],
+        keywords: ['plex', 'jellyfin', 'emby', 'silo', 'media servers', 'refresh'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/media-servers'],
       },

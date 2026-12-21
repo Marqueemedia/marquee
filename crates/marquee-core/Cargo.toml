@@ -23,7 +23,6 @@ hex.workspace = true
 jsonwebtoken.workspace = true
 moka.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 sea-orm.workspace = true
 secrecy.workspace = true
 serde.workspace = true

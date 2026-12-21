@@ -206,6 +206,7 @@ define_str_enum!(MediaServerType, "media_server_type" {
     Plex => "plex",
     Jellyfin => "jellyfin",
     Emby => "emby",
+    Silo => "silo",
 });
 
 define_str_enum!(NotificationChannelType, "notification_channel_type" {
@@ -517,7 +518,12 @@ mod tests {
             ActivityEventType::Relocated,
             ActivityEventType::Deleted,
         ]);
-        assert_roundtrip(&[MediaServerType::Plex, MediaServerType::Jellyfin, MediaServerType::Emby]);
+        assert_roundtrip(&[
+            MediaServerType::Plex,
+            MediaServerType::Jellyfin,
+            MediaServerType::Emby,
+            MediaServerType::Silo,
+        ]);
         assert_roundtrip(&[
             NotificationChannelType::Discord,
             NotificationChannelType::Ntfy,

@@ -237,7 +237,8 @@ impl AppRuntime {
         )
         .with_data_dir(data_dir.clone());
         let media_servers =
-            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone());
+            MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
+                .with_config_store(config_store.clone());
         let notifications =
             NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
         let system = SystemService::new(

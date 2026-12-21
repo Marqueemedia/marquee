@@ -22,12 +22,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::JwkSet;
 use moka::future::Cache;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
 
-use marquee_db::{DbPools, entities::settings as settings_entity};
+use marquee_db::DbPools;
+use marquee_integrations::auth_providers::OidcHttpClient;
 use marquee_integrations::http::HttpClientFactory;
 
 use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
@@ -44,7 +43,6 @@ use self::oidc::PendingOidcState;
 use self::plex::{PendingPlexLinkPin, PendingPlexLoginPin};
 
 const DEFAULT_PLEX_API_BASE: &str = "https://plex.tv";
-const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
 pub(super) const MAX_SUBJECT_LEN: usize = 255;
 
@@ -183,13 +181,13 @@ pub struct ExternalAuthService {
     auth: AuthService,
     settings: SettingsService,
     http: HttpClientFactory,
+    oidc_http: OidcHttpClient,
     config_store: Option<ConfigStore>,
     media_servers: Option<MediaServerService>,
     oidc_states: Cache<String, PendingOidcState>,
     jwks_cache: Cache<String, JwkSet>,
     plex_pins: Cache<i64, PendingPlexLoginPin>,
     plex_link_pins: Cache<i64, PendingPlexLinkPin>,
-    instance_client_id_cache: Cache<(), String>,
     plex_api_base: String,
     identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
 }
@@ -202,12 +200,14 @@ impl ExternalAuthService {
         settings: SettingsService,
         http: HttpClientFactory,
     ) -> Self {
+        let oidc_http = OidcHttpClient::new(http.clone());
         Self {
             db,
             secret_key,
             auth,
             settings,
             http,
+            oidc_http,
             config_store: None,
             media_servers: None,
             oidc_states: Cache::builder()
@@ -225,10 +225,6 @@ impl ExternalAuthService {
             plex_link_pins: Cache::builder()
                 .max_capacity(500)
                 .time_to_live(Duration::from_secs(600))
-                .build(),
-            instance_client_id_cache: Cache::builder()
-                .max_capacity(1)
-                .time_to_live(Duration::from_secs(300))
                 .build(),
             plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
             identity_hooks: Vec::new(),
@@ -256,10 +252,11 @@ impl ExternalAuthService {
         self
     }
 
-    /// Flushes in-flight OIDC state tokens and cached JWKS keys (invoked when auth settings change).
+    /// Flushes in-flight OIDC state tokens, discovery cache, and cached JWKS keys (invoked when auth settings change).
     pub async fn clear_oidc_caches(&self) {
         self.oidc_states.invalidate_all();
         self.jwks_cache.invalidate_all();
+        self.oidc_http.clear_discovery_cache();
         self.oidc_states.run_pending_tasks().await;
         self.jwks_cache.run_pending_tasks().await;
     }
@@ -267,85 +264,11 @@ impl ExternalAuthService {
     /// Returns a stable, DB-persisted client/device identifier for this Marquee instance
     /// (used for Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId`).
     pub(crate) async fn instance_client_id(&self) -> Result<String, CoreError> {
-        if let Some(cached) = self.instance_client_id_cache.get(&()).await {
-            return Ok(cached);
-        }
-        if let Some(row) = settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
-            .one(self.db.read().conn())
-            .await?
-        {
-            let trimmed = row.value_text.trim();
-            if !trimmed.is_empty() {
-                let id = trimmed.to_string();
-                self.instance_client_id_cache.insert((), id.clone()).await;
-                return Ok(id);
-            }
-        }
-
-        let generated = format!("marquee-auth-{}", Uuid::new_v4());
-        let now = Utc::now().fixed_offset();
-        let stored = self
-            .db
-            .write_tx(|tx| {
-                let generated = generated.clone();
-                Box::pin(async move {
-                    if let Some(row) =
-                        settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
-                            .one(tx)
-                            .await?
-                    {
-                        let trimmed = row.value_text.trim();
-                        if !trimmed.is_empty() {
-                            return Ok::<String, CoreError>(trimmed.to_string());
-                        }
-                        let mut active: settings_entity::ActiveModel = row.into();
-                        active.value_text = Set(generated.clone());
-                        active.updated_at = Set(now);
-                        active.update(tx).await?;
-                        return Ok(generated);
-                    }
-
-                    match settings_entity::Entity::insert(settings_entity::ActiveModel {
-                        key: Set(INSTANCE_CLIENT_ID_SETTING_KEY.to_string()),
-                        schema_version: Set(1),
-                        value_text: Set(generated.clone()),
-                        encrypted: Set(false),
-                        updated_at: Set(now),
-                    })
-                    .on_conflict(
-                        sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
-                            .do_nothing()
-                            .to_owned(),
-                    )
-                    .exec(tx)
-                    .await
-                    {
-                        Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-                        Err(err) => return Err(CoreError::from(err)),
-                    }
-
-                    if let Some(row) =
-                        settings_entity::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
-                            .one(tx)
-                            .await?
-                    {
-                        let trimmed = row.value_text.trim();
-                        if !trimmed.is_empty() {
-                            return Ok(trimmed.to_string());
-                        }
-                    }
-                    Ok(generated)
-                })
-            })
-            .await?;
-
-        if let Some(ref store) = self.config_store {
-            store.invalidate_all();
-        }
-        self.instance_client_id_cache
-            .insert((), stored.clone())
-            .await;
-        Ok(stored)
+        crate::config_store::get_or_create_instance_client_id_db(
+            &self.db,
+            self.config_store.as_ref(),
+        )
+        .await
     }
 
     pub(super) async fn record_login_failure(

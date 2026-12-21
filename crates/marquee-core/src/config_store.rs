@@ -4,15 +4,20 @@ use std::time::Duration;
 
 use chrono::Utc;
 use moka::future::Cache;
-use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
+use sea_orm::{ActiveModelTrait, EntityTrait, Set, sea_query::OnConflict};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use marquee_db::{DbPools, entities::settings};
 
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
+
+/// Canonical `settings` key storing this Marquee instance's stable client/device identifier
+/// (shared across Plex `X-Plex-Client-Identifier` and Jellyfin/Emby `DeviceId` headers).
+pub const INSTANCE_CLIENT_ID_SETTING_KEY: &str = "auth.plex_client_id";
 
 #[derive(Clone, Debug)]
 struct CachedSetting {
@@ -298,6 +303,18 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Returns this instance's persistent client/device identifier (`auth.plex_client_id`),
+    /// creating and persisting one race-safely on first access.
+    pub async fn get_or_create_instance_client_id(&self) -> Result<String, CoreError> {
+        if let Some(raw) = self.get_raw(INSTANCE_CLIENT_ID_SETTING_KEY).await? {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+        get_or_create_instance_client_id_db(&self.db, Some(self)).await
+    }
+
     pub async fn delete(&self, key: &str) -> Result<(), CoreError> {
         let key_owned = key.to_string();
         self.db
@@ -488,4 +505,89 @@ impl ConfigStore {
         self.cache.invalidate(key).await;
         Ok(())
     }
+}
+
+/// Returns this instance's persistent client/device identifier (`auth.plex_client_id`),
+/// using `config_store`'s cache when available and falling back to a direct DB lookup/upsert
+/// for standalone unit/integration tests that do not construct a `ConfigStore`.
+pub(crate) async fn get_or_create_instance_client_id_db(
+    db: &DbPools,
+    config_store: Option<&ConfigStore>,
+) -> Result<String, CoreError> {
+    if let Some(store) = config_store
+        && let Some(raw) = store.get_raw(INSTANCE_CLIENT_ID_SETTING_KEY).await?
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    } else if config_store.is_none()
+        && let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+            .one(db.read().conn())
+            .await?
+    {
+        let trimmed = row.value_text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let generated = format!("marquee-auth-{}", Uuid::new_v4());
+    let now = Utc::now().fixed_offset();
+    let stored = db
+        .write_tx(|tx| {
+            let generated = generated.clone();
+            Box::pin(async move {
+                if let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+                    .one(tx)
+                    .await?
+                {
+                    let trimmed = row.value_text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok::<String, CoreError>(trimmed.to_string());
+                    }
+                    let mut active: settings::ActiveModel = row.into();
+                    active.value_text = Set(generated.clone());
+                    active.updated_at = Set(now);
+                    active.update(tx).await?;
+                    return Ok(generated);
+                }
+
+                match settings::Entity::insert(settings::ActiveModel {
+                    key: Set(INSTANCE_CLIENT_ID_SETTING_KEY.to_string()),
+                    schema_version: Set(1),
+                    value_text: Set(generated.clone()),
+                    encrypted: Set(false),
+                    updated_at: Set(now),
+                })
+                .on_conflict(
+                    OnConflict::column(settings::Column::Key)
+                        .do_nothing()
+                        .to_owned(),
+                )
+                .exec(tx)
+                .await
+                {
+                    Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
+                    Err(err) => return Err(CoreError::from(err)),
+                }
+
+                if let Some(row) = settings::Entity::find_by_id(INSTANCE_CLIENT_ID_SETTING_KEY)
+                    .one(tx)
+                    .await?
+                {
+                    let trimmed = row.value_text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+                Ok(generated)
+            })
+        })
+        .await?;
+
+    if let Some(store) = config_store {
+        store.invalidate_key(INSTANCE_CLIENT_ID_SETTING_KEY).await;
+    }
+    Ok(stored)
 }

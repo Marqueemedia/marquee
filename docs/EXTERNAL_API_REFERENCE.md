@@ -2,7 +2,7 @@
 
 > **Purpose:** Single local reference for every external HTTP/RPC API Marquee v2 calls. For each API, this catalog records official documentation links, **Current Usage** (exact endpoints, auth, caching/resilience, and known gaps), **Possible Future Usage**, and **Never Use** (deprecated, retired, unsafe, or invariant-violating endpoints/patterns).
 >
-> **Last audited:** 2026-12-20
+> **Last audited:** 2026-12-21 (Step 3 pluggable target frameworks, Silo `/api/v2/` adapter, Jellyfin `Authorization: MediaBrowser`, unified Plex + OIDC + Cross-Seed extraction)
 
 ---
 
@@ -10,15 +10,15 @@
 
 | Category | Service | Official Docs / Spec | Primary Code | Resilience / Cache | Priority Fixes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Media Server** | Plex (PMS / Plex.tv / Discover) | https://developer.plex.tv/pms/ | `marquee-integrations/src/media_servers/{client,plex_discovery,plex_watchlist}.rs`, `marquee-core/src/external_auth/plex.rs` | Partial (`PlexSectionCache`, Watchlist `HttpResilience`) | Unify `X-Plex-Client-Identifier`, handle `Delete`, guard `/api/users` & >2k watchlist pruning |
-| **Media Server / Auth** | Jellyfin / Emby | https://github.com/jellyfin/jellyfin-sdk-typescript · https://dev.emby.media/reference/rest-api/index.html | `marquee-integrations/src/media_servers/client.rs`, `marquee-core/src/external_auth/{jellyfin,discovery}.rs` | Outbox retries on refresh; none on auth | Migrate `X-Emby-Token` / `X-Emby-Authorization` → `Authorization: MediaBrowser ...` (Jellyfin 10.11/12+) |
-| **Media Server (Planned)** | Silo Media Server | https://github.com/Silo-Server/silo-server · `{base}/api/v2/docs` · `contracts/api/v2/openapi.json` | *Not yet implemented* (inbound `silo-plugin-autoscan-arr` works via `marquee-arr-v3`) | Planned (`HttpResilience` + outbox) | Build native `/api/v2/` adapter with `sa_` API key (`X-API-Key` / `Bearer`) instead of relying on Jellyfin compat port |
-| **External Auth** | OpenID Connect (OIDC) | https://openid.net/specs/openid-connect-core-1_0.html · https://openid.net/specs/openid-connect-discovery-1_0.html | `marquee-core/src/external_auth/oidc.rs` | `jwks_cache` (15m), `oidc_states` (10m); no `HttpResilience` | Support `client_secret_basic`, cache discovery doc, fallback to `id_token` if userinfo fails |
+| **Media Server** | Plex (PMS / Plex.tv / Discover) | https://developer.plex.tv/pms/ | `marquee-integrations/src/media_servers/plex/{mod,cloud,watchlist}.rs`, `marquee-core/src/external_auth/plex.rs` | `MediaServerSectionCache` (60s), Watchlist `HttpResilience` | Unified persistent `X-Plex-Client-Identifier`, `Delete` parent-dir refresh, `machineIdentifier`, `includeIPv6=1`, local HTTPS ranking (**done in Step 3**); watchlist >2k truncation guard tracked for Step 4 |
+| **Media Server / Auth** | Jellyfin / Emby | https://github.com/jellyfin/jellyfin-sdk-typescript · https://dev.emby.media/reference/rest-api/index.html | `marquee-integrations/src/media_servers/jellyfin.rs`, `marquee-core/src/external_auth/{jellyfin,discovery}.rs` | Outbox retries on refresh; pooled no-redirect client on auth | Migrated to `Authorization: MediaBrowser ...` (Jellyfin 10.11/12+ & Emby) (**done in Step 3**) |
+| **Media Server** | Silo Media Server | https://github.com/Silo-Server/silo-server · `{base}/api/v2/docs` · `contracts/api/v2/openapi.json` | `marquee-integrations/src/media_servers/silo.rs`, `marquee-core/src/media_servers.rs` | `MediaServerSectionCache` (60s) + Outbox retries + `Retry-After` | Native `/api/v2/` adapter (`X-API-Key: sa_...`, `/api/v1/health`, `/api/v2/libraries/{capabilities,roots}`, `POST /api/v2/libraries/{id}/refresh-metadata` `mode: "quick"` + `202 Accepted`) (**done in Step 3**) |
+| **External Auth** | OpenID Connect (OIDC) | https://openid.net/specs/openid-connect-core-1_0.html · https://openid.net/specs/openid-connect-discovery-1_0.html | `marquee-integrations/src/auth_providers/oidc.rs`, `marquee-core/src/external_auth/oidc.rs` | `discovery_cache` (15m), `jwks_cache` (15m), `oidc_states` (10m) | `client_secret_basic` + `client_secret_post`, discovery TTL cache, safe `id_token` fallback on transient `userinfo` errors (**done in Step 3**) |
 | **Metadata** | TMDB v3 / v4 | https://developer.themoviedb.org/docs/getting-started | `marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs` | `HttpResilience` (25 RPS) | Validate JSON body in `test_connection` |
 | **Metadata** | TheTVDB v4 | https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4 | `marquee-integrations/src/metadata/tvdb.rs` | `HttpResilience` (15 RPS), JWT session cache | Optionally pass `?meta=translations` on `/extended` |
 | **Metadata** | TVMaze | https://www.tvmaze.com/api | `marquee-integrations/src/metadata/tvmaze.rs` | `HttpResilience` (5 RPS), manual SSRF redirects | Add `?specials=1` if specials needed; parse JSON in `test_connection` |
 | **Metadata** | IMDb Non-Commercial Datasets | https://developer.imdb.com/non-commercial-datasets/ | `marquee-integrations/src/metadata/imdb.rs` | Optional `HttpResilience`, ETag `304` | Switch from `factory.build` (auto-redirects) to manual SSRF-safe redirects |
-| **Metadata / Lists** | MDBList | https://mdblist.docs.apiary.io/ | `marquee-integrations/src/metadata/mdblist.rs`, `marquee-integrations/src/lists/mod.rs` | `HttpResilience` (1 RPS) | Reuse pooled client (`get_or_build_no_redirects`), fix post-filter pagination offset bug, unify `unified=1` |
+| **Metadata / Lists** | MDBList | https://mdblist.docs.apiary.io/ | `marquee-integrations/src/metadata/mdblist.rs`, `marquee-integrations/src/lists/{mod,mdblist}.rs` | `HttpResilience` (1 RPS) | Fixed post-filter pagination offset bug + extracted pluggable `ImportListProvider` factory (**done in Step 3**); pooled client & `unified=1` tracked for Step 4 |
 | **Metadata (Anime)** | AniList GraphQL | https://anilist.gitbook.io/anilist-apiv2-docs/ | `marquee-integrations/src/metadata/anime/sources.rs` | `HttpResilience` (3 RPS) | Add short-TTL cache for repeated ID/title lookups |
 | **Metadata (Anime)** | Fribb `anime-lists` | https://github.com/Fribb/anime-lists | `marquee-integrations/src/metadata/anime/sources.rs` | `HttpResilience` (5 RPS), ETag `304`, in-memory `FribbIndex` | Preserve `If-None-Match` across safe redirects |
 | **Metadata (Anime)** | TheXEM | https://thexem.info/home/api | `marquee-integrations/src/metadata/anime/sources.rs` | `HttpResilience` (5 RPS) | Add TTL cache for `/map/all` responses |
@@ -32,8 +32,8 @@
 | **Download Client** | Transmission RPC | https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md | `marquee-integrations/src/downloads/transmission.rs` | `X-Transmission-Session-Id` cache (20m) + 1× 409 retry | Plan JSON-RPC 2.0 (`snake_case` + `X-Transmission-Rpc-Version`) for Transmission 4.1+ |
 | **Download Client** | Deluge Web JSON-RPC | https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html | `marquee-integrations/src/downloads/deluge.rs` | `_session_id` cache (20m) + 1× auth retry | Re-run `web.connected`/`web.connect` if `deluged` restarts while cookie is cached |
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
-| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook | See §6 below | `marquee-integrations/src/notifications/client.rs` | Outbox retries + `Retry-After` | Inspect Telegram `{"ok": false}` body; optional ntfy Basic Auth |
-| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-core/src/settings/mod.rs` | Outbox retries + `Retry-After` | Allow configuring `allow_insecure_tls` or custom CA note |
+| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth (**done in Step 3**) |
+| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/settings/mod.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**); configurable `allow_insecure_tls` optional future enhancement |
 
 ---
 
@@ -61,34 +61,28 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - Plex Media Server OpenAPI: https://developer.plex.tv/pms/
   - Plex.tv OAuth / Account APIs (covered in Plex Developer Portal & community OpenAPI specs such as `plex-api-spec`)
 - **Code Locations:**
-  - `crates/marquee-integrations/src/media_servers/client.rs` (PMS)
-  - `crates/marquee-integrations/src/media_servers/plex_discovery.rs` (Plex.tv PIN, resources, users)
-  - `crates/marquee-integrations/src/media_servers/plex_watchlist.rs` (Plex Discover Watchlist)
-  - `crates/marquee-core/src/external_auth/plex.rs` (Plex OAuth login & account linking)
+  - `crates/marquee-integrations/src/media_servers/plex/mod.rs` (`PlexMediaServerClient`)
+  - `crates/marquee-integrations/src/media_servers/plex/cloud.rs` (`PlexTvClient`, `PlexDiscoveryStore`, PIN, resources, users)
+  - `crates/marquee-integrations/src/media_servers/plex/watchlist.rs` (`PlexWatchlistClient`)
+  - `crates/marquee-core/src/external_auth/plex.rs` (Plex OAuth login & account linking orchestrator)
   - `crates/marquee-core/src/media_servers.rs` & `crates/marquee-core/src/watchlist/plex_sync.rs`
 
 #### Current Usage
 - **PMS (`{base_url}`):**
-  - `GET /` — Server test (`MediaContainer.friendlyName`, `version`).
-  - `GET /library/sections` — List sections & `Location[].path` (60s `PlexSectionCache`).
-  - `GET /library/sections/{id}/refresh?path={scan_dir}` — Targeted partial scan.
+  - `GET /` — Server test (`MediaContainer.friendlyName`, `version`, and `machineIdentifier` persisted to `media_servers.machine_id`); probes unauthenticated `GET /identity` on `401`/`403` for clearer diagnostics.
+  - `GET /library/sections` — List sections & `Location[].path` (60s `MediaServerSectionCache`).
+  - `GET /library/sections/{id}/refresh?path={scan_dir}` — Targeted partial scan; for `MediaServerEvent::Delete`, steps up to the parent directory (bounded by the matched section root) so Plex detects removed folders.
   - `GET /library/sections/all/refresh` — Full refresh / unmatched fallback (5m cooldown).
 - **Plex.tv (`https://plex.tv`):**
-  - `POST /api/v2/pins?strong=true` & `GET /api/v2/pins/{pin_id}?code={code}` — Strong PIN OAuth (duplicated in `plex_discovery.rs` and `external_auth/plex.rs`).
-  - `GET /api/v2/resources?includeHttps=1&includeRelay=1` — Server discovery & login access check.
+  - `POST /api/v2/pins?strong=true` & `GET /api/v2/pins/{pin_id}?code={code}` — Unified strong PIN OAuth inside `PlexTvClient`, sharing the instance's single DB-persisted `auth.plex_client_id` (`ConfigStore::get_or_create_instance_client_id`) and full `X-Plex-*` + `Accept: application/json` headers.
+  - `GET /api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1` — Server discovery & login access check (ranks local `https://` above local `http://`, then remote non-relay, then relay).
   - `GET /api/v2/user` — Authenticated user profile.
-  - `GET /api/users` (XML) — Shared friends + `<Server machineIdentifier>`.
-  - `GET /api/v2/home/users` (JSON) — Plex Home / managed users.
+  - `GET /api/users` (XML) & `GET /api/v2/home/users` (JSON) — Shared friends + Plex Home / managed users with surfaced warning logs on non-2xx/parse errors.
 - **Plex Discover (`https://discover.provider.plex.tv`):**
   - `GET /library/sections/watchlist/all?includeCollections=1&includeExternalMedia=1&X-Plex-Container-Start=...&X-Plex-Container-Size=50` (4 RPS via `HttpResilience`, capped at 40 pages / 2,000 items).
   - `GET /library/metadata/{ratingKey}` — Fallback GUID lookup (up to 100 serial calls per user).
-- **Known Gaps / Fixes Needed:**
-  - Four inconsistent `X-Plex-Client-Identifier` values (including ephemeral UUID on restart in `media_servers.rs:167` that registers a new Plex device every restart).
-  - Missing `X-Plex-Product` / `X-Plex-Version` on several `plex_discovery.rs` calls; missing `Accept: application/json` on PMS refresh calls; missing `X-Plex-Platform` / `X-Plex-Device`.
-  - `refresh_plex` ignores `MediaServerEvent::Delete` (scanning a deleted folder path can miss removals).
-  - `test_plex` discards `machineIdentifier` from `GET /`.
-  - `plex_discovery.rs` ranks local `http://` above local `https://` (`*.plex.direct`), breaking servers with *"Secure connections: Required"*; also omits `includeIPv6=1`.
-  - Watchlist >2,000 items is silently truncated and pruned on sync; `/api/v2/home/users` swallows errors silently.
+- **Remaining Gaps:**
+  - Watchlist >2,000 items truncation guard before pruning (tracked for Step 4).
 
 #### Possible Future Usage
 - `GET /identity` — Unauthenticated reachability + `machineIdentifier` check for better `401` vs offline diagnostics.
@@ -113,21 +107,18 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
   - Jellyfin OpenAPI / SDK: https://github.com/jellyfin/jellyfin-sdk-typescript (live Swagger UI at `{server}/api-docs/swagger/index.html`)
   - Emby REST API Reference: https://dev.emby.media/reference/rest-api/index.html
 - **Code Locations:**
-  - `crates/marquee-integrations/src/media_servers/client.rs:493-664`
-  - `crates/marquee-core/src/external_auth/jellyfin.rs`
-  - `crates/marquee-core/src/external_auth/discovery.rs:575-664`
+  - `crates/marquee-integrations/src/media_servers/jellyfin.rs` (`JellyfinMediaServerClient`, `JellyfinAuthClient`)
+  - `crates/marquee-core/src/external_auth/jellyfin.rs` & `crates/marquee-core/src/external_auth/discovery.rs`
 
 #### Current Usage
-- `GET /System/Info` (`X-Emby-Token`) — Server name & version.
+- All authenticated requests send the modern Jellyfin 10.11/12+ & Emby header `Authorization: MediaBrowser Client="Marquee", Device="Server", DeviceId="<auth.plex_client_id>", Version="<pkg>", Token="<token>"` (never legacy `X-Emby-Token` / `X-Emby-Authorization` or `?api_key=`).
+- `GET /System/Info` — Server name, version, and `Id` (persisted to `media_servers.machine_id`).
 - `GET /System/Info/Public` (unauthenticated) — Auth settings connection test.
-- `GET /Library/VirtualFolders` (`X-Emby-Token`) — List libraries & locations.
-- `POST /Library/Media/Updated` (`X-Emby-Token`) — Targeted path update (`Created`, `Modified`, `Deleted`).
-- `POST /Library/Refresh` (`X-Emby-Token`) — Full library refresh fallback.
-- `POST /Users/AuthenticateByName` (`X-Emby-Authorization: MediaBrowser ...`) — External auth login.
-- `GET /Users` (`X-Emby-Token`) — Admin user discovery.
-- **Known Gaps / Fixes Needed:**
-  - Uses legacy `X-Emby-Token` and `X-Emby-Authorization` headers. Jellyfin 10.11+ deprecates these behind `EnableLegacyAuthorization` and **Jellyfin 12.0+ removes them** in favor of `Authorization: MediaBrowser Token="...", Client="Marquee", Device="Server", DeviceId="...", Version="..."`. (Emby still supports `X-Emby-Token` and `Authorization: MediaBrowser ...`.)
-  - External auth calls in `jellyfin.rs` / `discovery.rs` have no `HttpResilience` or explicit per-request timeout.
+- `GET /Library/VirtualFolders` — List libraries & locations.
+- `POST /Library/Media/Updated` — Targeted path update (`Created`, `Modified`, `Deleted`).
+- `POST /Library/Refresh` — Full library refresh fallback.
+- `POST /Users/AuthenticateByName` — External auth login (`Username` + `Pw`).
+- `GET /Users` — Admin user discovery (`is_administrator`, `is_disabled`).
 
 #### Possible Future Usage
 - `GET /Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds,Path` — Direct Jellyfin/Emby library availability sync.
@@ -141,34 +132,27 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ---
 
-### 3.3 Silo Media Server (Planned Integration)
+### 3.3 Silo Media Server
 - **Official Docs:**
   - Main Repository: https://github.com/Silo-Server/silo-server (`contracts/api/v2/openapi.json`, `docs/libraries-api.md`, `docs/settings-api.md`)
   - Live Interactive Docs (per instance): `{base_url}/api/v2/docs` (raw OpenAPI schema at `{base_url}/api/v2/openapi.json`)
   - Official Arr Autoscan Plugin: https://github.com/Silo-Server/silo-plugin-autoscan-arr
   - Plugin SDK: https://github.com/Silo-Server/silo-plugin-sdk
-- **Code Location:** *Not yet implemented in Marquee v2* (would live in `crates/marquee-integrations/src/media_servers/` as `MediaServerType::Silo`).
+- **Code Locations:**
+  - `crates/marquee-integrations/src/media_servers/silo.rs` (`SiloMediaServerClient` implementing `MediaServerClient` for `MediaServerType::Silo`)
+  - `crates/marquee-core/src/media_servers.rs` & `ui/src/lib/integrationDescriptors.ts`
 
-#### Current Usage
-- **None natively.**
-- **Indirect / Interim Interop:**
-  - Silo's `silo-plugin-autoscan-arr` plugin can poll Marquee's `marquee-arr-v3` bridge (`/api/v3/history`) to trigger targeted Silo rescans on import/rename.
-  - Silo also exposes a Jellyfin-compatibility port (commonly `:8096`), though with notable auth and admin feature limitations (see *Never Use*).
+#### Current Usage (Native `/api/v2/` Adapter)
+- **Auth & Port:** Targets Silo's primary web server port (default `:8090`, never the Jellyfin-compat `:8096` port) with an admin API key (`sa_` prefix) sent via `X-API-Key`.
+- `GET /api/v1/health` — Lightweight unauthenticated liveness/version/name probe (the only supported `/api/v1/` infrastructure route).
+- `GET /api/v2/libraries/capabilities` — Admin auth check & feature detection.
+- `GET /api/v2/libraries/roots?limit=200` — Cursor-paginated (`page.next_cursor` / `page.has_more`) library root discovery cached in `MediaServerSectionCache` (60s TTL).
+- `POST /api/v2/libraries/{id}/refresh-metadata` with `{"mode": "quick"}` — Targeted library refresh (matching longest root prefix after applying path mappings) and full refresh across all roots; treats `202 Accepted` (logging `Location` / `Retry-After`) as success.
 
-#### Possible Future Usage (Native `/api/v2/` Adapter)
-- **Auth & Port:** Target Silo's primary web server port (e.g., `:8090`, **not** the Jellyfin-compat port). Authenticate using an admin API key (`sa_` prefix) via `X-API-Key: sa_...` or `Authorization: Bearer <token>` (plus optional `X-Profile-Id` for profile-scoped endpoints).
-- **Connectivity & Capabilities:**
-  - `GET /api/v1/health` & `GET /api/v1/ready` — Lightweight unauthenticated liveness/readiness probes.
-  - `GET /api/v2/libraries/capabilities` — Admin auth check & feature detection (`realtime_monitoring`, `trickplay`, `ignore_unmatched`).
-- **Library Discovery:**
-  - `GET /api/v2/libraries/roots` — Paginated (`{items, page, total}`, `limit <= 200`, `page.next_cursor`, `q`, `library_id`, `state`) admin list of library root paths and sample file paths (maps cleanly to `RemoteLibraryInfo`).
-  - `GET /api/v2/user/libraries` — Viewer-scoped enabled libraries (excludes admin paths/metadata).
-- **Library Refresh & Async Job Tracking:**
-  - `POST /api/v2/libraries/{id}/refresh-metadata` with `{"mode": "quick"}` — Returns `202 Accepted`, `Retry-After: 5`, and `Location: /api/v2/library-jobs/{job_id}` (Silo enforces a per-library PostgreSQL advisory lock to prevent overlapping refreshes).
-  - `GET /api/v2/library-jobs/{job_id}` — Poll async job status (supports ETag / `If-None-Match` and `Retry-After`).
-- **Diagnostics:**
-  - `GET /api/v2/libraries/realtime-monitoring` (check if `inotify` watcher is already active), `GET /api/v2/libraries/unmatched-items`, `GET /api/v2/libraries/skipped-roots`, `GET /api/v2/libraries/stale-ids`.
-- **External Auth / Users:** Native `/api/v2/` user/auth routes (verify exact schema in `contracts/api/v2/openapi.json` before implementing).
+#### Possible Future Usage
+- `GET /api/v2/library-jobs/{job_id}` — Async job polling honoring `Retry-After` and `ETag` / `If-None-Match`.
+- `GET /api/v2/libraries/realtime-monitoring` (skip redundant refreshes when `inotify` is active), `unmatched-items`, `skipped-roots`, `stale-ids`.
+- Native `/api/v2/` user/auth routes (verify exact schema in `contracts/api/v2/openapi.json` before implementing).
 
 #### Never Use
 - **Legacy `/api/v1/*` functional endpoints** — Frozen/deprecated and many return `410 Gone`; only `/api/v1/health` and `/api/v1/ready` remain supported for infrastructure probes.
@@ -182,18 +166,15 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Official Docs:**
   - OpenID Connect Core 1.0: https://openid.net/specs/openid-connect-core-1_0.html
   - OpenID Connect Discovery 1.0: https://openid.net/specs/openid-connect-discovery-1_0.html
-- **Code Location:** `crates/marquee-core/src/external_auth/oidc.rs`
+- **Code Locations:**
+  - `crates/marquee-integrations/src/auth_providers/oidc.rs` (`OidcHttpClient`)
+  - `crates/marquee-core/src/external_auth/oidc.rs` (PKCE, JWT verification, claim/group-to-role orchestration)
 
 #### Current Usage
-- `GET {issuer}/.well-known/openid-configuration` — Discovery document (HTTPS downgrade + SSRF validated).
-- `POST {token_endpoint}` — Authorization Code + PKCE (`S256`) exchange via `client_secret_post`.
+- `GET {issuer}/.well-known/openid-configuration` — Cached 15m (`discovery_cache`, invalidated on auth settings update), HTTPS downgrade + SSRF validated.
+- `POST {token_endpoint}` — Authorization Code + PKCE (`S256`) exchange supporting both `client_secret_basic` and `client_secret_post` selected from `token_endpoint_auth_methods_supported`.
 - `GET {jwks_uri}` — Cached 15m (`jwks_cache`) with 1× refresh on unknown `kid`.
-- `GET {userinfo_endpoint}` — `Authorization: Bearer <access_token>`.
-- **Known Gaps / Fixes Needed:**
-  - Only supports `client_secret_post`; some IdPs default to `client_secret_basic` (check `token_endpoint_auth_methods_supported`).
-  - Discovery doc is fetched on every `oidc_start` (should cache with TTL).
-  - Non-2xx from `userinfo_endpoint` fails login hard instead of optionally falling back to verified `id_token` claims.
-  - No `HttpResilience` / explicit per-request timeout.
+- `GET {userinfo_endpoint}` — `Authorization: Bearer <access_token>`; fails closed on `401`/`403` and `sub` mismatch, while safely falling back to verified `id_token` claims on transient `5xx`/transport failures.
 
 #### Possible Future Usage
 - `end_session_endpoint` (RP-Initiated Logout) when logging out of Marquee.
@@ -532,22 +513,22 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 7. Notifications & Webhooks
 
-### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/client.rs`)
-All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, and `get_or_build_no_redirects`.
+### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook}.rs`)
+All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, `get_or_build_no_redirects`, declarative `NotificationChannelCapabilities`, and `build_notification_channel(...)`.
 
 | Channel | Official Docs | Current Usage | Possible Future Usage | Never Use |
 | :--- | :--- | :--- | :--- | :--- |
 | **Discord** | https://discord.com/developers/docs/resources/webhook | `POST <webhook_url>` with `embeds[]` (enforcing Discord char limits) & optional `username` | `thread_id` query param for forum/thread channels; `avatar_url` | Posting >10 embeds or >6,000 total embed chars; ignoring `X-RateLimit-Reset-After` / `Retry-After` |
-| **Telegram** | https://core.telegram.org/bots/api | `POST {base}/bot{token}/sendMessage` (`parse_mode: "HTML"`, <=4096 chars) | `message_thread_id` (Topics); `disable_notification` for quiet events; inspect `{"ok": false}` in 2xx responses | `parse_mode: "Markdown"` (legacy v1 breaks easily on underscores); logging full `/bot<token>/` URL |
+| **Telegram** | https://core.telegram.org/bots/api | `POST {base}/bot{token}/sendMessage` (`parse_mode: "HTML"`, <=4096 chars); inspects `{"ok": false}` on HTTP 2xx | `message_thread_id` (Topics); `disable_notification` for quiet events | `parse_mode: "Markdown"` (legacy v1 breaks easily on underscores); logging full `/bot<token>/` URL |
 | **Pushover** | https://pushover.net/api | `POST https://api.pushover.net/1/messages.json` (`priority: -2..=1`) | `url` + `url_title` deep-link back to Marquee; `sound`; `device` targeting | `priority: 2` (emergency) without explicit `retry` (>=30s) and `expire` (<=10800s) — Pushover rejects it with `400` |
 | **Gotify** | https://gotify.net/docs/apidocs | `POST {url}/message` (`X-Gotify-Key` header, `priority: 0..=10`) | `extras.client::display.contentType: "text/markdown"` and `client::notification.click.url` | Passing `?token=` in query string instead of `X-Gotify-Key` header |
-| **ntfy** | https://docs.ntfy.sh/ | `POST {root_url}` JSON (`topic`, `title`, `message`, `tags`, `priority: 1..=5`, optional `Bearer` token) | `click` URL, `actions` buttons, optional HTTP Basic Auth for self-hosted ntfy | Sending non-ASCII raw headers (JSON body avoids this — keep JSON publishing) |
+| **ntfy** | https://docs.ntfy.sh/ | `POST {root_url}` JSON (`topic`, `title`, `message`, `tags`, `priority: 1..=5`, optional `Bearer` token or HTTP `Basic` auth when both `username` & `token` are set) | `click` URL, `actions` buttons | Sending non-ASCII raw headers (JSON body avoids this — keep JSON publishing) |
 | **Generic Webhook** | Internal contract | `POST {url}` JSON `NotificationPayload`, `X-Marquee-Event`, optional `X-Marquee-Signature-256` HMAC-SHA256 | Configurable custom headers (redacted) | Unsigned webhooks on untrusted networks; following redirects on webhook delivery |
 
 ### 7.2 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api
-- **Code Location:** `crates/marquee-core/src/settings/mod.rs:881-998`
-- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler`.
+- **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/settings/mod.rs`
+- **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler` delegating to `send_cross_seed_webhook`.
 - **Known Gaps:** Hardcodes `allow_insecure_tls = false`.
 - **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed; configurable `allow_insecure_tls`.
 - **Never Use:** Passing `apikey` in query string when `X-Api-Key` header is supported (Cross-Seed v6+); calling synchronously inside the import DB transaction.
@@ -556,20 +537,18 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 
 ## 8. Prioritized Remediation Backlog (Summary)
 
-1. **P0 — Breaking / Security / Data-Safety:**
-   - **Jellyfin 10.11/12+:** Migrate `X-Emby-Token` & `X-Emby-Authorization` → `Authorization: MediaBrowser ...`.
-   - **MDBList (`mdblist.rs` & `lists/mod.rs`):** Switch `self.http.build()` → `get_or_build_no_redirects()`, and fix post-filter pagination `offset` bug.
-   - **IMDb (`imdb.rs`):** Replace `factory.build()` auto-redirects with manual SSRF-safe redirects.
-   - **Plex Watchlist (`plex_watchlist.rs` & `plex_sync.rs`):** Detect truncation (>2,000 items) and skip pruning when truncated.
-2. **P1 — Spec Compliance & Reliability:**
-   - **Plex:** Single persisted `X-Plex-Client-Identifier`, unified `PlexTvClient` in `marquee-integrations` with `HttpResilience`, handle `MediaServerEvent::Delete`, capture `machineIdentifier`, add `includeIPv6=1`, surface `/api/users` & `/api/v2/home/users` errors.
-   - **OIDC (`oidc.rs`):** Support `client_secret_basic`, cache discovery doc, and allow `id_token`-only fallback when `userinfo_endpoint` fails.
-   - **Deluge (`deluge.rs`):** Re-check `web.connected` / `web.connect` when a cached session hits a restarted daemon.
-   - **qBittorrent (`qbittorrent.rs`):** Don't overwrite unset share-limit axis with `-2`; pass `sort` on paginated `torrents/info`.
-   - **Prowlarr (`prowlarr.rs`):** Don't fail full indexer sync if `/api/v1/downloadclient` errors.
-   - **GitHub Quality Sync (`fetch.rs`):** Short-circuit on `403` rate limit in `check_or_fetch_github_head_etag`.
+1. **Completed in Step 3:**
+   - **Jellyfin 10.11/12+:** Migrated `X-Emby-Token` & `X-Emby-Authorization` → `Authorization: MediaBrowser ...` (`media_servers/jellyfin.rs`).
+   - **Silo Media Server:** Native `/api/v2/` adapter (`media_servers/silo.rs`) + `MediaServerType::Silo` + `m0020` migration + descriptor-driven UI.
+   - **Plex:** Single persisted `auth.plex_client_id` shared across PMS & external auth, unified `PlexTvClient`, `MediaServerEvent::Delete` parent-dir refresh, `machineIdentifier` persistence, `/identity` 401/403 probe, `includeIPv6=1`, local HTTPS ranking, surfaced `/api/users` & `/api/v2/home/users` logs.
+   - **OIDC (`auth_providers/oidc.rs`):** 15m discovery TTL cache, `client_secret_basic` + `client_secret_post`, safe `id_token` fallback on transient `userinfo` errors.
+   - **Notifications & Import Lists:** Per-target modular frameworks (`notifications/{discord,ntfy,gotify,pushover,telegram,webhook}.rs`, `lists/mdblist.rs`), ntfy Basic Auth, Telegram `{"ok": false}` inspection, MDBList post-filter pagination offset fix, and zero `reqwest` dependency in `marquee-core`.
+2. **Remaining P0/P1 (Tracked for Step 4):**
+   - **MDBList (`metadata/mdblist.rs`):** Switch `self.http.build()` → `get_or_build_no_redirects()`, unify `unified=1`.
+   - **IMDb (`metadata/imdb.rs`):** Replace `factory.build()` auto-redirects with manual SSRF-safe redirects.
+   - **Plex Watchlist (`plex/watchlist.rs` & `plex_sync.rs`):** Detect truncation (>2,000 items) and skip pruning when truncated.
+   - **Deluge / qBittorrent / Prowlarr / GitHub Quality Sync:** `deluge` reconnect on restarted daemon, `qbittorrent` share-limit axis preservation + `sort`, `prowlarr` decoupled `/downloadclient` errors, GitHub `403` rate-limit short-circuit.
 3. **P2 — Performance & Forward Compatibility:**
    - **Transmission 4.1+:** Add `X-Transmission-Rpc-Version` detection and JSON-RPC 2.0 (`snake_case`) support.
    - **Plex:** Coalesce bursty partial scans; test `includeGuids=1` / batched `/library/metadata/{k1},{k2}` on Discover.
    - **MDBList / GitHub / Anime:** Adopt MDBList batch `/tmdb/...` lookup, GitHub `/git/trees?recursive=1`, and TTL caches for AniList/TheXEM.
-   - **Telegram:** Check `{"ok": false}` in 2xx responses.

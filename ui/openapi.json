@@ -18479,7 +18479,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Optional ntfy/Gotify priority (1..5 or 1..10)."
+            "description": "Optional ntfy/Gotify/Pushover priority."
           },
           "url": {
             "type": [
@@ -18493,7 +18493,7 @@
               "string",
               "null"
             ],
-            "description": "Optional Discord display username override."
+            "description": "Optional Discord display username override or ntfy Basic Auth username (when paired with `token`)."
           }
         }
       },
@@ -24549,6 +24549,12 @@
             ],
             "format": "date-time"
           },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -24605,6 +24611,12 @@
               "$ref": "#/components/schemas/RemoteLibraryInfo"
             }
           },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "server_name": {
             "type": "string"
           },
@@ -24618,7 +24630,8 @@
         "enum": [
           "plex",
           "jellyfin",
-          "emby"
+          "emby",
+          "silo"
         ]
       },
       "MediaType": {

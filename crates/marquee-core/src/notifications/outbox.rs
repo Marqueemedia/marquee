@@ -1,0 +1,241 @@
+//! Transactional outbox consumer for `OUTBOX_TOPIC_NOTIFICATION_DISPATCH`.
+//!
+//! Owns [`NotificationOutboxHandler`], translating outbox JSON payloads into
+//! [`NotificationPayload`] instances and handling partial multi-channel failure recovery
+//! (re-enqueueing targeted transient retries and recording permanent dead-letter rows).
+//! Does *not* own channel CRUD or encryption (`service.rs`).
+
+use async_trait::async_trait;
+use chrono::Utc;
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use marquee_db::entities::notification_channels;
+use marquee_integrations::notifications::{NotificationEvent, NotificationPayload};
+
+use crate::error::CoreError;
+use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
+use crate::outbox::{OutboxDispatchError, OutboxHandler};
+
+use super::service::NotificationService;
+use super::types::DetailedNotificationOutcome;
+
+/// Outbox consumer for `OUTBOX_TOPIC_NOTIFICATION_DISPATCH`.
+pub struct NotificationOutboxHandler {
+    service: NotificationService,
+}
+
+impl NotificationOutboxHandler {
+    pub fn new(service: NotificationService) -> Self {
+        Self { service }
+    }
+
+    fn parse_event(raw: &str) -> NotificationEvent {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grab" | "on_grab" => NotificationEvent::Grab,
+            "import" | "on_import" => NotificationEvent::Import,
+            "upgrade" | "on_upgrade" => NotificationEvent::Upgrade,
+            "rename" | "on_rename" => NotificationEvent::Rename,
+            "delete" | "on_delete" => NotificationEvent::Delete,
+            "download_failed" | "on_download_failed" | "failed" => {
+                NotificationEvent::DownloadFailed
+            }
+            "health_issue" | "on_health_issue" => NotificationEvent::HealthIssue,
+            "request_pending" => NotificationEvent::RequestPending,
+            "request_approved" => NotificationEvent::RequestApproved,
+            "request_declined" => NotificationEvent::RequestDeclined,
+            "request_available" => NotificationEvent::RequestAvailable,
+            "test" => NotificationEvent::Test,
+            _ => NotificationEvent::Import,
+        }
+    }
+}
+
+#[async_trait]
+impl OutboxHandler for NotificationOutboxHandler {
+    async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
+        let cancel = CancellationToken::new();
+        self.dispatch_with_cancel(topic, payload, &cancel).await
+    }
+
+    async fn dispatch_with_cancel(
+        &self,
+        topic: &str,
+        payload: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(), anyhow::Error> {
+        if topic != OUTBOX_TOPIC_NOTIFICATION_DISPATCH {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(
+                OutboxDispatchError::transient("Notification dispatch cancelled", None).into(),
+            );
+        }
+        let event_str = payload
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or("import");
+        let event = Self::parse_event(event_str);
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Marquee: {}", event.as_str()));
+        let message = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let release = payload
+                    .get("release_title")
+                    .or_else(|| payload.get("source_title"))
+                    .and_then(Value::as_str);
+                let quality = payload.get("quality").and_then(Value::as_str);
+                match (release, quality) {
+                    (Some(r), Some(q)) => format!("{title} ({q}) — {r}"),
+                    (Some(r), None) => format!("{title} — {r}"),
+                    (None, Some(q)) => format!("{title} ({q})"),
+                    (None, None) => format!("Event '{}' for {title}", event.as_str()),
+                }
+            });
+
+        let notif = NotificationPayload::new(event, title, message, Some(payload.clone()));
+
+        if let Some(cid) = payload.get("channel_id").and_then(Value::as_i64) {
+            let row = notification_channels::Entity::find_by_id(cid)
+                .one(self.service.db.read().conn())
+                .await?;
+            if let Some(row) = row
+                && row.enabled
+                && NotificationService::is_subscribed(&row, event)
+            {
+                let detailed = self
+                    .service
+                    .send_row_detailed(&row, &notif, Some(cancel))
+                    .await;
+                self.service
+                    .persist_delivery_statuses(std::slice::from_ref(&detailed))
+                    .await;
+                if !detailed.outcome.ok {
+                    let msg = format!(
+                        "Notification delivery failed: {}: {}",
+                        detailed.outcome.channel_name,
+                        detailed.outcome.error.as_deref().unwrap_or("unknown error")
+                    );
+                    if detailed.permanent {
+                        return Err(OutboxDispatchError::permanent(msg).into());
+                    }
+                    return Err(OutboxDispatchError::transient(msg, detailed.retry_after).into());
+                }
+            }
+            return Ok(());
+        }
+
+        let detailed = self
+            .service
+            .dispatch_event_detailed(&notif, Some(cancel))
+            .await?;
+        let succeeded = detailed.iter().filter(|d| d.outcome.ok).count();
+        let failed: Vec<&DetailedNotificationOutcome> =
+            detailed.iter().filter(|d| !d.outcome.ok).collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+
+        if succeeded > 0 {
+            let transient_failed_ids: Vec<i64> = failed
+                .iter()
+                .filter(|d| !d.permanent)
+                .map(|d| d.outcome.channel_id.as_i64())
+                .collect();
+            let permanent_failed: Vec<(i64, String)> = failed
+                .iter()
+                .filter(|d| d.permanent)
+                .map(|d| {
+                    (
+                        d.outcome.channel_id.as_i64(),
+                        marquee_integrations::http::redact_secrets_in_text(&format!(
+                            "{}: {}",
+                            d.outcome.channel_name,
+                            d.outcome.error.as_deref().unwrap_or("delivery failed")
+                        )),
+                    )
+                })
+                .collect();
+            if !transient_failed_ids.is_empty() || !permanent_failed.is_empty() {
+                let base_payload = payload.clone();
+                let now = Utc::now().fixed_offset();
+                self.service
+                    .db
+                    .write_tx(|tx| {
+                        let failed_ids = transient_failed_ids.clone();
+                        let perm_failed = permanent_failed.clone();
+                        let base_payload = base_payload.clone();
+                        Box::pin(async move {
+                            for cid in failed_ids {
+                                let mut targeted = base_payload.clone();
+                                if let Some(obj) = targeted.as_object_mut() {
+                                    obj.insert("channel_id".to_string(), Value::from(cid));
+                                }
+                                crate::outbox::OutboxDispatcher::enqueue_in_tx(
+                                    tx,
+                                    crate::outbox::OutboxEventInput {
+                                        topic: OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string(),
+                                        dedup_key: None,
+                                        payload: targeted,
+                                    },
+                                )
+                                .await?;
+                            }
+                            for (cid, err_msg) in perm_failed {
+                                let mut targeted = base_payload.clone();
+                                if let Some(obj) = targeted.as_object_mut() {
+                                    obj.insert("channel_id".to_string(), Value::from(cid));
+                                }
+                                let payload_json = serde_json::to_string(&targeted)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                marquee_db::entities::outbox_events::ActiveModel {
+                                    topic: Set(OUTBOX_TOPIC_NOTIFICATION_DISPATCH.to_string()),
+                                    dedup_key: Set(None),
+                                    payload_json: Set(payload_json),
+                                    state: Set(marquee_domain::OutboxState::Dead
+                                        .as_str()
+                                        .to_string()),
+                                    attempts: Set(1),
+                                    next_attempt_at: Set(now),
+                                    leased_until: Set(None),
+                                    last_error: Set(Some(err_msg)),
+                                    created_at: Set(now),
+                                    ..Default::default()
+                                }
+                                .insert(tx)
+                                .await?;
+                            }
+                            Ok::<(), CoreError>(())
+                        })
+                    })
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let failures: Vec<String> = failed
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}: {}",
+                    d.outcome.channel_name,
+                    d.outcome.error.as_deref().unwrap_or("unknown error")
+                )
+            })
+            .collect();
+        let msg = format!("Notification delivery failed: {}", failures.join("; "));
+        if failed.iter().all(|d| d.permanent) {
+            return Err(OutboxDispatchError::permanent(msg).into());
+        }
+        let max_retry_after = failed.iter().filter_map(|d| d.retry_after).max();
+        Err(OutboxDispatchError::transient(msg, max_retry_after).into())
+    }
+}

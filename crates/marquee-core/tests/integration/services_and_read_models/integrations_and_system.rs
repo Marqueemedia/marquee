@@ -949,3 +949,205 @@ async fn backup_restore_semantic_validation_and_library_root_boundaries() {
         Err(marquee_core::CoreError::Validation { .. })
     ));
 }
+
+#[tokio::test]
+async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
+    use wiremock::matchers::{body_json, header};
+
+    let (runtime, _dir) = boot_runtime().await;
+    let silo_mock = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "ok",
+            "server_name": "Living Room Silo",
+            "version": "2.4.1",
+            "server_id": "silo-node-01"
+        })))
+        .mount(&silo_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/libraries/capabilities"))
+        .and(header("X-API-Key", "sa_admin_step3_secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "realtime_monitoring": true,
+            "trickplay": true
+        })))
+        .mount(&silo_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/libraries/roots"))
+        .and(header("X-API-Key", "sa_admin_step3_secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "library_id": "lib-movies",
+                    "library_name": "Movies",
+                    "media_type": "movie",
+                    "path": "/silo/movies"
+                },
+                {
+                    "library_id": "lib-tv",
+                    "library_name": "TV Shows",
+                    "media_type": "series",
+                    "path": "/silo/tv"
+                }
+            ],
+            "page": { "has_more": false, "next_cursor": null }
+        })))
+        .mount(&silo_mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/libraries/lib-movies/refresh-metadata"))
+        .and(header("X-API-Key", "sa_admin_step3_secret"))
+        .and(body_json(json!({ "mode": "quick" })))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .insert_header("Location", "/api/v2/library-jobs/job-42")
+                .insert_header("Retry-After", "5"),
+        )
+        .expect(1)
+        .mount(&silo_mock)
+        .await;
+
+    // 1. Create Silo target, test connection, and verify persisted metadata & machine_id.
+    let silo = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Silo Primary".to_string(),
+                server_type: MediaServerType::Silo,
+                base_url: silo_mock.uri(),
+                api_token: Some("sa_admin_step3_secret".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![PathMapping {
+                    local_prefix: "/data/movies".to_string(),
+                    remote_prefix: "/silo/movies".to_string(),
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("create Silo media server");
+    assert_eq!(silo.server_type, MediaServerType::Silo);
+    assert!(silo.has_api_token);
+
+    let test_res = runtime
+        .media_servers
+        .test_connection(silo.id)
+        .await
+        .expect("test Silo connection");
+    assert_eq!(test_res.server_name, "Living Room Silo");
+    assert_eq!(test_res.server_version, "2.4.1");
+    assert_eq!(test_res.libraries.len(), 2);
+
+    let persisted = runtime
+        .media_servers
+        .get(silo.id)
+        .await
+        .expect("reload Silo view");
+    assert_eq!(persisted.last_status.as_deref(), Some("ok"));
+    assert_eq!(persisted.server_name.as_deref(), Some("Living Room Silo"));
+    assert_eq!(persisted.server_version.as_deref(), Some("2.4.1"));
+
+    // 2. Dispatch outbox media server refresh and verify Silo receives targeted mode="quick" 202.
+    runtime
+        .db
+        .write_tx(|tx| {
+            Box::pin(async move {
+                OutboxDispatcher::enqueue_in_tx(
+                    tx,
+                    OutboxEventInput {
+                        topic: OUTBOX_TOPIC_MEDIA_SERVER_REFRESH.to_string(),
+                        dedup_key: Some("silo:import:/data/movies/Dune".to_string()),
+                        payload: json!({
+                            "path": "/data/movies/Dune (2021)/Dune.mkv",
+                            "event": "import",
+                        }),
+                    },
+                )
+                .await?;
+                Ok::<(), marquee_core::CoreError>(())
+            })
+        })
+        .await
+        .expect("enqueue Silo refresh outbox event");
+
+    let handler = runtime.default_outbox_handler();
+    let summary = runtime
+        .outbox
+        .process_batch(&*handler)
+        .await
+        .expect("dispatch Silo refresh outbox");
+    assert_eq!(summary.sent, 1);
+    assert_eq!(summary.retried, 0);
+
+    runtime
+        .media_servers
+        .delete(silo.id)
+        .await
+        .expect("delete Silo media server");
+
+    // 3. Verify MediaServerService and ExternalAuthService share ONE persisted auth.plex_client_id.
+    let expected_client_id = runtime
+        .config_store
+        .get_or_create_instance_client_id()
+        .await
+        .expect("get persisted instance client id");
+
+    let plex_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .and(header("X-Plex-Client-Identifier", expected_client_id.as_str()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 9191,
+            "code": "ABCD",
+            "expiresIn": 1800
+        })))
+        .expect(2)
+        .mount(&plex_mock)
+        .await;
+
+    let mut auth_cfg = runtime.settings.get_auth().await.expect("get auth").settings;
+    auth_cfg.plex.enabled = true;
+    runtime
+        .settings
+        .update_auth(marquee_core::UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .expect("enable Plex auth");
+
+    let ms_with_mock = runtime
+        .media_servers
+        .clone()
+        .with_plex_api_base(plex_mock.uri());
+    let ext_with_mock = runtime
+        .external_auth
+        .clone()
+        .with_plex_api_base(plex_mock.uri());
+
+    let disc_pin = ms_with_mock
+        .create_plex_pin("user-1")
+        .await
+        .expect("discovery pin uses shared persisted client_id");
+    assert_eq!(disc_pin.pin_id, 9191);
+
+    let login_pin = ext_with_mock
+        .plex_start()
+        .await
+        .expect("external auth pin uses shared persisted client_id");
+    assert_eq!(login_pin.pin_id, 9191);
+}

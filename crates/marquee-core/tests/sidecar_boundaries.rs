@@ -330,3 +330,47 @@ fn sidecars_never_import_core_auth_rbac_identity_settings_or_schedule_entities()
         violations.join("\n")
     );
 }
+
+#[test]
+fn marquee_core_never_depends_on_or_calls_reqwest() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml"))
+        .expect("read crates/marquee-core/Cargo.toml");
+    let has_reqwest_dep = cargo_toml.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed.starts_with("reqwest ")
+            || trimmed.starts_with("reqwest=")
+            || trimmed.starts_with("reqwest.")
+    });
+    assert!(
+        !has_reqwest_dep,
+        "crates/marquee-core/Cargo.toml must not depend on `reqwest` — keep all outbound HTTP adapters inside `marquee-integrations`"
+    );
+
+    let src_root = manifest_dir.join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(&file).expect("read core rust source");
+        let code = strip_comments(&raw);
+        if contains_module_path(&code, "reqwest::") || contains_module_path(&code, "use reqwest") {
+            violations.push(format!(
+                "{rel}: marquee-core references `reqwest` directly (move HTTP protocol code into marquee-integrations)"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "HTTP layer boundary violations in marquee-core:\n{}",
+        violations.join("\n")
+    );
+}

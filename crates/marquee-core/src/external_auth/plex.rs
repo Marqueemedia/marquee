@@ -12,13 +12,13 @@
 
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-use serde::Deserialize;
+use secrecy::ExposeSecret;
 
 use marquee_db::entities::{sessions, user_identities, users};
 use marquee_domain::UserId;
-use marquee_integrations::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_urls_in_text,
-    reject_cloud_metadata_url,
+use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::media_servers::{
+    PlexPinCreated, PlexTvClient, PlexTvError, PlexUserProfile,
 };
 
 use crate::auth::{
@@ -69,100 +69,20 @@ fn parse_plex_metadata(raw: Option<&str>) -> (Option<String>, Option<String>, bo
     (meta.username, meta.email, meta.token_stale)
 }
 
-#[derive(Deserialize)]
-struct PlexPinResponseBody {
-    id: i64,
-    code: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlexPinPollBody {
-    auth_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlexResource {
-    client_identifier: String,
-    #[serde(default)]
-    provides: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PlexUserProfile {
-    pub(crate) id: i64,
-    pub(crate) username: Option<String>,
-    pub(crate) title: Option<String>,
-    pub(crate) email: Option<String>,
-}
-
-pub(crate) struct PlexPinCreated {
-    pub(crate) id: i64,
-    pub(crate) code: String,
-    pub(crate) auth_url: String,
-}
-
-fn with_plex_headers(
-    req: reqwest::RequestBuilder,
-    client_identifier: &str,
-    auth_token: Option<&str>,
-) -> reqwest::RequestBuilder {
-    let req = req
-        .header("Accept", "application/json")
-        .header("X-Plex-Product", "Marquee")
-        .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
-        .header("X-Plex-Client-Identifier", client_identifier);
-    match auth_token {
-        Some(tok) => req.header("X-Plex-Token", tok),
-        None => req,
-    }
-}
-
-/// Creates a strong Plex OAuth PIN and returns the PIN metadata + `app.plex.tv` auth URL.
+/// Creates a strong Plex OAuth PIN via [`PlexTvClient`].
 /// Shared across Plex login, account linking, and Plex invite redemption.
 pub(crate) async fn create_plex_pin(
     http: &HttpClientFactory,
     base_url: &str,
     client_identifier: &str,
 ) -> Result<PlexPinCreated, CoreError> {
-    reject_cloud_metadata_url(base_url).map_err(|e| CoreError::External(e.to_string()))?;
-    let client = http
-        .get_or_build_no_redirects(false, None)
+    PlexTvClient::new(http.clone(), base_url, client_identifier)
+        .create_pin()
         .await
-        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-    let url = format!("{base_url}/api/v2/pins?strong=true");
-    let res = with_plex_headers(client.post(&url), client_identifier, None)
-        .send()
-        .await
-        .map_err(|e| {
-            CoreError::External(format!("Plex PIN request failed: {}", e.without_url()))
-        })?;
-    if !res.status().is_success() {
-        return Err(CoreError::External(format!(
-            "Plex PIN creation failed (HTTP {})",
-            res.status()
-        )));
-    }
-    let pin: PlexPinResponseBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(|e| CoreError::External(format!("Invalid Plex PIN JSON: {e}")))?;
-
-    let mut qs = url::form_urlencoded::Serializer::new(String::new());
-    qs.append_pair("clientID", client_identifier)
-        .append_pair("code", &pin.code)
-        .append_pair("context[device][product]", "Marquee");
-    let auth_url = format!("https://app.plex.tv/auth#?{}", qs.finish());
-
-    Ok(PlexPinCreated {
-        id: pin.id,
-        code: pin.code,
-        auth_url,
-    })
+        .map_err(|e| CoreError::External(e.to_string()))
 }
 
-/// Polls a pending Plex OAuth PIN and returns `Some(auth_token)` once authorized.
+/// Polls a pending Plex OAuth PIN via [`PlexTvClient`] and returns `Some(auth_token)` once authorized.
 pub(crate) async fn poll_plex_pin(
     http: &HttpClientFactory,
     base_url: &str,
@@ -170,66 +90,33 @@ pub(crate) async fn poll_plex_pin(
     pin_id: i64,
     code: &str,
 ) -> Result<Option<String>, CoreError> {
-    let client = http
-        .get_or_build_no_redirects(false, None)
+    let token = PlexTvClient::new(http.clone(), base_url, client_identifier)
+        .poll_pin(pin_id, code)
         .await
-        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-    let pin_url = format!("{base_url}/api/v2/pins/{pin_id}");
-    let res = with_plex_headers(
-        client.get(&pin_url).query(&[("code", code)]),
-        client_identifier,
-        None,
-    )
-    .send()
-    .await
-    .map_err(|e| CoreError::External(format!("Plex PIN poll failed: {}", e.without_url())))?;
-    if !res.status().is_success() {
-        return Err(CoreError::External(format!(
-            "Plex PIN poll returned HTTP {}",
-            res.status()
-        )));
-    }
-    let poll: PlexPinPollBody = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(|e| CoreError::External(format!("Invalid Plex PIN poll JSON: {e}")))?;
-    Ok(non_empty_trimmed(poll.auth_token.as_deref()).map(str::to_string))
+        .map_err(|e| CoreError::External(e.to_string()))?;
+    Ok(token.map(|s| s.expose_secret().to_string()))
 }
 
-/// Fetches the authenticated Plex account profile from `/api/v2/user`.
+/// Fetches the authenticated Plex account profile via [`PlexTvClient`].
 pub(crate) async fn fetch_plex_user(
     http: &HttpClientFactory,
     base_url: &str,
     client_identifier: &str,
     auth_token: &str,
 ) -> Result<PlexUserProfile, CoreError> {
-    let client = http
-        .get_or_build_no_redirects(false, None)
+    PlexTvClient::new(http.clone(), base_url, client_identifier)
+        .fetch_user(auth_token)
         .await
-        .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-    let user_url = format!("{base_url}/api/v2/user");
-    let ures = with_plex_headers(client.get(&user_url), client_identifier, Some(auth_token))
-        .send()
-        .await
-        .map_err(|e| {
-            CoreError::External(format!("Plex user lookup failed: {}", e.without_url()))
-        })?;
-    if !ures.status().is_success() {
-        return Err(CoreError::Unauthorized(format!(
-            "Plex user endpoint returned HTTP {}",
-            ures.status()
-        )));
-    }
-    read_limited_json(ures, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(|e| CoreError::External(format!("Invalid Plex user JSON: {e}")))
+        .map_err(|e| match e {
+            PlexTvError::Unauthorized(msg) => CoreError::Unauthorized(msg),
+            PlexTvError::Forbidden { message, .. } => CoreError::Forbidden(message),
+            PlexTvError::External(msg) => CoreError::External(msg),
+        })
 }
 
 /// Verifies that the Plex token has access to at least one configured allowed Plex server
-/// (shared across Plex login, Plex account linking when Plex auth is enabled, and Plex invite
-/// redemption). Fails closed when `require_server_access == true` and `allowed_machine_ids` is
-/// empty (FED-05).
+/// via [`PlexTvClient`]. Fails closed when `require_server_access == true` and
+/// `raw_allowed_machine_ids` is empty (FED-05).
 pub(crate) async fn verify_plex_server_access(
     http: &HttpClientFactory,
     base_url: &str,
@@ -238,91 +125,14 @@ pub(crate) async fn verify_plex_server_access(
     require_server_access: bool,
     raw_allowed_machine_ids: &[String],
 ) -> Result<(), (&'static str, CoreError)> {
-    let allowed_machine_ids: Vec<&str> = raw_allowed_machine_ids
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if !require_server_access && allowed_machine_ids.is_empty() {
-        return Ok(());
-    }
-
-    // Fail closed when require_server_access is enabled without any configured server ID (FED-05).
-    if require_server_access && allowed_machine_ids.is_empty() {
-        return Err((
-            "no_allowed_servers_configured",
-            CoreError::Forbidden(
-                "Plex server access verification requires at least one allowed Plex server to be configured in Auth Settings"
-                    .into(),
-            ),
-        ));
-    }
-
-    let client = http
-        .get_or_build_no_redirects(false, None)
+    PlexTvClient::new(http.clone(), base_url, client_identifier)
+        .verify_server_access(auth_token, require_server_access, raw_allowed_machine_ids)
         .await
-        .map_err(|e| {
-            (
-                "http_client_error",
-                CoreError::External(redact_urls_in_text(&e.to_string())),
-            )
-        })?;
-
-    let resources_url = format!("{base_url}/api/v2/resources?includeHttps=1&includeRelay=1");
-    let rres = with_plex_headers(client.get(&resources_url), client_identifier, Some(auth_token))
-        .send()
-        .await
-        .map_err(|e| {
-            (
-                "resources_lookup_failed",
-                CoreError::External(format!("Plex resources lookup failed: {}", e.without_url())),
-            )
-        })?;
-    if !rres.status().is_success() {
-        return Err((
-            "resources_lookup_failed",
-            CoreError::Forbidden(format!(
-                "Unable to verify Plex server access (HTTP {})",
-                rres.status()
-            )),
-        ));
-    }
-    let resources: Vec<PlexResource> = read_limited_json(rres, DEFAULT_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(|e| {
-            (
-                "resources_lookup_failed",
-                CoreError::External(format!("Invalid Plex resources JSON: {e}")),
-            )
-        })?;
-    let server_ids: Vec<&str> = resources
-        .iter()
-        .filter(|r| {
-            r.provides
-                .as_deref()
-                .unwrap_or("")
-                .split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("server"))
+        .map_err(|e| match e {
+            PlexTvError::Forbidden { reason, message } => (reason, CoreError::Forbidden(message)),
+            PlexTvError::Unauthorized(msg) => ("unauthorized", CoreError::Unauthorized(msg)),
+            PlexTvError::External(msg) => ("resources_lookup_failed", CoreError::External(msg)),
         })
-        .map(|r| r.client_identifier.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let allowed = allowed_machine_ids.iter().any(|target| {
-        server_ids
-            .iter()
-            .any(|sid| sid.eq_ignore_ascii_case(target))
-    });
-    if !allowed {
-        return Err((
-            "server_not_allowed",
-            CoreError::Forbidden(
-                "Plex account does not have access to an allowed Plex server".into(),
-            ),
-        ));
-    }
-    Ok(())
 }
 
 impl ExternalAuthService {

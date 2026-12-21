@@ -3031,10 +3031,10 @@ async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    // 2. Roll back migration 0019 so legacy pre-0019 schema is active.
-    Migrator::down(&conn, Some(1))
+    // 2. Roll back migrations 0020 and 0019 so legacy pre-0019 schema is active.
+    Migrator::down(&conn, Some(2))
         .await
-        .expect("m0019::down must succeed cleanly");
+        .expect("m0020+m0019::down must succeed cleanly");
 
     let now = Utc::now().fixed_offset();
     let now_str = Utc::now().to_rfc3339();
@@ -3280,6 +3280,142 @@ async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn m0020_media_server_silo_check_and_machine_id_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::media_servers;
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0020_silo.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    // 1. Inserting a Silo media server with machine_id succeeds.
+    let silo = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Silo".to_string()),
+                    server_type: Set("silo".to_string()),
+                    base_url: Set("http://127.0.0.1:8090".to_string()),
+                    machine_id: Set(Some("silo-node-01".to_string())),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .expect("insert silo media server");
+    assert_eq!(silo.server_type, "silo");
+    assert_eq!(silo.machine_id.as_deref(), Some("silo-node-01"));
+
+    // 2. Inserting a Plex server alongside Silo persists across rollback.
+    let plex = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Plex".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32400".to_string()),
+                    machine_id: Set(Some("plex-machine-99".to_string())),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .expect("insert plex media server");
+
+    // 3. Invalid server_type is still rejected by CHECK constraint.
+    let bad = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Bad Server".to_string()),
+                    server_type: Set("kodi".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad.is_err(), "CHECK constraint must reject unknown server_type");
+
+    // 4. UNIQUE(name) constraint must remain intact after SQLite rebuild.
+    let dup_name = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Plex".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32401".to_string()),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_name.is_err(), "UNIQUE(name) constraint must survive SQLite rebuild");
+
+    pools.close_gracefully().await;
+
+    // 5. Rollback m0020::down removes silo rows & drops machine_id while keeping Plex; re-up restores silo support.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0020::down must succeed cleanly");
+    let remaining: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("SELECT COUNT(*) FROM media_servers WHERE id = {}", plex.id),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(remaining, 1, "existing Plex server must survive m0020::down");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0020::up re-apply must succeed cleanly");
 }
 
 

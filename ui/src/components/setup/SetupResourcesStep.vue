@@ -134,7 +134,7 @@ const emit = defineEmits<{
   <div v-else-if="step === 'media_servers'" class="space-y-4">
     <div>
       <h2 class="text-base font-semibold text-fg">Media Servers</h2>
-      <p class="text-xs text-muted mt-0.5">Notify Plex, Jellyfin, or Emby automatically on new imports.</p>
+      <p class="text-xs text-muted mt-0.5">Notify Plex, Jellyfin, Emby, or Silo automatically on new imports.</p>
     </div>
 
     <div class="flex flex-wrap gap-2">
@@ -149,6 +149,10 @@ const emit = defineEmits<{
       <button type="button" class="btn btn-sm" @click="emit('openServerPreset', 'emby')">
         <Plus class="h-3.5 w-3.5" />
         <span>Add Emby</span>
+      </button>
+      <button type="button" class="btn btn-sm" @click="emit('openServerPreset', 'silo')">
+        <Plus class="h-3.5 w-3.5" />
+        <span>Add Silo</span>
       </button>
     </div>
 

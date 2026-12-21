@@ -1,3 +1,5 @@
+pub mod auth_providers;
+pub mod cross_seed;
 pub mod downloads;
 pub mod http;
 pub mod indexers;
@@ -9,6 +11,11 @@ pub mod notifications;
 pub mod quality_sync;
 pub mod resilience;
 
+pub use auth_providers::{
+    OidcDiscoveryDoc, OidcHttpClient, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
+    OidcTokenResponse,
+};
+pub use cross_seed::send_cross_seed_webhook;
 pub use downloads::{
     AddDownloadRequest, AddDownloadResult, ClientCapabilities, ClientConnection, ClientTestResult,
     DownloadClient, HttpDownloadClient, QueueItem, RemotePathMappingRule, ResolvedNzbPayload,
@@ -32,14 +39,20 @@ pub use indexers::{
     search_indexer,
 };
 pub use lists::{
-    ExternalListItem, ExternalListSummary, ImportListProvider, MdbListImportConfig,
-    MdbListImportListProvider,
+    ExternalListItem, ExternalListSummary, ImportListCapabilities, ImportListProvider,
+    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider,
+    build_import_list_provider, import_list_capabilities, validate_provider_config,
 };
 pub use media_servers::{
-    DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, MediaServerClient, MediaServerEvent,
-    MediaServerTestResult, PathMapping, PlexDiscoveryStore, PlexWatchlistClient,
-    PlexWatchlistEntry, PlexWatchlistError, PlexWatchlistFetchResult, PlexWatchlistGuids,
-    RemoteLibraryInfo, apply_path_mappings, parse_plex_guid_strings,
+    DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, JellyfinAuthClient, JellyfinAuthError,
+    JellyfinAuthenticatedUser, JellyfinDirectoryUser, JellyfinMediaServerClient,
+    JellyfinPublicInfo, MediaServerCapabilities, MediaServerClient, MediaServerConfig,
+    MediaServerContext, MediaServerEvent, MediaServerSectionCache, MediaServerTestResult,
+    PathMapping, PlexDiscoveryStore, PlexMediaServerClient, PlexPinCreated, PlexSectionCache,
+    PlexTvClient, PlexTvError, PlexUserProfile, PlexWatchlistClient, PlexWatchlistEntry,
+    PlexWatchlistError, PlexWatchlistFetchResult, PlexWatchlistGuids, RemoteLibraryInfo,
+    SiloMediaServerClient, apply_path_mappings, build_media_server_client,
+    media_server_capabilities, mediabrowser_auth_header, parse_plex_guid_strings,
 };
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{
@@ -60,8 +73,10 @@ pub use metadata::{
     normalize_episode_ordering,
 };
 pub use notifications::{
-    ChannelPublicConfig, ChannelSecretConfig, HttpNotificationChannel, NotificationChannel,
-    NotificationEvent, NotificationPayload, hmac_sha256_hex,
+    ChannelPublicConfig, ChannelSecretConfig, DiscordChannel, GotifyChannel,
+    HttpNotificationChannel, NotificationChannel, NotificationChannelCapabilities,
+    NotificationEvent, NotificationPayload, NtfyChannel, PushoverChannel, TelegramChannel,
+    WebhookChannel, build_notification_channel, hmac_sha256_hex, notification_channel_capabilities,
 };
 pub use quality_sync::{
     BadGroupsFeedOverrides, BadGroupsFetchResult, CatalogKind, CatalogProfileEntry,

@@ -18,9 +18,11 @@ use marquee_domain::{
     QualityProfileId, RootFolderId, TagId, UserId,
 };
 use marquee_integrations::http::redact_urls_in_text;
-use marquee_integrations::{
-    ImportListProvider, MdbListImportConfig, MdbListImportListProvider, MdbListSummary,
+use marquee_integrations::lists::{
+    ImportListProviderClient, build_import_list_provider,
+    validate_provider_config as validate_integration_provider_config,
 };
+use marquee_integrations::{ImportListProvider, MdbListSummary};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
     sea_query::OnConflict,
@@ -44,21 +46,8 @@ fn validate_provider_config(
     provider: ImportListProviderType,
     config: &Value,
 ) -> Result<(), CoreError> {
-    match provider {
-        ImportListProviderType::MdbList => {
-            let parsed: MdbListImportConfig =
-                serde_json::from_value(config.clone()).map_err(|e| {
-                    CoreError::validation(
-                        format!("Invalid MDBList config: {e}"),
-                        Some("config"),
-                    )
-                })?;
-            parsed
-                .resolve_target()
-                .map_err(|e| CoreError::validation(e.to_string(), Some("config")))?;
-        }
-    }
-    Ok(())
+    validate_integration_provider_config(provider, config)
+        .map_err(|e| CoreError::validation(e.to_string(), Some("config")))
 }
 
 fn validate_common_fields(
@@ -475,16 +464,13 @@ impl ImportListService {
         config: &Value,
         override_secret: Option<&str>,
     ) -> Result<Box<dyn ImportListProvider>, CoreError> {
-        match provider {
-            ImportListProviderType::MdbList => {
-                let parsed: MdbListImportConfig =
-                    serde_json::from_value(config.clone()).map_err(|e| {
-                        CoreError::validation(format!("Invalid MDBList config: {e}"), Some("config"))
-                    })?;
-                let client = self.settings.mdblist_client_with_key(override_secret).await?;
-                Ok(Box::new(MdbListImportListProvider::new(client, parsed)))
-            }
-        }
+        let client = match provider {
+            ImportListProviderType::MdbList => ImportListProviderClient::MdbList(
+                self.settings.mdblist_client_with_key(override_secret).await?,
+            ),
+        };
+        build_import_list_provider(provider, config, client)
+            .map_err(|e| CoreError::validation(e.to_string(), Some("config")))
     }
 }
 

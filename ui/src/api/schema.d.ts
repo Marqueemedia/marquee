@@ -4437,12 +4437,12 @@ export interface components {
             chat_id?: string | null;
             /**
              * Format: int32
-             * @description Optional ntfy/Gotify priority (1..5 or 1..10).
+             * @description Optional ntfy/Gotify/Pushover priority.
              */
             priority?: number | null;
             /** @description Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`. */
             url?: string | null;
-            /** @description Optional Discord display username override. */
+            /** @description Optional Discord display username override or ntfy Basic Auth username (when paired with `token`). */
             username?: string | null;
         };
         ChannelSecretBody: {
@@ -5983,6 +5983,7 @@ export interface components {
             last_status?: string | null;
             /** Format: date-time */
             last_synced_at?: string | null;
+            machine_id?: string | null;
             name: string;
             notify_on_delete: boolean;
             notify_on_import: boolean;
@@ -5997,11 +5998,12 @@ export interface components {
         };
         MediaServerTestResult: {
             libraries: components["schemas"]["RemoteLibraryInfo"][];
+            machine_id?: string | null;
             server_name: string;
             server_version: string;
         };
         /** @enum {string} */
-        MediaServerType: "plex" | "jellyfin" | "emby";
+        MediaServerType: "plex" | "jellyfin" | "emby" | "silo";
         /** @enum {string} */
         MediaType: "movie" | "series" | "anime";
         MetadataSettingsResponse: {

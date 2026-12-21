@@ -58,13 +58,16 @@ vi.mock('@/api/integrations', () => ({
       updated_at: '2026-01-01T00:00:00Z',
     },
   ]),
-  createMediaServer: vi.fn(),
+  createMediaServer: vi.fn().mockImplementation((b) => Promise.resolve({ id: '9', ...b })),
   updateMediaServer: vi.fn(),
   deleteMediaServer: vi.fn(),
   testMediaServer: vi.fn(),
+  testUnsavedMediaServer: vi.fn(),
+  startPlexPin: vi.fn(),
+  pollPlexPin: vi.fn(),
   refreshMediaServer: vi.fn(),
   refreshAllMediaServers: vi.fn(),
-  createNotificationChannel: vi.fn(),
+  createNotificationChannel: vi.fn().mockImplementation((b) => Promise.resolve({ id: '9', ...b })),
   updateNotificationChannel: vi.fn(),
   deleteNotificationChannel: vi.fn(),
   testNotificationChannel: vi.fn(),
@@ -304,16 +307,58 @@ describe('Settings — Integrations, Access & System', () => {
     setActivePinia(createPinia());
   });
 
-  it('renders MediaServersSettingsView', async () => {
-    const wrapper = mount(MediaServersSettingsView, { global: { plugins: [i18n] } });
+  it('renders MediaServersSettingsView and supports Silo target in MediaServerFormModal', async () => {
+    const wrapper = mount(MediaServersSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Living Room Plex');
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Media Server'));
+    expect(addBtn).toBeDefined();
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const typeSelect = wrapper.find('select');
+    const options = typeSelect.findAll('option').map((o) => o.attributes('value'));
+    expect(options).toEqual(['plex', 'jellyfin', 'emby', 'silo']);
+
+    await typeSelect.setValue('silo');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Admin API Key');
+    expect(wrapper.text()).toContain(':8090');
+    expect(wrapper.text()).not.toContain('PLEX ACCOUNT SIGN-IN');
+    const urlInput = wrapper.find('input[type="url"]');
+    expect(urlInput.attributes('placeholder')).toBe('http://silo:8090');
   });
 
-  it('renders NotificationsSettingsView', async () => {
-    const wrapper = mount(NotificationsSettingsView, { global: { plugins: [i18n] } });
+  it('renders NotificationsSettingsView and drives NotificationChannelModal fields from descriptors', async () => {
+    const wrapper = mount(NotificationsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
     await flushPromises();
     expect(wrapper.text()).toContain('Homelab Discord');
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Channel'));
+    expect(addBtn).toBeDefined();
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const providerSelect = wrapper.find('select');
+    await providerSelect.setValue('ntfy');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Basic Auth Username (optional)');
+    expect(wrapper.text()).toContain('Priority (1–5, optional)');
+    expect(wrapper.text()).toContain('HTTP Basic Auth password when Username is also set');
+
+    await providerSelect.setValue('telegram');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Bot Token');
+    expect(wrapper.text()).toContain('Chat ID');
+
+    await providerSelect.setValue('webhook');
+    await flushPromises();
+    expect(wrapper.text()).toContain('HMAC Signing Secret (optional)');
   });
 
   it('renders IntegrationsSettingsView with *arr v3 endpoints', async () => {

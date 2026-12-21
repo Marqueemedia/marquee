@@ -19,10 +19,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use marquee_integrations::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
-    validate_base_url,
+use marquee_integrations::auth_providers::{
+    OidcDiscoveryDoc, OidcHttpError, OidcTokenAuthMethod, OidcTokenExchangeRequest,
 };
+use marquee_integrations::http::reject_cloud_metadata_url;
 
 use crate::auth::{AuditContext, AuthPrincipal};
 use crate::crypto::generate_opaque_token;
@@ -42,37 +42,19 @@ pub(super) struct PendingOidcState {
     client_id: String,
     expected_issuer: String,
     token_endpoint: String,
+    token_auth_method: OidcTokenAuthMethod,
     userinfo_endpoint: Option<String>,
     jwks_uri: String,
     allow_insecure_tls: bool,
-}
-
-#[derive(Deserialize)]
-struct OidcDiscoveryDoc {
-    #[serde(default)]
-    issuer: Option<String>,
-    authorization_endpoint: String,
-    token_endpoint: String,
-    #[serde(default)]
-    userinfo_endpoint: Option<String>,
-    #[serde(default)]
-    jwks_uri: Option<String>,
 }
 
 struct ValidatedOidcDiscovery {
     expected_issuer: String,
     authorization_endpoint: Url,
     token_endpoint: String,
+    token_auth_method: OidcTokenAuthMethod,
     userinfo_endpoint: Option<String>,
     jwks_uri: String,
-}
-
-#[derive(Deserialize)]
-struct OidcTokenResponse {
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    id_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -190,10 +172,12 @@ fn validate_oidc_discovery_doc(
         None => None,
     };
 
+    let token_auth_method = doc.preferred_token_auth_method();
     Ok(ValidatedOidcDiscovery {
         expected_issuer,
         authorization_endpoint,
         token_endpoint,
+        token_auth_method,
         userinfo_endpoint,
         jwks_uri,
     })
@@ -205,40 +189,21 @@ impl ExternalAuthService {
         issuer_url: &str,
         allow_insecure_tls: bool,
         validation_field: &'static str,
+        bypass_cache: bool,
     ) -> Result<ValidatedOidcDiscovery, CoreError> {
-        let raw_issuer = issuer_url.trim().trim_end_matches('/');
-        if raw_issuer.is_empty() {
-            return Err(CoreError::validation(
-                "OIDC issuer_url is required",
-                Some(validation_field),
-            ));
-        }
-        let validated_issuer = validate_base_url(raw_issuer, "")
-            .map_err(|e| CoreError::validation(e.to_string(), Some(validation_field)))?;
-        let discovery_url = format!("{validated_issuer}/.well-known/openid-configuration");
-
-        let client = self
-            .http
-            .get_or_build_no_redirects(allow_insecure_tls, None)
+        let (validated_issuer, doc) = self
+            .oidc_http
+            .fetch_discovery(issuer_url, allow_insecure_tls, bypass_cache)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let res = client
-            .get(&discovery_url)
-            .send()
-            .await
-            .map_err(|e| {
-                CoreError::External(format!("OIDC discovery failed: {}", e.without_url()))
+            .map_err(|e| match e {
+                OidcHttpError::Validation(msg) => {
+                    CoreError::validation(msg, Some(validation_field))
+                }
+                OidcHttpError::Unauthorized(msg) => CoreError::Unauthorized(msg),
+                OidcHttpError::HttpStatus { message, .. } | OidcHttpError::External(message) => {
+                    CoreError::External(message)
+                }
             })?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "OIDC discovery returned HTTP {}",
-                res.status()
-            )));
-        }
-        let doc: OidcDiscoveryDoc = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid OIDC discovery document: {e}")))?;
 
         validate_oidc_discovery_doc(&validated_issuer, doc)
     }
@@ -263,6 +228,7 @@ impl ExternalAuthService {
                 &cfg.oidc.issuer_url,
                 cfg.oidc.allow_insecure_tls,
                 "oidc.issuer_url",
+                false,
             )
             .await?;
 
@@ -295,6 +261,7 @@ impl ExternalAuthService {
                     client_id: client_id.to_string(),
                     expected_issuer: discovery.expected_issuer,
                     token_endpoint: discovery.token_endpoint,
+                    token_auth_method: discovery.token_auth_method,
                     userinfo_endpoint: discovery.userinfo_endpoint,
                     jwks_uri: discovery.jwks_uri,
                     allow_insecure_tls: cfg.oidc.allow_insecure_tls,
@@ -355,46 +322,28 @@ impl ExternalAuthService {
 
         let secrets = self.settings.get_auth_secrets().await?;
 
-        reject_cloud_metadata_url(&pending.token_endpoint)
-            .map_err(|e| CoreError::External(e.to_string()))?;
-        let client = self
-            .http
-            .get_or_build_no_redirects(pending.allow_insecure_tls, None)
+        let token = match self
+            .oidc_http
+            .exchange_code(OidcTokenExchangeRequest {
+                token_endpoint: &pending.token_endpoint,
+                code,
+                redirect_uri: pending.redirect_uri.as_str(),
+                client_id: pending.client_id.as_str(),
+                client_secret: secrets.oidc_client_secret.as_deref(),
+                code_verifier: pending.code_verifier.as_str(),
+                auth_method: pending.token_auth_method,
+                allow_insecure_tls: pending.allow_insecure_tls,
+            })
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-
-        let mut form: Vec<(&str, &str)> = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", pending.redirect_uri.as_str()),
-            ("client_id", pending.client_id.as_str()),
-            ("code_verifier", pending.code_verifier.as_str()),
-        ];
-        if let Some(secret) = secrets.oidc_client_secret.as_deref()
-            && !secret.is_empty()
         {
-            form.push(("client_secret", secret));
-        }
-
-        let token_res = client
-            .post(&pending.token_endpoint)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| {
-                CoreError::External(format!("OIDC token exchange failed: {}", e.without_url()))
-            })?;
-        if !token_res.status().is_success() {
-            self.record_login_failure("oidc", None, &audit, "token_endpoint_rejected")
-                .await;
-            return Err(CoreError::Unauthorized(format!(
-                "OIDC token endpoint rejected authorization code (HTTP {})",
-                token_res.status()
-            )));
-        }
-        let token: OidcTokenResponse = read_limited_json(token_res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CoreError::External(format!("Invalid OIDC token response: {e}")))?;
+            Ok(tok) => tok,
+            Err(OidcHttpError::Unauthorized(msg)) => {
+                self.record_login_failure("oidc", None, &audit, "token_endpoint_rejected")
+                    .await;
+                return Err(CoreError::Unauthorized(msg));
+            }
+            Err(err) => return Err(CoreError::External(err.to_string())),
+        };
 
         // Per OpenID Connect Core 1.0 §3.1.3.3, an id_token is required in the Authorization Code
         // flow and must be cryptographically verified (JWKS signature, iss, aud, azp, exp, nbf, nonce).
@@ -408,8 +357,8 @@ impl ExternalAuthService {
 
         let id_claims = match self
             .verify_oidc_id_token(
-                &client,
                 &pending.jwks_uri,
+                pending.allow_insecure_tls,
                 id_tok,
                 &pending.expected_issuer,
                 &pending.client_id,
@@ -426,67 +375,77 @@ impl ExternalAuthService {
         };
 
         let claims: OidcClaims = if let Some(ref userinfo_url) = pending.userinfo_endpoint {
-            let Some(access_token) = non_empty_trimmed(token.access_token.as_deref()) else {
-                self.record_login_failure("oidc", None, &audit, "missing_access_token")
-                    .await;
-                return Err(CoreError::Unauthorized(
-                    "OIDC token response missing access_token for userinfo endpoint".into(),
-                ));
-            };
-            reject_cloud_metadata_url(userinfo_url)
-                .map_err(|e| CoreError::External(e.to_string()))?;
-            let ui_res = client
-                .get(userinfo_url)
-                .bearer_auth(access_token)
-                .send()
-                .await
-                .map_err(|e| {
-                    CoreError::External(format!(
-                        "OIDC userinfo request failed: {}",
-                        e.without_url()
-                    ))
-                })?;
-            if !ui_res.status().is_success() {
-                self.record_login_failure("oidc", None, &audit, "userinfo_rejected")
-                    .await;
-                return Err(CoreError::Unauthorized(format!(
-                    "OIDC userinfo returned HTTP {}",
-                    ui_res.status()
-                )));
-            }
-            let mut ui_claims: OidcClaims = read_limited_json(ui_res, DEFAULT_MAX_RESPONSE_BYTES)
-                .await
-                .map_err(|e| CoreError::External(format!("Invalid OIDC userinfo JSON: {e}")))?;
-            if ui_claims.sub.trim() != id_claims.sub.trim() {
-                self.record_login_failure("oidc", None, &audit, "userinfo_subject_mismatch")
-                    .await;
-                return Err(CoreError::Unauthorized(
-                    "OIDC userinfo subject does not match verified id_token subject".into(),
-                ));
-            }
-            if non_empty_trimmed(ui_claims.preferred_username.as_deref()).is_none() {
-                ui_claims.preferred_username = id_claims.preferred_username;
-            }
-            if non_empty_trimmed(ui_claims.name.as_deref()).is_none() {
-                ui_claims.name = id_claims.name;
-            }
-            if non_empty_trimmed(ui_claims.email.as_deref()).is_none() {
-                ui_claims.email = id_claims.email;
-                if ui_claims.email_verified.is_none() {
-                    ui_claims.email_verified = id_claims.email_verified;
-                }
-            } else if ui_claims.email_verified.is_none() && ui_claims.email == id_claims.email {
-                ui_claims.email_verified = id_claims.email_verified;
-            }
-            for (k, v) in id_claims.extra {
-                match ui_claims.extra.get(&k) {
-                    Some(existing) if !is_empty_claim_value(existing) => {}
-                    _ => {
-                        ui_claims.extra.insert(k, v);
+            if let Some(access_token) = non_empty_trimmed(token.access_token.as_deref()) {
+                match self
+                    .oidc_http
+                    .fetch_userinfo_json(userinfo_url, access_token, pending.allow_insecure_tls)
+                    .await
+                {
+                    Ok(ui_json) => {
+                        let mut ui_claims: OidcClaims = serde_json::from_value(ui_json)
+                            .map_err(|e| {
+                                CoreError::External(format!("Invalid OIDC userinfo JSON: {e}"))
+                            })?;
+                        if ui_claims.sub.trim() != id_claims.sub.trim() {
+                            self.record_login_failure(
+                                "oidc",
+                                None,
+                                &audit,
+                                "userinfo_subject_mismatch",
+                            )
+                            .await;
+                            return Err(CoreError::Unauthorized(
+                                "OIDC userinfo subject does not match verified id_token subject"
+                                    .into(),
+                            ));
+                        }
+                        if non_empty_trimmed(ui_claims.preferred_username.as_deref()).is_none() {
+                            ui_claims.preferred_username = id_claims.preferred_username;
+                        }
+                        if non_empty_trimmed(ui_claims.name.as_deref()).is_none() {
+                            ui_claims.name = id_claims.name;
+                        }
+                        if non_empty_trimmed(ui_claims.email.as_deref()).is_none() {
+                            ui_claims.email = id_claims.email;
+                            if ui_claims.email_verified.is_none() {
+                                ui_claims.email_verified = id_claims.email_verified;
+                            }
+                        } else if ui_claims.email_verified.is_none()
+                            && ui_claims.email == id_claims.email
+                        {
+                            ui_claims.email_verified = id_claims.email_verified;
+                        }
+                        for (k, v) in id_claims.extra {
+                            match ui_claims.extra.get(&k) {
+                                Some(existing) if !is_empty_claim_value(existing) => {}
+                                _ => {
+                                    ui_claims.extra.insert(k, v);
+                                }
+                            }
+                        }
+                        ui_claims
+                    }
+                    Err(OidcHttpError::Unauthorized(msg)) => {
+                        self.record_login_failure("oidc", None, &audit, "userinfo_rejected")
+                            .await;
+                        return Err(CoreError::Unauthorized(msg));
+                    }
+                    Err(err) => {
+                        // id_token was already cryptographically verified via JWKS; fall back to
+                        // verified id_token claims on transient/5xx userinfo outages.
+                        tracing::warn!(
+                            error = %err,
+                            "OIDC userinfo endpoint failed transiently; falling back to verified id_token claims"
+                        );
+                        id_claims
                     }
                 }
+            } else {
+                tracing::warn!(
+                    "OIDC token response omitted access_token for userinfo endpoint; falling back to verified id_token claims"
+                );
+                id_claims
             }
-            ui_claims
         } else {
             id_claims
         };
@@ -541,7 +500,7 @@ impl ExternalAuthService {
         allow_insecure_tls: bool,
     ) -> Result<OidcDiscoveryTestResult, CoreError> {
         let discovery = self
-            .fetch_oidc_discovery(issuer_url, allow_insecure_tls, "issuer_url")
+            .fetch_oidc_discovery(issuer_url, allow_insecure_tls, "issuer_url", true)
             .await?;
 
         Ok(OidcDiscoveryTestResult {
@@ -552,29 +511,20 @@ impl ExternalAuthService {
 
     async fn fetch_jwks(
         &self,
-        client: &reqwest::Client,
         jwks_uri: &str,
+        allow_insecure_tls: bool,
         force_refresh: bool,
     ) -> Result<JwkSet, CoreError> {
         reject_cloud_metadata_url(jwks_uri).map_err(|e| CoreError::External(e.to_string()))?;
         if !force_refresh && let Some(cached) = self.jwks_cache.get(jwks_uri).await {
             return Ok(cached);
         }
-        let res = client
-            .get(jwks_uri)
-            .send()
+        let jwks_json = self
+            .oidc_http
+            .fetch_jwks_json(jwks_uri, allow_insecure_tls)
             .await
-            .map_err(|e| {
-                CoreError::External(format!("OIDC JWKS fetch failed: {}", e.without_url()))
-            })?;
-        if !res.status().is_success() {
-            return Err(CoreError::External(format!(
-                "OIDC JWKS endpoint returned HTTP {}",
-                res.status()
-            )));
-        }
-        let jwks: JwkSet = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-            .await
+            .map_err(|e| CoreError::External(e.to_string()))?;
+        let jwks: JwkSet = serde_json::from_value(jwks_json)
             .map_err(|e| CoreError::External(format!("Invalid OIDC JWKS JSON: {e}")))?;
         self.jwks_cache
             .insert(jwks_uri.to_string(), jwks.clone())
@@ -584,8 +534,8 @@ impl ExternalAuthService {
 
     async fn verify_oidc_id_token(
         &self,
-        client: &reqwest::Client,
         jwks_uri: &str,
+        allow_insecure_tls: bool,
         id_token: &str,
         expected_issuer: &str,
         expected_audience: &str,
@@ -602,13 +552,15 @@ impl ExternalAuthService {
         }
 
         let mut refreshed = false;
-        let mut jwks = self.fetch_jwks(client, jwks_uri, false).await?;
+        let mut jwks = self
+            .fetch_jwks(jwks_uri, allow_insecure_tls, false)
+            .await?;
         let jwk = match find_matching_jwk(&jwks, header.kid.as_deref(), header.alg) {
             Some(k) => k,
             None => {
                 // Key rotation: force a single JWKS refresh and retry lookup.
                 refreshed = true;
-                jwks = self.fetch_jwks(client, jwks_uri, true).await?;
+                jwks = self.fetch_jwks(jwks_uri, allow_insecure_tls, true).await?;
                 find_matching_jwk(&jwks, header.kid.as_deref(), header.alg).ok_or_else(|| {
                     CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
                 })?
@@ -629,7 +581,7 @@ impl ExternalAuthService {
             Ok(data) => data,
             Err(err) if !refreshed && matches!(err.kind(), JwtErrorKind::InvalidSignature) => {
                 // Same-kid key rotation: force a single JWKS refresh and re-verify once (FED-06).
-                let fresh_jwks = self.fetch_jwks(client, jwks_uri, true).await?;
+                let fresh_jwks = self.fetch_jwks(jwks_uri, allow_insecure_tls, true).await?;
                 let fresh_jwk = find_matching_jwk(&fresh_jwks, header.kid.as_deref(), header.alg)
                     .ok_or_else(|| {
                         CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
@@ -851,6 +803,7 @@ mod tests {
                 "https://openidconnect.googleapis.com/v1/userinfo".to_string(),
             ),
             jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
+            token_endpoint_auth_methods_supported: None,
         };
         assert!(validate_oidc_discovery_doc("https://accounts.google.com", google).is_ok());
 
@@ -861,6 +814,7 @@ mod tests {
             token_endpoint: "https://user:pass@idp.example.com/token".to_string(),
             userinfo_endpoint: None,
             jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+            token_endpoint_auth_methods_supported: None,
         };
         assert!(validate_oidc_discovery_doc("https://idp.example.com", embedded_cred).is_err());
 
@@ -871,6 +825,7 @@ mod tests {
             token_endpoint: "http://idp.local:8080/token".to_string(),
             userinfo_endpoint: None,
             jwks_uri: Some("http://idp.local:8080/jwks".to_string()),
+            token_endpoint_auth_methods_supported: None,
         };
         assert!(validate_oidc_discovery_doc("http://idp.local:8080", meta_auth).is_err());
 
@@ -882,6 +837,7 @@ mod tests {
                 token_endpoint: "https://idp.example.com/token".to_string(),
                 userinfo_endpoint: None,
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+                token_endpoint_auth_methods_supported: None,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -889,6 +845,7 @@ mod tests {
                 token_endpoint: "http://idp.example.com/token".to_string(),
                 userinfo_endpoint: None,
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+                token_endpoint_auth_methods_supported: None,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -896,6 +853,7 @@ mod tests {
                 token_endpoint: "https://idp.example.com/token".to_string(),
                 userinfo_endpoint: Some("http://idp.example.com/userinfo".to_string()),
                 jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+                token_endpoint_auth_methods_supported: None,
             },
             OidcDiscoveryDoc {
                 issuer: Some("https://idp.example.com".to_string()),
@@ -903,6 +861,7 @@ mod tests {
                 token_endpoint: "https://idp.example.com/token".to_string(),
                 userinfo_endpoint: None,
                 jwks_uri: Some("http://idp.example.com/jwks".to_string()),
+                token_endpoint_auth_methods_supported: None,
             },
         ];
         for doc in downgrade_cases {
@@ -916,6 +875,7 @@ mod tests {
             token_endpoint: "http://localhost:8080/token".to_string(),
             userinfo_endpoint: Some("http://localhost:8080/userinfo".to_string()),
             jwks_uri: Some("http://localhost:8080/jwks".to_string()),
+            token_endpoint_auth_methods_supported: None,
         };
         assert!(validate_oidc_discovery_doc("http://localhost:8080", local_dev).is_ok());
     }

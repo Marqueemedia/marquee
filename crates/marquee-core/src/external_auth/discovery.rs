@@ -10,15 +10,11 @@ use std::collections::HashMap;
 use chrono::{DateTime, FixedOffset, Utc};
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
-use serde::Deserialize;
 
 use marquee_db::entities::{settings as settings_entity, user_identities};
 use marquee_domain::{MediaServerId, MediaServerType};
-use marquee_integrations::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
-};
 use marquee_integrations::media_servers::{
-    PlexDiscoveryStore,
+    JellyfinAuthClient, JellyfinAuthError, PlexDiscoveryStore,
     plex_discovery::{
         DiscoveredPlexUser, discover_owned_machine_id as discover_plex_owned_machine_id,
         fetch_server_users_with_token as fetch_plex_server_users_with_token,
@@ -40,24 +36,6 @@ const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
 const PLEX_DISCOVERY_TOKEN_AAD: &[u8] = b"settings:auth.plex.discovery_token_enc";
 const PLEX_DISCOVERY_MACHINE_ID_SETTING_KEY: &str = "auth.plex.discovery_machine_id";
 const PLEX_DISCOVERY_CLIENT_ID_SETTING_KEY: &str = "auth.plex.discovery_client_id";
-
-#[derive(Debug, Deserialize)]
-struct JellyfinRemoteUser {
-    #[serde(rename = "Id")]
-    id: String,
-    #[serde(rename = "Name")]
-    name: String,
-    #[serde(rename = "Policy", default)]
-    policy: JellyfinRemoteUserPolicy,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct JellyfinRemoteUserPolicy {
-    #[serde(rename = "IsAdministrator", default)]
-    is_administrator: bool,
-    #[serde(rename = "IsDisabled", default)]
-    is_disabled: bool,
-}
 
 struct ProviderIdentityContext {
     user_map: HashMap<String, UserRbacSummary>,
@@ -567,43 +545,23 @@ impl ExternalAuthService {
                     Some("media_server_id"),
                 ));
             }
-            let token = server.api_token;
-
-            let base = server.base_url.trim_end_matches('/');
-            let users_url = format!("{base}/Users");
-            reject_cloud_metadata_url(&users_url)
-                .map_err(|e| CoreError::validation(e.to_string(), Some("base_url")))?;
-            let client = self
-                .http
-                .get_or_build_no_redirects(server.allow_insecure_tls, None)
+            let device_id = self.instance_client_id().await?;
+            let jf_http = JellyfinAuthClient::new(self.http.clone());
+            let remote_users = jf_http
+                .list_users(
+                    &server.base_url,
+                    server.allow_insecure_tls,
+                    &device_id,
+                    server.api_token.expose_secret(),
+                )
                 .await
-                .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
-            let res = client
-                .get(&users_url)
-                .header("Accept", "application/json")
-                .header("X-Emby-Token", token.expose_secret())
-                .send()
-                .await
-                .map_err(|e| {
-                    CoreError::External(format!(
-                        "Failed to fetch users from {}: {}",
-                        server.name,
-                        e.without_url()
-                    ))
+                .map_err(|e| match e {
+                    JellyfinAuthError::Validation(msg) => {
+                        CoreError::validation(msg, Some("base_url"))
+                    }
+                    JellyfinAuthError::InvalidCredentials => CoreError::Unauthorized(e.to_string()),
+                    JellyfinAuthError::External(msg) => CoreError::External(msg),
                 })?;
-            if !res.status().is_success() {
-                return Err(CoreError::External(format!(
-                    "{} returned HTTP {} while listing users",
-                    server.name,
-                    res.status()
-                )));
-            }
-            let remote_users: Vec<JellyfinRemoteUser> =
-                read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
-                    .await
-                    .map_err(|e| {
-                        CoreError::External(format!("Invalid user list from {}: {e}", server.name))
-                    })?;
 
             for ru in remote_users {
                 let (linked_user_id, linked_username, linked_roles) = ctx.linked_summary(&ru.id);
@@ -612,9 +570,9 @@ impl ExternalAuthService {
                     username: ru.name,
                     email: None,
                     thumb: None,
-                    is_owner: ru.policy.is_administrator,
-                    is_admin: ru.policy.is_administrator,
-                    disabled: ru.policy.is_disabled,
+                    is_owner: ru.is_administrator,
+                    is_admin: ru.is_administrator,
+                    disabled: ru.is_disabled,
                     linked_user_id,
                     linked_username,
                     linked_roles,

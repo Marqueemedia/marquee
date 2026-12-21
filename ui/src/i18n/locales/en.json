@@ -98,7 +98,7 @@
       },
       "mediaServers": {
         "label": "Media Servers",
-        "desc": "Plex, Jellyfin, and Emby library refresh integrations."
+        "desc": "Plex, Jellyfin, Emby, and Silo library refresh integrations."
       },
       "integrations": {
         "label": "External Apps",

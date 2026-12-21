@@ -1,5 +1,5 @@
 /**
- * Media servers (Plex/Jellyfin/Emby) and notification channels.
+ * Media servers (Plex/Jellyfin/Emby/Silo) and notification channels.
  */
 import { api, type Schema } from '@/lib/http';
 
