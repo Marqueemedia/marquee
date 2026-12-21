@@ -1,0 +1,41 @@
+# Workspace cargo-nextest configuration for Marquee v2.
+#
+# Profiles:
+#   - `default`: full non-ignored suite with per-test slow-timeout guardrails (`cargo nextest run`).
+#   - `fast`:    alias for local inner loop with aggressive slow-timeout (`cargo nextest run -P fast`).
+#   - `ci`:      full CI run with `fail-fast = false` so every failure is surfaced in one pass.
+#   - `soak`:    explicit 3,000-movie + 50-show scale soak benchmark (`cargo nextest run -P soak --run-ignored only`).
+
+[store]
+dir = "target/nextest"
+
+[test-groups]
+# Serialize heavy multi-thousand-item soak tests so they never starve sibling tests.
+heavy = { max-threads = 1 }
+
+[profile.default]
+fail-fast = true
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "500ms"
+final-status-level = "slow"
+
+[profile.fast]
+inherits = "default"
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[profile.ci]
+inherits = "default"
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "slow"
+
+[profile.soak]
+inherits = "default"
+default-filter = 'test(import_3000_movies_and_50_shows)'
+slow-timeout = { period = "90s", terminate-after = 3 }
+
+[[profile.soak.overrides]]
+filter = 'test(import_3000_movies_and_50_shows)'
+test-group = "heavy"

@@ -1,0 +1,1096 @@
+//! Migration down/up roundtrips, SQLite sequence preservation, pool guardrails, and seed idempotency.
+
+use chrono::Utc;
+use marquee_db::entities::{libraries, media_items, roles, root_folders, version_targets};
+use marquee_db::pools::DbPools;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set, Statement};
+use tempfile::TempDir;
+
+use crate::common::open_sqlite_temp;
+use crate::parity::assert_wave4_check_constraints_parity;
+
+#[tokio::test]
+async fn seed_preserves_revoked_moderator_permissions_across_restart() {
+    use marquee_db::entities::role_permissions;
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let mod_role = roles::Entity::find()
+        .filter(roles::Column::Name.eq("Moderator"))
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("Moderator role seeded");
+
+    pools
+        .write_tx(|tx| {
+            let role_id = mod_role.id;
+            Box::pin(async move {
+                role_permissions::Entity::delete_many()
+                    .filter(role_permissions::Column::RoleId.eq(role_id))
+                    .filter(role_permissions::Column::Permission.eq("system.audit"))
+                    .exec(tx)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+
+    // Re-running seed_defaults (simulating server restart) must NOT re-grant revoked perms.
+    marquee_db::seed::seed_defaults(&pools).await.unwrap();
+
+    let still_absent = role_permissions::Entity::find()
+        .filter(role_permissions::Column::RoleId.eq(mod_role.id))
+        .filter(role_permissions::Column::Permission.eq("system.audit"))
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .is_none();
+    assert!(still_absent, "revoked Moderator permission must stay revoked");
+}
+
+
+#[tokio::test]
+async fn in_memory_sqlite_enforces_query_only_read_pool_and_redacts_pg_url_errors() {
+    // 1. In-memory SQLite gets an isolated query_only=ON reader pool.
+    let pools = DbPools::connect_and_migrate("sqlite::memory:")
+        .await
+        .expect("connect sqlite::memory:");
+    let backend = pools.read().conn().get_database_backend();
+
+    let ro_flag = pools
+        .read()
+        .conn()
+        .query_one_raw(Statement::from_string(backend, "PRAGMA query_only;"))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index::<i64>(0)
+        .unwrap();
+    assert_eq!(ro_flag, 1, "SQLite ReadDb must enforce PRAGMA query_only=ON");
+
+    let now = Utc::now().to_rfc3339();
+    let ro_insert = pools
+        .read()
+        .conn()
+        .execute_raw(Statement::from_string(
+            backend,
+            format!("INSERT INTO tags (name, created_at) VALUES ('mem-ro-guard', '{now}')"),
+        ))
+        .await;
+    assert!(ro_insert.is_err(), "in-memory ReadDb must reject writes");
+
+    let ro_temp = pools
+        .read()
+        .conn()
+        .execute_raw(Statement::from_string(
+            backend,
+            "CREATE TEMP TABLE should_fail_temp (id INTEGER)",
+        ))
+        .await;
+    assert!(
+        ro_temp.is_err(),
+        "PRAGMA query_only=ON must also block CREATE TEMP TABLE on ReadDb"
+    );
+
+    pools.health_check().await.expect("health_check checks reader and writer");
+    pools.close_gracefully().await;
+
+    // 2. Invalid PostgreSQL URL must redact credentials in the error chain.
+    let secret = "SuperSecretPgPass_98765!";
+    let bad_url = format!("postgres://admin:{secret}@:notaport/marquee");
+    let err = match DbPools::connect_and_migrate(&bad_url).await {
+        Ok(_) => panic!("malformed postgres URL must fail"),
+        Err(e) => e,
+    };
+    let full_err = format!("{err:#}");
+    assert!(
+        !full_err.contains(secret),
+        "PostgreSQL URL error must never leak plaintext password: {full_err}"
+    );
+}
+
+#[tokio::test]
+async fn migration_000004_enforces_hardened_constraints_unique_indexes_and_client_set_null() {
+    use marquee_db::entities::{
+        download_clients, media_aliases, remote_path_mappings, tracked_downloads,
+    };
+
+    let (_dir, pools) = open_sqlite_temp().await;
+    let now = Utc::now().fixed_offset();
+
+    // 1. tracked_downloads.client_id is nullable with ON DELETE SET NULL,
+    //    active (client_id, external_id) is unique, and negative counters are rejected.
+    let (dc_id, td_active_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let dc = download_clients::ActiveModel {
+                    name: Set("qBit Test".to_string()),
+                    client_type: Set("qbittorrent".to_string()),
+                    protocol: Set("torrent".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    priority: Set(10),
+                    enabled: Set(true),
+                    remove_completed: Set(false),
+                    remove_failed: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let td = tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc.id)),
+                    external_id: Set(Some("hash-abc".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Movie.2025.1080p.mkv".to_string()),
+                    size_bytes: Set(Some(1024)),
+                    state: Set("downloading".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((dc.id, td.id))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Duplicate active (client_id, external_id) must fail uq_td_active_client_ext.
+    let dup_active = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-abc".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Movie.2025.1080p.dup.mkv".to_string()),
+                    state: Set("queued".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(
+        dup_active.is_err(),
+        "uq_td_active_client_ext must reject duplicate active tracked_downloads"
+    );
+
+    // Negative size_bytes must be rejected by CHECK constraint.
+    let neg_size = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                tracked_downloads::ActiveModel {
+                    client_id: Set(Some(dc_id)),
+                    external_id: Set(Some("hash-neg".to_string())),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Neg.Size.mkv".to_string()),
+                    size_bytes: Set(Some(-1)),
+                    state: Set("queued".to_string()),
+                    retry_count: Set(0),
+                    fallback_triggered: Set(false),
+                    files_checked: Set(false),
+                    grabbed_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(neg_size.is_err(), "negative tracked_downloads.size_bytes must fail CHECK");
+
+    // Mark active row imported -> deleting download_client succeeds and sets client_id = NULL.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let row = tracked_downloads::Entity::find_by_id(td_active_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut act: tracked_downloads::ActiveModel = row.into();
+                act.state = Set("imported".to_string());
+                act.update(tx).await?;
+                download_clients::Entity::delete_by_id(dc_id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("deleting client with terminal tracked download must SET NULL");
+
+    let after_td = tracked_downloads::Entity::find_by_id(td_active_id)
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("terminal tracked_download preserved");
+    assert_eq!(after_td.client_id, None);
+
+    // 2. Duplicate remote_path_mappings (host, remote_path) & media_aliases rejected.
+    pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                remote_path_mappings::ActiveModel {
+                    host: Set("qbit".to_string()),
+                    remote_path: Set("/downloads".to_string()),
+                    local_path: Set("/mnt/downloads".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+    let dup_rpm = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                remote_path_mappings::ActiveModel {
+                    host: Set("qbit".to_string()),
+                    remote_path: Set("/downloads".to_string()),
+                    local_path: Set("/mnt/other".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_rpm.is_err(), "uq_remote_path_mappings_host_remote must reject duplicate");
+
+    let item_id = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Alias Test".to_string()),
+                    sort_title: Set("alias test".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_aliases::ActiveModel {
+                    media_item_id: Set(item.id),
+                    alias: Set("Alias One".to_string()),
+                    normalized_alias: Set("alias one".to_string()),
+                    source: Set("tmdb".to_string()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>(item.id)
+            })
+        })
+        .await
+        .unwrap();
+    let dup_alias = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_aliases::ActiveModel {
+                    media_item_id: Set(item_id),
+                    alias: Set("Alias One!".to_string()),
+                    normalized_alias: Set("alias one".to_string()),
+                    source: Set("tmdb".to_string()),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_alias.is_err(), "uq_media_aliases_item_norm_src must reject duplicate");
+}
+
+#[tokio::test]
+async fn migrations_000004_and_000003_down_and_up_roundtrip_preserves_sqlite_sequence() {
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        SqlxSqliteConnector,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_roundtrip.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // Boot via DbPools so all 4 migrations apply and seed defaults.
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // Insert 2 libraries and delete the second so sqlite_sequence > MAX(id).
+    let (kept_lib_id, deleted_lib_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let l1 = libraries::ActiveModel {
+                    name: Set("Keep Best Match".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let l2 = libraries::ActiveModel {
+                    name: Set("Temp Library".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("none".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                libraries::Entity::delete_by_id(l2.id).exec(tx).await?;
+                Ok::<_, sea_orm::DbErr>((l1.id, l2.id))
+            })
+        })
+        .await
+        .unwrap();
+    pools.close_gracefully().await;
+
+    // Open single-connection writer directly and roll back migrations 000004 and 000003, then re-apply.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_000003 = (Migrator::migrations().len() - 2) as u32;
+    Migrator::down(&conn, Some(steps_to_000003))
+        .await
+        .expect("down latest..=000003 must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-up 000003..=latest must succeed cleanly");
+
+    // Verify kept library survived (remapped from best_match -> none by 000003::down) and
+    // inserting a new library gets an ID strictly greater than deleted_lib_id (sqlite_sequence preserved!).
+    let kept = libraries::Entity::find_by_id(kept_lib_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("kept library present");
+    assert_eq!(kept.scan_quality_profile_mode, "none");
+
+    let new_lib = libraries::ActiveModel {
+        name: Set("After Roundtrip".to_string()),
+        media_type: Set("movie".to_string()),
+        scan_quality_profile_mode: Set("best_match".to_string()),
+        default_monitor_preset: Set("all".to_string()),
+        default_minimum_availability: Set("released".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&conn)
+    .await
+    .unwrap();
+    assert!(
+        new_lib.id > deleted_lib_id,
+        "sqlite_sequence high-water mark must not recycle deleted library id {} (got {})",
+        deleted_lib_id,
+        new_lib.id
+    );
+}
+
+
+#[tokio::test]
+async fn migration_000007_sqlite_check_parity_and_down_up_roundtrip() {
+    use marquee_db::entities::{
+        indexers, media_files, pending_delayed_grabs, profile_sync_sources,
+    };
+    use marquee_db::migration::{Migrator, MigratorTrait};
+    use sea_orm::{
+        SqlxSqliteConnector,
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    };
+    use std::str::FromStr;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("mig_000007_parity.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+    let now = Utc::now().fixed_offset();
+
+    // Verify all 13 CHECK constraints are enforced immediately after fresh migration.
+    assert_wave4_check_constraints_parity(&pools).await;
+
+    // Insert valid rows utilizing columns added in migrations 000005 & 000006, plus child FK rows.
+    let (pss_id, pdg_id, idx_id, mf_id) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let lib = libraries::ActiveModel {
+                    name: Set("Roundtrip 000007 Lib".to_string()),
+                    media_type: Set("movie".to_string()),
+                    scan_quality_profile_mode: Set("best_match".to_string()),
+                    default_monitor_preset: Set("all".to_string()),
+                    default_minimum_availability: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let rf = root_folders::ActiveModel {
+                    library_id: Set(lib.id),
+                    path: Set("/media/roundtrip-000007".to_string()),
+                    is_default: Set(true),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let item = media_items::ActiveModel {
+                    media_type: Set("movie".to_string()),
+                    title: Set("Roundtrip Movie".to_string()),
+                    sort_title: Set("roundtrip movie".to_string()),
+                    status: Set("released".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let vt = version_targets::ActiveModel {
+                    media_item_id: Set(item.id),
+                    library_id: Set(lib.id),
+                    root_folder_id: Set(rf.id),
+                    label: Set("Default".to_string()),
+                    folder_path: Set("Roundtrip Movie".to_string()),
+                    monitored: Set(true),
+                    monitor_preset: Set("all".to_string()),
+                    minimum_availability: Set("released".to_string()),
+                    use_season_folders: Set(false),
+                    source_kind: Set("manual".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let mf = media_files::ActiveModel {
+                    version_target_id: Set(vt.id),
+                    relative_path: Set("Roundtrip.Movie.2026.mkv".to_string()),
+                    size_bytes: Set(4_096),
+                    discovered_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let idx = indexers::ActiveModel {
+                    name: Set("Roundtrip Indexer".to_string()),
+                    protocol: Set("torznab".to_string()),
+                    base_url: Set("https://idx.roundtrip.test".to_string()),
+                    rate_limit_per_min: Set(30),
+                    minimum_seeders: Set(2),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pdg = pending_delayed_grabs::ActiveModel {
+                    media_item_id: Set(item.id),
+                    version_target_id: Set(vt.id),
+                    indexer_id: Set(Some(idx.id)),
+                    protocol: Set("torrent".to_string()),
+                    release_title: Set("Roundtrip.Movie.2026.1080p.mkv".to_string()),
+                    download_url_enc: Set("enc:url".to_string()),
+                    size_bytes: Set(Some(2_048)),
+                    reason: Set("delay".to_string()),
+                    published_at: Set(now),
+                    grab_after_at: Set(now),
+                    state: Set("pending".to_string()),
+                    retry_count: Set(3),
+                    fallback_triggered: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let pss = profile_sync_sources::ActiveModel {
+                    name: Set("TRaSH Movies".to_string()),
+                    kind: Set("trash_guides".to_string()),
+                    repo_url: Set("https://github.com/TRaSH-Guides/Guides".to_string()),
+                    branch: Set("master".to_string()),
+                    media_type: Set("movie".to_string()),
+                    enabled: Set(true),
+                    selected_profiles_json: Set(Some("[\"hd-bluray-web\"]".to_string())),
+                    last_etag: Set(Some("W/\"etag-123\"".to_string())),
+                    sync_policy: Set("merge_keep_custom".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((pss.id, pdg.id, idx.id, mf.id))
+            })
+        })
+        .await
+        .unwrap();
+    pools.close_gracefully().await;
+
+    // Roll back 000007 -> insert a legacy out-of-range value -> re-apply 000007 -> verify normalization & zero FK errors.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_000007 = (Migrator::migrations().len() - 6) as u32;
+    Migrator::down(&conn, Some(steps_to_000007))
+        .await
+        .expect("latest..=000007::down must succeed cleanly with zero FK violations");
+
+    // Pre-000007 SQLite allows a legacy invalid outbox_events.attempts = -5 and negative media_files.size_bytes.
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+             VALUES ('legacy.bad', '{{}}', 'pending', -5, '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("legacy pre-000007 negative attempts should insert when parity check is rolled back");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-applying 000007::up must normalize legacy rows and pass PRAGMA foreign_key_check");
+
+    // Verify legacy row was normalized to attempts = 0.
+    let normalized_attempts = conn
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT attempts FROM outbox_events WHERE topic = 'legacy.bad'",
+        ))
+        .await
+        .unwrap()
+        .expect("legacy outbox row preserved")
+        .try_get_by_index::<i32>(0)
+        .unwrap();
+    assert_eq!(normalized_attempts, 0);
+
+    // Verify 000005 & 000006 columns survived the rebuild intact.
+    let pss_after = profile_sync_sources::Entity::find_by_id(pss_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("profile_sync_source preserved");
+    assert_eq!(
+        pss_after.selected_profiles_json.as_deref(),
+        Some("[\"hd-bluray-web\"]")
+    );
+    assert_eq!(pss_after.last_etag.as_deref(), Some("W/\"etag-123\""));
+    assert_eq!(pss_after.sync_policy, "merge_keep_custom");
+
+    let pdg_after = pending_delayed_grabs::Entity::find_by_id(pdg_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("pending_delayed_grab preserved");
+    assert_eq!(pdg_after.retry_count, 3);
+    assert!(pdg_after.fallback_triggered);
+    assert_eq!(pdg_after.indexer_id, Some(idx_id));
+
+    let mf_after = media_files::Entity::find_by_id(mf_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("media_file preserved");
+    assert_eq!(mf_after.size_bytes, 4_096);
+
+    // Verify PRAGMA foreign_key_check reports zero violations.
+    let fk_rows = conn
+        .query_all_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "PRAGMA foreign_key_check;",
+        ))
+        .await
+        .unwrap();
+    assert!(fk_rows.is_empty(), "expected zero FK violations after 000007 roundtrip");
+
+    // Verify CHECK constraint is active again after re-up.
+    let post_up_bad = conn
+        .execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            format!(
+                "INSERT INTO outbox_events (topic, payload_json, state, attempts, next_attempt_at, created_at) \
+                 VALUES ('post.bad', '{{}}', 'pending', -1, '{now_str}', '{now_str}')"
+            ),
+        ))
+        .await;
+    assert!(
+        post_up_bad.is_err(),
+        "000007 CHECK constraint must reject negative attempts after re-applying migration"
+    );
+}
+
+
+#[tokio::test]
+async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{
+        settings, user_identities, user_invites, user_request_quotas, user_watchlist_links,
+        user_watchlist_preferences, users,
+    };
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ColumnTrait, DatabaseBackend, QueryFilter, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0019_backfill.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // 1. Connect, apply all migrations + seed defaults, then close to open single writer for Migrator::down(1).
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    marquee_db::seed::seed_defaults(&pools)
+        .await
+        .expect("seed defaults");
+    let role_id = roles::Entity::find()
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("seeded role")
+        .id;
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    // 2. Roll back migrations 0020 and 0019 so legacy pre-0019 schema is active.
+    Migrator::down(&conn, Some(2))
+        .await
+        .expect("m0020+m0019::down must succeed cleanly");
+
+    let now = Utc::now().fixed_offset();
+    let now_str = Utc::now().to_rfc3339();
+    let uid_quota = uuid::Uuid::new_v4().to_string();
+    let uid_prefs_only = uuid::Uuid::new_v4().to_string();
+
+    for (uid, uname) in [
+        (&uid_quota, "m0019_user_quota"),
+        (&uid_prefs_only, "m0019_user_prefs"),
+    ] {
+        users::ActiveModel {
+            id: Set(uid.clone()),
+            username: Set(uname.to_string()),
+            email: Set(None),
+            password_hash: Set(None),
+            disabled: Set(false),
+            preferences_json: Set("{}".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+    }
+
+    // 2a. Legacy MDBList credential stored in user_identities (+ Plex login identity that must stay untouched).
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_identities (user_id, provider, provider_subject, metadata_json, access_token_enc, token_updated_at, created_at, updated_at) \
+             VALUES ('{uid_quota}', 'mdblist', 'mdb-777', '{{\"username\":\"legacy_mdb\",\"token_stale\":true}}', 'v2:enc-mdb', '{now_str}', '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy mdblist identity");
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_identities (user_id, provider, provider_subject, metadata_json, access_token_enc, token_updated_at, created_at, updated_at) \
+             VALUES ('{uid_quota}', 'plex', 'plex-555', '{{\"username\":\"plex_user\"}}', 'v2:enc-plex', '{now_str}', '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed plex login identity");
+
+    // 2b. Legacy user_request_quotas rows: one with quota + movie auto-request, one pure prefs (all quotas NULL).
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_request_quotas (user_id, movie_limit, movie_window_days, tv_limit, tv_window_days, plex_auto_request_movies, plex_auto_request_tv, updated_at) \
+             VALUES ('{uid_quota}', 5, 7, NULL, NULL, 1, 0, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed quota + prefs row");
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_request_quotas (user_id, movie_limit, movie_window_days, tv_limit, tv_window_days, plex_auto_request_movies, plex_auto_request_tv, updated_at) \
+             VALUES ('{uid_prefs_only}', NULL, NULL, NULL, NULL, 0, 1, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed pure prefs row");
+
+    // 2c. Legacy requests.settings containing plex_watchlist_sync_* keys.
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO settings (key, schema_version, value_text, encrypted, updated_at) \
+             VALUES ('requests.settings', 1, '{{\"enabled\":true,\"movie_limit\":4,\"plex_watchlist_sync_enabled\":true,\"plex_watchlist_sync_interval_secs\":600}}', 0, '{now_str}') \
+             ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text"
+        ),
+    ))
+    .await
+    .expect("seed legacy requests.settings");
+
+    // 2d. Legacy user_invites row + dynamic settings key invite.target_plex.<id>.
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_invites (code_hash, code_enc, label, role_id, allow_local, allow_plex, profile_overrides_json, quota_override_json, plex_auto_request_movies, plex_auto_request_tv, max_uses, uses_count, created_at, updated_at) \
+             VALUES ('hash-m0019', 'enc-code', 'Legacy Plex Invite', {role_id}, 0, 1, '[]', '{{}}', 0, 0, 1, 0, '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy invite");
+    let invite_id: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT id FROM user_invites WHERE code_hash = 'hash-m0019'".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO settings (key, schema_version, value_text, encrypted, updated_at) \
+             VALUES ('invite.target_plex.{invite_id}', 1, '{{\"plex_id\":\"999123\",\"username\":\"plex_friend\",\"email\":\"friend@plex.test\"}}', 0, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy invite.target_plex setting");
+
+    // 3. Apply migration 0019::up and verify ALL 4 backfills + cleanups!
+    Migrator::up(&conn, Some(1))
+        .await
+        .expect("m0019::up must migrate all legacy rows cleanly");
+
+    // 3a. MDBList migrated to user_watchlist_links; deleted from user_identities; Plex identity untouched.
+    let mdb_link = user_watchlist_links::Entity::find()
+        .filter(user_watchlist_links::Column::UserId.eq(&uid_quota))
+        .filter(user_watchlist_links::Column::Provider.eq("mdblist"))
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("mdblist row migrated to user_watchlist_links");
+    assert_eq!(mdb_link.external_subject, "mdb-777");
+    assert_eq!(mdb_link.external_username.as_deref(), Some("legacy_mdb"));
+    assert_eq!(mdb_link.api_key_enc, "v2:enc-mdb");
+    assert!(mdb_link.token_stale);
+
+    let remaining_identities = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&uid_quota))
+        .all(&conn)
+        .await
+        .unwrap();
+    assert_eq!(remaining_identities.len(), 1);
+    assert_eq!(remaining_identities[0].provider, "plex");
+
+    // 3b. Both users migrated to user_watchlist_preferences; pure-prefs row pruned from user_request_quotas.
+    let pref1 = user_watchlist_preferences::Entity::find_by_id(uid_quota.clone())
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("quota user prefs migrated");
+    assert!(pref1.plex_auto_request_movies);
+    assert!(!pref1.plex_auto_request_tv);
+    let pref2 = user_watchlist_preferences::Entity::find_by_id(uid_prefs_only.clone())
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("pure prefs user migrated");
+    assert!(!pref2.plex_auto_request_movies);
+    assert!(pref2.plex_auto_request_tv);
+
+    assert!(
+        user_request_quotas::Entity::find_by_id(uid_quota.clone())
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some(),
+        "user with real quota overrides must remain in user_request_quotas"
+    );
+    assert!(
+        user_request_quotas::Entity::find_by_id(uid_prefs_only.clone())
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none(),
+        "pure-prefs row with all NULL quotas must be pruned from user_request_quotas"
+    );
+
+    // 3c. watchlist.settings created with plex_watchlist_sync_* and stripped from requests.settings.
+    let wl_setting = settings::Entity::find_by_id("watchlist.settings")
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("watchlist.settings created");
+    let wl_json: serde_json::Value = serde_json::from_str(&wl_setting.value_text).unwrap();
+    assert_eq!(wl_json["plex_watchlist_sync_enabled"], true);
+    assert_eq!(wl_json["plex_watchlist_sync_interval_secs"], 600);
+
+    let req_setting = settings::Entity::find_by_id("requests.settings")
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("requests.settings preserved");
+    let req_json: serde_json::Value = serde_json::from_str(&req_setting.value_text).unwrap();
+    assert_eq!(req_json["movie_limit"], 4);
+    assert!(req_json.get("plex_watchlist_sync_enabled").is_none());
+    assert!(req_json.get("plex_watchlist_sync_interval_secs").is_none());
+
+    // 3d. invite.target_plex.<id> promoted to user_invites columns and deleted from settings.
+    let migrated_inv = user_invites::Entity::find_by_id(invite_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("invite present");
+    assert_eq!(migrated_inv.target_plex_id.as_deref(), Some("999123"));
+    assert_eq!(
+        migrated_inv.target_plex_username.as_deref(),
+        Some("plex_friend")
+    );
+    assert_eq!(
+        migrated_inv.target_plex_email.as_deref(),
+        Some("friend@plex.test")
+    );
+    assert!(
+        settings::Entity::find_by_id(format!("invite.target_plex.{invite_id}"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none(),
+        "dynamic invite.target_plex setting key must be deleted"
+    );
+
+    // 4. Roll back m0019::down and verify reverse migration restores legacy layout, then re-apply up!
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("second m0019::down must cleanly reverse-migrate data");
+
+    let restored_mdb = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&uid_quota))
+        .filter(user_identities::Column::Provider.eq("mdblist"))
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("m0019::down restores mdblist into user_identities");
+    assert_eq!(restored_mdb.provider_subject, "mdb-777");
+    assert_eq!(restored_mdb.access_token_enc.as_deref(), Some("v2:enc-mdb"));
+
+    let restored_invite_setting =
+        settings::Entity::find_by_id(format!("invite.target_plex.{invite_id}"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .expect("m0019::down restores invite.target_plex.<id> setting");
+    assert!(restored_invite_setting.value_text.contains("999123"));
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-applying m0019::up after rollback must succeed cleanly");
+    assert!(
+        user_watchlist_links::Entity::find()
+            .filter(user_watchlist_links::Column::UserId.eq(&uid_quota))
+            .filter(user_watchlist_links::Column::Provider.eq("mdblist"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn m0020_media_server_silo_check_and_machine_id_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::media_servers;
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0020_silo.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    // 1. Inserting a Silo media server with machine_id succeeds.
+    let silo = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Silo".to_string()),
+                    server_type: Set("silo".to_string()),
+                    base_url: Set("http://127.0.0.1:8090".to_string()),
+                    machine_id: Set(Some("silo-node-01".to_string())),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .expect("insert silo media server");
+    assert_eq!(silo.server_type, "silo");
+    assert_eq!(silo.machine_id.as_deref(), Some("silo-node-01"));
+
+    // 2. Inserting a Plex server alongside Silo persists across rollback.
+    let plex = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Plex".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32400".to_string()),
+                    machine_id: Set(Some("plex-machine-99".to_string())),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await
+        .expect("insert plex media server");
+
+    // 3. Invalid server_type is still rejected by CHECK constraint.
+    let bad = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Bad Server".to_string()),
+                    server_type: Set("kodi".to_string()),
+                    base_url: Set("http://127.0.0.1:8080".to_string()),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad.is_err(), "CHECK constraint must reject unknown server_type");
+
+    // 4. UNIQUE(name) constraint must remain intact after SQLite rebuild.
+    let dup_name = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                media_servers::ActiveModel {
+                    name: Set("Home Plex".to_string()),
+                    server_type: Set("plex".to_string()),
+                    base_url: Set("http://127.0.0.1:32401".to_string()),
+                    path_mappings_json: Set("[]".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup_name.is_err(), "UNIQUE(name) constraint must survive SQLite rebuild");
+
+    pools.close_gracefully().await;
+
+    // 5. Rollback m0020::down removes silo rows & drops machine_id while keeping Plex; re-up restores silo support.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0020::down must succeed cleanly");
+    let remaining: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("SELECT COUNT(*) FROM media_servers WHERE id = {}", plex.id),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(remaining, 1, "existing Plex server must survive m0020::down");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0020::up re-apply must succeed cleanly");
+}
+
+

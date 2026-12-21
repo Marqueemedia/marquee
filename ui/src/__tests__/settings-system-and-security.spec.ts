@@ -130,6 +130,7 @@ vi.mock('@/api/settings', () => ({
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getMetadataSettings: vi.fn().mockResolvedValue({
     has_tmdb_api_key: true,
+    tmdb_base_url: '',
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
     language: 'en-US',

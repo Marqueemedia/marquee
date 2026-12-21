@@ -105,6 +105,23 @@ tempfile = "3"
 http-body-util = "0.1"
 wiremock = "0.6"
 
+# Optimize pure cryptographic/hashing crates in dev & test profiles so Argon2/AEAD
+# run at native speed without weakening test security parameters or changing prod code.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 strip = true

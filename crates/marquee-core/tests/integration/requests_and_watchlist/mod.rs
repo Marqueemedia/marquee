@@ -1,10 +1,11 @@
 //! Integration test suite for `RequestService`, `WatchlistService`, and `InviteService`.
 //!
 //! Shared user, profile, and library fixtures live here; tests are split into
-//! `requests_and_quotas` and `watchlist_and_invites`.
+//! `requests_and_quotas`, `watchlist`, and `invites`.
 
+mod invites;
 mod requests_and_quotas;
-mod watchlist_and_invites;
+mod watchlist;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

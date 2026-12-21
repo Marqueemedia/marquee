@@ -81,7 +81,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-          cargo nextest run --workspace
+          cargo nextest run --profile ci --workspace
 
       - name: Verify OpenAPI & TypeScript schema parity
         run: |
@@ -125,7 +125,7 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
           REQUIRE_POSTGRES_PARITY: "true"
-        run: cargo nextest run -p marquee-db
+        run: cargo nextest run --profile ci -p marquee-db
 
   docker-build:
     name: Build, Scan & Push Digest (${{ matrix.platform }})

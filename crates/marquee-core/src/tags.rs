@@ -397,7 +397,7 @@ async fn tag_has_admin_usages_conn<C: sea_orm::ConnectionTrait>(
     conn: &C,
     raw_id: i64,
 ) -> Result<bool, CoreError> {
-    if indexer_tags::Entity::find()
+    Ok(indexer_tags::Entity::find()
         .filter(indexer_tags::Column::TagId.eq(raw_id))
         .one(conn)
         .await?
@@ -426,11 +426,7 @@ async fn tag_has_admin_usages_conn<C: sea_orm::ConnectionTrait>(
             .filter(import_list_tags::Column::TagId.eq(raw_id))
             .one(conn)
             .await?
-            .is_some()
-    {
-        return Ok(true);
-    }
-    Ok(false)
+            .is_some())
 }
 
 async fn single_tag_usage(
