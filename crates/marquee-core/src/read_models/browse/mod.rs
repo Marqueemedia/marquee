@@ -44,7 +44,13 @@ impl ReadModelService {
         let conn = self.db.read().conn();
 
         let vl = if let Some(vl_id) = query.virtual_library_id {
-            let loaded = self.get_virtual_library(vl_id).await?;
+            let row = marquee_db::entities::virtual_libraries::Entity::find_by_id(vl_id.as_i64())
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("Virtual library {vl_id} not found"))
+                })?;
+            let loaded = crate::libraries::vl_to_view(row);
             if !loaded.enabled {
                 return Ok(empty_browse_response(&query));
             }

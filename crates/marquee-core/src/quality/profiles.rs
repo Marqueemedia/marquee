@@ -770,12 +770,11 @@ pub(super) async fn replace_profile_children(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marquee_db::DbPools;
     use marquee_domain::quality::{ScoreContext, default_all_tiers};
 
     #[tokio::test]
     async fn clone_simple_to_advanced_translates_rules_without_modifying_original() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let quality = QualityService::new(db);
 
         let mut tiers = default_all_tiers(false);

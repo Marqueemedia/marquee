@@ -502,9 +502,8 @@ mod tests {
     #[tokio::test]
     async fn list_audit_logs_normalizes_uppercase_prefix_filter() {
         use crate::auth::AuthService;
-        use marquee_db::DbPools;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let auth = AuthService::new(db.clone());
         let iam = IamService::new(db, auth.clone());
 

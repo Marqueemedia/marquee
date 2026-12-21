@@ -25,7 +25,6 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::migration::{Migrator, MigratorTrait};
-use crate::seed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
@@ -206,11 +205,8 @@ impl DbPools {
                 sqlite_network_fs_type,
                 sqlite_network_fs_warning,
             };
-            seed::seed_defaults(&pools)
-                .await
-                .context("Failed to seed default v2 records")?;
 
-            tracing::info!(engine = ?pools.engine, "database connected, migrated, and seeded");
+            tracing::info!(engine = ?pools.engine, "database connected and migrated");
             Ok(pools)
         } else {
             // Parse with sqlx directly (never via SeaORM ConnectOptions::new(url)) so raw
@@ -297,9 +293,6 @@ impl DbPools {
                     sqlite_network_fs_type: None,
                     sqlite_network_fs_warning: None,
                 };
-                seed::seed_defaults(&pools)
-                    .await
-                    .context("Failed to seed default v2 records")?;
                 Ok::<Self, anyhow::Error>(pools)
             }
             .await;

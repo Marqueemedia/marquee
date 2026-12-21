@@ -266,16 +266,12 @@ async fn resolve_scoped_episode_search_targets(
 }
 
 async fn try_refresh_item_metadata_bounded(runtime: &AppRuntime, media_item_id: MediaItemId) {
-    let Ok(tmdb) = runtime.settings.tmdb_client().await else {
-        return;
-    };
     let res = tokio::time::timeout(
         StdDuration::from_secs(METADATA_REFRESH_TIMEOUT_SECS),
-        runtime.catalog.refresh_metadata_with_tmdb_and_quality(
+        runtime.catalog.refresh_media_metadata(
             media_item_id,
-            &tmdb,
-            None,
             Some(&runtime.quality),
+            &runtime.settings,
         ),
     )
     .await;

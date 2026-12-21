@@ -1,7 +1,7 @@
-use marquee_domain::{EpisodeOrdering, MediaType};
+use marquee_domain::EpisodeOrdering;
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::metadata::{
-    AniListNextAiring, AnimeClient, AnimeCourAiring, FribbSyncResult, MetadataProvider,
+    AniListNextAiring, AnimeClient, AnimeCourAiring, FribbSyncResult,
     ShowEpisodeKey, TmdbClient, TmdbPreferences, TvMazeClient, TvdbClient,
     collect_unique_aliases, correlate_anime_episodes, normalize_episode_ordering,
 };
@@ -135,12 +135,9 @@ async fn tmdb_v3_and_v4_auth_details_find_episode_groups_and_429_retry() {
     assert!(outcome.ok);
     assert_eq!(outcome.token_type, "v3_api_key");
 
-    let results = tmdb_v3
-        .search("The Matrix", Some(MediaType::Movie))
-        .await
-        .unwrap();
+    let results = tmdb_v3.search_movie("The Matrix", None).await.unwrap();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].external_id, "603");
+    assert_eq!(results[0].tmdb_id, 603);
     assert!(results[0].poster_url.is_none());
 
     let movie = tmdb_v3.movie_details(603).await.unwrap();

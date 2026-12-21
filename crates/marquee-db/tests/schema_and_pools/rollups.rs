@@ -653,164 +653,7 @@ async fn atomic_rollup_evaluates_movies_multi_episode_files_groups_and_upgrades(
         .unwrap()
         .unwrap();
     assert_eq!(updated_file.custom_format_score, Some(100));
-
-    // Verify seeded job_schedules contains process_delayed_grabs
-    let delayed_sched = marquee_db::entities::job_schedules::Entity::find()
-        .filter(marquee_db::entities::job_schedules::Column::TaskKey.eq("process_delayed_grabs"))
-        .one(pools.read().conn())
-        .await
-        .unwrap();
-    assert!(delayed_sched.is_some());
 }
-
-#[tokio::test]
-async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute() {
-    use marquee_db::entities::{
-        libraries, media_files, media_items, quality_profile_items, quality_profiles, root_folders,
-        settings, version_targets,
-    };
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-
-    let (_dir, pools) = open_sqlite_temp().await;
-
-    // 1. Seeded Simple profile "Watch ASAP (Movies)" has WEB 1080p group on WEBDL-1080p & WEBRip-1080p.
-    let watch_asap = quality_profiles::Entity::find()
-        .filter(quality_profiles::Column::Name.eq("Watch ASAP (Movies)"))
-        .one(pools.read().conn())
-        .await
-        .unwrap()
-        .expect("seeded Watch ASAP profile");
-    let seeded_items = quality_profile_items::Entity::find()
-        .filter(quality_profile_items::Column::QualityProfileId.eq(watch_asap.id))
-        .all(pools.read().conn())
-        .await
-        .unwrap();
-    let webdl_group = seeded_items
-        .iter()
-        .find(|i| i.quality_name == "WEBDL-1080p")
-        .and_then(|i| i.group_name.as_deref());
-    let webrip_group = seeded_items
-        .iter()
-        .find(|i| i.quality_name == "WEBRip-1080p")
-        .and_then(|i| i.group_name.as_deref());
-    assert_eq!(webdl_group, Some("WEB 1080p"));
-    assert_eq!(webrip_group, Some("WEB 1080p"));
-
-    // 2. Simulate a pre-upgrade DB: clear group_name on Watch ASAP, disallow WEBRip-1080p
-    //    while keeping WEBDL-1080p allowed, clear backfill sentinel, and attach a movie target
-    //    with a 1080p WEBRip file carrying a stale negative custom_format_score and cutoff_met = false.
-    let now = Utc::now().fixed_offset();
-    let target_id = pools
-        .write_tx(|tx| {
-            let prof_id = watch_asap.id;
-            Box::pin(async move {
-                quality_profile_items::Entity::update_many()
-                    .col_expr(
-                        quality_profile_items::Column::GroupName,
-                        sea_orm::sea_query::Expr::value(Option::<String>::None),
-                    )
-                    .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
-                    .exec(tx)
-                    .await?;
-                quality_profile_items::Entity::update_many()
-                    .col_expr(
-                        quality_profile_items::Column::Allowed,
-                        sea_orm::sea_query::Expr::value(false),
-                    )
-                    .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
-                    .filter(quality_profile_items::Column::QualityName.eq("WEBRip-1080p"))
-                    .exec(tx)
-                    .await?;
-                settings::Entity::delete_by_id("quality.simple_stage_groups_v2_backfilled")
-                    .exec(tx)
-                    .await?;
-
-                let lib = libraries::ActiveModel {
-                    name: Set("Movies".to_string()),
-                    media_type: Set("movie".to_string()),
-                    default_quality_profile_id: Set(Some(prof_id)),
-                    scan_quality_profile_mode: Set("library_default".to_string()),
-                    default_monitor_preset: Set("all".to_string()),
-                    default_minimum_availability: Set("released".to_string()),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
-                let rf = root_folders::ActiveModel {
-                    library_id: Set(lib.id),
-                    path: Set("/media/movies".to_string()),
-                    is_default: Set(true),
-                    created_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
-                let item = media_items::ActiveModel {
-                    media_type: Set("movie".to_string()),
-                    title: Set("WEBRip Backfill Test".to_string()),
-                    sort_title: Set("webrip backfill test".to_string()),
-                    year: Set(Some(2025)),
-                    status: Set("released".to_string()),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
-                let vt = version_targets::ActiveModel {
-                    media_item_id: Set(item.id),
-                    library_id: Set(lib.id),
-                    root_folder_id: Set(rf.id),
-                    label: Set("Default".to_string()),
-                    folder_path: Set("/media/movies/WEBRip Backfill Test (2025)".to_string()),
-                    quality_profile_id: Set(Some(prof_id)),
-                    monitored: Set(true),
-                    monitor_preset: Set("all".to_string()),
-                    minimum_availability: Set("released".to_string()),
-                    use_season_folders: Set(false),
-                    source_kind: Set("manual".to_string()),
-                    cutoff_met: Set(false),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
-                media_files::ActiveModel {
-                    version_target_id: Set(vt.id),
-                    relative_path: Set("Movie.2025.1080p.WEBRip.x264-GRP.mkv".to_string()),
-                    size_bytes: Set(3_000_000_000),
-                    resolution: Set(Some("1080p".to_string())),
-                    quality_source: Set(Some("WEBRip".to_string())),
-                    quality_tier: Set(Some("WEBRip-1080p".to_string())),
-                    custom_format_score: Set(Some(-10_000)),
-                    discovered_at: Set(now),
-                    ..Default::default()
-                }
-                .insert(tx)
-                .await?;
-                Ok::<_, sea_orm::DbErr>(vt.id)
-            })
-        })
-        .await
-        .unwrap();
-
-    // 3. Running seed_defaults backfills stage groups and flips target cutoff_met -> true.
-    marquee_db::seed::seed_defaults(&pools).await.unwrap();
-
-    let vt_after = version_targets::Entity::find_by_id(target_id)
-        .one(pools.read().conn())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        vt_after.cutoff_met,
-        "1080p WEBRip target must meet 1080p WEB Simple cutoff after stage group backfill"
-    );
-}
-
 
 #[tokio::test]
 async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials() {
@@ -824,18 +667,63 @@ async fn rollups_simple_mode_rejects_junk_preserves_seadex_and_isolates_specials
     };
     use marquee_domain::quality::{QualityProfile, QualityTierConfig, SimpleProfileConfig};
     use marquee_domain::{QualityProfileId, VersionTargetId};
-    use sea_orm::{ColumnTrait, QueryFilter};
 
     let (_dir, pools) = open_sqlite_temp().await;
     let now = Utc::now().fixed_offset();
 
     // 1. Simple mode with ruleset = None must reject junk/3D/bad-group files for cutoff_met
     //    and preserve SeaDex +3000 score on offline rescore when prefer_seadex = true.
-    let watch_asap = quality_profiles::Entity::find()
-        .filter(quality_profiles::Column::Name.eq("Watch ASAP (Movies)"))
-        .one(pools.read().conn())
+    let watch_asap = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let sc = SimpleProfileConfig::default();
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("Watch ASAP (Movies)".to_string()),
+                    media_type: Set("movie".to_string()),
+                    mode: Set("simple".to_string()),
+                    upgrade_allowed: Set(true),
+                    cutoff_quality: Set("WEBDL-1080p".to_string()),
+                    min_format_score: Set(0),
+                    cutoff_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    simple_config_json: Set(Some(serde_json::to_string(&sc).unwrap())),
+                    source: Set("builtin".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let tiers = [
+                    "WEBDL-1080p",
+                    "WEBRip-1080p",
+                    "Bluray-720p",
+                    "WEBDL-720p",
+                    "WEBRip-720p",
+                    "HDTV-720p",
+                    "SD",
+                    "Telesync",
+                    "CAM",
+                ];
+                for (idx, q) in tiers.iter().enumerate() {
+                    marquee_db::entities::quality_profile_items::ActiveModel {
+                        quality_profile_id: Set(qp.id),
+                        quality_name: Set((*q).to_string()),
+                        allowed: Set(true),
+                        position: Set(idx as i32),
+                        group_name: Set(
+                            marquee_domain::quality::simple_stage_group_for_tier("movie", q)
+                                .map(str::to_string),
+                        ),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                }
+                Ok::<_, sea_orm::DbErr>(qp)
+            })
+        })
         .await
-        .unwrap()
         .unwrap();
 
     let (junk_vt_id, seadex_vt_id, seadex_file_id, series_vt_id) = pools

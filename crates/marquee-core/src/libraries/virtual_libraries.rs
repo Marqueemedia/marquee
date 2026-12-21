@@ -1,3 +1,9 @@
+//! Virtual library CRUD operations owned by [`LibraryService`].
+//!
+//! Owns validation and write transactions for `virtual_libraries` rows so
+//! [`crate::read_models::ReadModelService`] stays strictly read-only (`ReadDb` only).
+//! Browse-time rule evaluation lives in `crate::read_models::browse`.
+
 use std::str::FromStr;
 
 use chrono::Utc;
@@ -5,9 +11,9 @@ use marquee_db::entities::virtual_libraries;
 use marquee_domain::{VirtualLibraryId, VirtualMediaType};
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 
-use super::ReadModelService;
-use super::types::{SaveVirtualLibraryInput, VirtualLibraryRules, VirtualLibraryView};
+use super::LibraryService;
 use crate::error::{CoreError, is_unique_violation};
+use crate::read_models::{SaveVirtualLibraryInput, VirtualLibraryRules, VirtualLibraryView};
 
 const MAX_VL_NAME_CHARS: usize = 128;
 
@@ -50,7 +56,7 @@ fn map_vl_write_err(e: sea_orm::DbErr) -> CoreError {
     }
 }
 
-fn vl_to_view(row: virtual_libraries::Model) -> VirtualLibraryView {
+pub(crate) fn vl_to_view(row: virtual_libraries::Model) -> VirtualLibraryView {
     let media_type = VirtualMediaType::from_str(&row.media_type).unwrap_or(VirtualMediaType::Any);
     let rules: VirtualLibraryRules = serde_json::from_str(&row.rules_json).unwrap_or_default();
     VirtualLibraryView {
@@ -64,7 +70,8 @@ fn vl_to_view(row: virtual_libraries::Model) -> VirtualLibraryView {
     }
 }
 
-impl ReadModelService {
+impl LibraryService {
+    /// Lists all virtual libraries ordered alphabetically by name (read-only).
     pub async fn list_virtual_libraries(&self) -> Result<Vec<VirtualLibraryView>, CoreError> {
         let rows = virtual_libraries::Entity::find()
             .order_by_asc(virtual_libraries::Column::Name)
@@ -73,6 +80,7 @@ impl ReadModelService {
         Ok(rows.into_iter().map(vl_to_view).collect())
     }
 
+    /// Loads a single virtual library by ID (read-only).
     pub async fn get_virtual_library(
         &self,
         id: VirtualLibraryId,
@@ -84,6 +92,7 @@ impl ReadModelService {
         Ok(vl_to_view(row))
     }
 
+    /// Validates and creates a new virtual library inside a write transaction.
     pub async fn create_virtual_library(
         &self,
         input: SaveVirtualLibraryInput,
@@ -115,6 +124,7 @@ impl ReadModelService {
         Ok(vl_to_view(saved))
     }
 
+    /// Validates and updates an existing virtual library inside a write transaction.
     pub async fn update_virtual_library(
         &self,
         id: VirtualLibraryId,
@@ -148,6 +158,7 @@ impl ReadModelService {
         Ok(vl_to_view(saved))
     }
 
+    /// Deletes a virtual library by ID, returning `NotFound` if no row existed.
     pub async fn delete_virtual_library(&self, id: VirtualLibraryId) -> Result<(), CoreError> {
         let deleted = self
             .db

@@ -450,7 +450,6 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::Utc;
-    use marquee_db::DbPools;
     use marquee_db::entities::{
         active_download_claims, download_clients, episodes, libraries, media_items, root_folders,
         seasons, tracked_downloads, version_targets,
@@ -468,7 +467,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("manual_cross_target.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
 
         let mut media_cfg = MediaManagementConfig::preset_trash();
@@ -654,7 +653,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("manual_rpm_seeding.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
 
         let mut media_cfg = MediaManagementConfig::preset_trash();

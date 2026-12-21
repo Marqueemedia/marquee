@@ -226,8 +226,7 @@ impl AppRuntime {
             secret_key_source,
             data_dir,
         );
-        let read_models =
-            ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+        let read_models = ReadModelService::new(db.clone(), settings.clone());
 
         // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
         // auth/RBAC/identity operations strictly one-way onto Core contracts.

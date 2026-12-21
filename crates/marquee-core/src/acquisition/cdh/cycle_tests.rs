@@ -4,7 +4,6 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{Duration, Utc};
-    use marquee_db::DbPools;
     use marquee_db::entities::{
         active_download_claims, delay_profiles, download_clients, episodes, indexers, libraries,
         media_items, outbox_events, pending_delayed_grabs, root_folders, seasons,
@@ -303,7 +302,7 @@ mod tests {
     async fn setup_test_runtime(name: &str) -> (tempfile::TempDir, AppRuntime) {
         let dir = tempfile::TempDir::new().unwrap();
         let db_url = format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db, Arc::new(SecretKey::ephemeral_for_tests()));
         let mut media_cfg = MediaManagementConfig::preset_trash();
         media_cfg.use_ffprobe = false;
@@ -1406,7 +1405,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("unpack_wait.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let now = Utc::now().fixed_offset();
 
@@ -1503,7 +1502,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("moving_blocklist.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
 
         // Disable auto_blocklist_on_failure in AutomationSettings

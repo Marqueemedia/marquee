@@ -330,7 +330,7 @@ async fn run_server() -> Result<()> {
             "MARQUEE_PREVIOUS_SECRET_KEY configured as fallback decryption key; run `marquee rotate-key` to re-encrypt stored secrets onto the primary key"
         );
     }
-    let db = DbPools::connect_and_migrate(&database_url).await?;
+    let db = marquee_core::connect_migrate_and_bootstrap(&database_url).await?;
     let runtime = Arc::new(AppRuntime::with_options(
         db,
         secret_key.clone(),

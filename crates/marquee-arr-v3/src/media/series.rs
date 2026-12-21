@@ -206,8 +206,6 @@ pub async fn add_series(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let tmdb_client = runtime.settings.tmdb_client().await.ok();
-
     if tmdb_id.is_none()
         && let Some(tvdb) = tvdb_id
     {
@@ -219,15 +217,15 @@ pub async fn add_series(
             tmdb_id = ext_id_int(&local, ExternalIdProvider::TmdbTv).filter(|v| *v > 0);
         }
         if tmdb_id.is_none()
-            && let Some(ref tmdb) = tmdb_client
-            && let Ok(Ok(Some(hit))) = tokio::time::timeout(
+            && let Ok(Ok(Some(resolved))) = tokio::time::timeout(
                 Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
-                tmdb.find_tv_by_tvdb_id(tvdb),
+                runtime
+                    .catalog
+                    .resolve_tv_tmdb_by_tvdb(tvdb, &runtime.settings),
             )
             .await
-            && hit.tmdb_id > 0
         {
-            tmdb_id = Some(hit.tmdb_id);
+            tmdb_id = Some(resolved);
         }
     }
 
@@ -284,16 +282,13 @@ pub async fn add_series(
     // so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
     if item.last_metadata_sync_at.is_none()
         && ext_id_int(&item, ExternalIdProvider::TmdbTv).is_some()
-        && let Some(ref tmdb) = tmdb_client
     {
         match tokio::time::timeout(
             Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),
-            runtime.catalog.refresh_metadata_with_settings(
+            runtime.catalog.refresh_media_metadata(
                 item.id,
-                tmdb,
-                None,
                 Some(&runtime.quality),
-                Some(&runtime.settings),
+                &runtime.settings,
             ),
         )
         .await

@@ -290,11 +290,6 @@ pub async fn lookup_series(
         .collect();
 
     let enrich_tmdb_details = is_id_lookup || hits.len() == 1;
-    let tmdb_client = if enrich_tmdb_details {
-        runtime.settings.tmdb_client().await.ok()
-    } else {
-        None
-    };
 
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
@@ -338,10 +333,9 @@ pub async fn lookup_series(
                 .collect();
         } else if enrich_tmdb_details
             && tmdb_id > 0
-            && let Some(ref tmdb) = tmdb_client
-            && let Ok(Ok(details)) = tokio::time::timeout(
+            && let Ok(Ok(Some(details))) = tokio::time::timeout(
                 Duration::from_secs(LOOKUP_TMDB_DETAIL_TIMEOUT_SECS),
-                tmdb.tv_details(tmdb_id),
+                runtime.read_models.fetch_tv_lookup_enrichment(tmdb_id),
             )
             .await
         {
@@ -358,12 +352,12 @@ pub async fn lookup_series(
             runtime_mins = details.runtime_mins.unwrap_or(0);
             genres = details.genres;
             seasons = details
-                .seasons
+                .season_numbers
                 .into_iter()
-                .map(|s| {
+                .map(|season_number| {
                     json!({
-                        "seasonNumber": s.season_number,
-                        "monitored": s.season_number > 0,
+                        "seasonNumber": season_number,
+                        "monitored": season_number > 0,
                     })
                 })
                 .collect();

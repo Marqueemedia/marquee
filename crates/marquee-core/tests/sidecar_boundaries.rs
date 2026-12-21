@@ -59,7 +59,7 @@ const CORE_FORBIDDEN_IN_SIDECARS_ENTITIES: &[&str] = &[
 const CORE_TO_SIDECAR_ALLOWLIST: &[&str] = &[
     "lib.rs",
     "runtime.rs",
-    "read_models/discover_lookup.rs",
+    "read_models/discover.rs",
     "tags.rs",
     "system/backups.rs",
 ];

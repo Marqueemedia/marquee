@@ -833,7 +833,6 @@ impl JobHandler for CollectionSyncJobHandler {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_db::entities::{import_exclusions, jobs as jobs_entity};
     use marquee_domain::naming::MediaManagementConfig;
     use marquee_domain::{MinimumAvailability, SourceKind};
@@ -1001,7 +1000,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let rt = Arc::new(AppRuntime::new(
             db.clone(),
             Arc::new(SecretKey::ephemeral_for_tests()),
@@ -1185,7 +1184,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let rt = Arc::new(AppRuntime::new(
             db.clone(),
             Arc::new(SecretKey::ephemeral_for_tests()),

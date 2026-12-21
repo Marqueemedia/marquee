@@ -1044,7 +1044,6 @@ pub(super) async fn sync_seasons_and_episodes_in_tx(
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use marquee_db::DbPools;
     use marquee_db::entities::{libraries, media_file_episodes, media_files, root_folders, version_targets};
     use marquee_domain::{EpisodeOrdering, MediaType, SeriesType};
     use marquee_integrations::metadata::{AniListNextAiring, AnimeCourContext, XemEpisodeMapping};
@@ -1055,7 +1054,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_clears_stale_air_timestamp_and_prunes_unlinked_ghost_episodes_only() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db.clone(), EventBus::new());
         let show = catalog
             .upsert_series(UpsertSeriesInput {
@@ -1294,7 +1293,7 @@ mod tests {
 
     #[tokio::test]
     async fn anime_correlation_clears_stale_xem_scene_fields_and_updates_delayed_air_time() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db, EventBus::new());
         let anime = catalog
             .upsert_series(UpsertSeriesInput {

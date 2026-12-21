@@ -1324,14 +1324,13 @@ mod tests {
     #[tokio::test]
     async fn update_automation_syncs_job_schedule_intervals() {
         use std::sync::Arc;
-        use marquee_db::DbPools;
         use tempfile::TempDir;
         use crate::crypto::SecretKey;
 
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("settings_sched.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let cfg = ConfigStore::new(pools.clone(), key);
         let svc = SettingsService::new(cfg, HttpClientFactory::new_default())
@@ -1367,14 +1366,14 @@ mod tests {
 
     #[tokio::test]
     async fn calendar_feed_token_is_encrypted_idempotent_verifiable_and_rotatable() {
-        use marquee_db::{DbPools, entities::settings as settings_entity};
+        use marquee_db::entities::settings as settings_entity;
         use tempfile::TempDir;
         use crate::crypto::SecretKey;
 
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("calendar_token.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let cfg = ConfigStore::new(pools.clone(), key);
         let svc = SettingsService::new(cfg, HttpClientFactory::new_default());

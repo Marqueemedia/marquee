@@ -1174,7 +1174,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("outbox_unit.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let dispatcher = OutboxDispatcher::new(pools.clone());
         (dir, pools, dispatcher)
     }

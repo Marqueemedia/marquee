@@ -625,12 +625,11 @@ mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use marquee_core::SecretKey;
-    use marquee_db::DbPools;
     use tower::ServiceExt;
 
     #[tokio::test]
     async fn healthz_bypasses_concurrency_limit_while_api_load_sheds_with_503() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let secret = Arc::new(SecretKey::ephemeral_for_tests());
         let runtime = Arc::new(AppRuntime::new(db, secret));
 

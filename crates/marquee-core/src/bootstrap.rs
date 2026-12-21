@@ -1,6 +1,15 @@
+//! Application-level runtime bootstrap & idempotent default seeding.
+//!
+//! Owns built-in RBAC role specs (`ROLE_SPECS`), default delay profile, built-in quality
+//! definitions/profiles (Classic, Simple, and on-demand Anime presets), stage-group backfill,
+//! and scheduled job seeding derived directly from [`crate::jobs::ALL_JOB_SPECS`].
+//! Does *not* own database connection pools or schema migrations (owned by `marquee-db`).
+//! Invariants: idempotent across restarts, preserves admin-revoked non-system role permissions,
+//! and acquires a transaction-scoped PostgreSQL advisory lock to serialize concurrent boots.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use marquee_domain::permissions::{
     ALL_PERMISSIONS, ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER,
@@ -15,13 +24,13 @@ use sea_orm::{
     EntityTrait, PaginatorTrait, QueryFilter, Set, Statement, sea_query::OnConflict,
 };
 
-use crate::entities::{
+use marquee_db::entities::{
     custom_formats, delay_profiles, job_schedules, quality_definitions,
     quality_profile_format_scores, quality_profile_items, quality_profiles, role_permissions,
     roles, settings, version_targets,
 };
-use crate::pools::DbPools;
-use crate::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
+use marquee_db::pools::DbPools;
+use marquee_db::rollups::{load_domain_quality_profile_in_tx, recompute_target_rollups_with_options};
 
 struct BuiltInRoleSpec {
     name: &'static str,
@@ -82,29 +91,6 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
     },
 ];
 
-const DEFAULT_SCHEDULES: &[(&str, i32)] = &[
-    ("session_cleanup", 3600),
-    ("audit_log_pruning", 86_400),
-    ("housekeeping_pruning", 86_400),
-    ("config_backup", 86_400),
-    ("recycle_bin_cleanup", 86_400),
-    ("completed_download_handling", 60),
-    ("process_delayed_grabs", 60),
-    ("rss_sync", 900),
-    ("missing_upgrade_sweep", 3600),
-    ("profile_sync", 86_400),
-    ("prowlarr_sync", 86_400),
-    ("anime_mapping_sync", 86_400),
-    ("imdb_ratings_sync", 604_800),
-    ("metadata_refresh", 43_200),
-    ("library_rescan", 86_400),
-    ("collection_sync", 86_400),
-    ("plex_watchlist_sync", 1800),
-    ("import_list_sync_all", 3600),
-    ("mdblist_ratings_sync", 86_400),
-    ("mdblist_watchlist_sync", 1800),
-];
-
 /// Fixed 64-bit PostgreSQL transaction-scoped advisory lock key for seeding (`"MRQSEED1"`).
 const PG_SEED_ADVISORY_LOCK_KEY: i64 = 5_571_546_050_697_250_865;
 
@@ -119,7 +105,18 @@ async fn acquire_postgres_seed_lock(tx: &DatabaseTransaction) -> Result<()> {
     Ok(())
 }
 
-pub async fn seed_defaults(pools: &DbPools) -> Result<()> {
+/// Connects to the database, runs SeaORM migrations, and seeds idempotent application defaults.
+pub async fn connect_migrate_and_bootstrap(database_url: &str) -> Result<DbPools> {
+    let pools = DbPools::connect_and_migrate(database_url).await?;
+    bootstrap_defaults(&pools)
+        .await
+        .context("Failed to bootstrap default v2 records")?;
+    Ok(pools)
+}
+
+/// Seeds idempotent runtime defaults (RBAC roles, quality definitions/profiles, delay profile,
+/// and `JobSpec`-derived schedules) inside a single transaction guarded by a PostgreSQL advisory lock.
+pub async fn bootstrap_defaults(pools: &DbPools) -> Result<()> {
     pools
         .write_tx(|tx| {
             Box::pin(async move {
@@ -862,7 +859,11 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
 
     let now = Utc::now();
     let mut daily_slot: i64 = 0;
-    for &(task_key, interval_secs) in DEFAULT_SCHEDULES {
+    for spec in crate::jobs::ALL_JOB_SPECS {
+        let Some(interval_secs) = spec.default_interval_secs else {
+            continue;
+        };
+        let task_key = spec.kind;
         let stagger_secs = if interval_secs == 86_400 {
             daily_slot += 1;
             daily_slot * 1800
@@ -895,14 +896,26 @@ async fn seed_job_schedules_tx(tx: &DatabaseTransaction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use marquee_db::entities::{libraries, media_files, media_items, root_folders};
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn seed_sets_achievable_advanced_cutoffs_housekeeping_and_staggered_daily_schedules() {
+    async fn bootstrap_sets_achievable_advanced_cutoffs_housekeeping_and_staggered_daily_schedules()
+    {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("seed_test.sqlite");
+        let db_path = dir.path().join("bootstrap_test.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = connect_migrate_and_bootstrap(&url).await.unwrap();
+
+        // Re-running bootstrap_defaults must be idempotent.
+        bootstrap_defaults(&pools).await.unwrap();
+        assert_eq!(
+            roles::Entity::find()
+                .count(pools.read().conn())
+                .await
+                .unwrap(),
+            5
+        );
 
         let profiles = quality_profiles::Entity::find()
             .all(pools.read().conn())
@@ -929,7 +942,12 @@ mod tests {
                 .any(|s| s.task_key == "housekeeping_pruning" && s.interval_secs == 86_400),
             "expected daily housekeeping_pruning schedule"
         );
-
+        assert!(
+            schedules
+                .iter()
+                .any(|s| s.task_key == "process_delayed_grabs"),
+            "expected process_delayed_grabs schedule"
+        );
         assert!(
             schedules
                 .iter()
@@ -951,5 +969,221 @@ mod tests {
                 "daily schedules must be staggered by 30 minutes"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_preserves_revoked_moderator_permissions_across_restart() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bootstrap_revoke_test.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = connect_migrate_and_bootstrap(&url).await.unwrap();
+
+        let moderator = roles::Entity::find()
+            .filter(roles::Column::Name.eq("Moderator"))
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .expect("Moderator role seeded");
+
+        pools
+            .write_tx(|tx| {
+                let role_id = moderator.id;
+                Box::pin(async move {
+                    role_permissions::Entity::delete_many()
+                        .filter(role_permissions::Column::RoleId.eq(role_id))
+                        .filter(role_permissions::Column::Permission.eq("library.delete"))
+                        .exec(tx)
+                        .await
+                })
+            })
+            .await
+            .unwrap();
+
+        // Re-running bootstrap_defaults (simulating server restart) must NOT re-grant revoked perms.
+        bootstrap_defaults(&pools).await.unwrap();
+
+        let still_absent = role_permissions::Entity::find()
+            .filter(role_permissions::Column::RoleId.eq(moderator.id))
+            .filter(role_permissions::Column::Permission.eq("library.delete"))
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .is_none();
+        assert!(
+            still_absent,
+            "revoked Moderator permission must stay revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn simple_profile_stage_groups_seeded_and_backfilled_with_rollup_recompute() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bootstrap_stage_groups.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = connect_migrate_and_bootstrap(&url).await.unwrap();
+
+        let watch_asap = quality_profiles::Entity::find()
+            .filter(quality_profiles::Column::Name.eq("Watch ASAP (Movies)"))
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .expect("seeded Watch ASAP profile");
+        let seeded_items = quality_profile_items::Entity::find()
+            .filter(quality_profile_items::Column::QualityProfileId.eq(watch_asap.id))
+            .all(pools.read().conn())
+            .await
+            .unwrap();
+        let webdl_group = seeded_items
+            .iter()
+            .find(|i| i.quality_name == "WEBDL-1080p")
+            .and_then(|i| i.group_name.as_deref());
+        let webrip_group = seeded_items
+            .iter()
+            .find(|i| i.quality_name == "WEBRip-1080p")
+            .and_then(|i| i.group_name.as_deref());
+        assert_eq!(webdl_group, Some("WEB 1080p"));
+        assert_eq!(webrip_group, Some("WEB 1080p"));
+
+        let now = Utc::now().fixed_offset();
+        let target_id = pools
+            .write_tx(|tx| {
+                let prof_id = watch_asap.id;
+                Box::pin(async move {
+                    quality_profile_items::Entity::update_many()
+                        .col_expr(
+                            quality_profile_items::Column::GroupName,
+                            sea_orm::sea_query::Expr::value(Option::<String>::None),
+                        )
+                        .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
+                        .exec(tx)
+                        .await?;
+                    quality_profile_items::Entity::update_many()
+                        .col_expr(
+                            quality_profile_items::Column::Allowed,
+                            sea_orm::sea_query::Expr::value(false),
+                        )
+                        .filter(quality_profile_items::Column::QualityProfileId.eq(prof_id))
+                        .filter(quality_profile_items::Column::QualityName.eq("WEBRip-1080p"))
+                        .exec(tx)
+                        .await?;
+                    settings::Entity::delete_by_id("quality.simple_stage_groups_v2_backfilled")
+                        .exec(tx)
+                        .await?;
+
+                    let lib = libraries::ActiveModel {
+                        name: Set("Movies".to_string()),
+                        media_type: Set("movie".to_string()),
+                        default_quality_profile_id: Set(Some(prof_id)),
+                        scan_quality_profile_mode: Set("library_default".to_string()),
+                        default_monitor_preset: Set("all".to_string()),
+                        default_minimum_availability: Set("released".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let rf = root_folders::ActiveModel {
+                        library_id: Set(lib.id),
+                        path: Set("/media/movies".to_string()),
+                        is_default: Set(true),
+                        created_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let item = media_items::ActiveModel {
+                        media_type: Set("movie".to_string()),
+                        title: Set("WEBRip Backfill Test".to_string()),
+                        sort_title: Set("webrip backfill test".to_string()),
+                        year: Set(Some(2025)),
+                        status: Set("released".to_string()),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    let vt = version_targets::ActiveModel {
+                        media_item_id: Set(item.id),
+                        library_id: Set(lib.id),
+                        root_folder_id: Set(rf.id),
+                        label: Set("Default".to_string()),
+                        folder_path: Set("/media/movies/WEBRip Backfill Test (2025)".to_string()),
+                        quality_profile_id: Set(Some(prof_id)),
+                        monitored: Set(true),
+                        monitor_preset: Set("all".to_string()),
+                        minimum_availability: Set("released".to_string()),
+                        use_season_folders: Set(false),
+                        source_kind: Set("manual".to_string()),
+                        cutoff_met: Set(false),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    media_files::ActiveModel {
+                        version_target_id: Set(vt.id),
+                        relative_path: Set("Movie.2025.1080p.WEBRip.x264-GRP.mkv".to_string()),
+                        size_bytes: Set(3_000_000_000),
+                        resolution: Set(Some("1080p".to_string())),
+                        quality_source: Set(Some("WEBRip".to_string())),
+                        quality_tier: Set(Some("WEBRip-1080p".to_string())),
+                        custom_format_score: Set(Some(-10_000)),
+                        discovered_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<_, sea_orm::DbErr>(vt.id)
+                })
+            })
+            .await
+            .unwrap();
+
+        bootstrap_defaults(&pools).await.unwrap();
+
+        let vt_after = version_targets::Entity::find_by_id(target_id)
+            .one(pools.read().conn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            vt_after.cutoff_met,
+            "1080p WEBRip target must meet 1080p WEB Simple cutoff after stage group backfill"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_defaults_idempotent_on_postgres_when_configured() {
+        let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+            if std::env::var("REQUIRE_POSTGRES_PARITY")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                panic!("REQUIRE_POSTGRES_PARITY is set but TEST_POSTGRES_URL is missing");
+            }
+            return;
+        };
+        let pools = connect_migrate_and_bootstrap(&pg_url)
+            .await
+            .expect("connect, migrate, and bootstrap postgres");
+        assert_eq!(pools.engine(), marquee_db::DbEngine::Postgres);
+        bootstrap_defaults(&pools)
+            .await
+            .expect("re-running bootstrap_defaults on postgres must be idempotent");
+        assert_eq!(
+            roles::Entity::find()
+                .count(pools.read().conn())
+                .await
+                .unwrap(),
+            5
+        );
+        let sched_count = job_schedules::Entity::find()
+            .count(pools.read().conn())
+            .await
+            .unwrap();
+        assert_eq!(sched_count, 20);
     }
 }

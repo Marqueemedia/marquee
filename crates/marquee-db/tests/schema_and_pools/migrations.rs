@@ -1,4 +1,4 @@
-//! Migration down/up roundtrips, SQLite sequence preservation, pool guardrails, and seed idempotency.
+//! Migration down/up roundtrips, SQLite sequence preservation, and pool guardrails.
 
 use chrono::Utc;
 use marquee_db::entities::{libraries, media_items, roles, root_folders, version_targets};
@@ -8,47 +8,6 @@ use tempfile::TempDir;
 
 use crate::common::open_sqlite_temp;
 use crate::parity::assert_wave4_check_constraints_parity;
-
-#[tokio::test]
-async fn seed_preserves_revoked_moderator_permissions_across_restart() {
-    use marquee_db::entities::role_permissions;
-    use sea_orm::{ColumnTrait, QueryFilter};
-
-    let (_dir, pools) = open_sqlite_temp().await;
-    let mod_role = roles::Entity::find()
-        .filter(roles::Column::Name.eq("Moderator"))
-        .one(pools.read().conn())
-        .await
-        .unwrap()
-        .expect("Moderator role seeded");
-
-    pools
-        .write_tx(|tx| {
-            let role_id = mod_role.id;
-            Box::pin(async move {
-                role_permissions::Entity::delete_many()
-                    .filter(role_permissions::Column::RoleId.eq(role_id))
-                    .filter(role_permissions::Column::Permission.eq("system.audit"))
-                    .exec(tx)
-                    .await
-            })
-        })
-        .await
-        .unwrap();
-
-    // Re-running seed_defaults (simulating server restart) must NOT re-grant revoked perms.
-    marquee_db::seed::seed_defaults(&pools).await.unwrap();
-
-    let still_absent = role_permissions::Entity::find()
-        .filter(role_permissions::Column::RoleId.eq(mod_role.id))
-        .filter(role_permissions::Column::Permission.eq("system.audit"))
-        .one(pools.read().conn())
-        .await
-        .unwrap()
-        .is_none();
-    assert!(still_absent, "revoked Moderator permission must stay revoked");
-}
-
 
 #[tokio::test]
 async fn in_memory_sqlite_enforces_query_only_read_pool_and_redacts_pg_url_errors() {
@@ -681,19 +640,29 @@ async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
     let db_path = dir.path().join("m0019_backfill.sqlite");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
 
-    // 1. Connect, apply all migrations + seed defaults, then close to open single writer for Migrator::down(1).
+    // 1. Connect, apply all migrations, insert a fixture role, then close to open single writer for Migrator::down(2).
     let pools = DbPools::connect_and_migrate(&url)
         .await
         .expect("connect and migrate");
-    marquee_db::seed::seed_defaults(&pools)
+    let role_id = pools
+        .write_tx(|tx| {
+            let now = Utc::now().fixed_offset();
+            Box::pin(async move {
+                let r = roles::ActiveModel {
+                    name: Set("M0019TestRole".to_string()),
+                    description: Set("m0019 migration fixture".to_string()),
+                    is_system: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, sea_orm::DbErr>(r.id)
+            })
+        })
         .await
-        .expect("seed defaults");
-    let role_id = roles::Entity::find()
-        .one(pools.read().conn())
-        .await
-        .unwrap()
-        .expect("seeded role")
-        .id;
+        .expect("insert fixture role");
     pools.close_gracefully().await;
 
     let opts = SqliteConnectOptions::from_str(&url)

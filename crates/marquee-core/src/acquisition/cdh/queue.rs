@@ -599,7 +599,6 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{Duration, Utc};
-    use marquee_db::DbPools;
     use marquee_db::entities::{
         active_download_claims, download_clients, outbox_events, tracked_downloads,
     };
@@ -616,7 +615,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("queue_unreachable.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let rt = AppRuntime::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let now = Utc::now();
         let recent_stale = (now - Duration::minutes(15)).fixed_offset();

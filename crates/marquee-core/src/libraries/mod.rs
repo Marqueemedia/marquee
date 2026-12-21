@@ -1,3 +1,13 @@
+//! Library, root folder, and virtual library management owned by [`LibraryService`].
+//!
+//! Owns CRUD, root-folder validation, and virtual library persistence.
+//! Read-only library browsing and virtual library rule evaluation live in
+//! [`crate::read_models::ReadModelService`].
+
+mod virtual_libraries;
+
+pub(crate) use virtual_libraries::vl_to_view;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -404,7 +414,7 @@ impl LibraryService {
             .await?;
 
         if input.media_type == MediaType::Anime
-            && let Err(err) = marquee_db::seed::seed_anime_profiles_if_needed(&self.db).await
+            && let Err(err) = crate::bootstrap::seed_anime_profiles_if_needed(&self.db).await
         {
             tracing::warn!(
                 library_id = lib_id.as_i64(),

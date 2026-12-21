@@ -259,7 +259,6 @@ impl CatalogService {
 mod tests {
     use super::*;
     use crate::events::EventBus;
-    use marquee_db::DbPools;
     use sea_orm::ActiveModelTrait;
 
     fn sample_entry(idx: i32, media_type: &str) -> FribbEntry {
@@ -279,7 +278,7 @@ mod tests {
 
     #[tokio::test]
     async fn replace_fribb_mappings_diffs_chunks_and_preserves_unchanged_and_manual_rows() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let svc = CatalogService::new(db.clone(), EventBus::new());
 
         // Seed a non-fribb manual mapping that must never be touched.
@@ -406,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn lookup_anime_mappings_filtered_separates_movie_and_series_tmdb_ids() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let svc = CatalogService::new(db, EventBus::new());
 
         let movie_entry = FribbEntry {

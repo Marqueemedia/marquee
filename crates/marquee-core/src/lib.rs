@@ -1,5 +1,6 @@
 pub mod acquisition;
 pub mod auth;
+pub mod bootstrap;
 pub mod catalog;
 pub mod config_store;
 pub mod crypto;
@@ -52,6 +53,9 @@ pub use auth::{
     AuthPolicy, AuthPrincipal, AuthService, LOGIN_IDENTITY_PROVIDERS, Permission, ROLE_ADMIN,
     ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER, SetupRequest,
     is_login_identity_provider,
+};
+pub use bootstrap::{
+    bootstrap_defaults, connect_migrate_and_bootstrap, seed_anime_profiles_if_needed,
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
@@ -139,8 +143,8 @@ pub use read_models::{
     LibraryBrowseResponse,
     LocalPersonSummaryView, LookupResultView, PersonCreditItemView, PersonDetailView,
     PersonSearchResultView, ReadModelService, SaveVirtualLibraryInput, ScrubberBucket,
-    SortDirection, VirtualLibraryRules, VirtualLibraryView, WantedFilter, WantedItemView,
-    WantedPageResponse,
+    SortDirection, TvLookupEnrichment, VirtualLibraryRules, VirtualLibraryView, WantedFilter,
+    WantedItemView, WantedPageResponse,
 };
 pub use requests::{
     ApproveRequestInput, CONFIG_KEY_REQUESTS_SETTINGS, CreateRequestInput, DeclineRequestInput,

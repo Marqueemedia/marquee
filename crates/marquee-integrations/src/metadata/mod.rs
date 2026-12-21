@@ -1,3 +1,5 @@
+//! External metadata provider clients and shared rate-limited HTTP resilience helper.
+
 pub mod anime;
 pub mod imdb;
 pub mod mdblist;
@@ -6,10 +8,6 @@ pub mod tvmaze;
 pub mod tvdb;
 
 use anyhow::Result;
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
-
-use marquee_domain::MediaType;
 
 pub(crate) use crate::http::deserialize_null_default;
 use crate::resilience::{GatedRetryError, HttpResilience};
@@ -43,25 +41,6 @@ pub use tvdb::{
 pub use tvmaze::{
     DEFAULT_TVMAZE_BASE_URL, TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta,
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetadataSearchResult {
-    pub external_id: String,
-    pub media_type: MediaType,
-    pub title: String,
-    pub year: Option<i32>,
-    pub overview: Option<String>,
-    pub poster_url: Option<String>,
-}
-
-#[async_trait]
-pub trait MetadataProvider: Send + Sync {
-    async fn search(
-        &self,
-        query: &str,
-        media_type: Option<MediaType>,
-    ) -> Result<Vec<MetadataSearchResult>>;
-}
 
 fn metadata_provider_rps(provider_label: &str) -> u32 {
     match provider_label {

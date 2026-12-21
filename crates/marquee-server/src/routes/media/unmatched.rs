@@ -202,16 +202,13 @@ async fn refresh_media_metadata(
     Path(id): Path<i64>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tmdb = state.runtime.settings.tmdb_client().await?;
     let updated = state
         .runtime
         .catalog
-        .refresh_metadata_with_settings(
+        .refresh_media_metadata(
             MediaItemId::new(id),
-            &tmdb,
-            None,
             Some(&state.runtime.quality),
-            Some(&state.runtime.settings),
+            &state.runtime.settings,
         )
         .await?;
     Ok(Json(updated.into()))
@@ -239,18 +236,16 @@ async fn rematch_media_item(
             "tmdb_id must be a positive integer",
         ));
     }
-    let tmdb = state.runtime.settings.tmdb_client().await?;
     let mid = MediaItemId::new(id);
     let updated = state
         .runtime
         .catalog
-        .rematch_media_item_and_schedule_rescan(
+        .rematch_media_item(
             mid,
-            &tmdb,
             body.tmdb_id,
             body.merge_if_exists,
             Some(&state.runtime.quality),
-            Some(&state.runtime.settings),
+            &state.runtime.settings,
             Some(principal.user_id),
         )
         .await?;

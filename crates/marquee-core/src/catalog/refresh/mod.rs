@@ -294,6 +294,76 @@ pub(super) fn collect_tmdb_aliases(
 }
 
 impl CatalogService {
+    /// Refreshes a media item's metadata using the configured TMDB provider in `settings`.
+    pub async fn refresh_media_metadata(
+        &self,
+        id: MediaItemId,
+        quality: Option<&QualityService>,
+        settings: &SettingsService,
+    ) -> Result<MediaItemDetail, CoreError> {
+        let tmdb = settings.tmdb_client().await?;
+        self.refresh_metadata_with_settings(id, &tmdb, None, quality, Some(settings))
+            .await
+    }
+
+    /// Re-matches a media item to `tmdb_id` using the configured TMDB provider in `settings`,
+    /// scheduling a post-rematch rescan for episodic items.
+    pub async fn rematch_media_item(
+        &self,
+        id: MediaItemId,
+        tmdb_id: i32,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: &SettingsService,
+        created_by_user_id: Option<UserId>,
+    ) -> Result<MediaItemDetail, CoreError> {
+        let tmdb = settings.tmdb_client().await?;
+        self.rematch_media_item_and_schedule_rescan(
+            id,
+            &tmdb,
+            tmdb_id,
+            merge_if_exists,
+            quality,
+            Some(settings),
+            created_by_user_id,
+        )
+        .await
+    }
+
+    /// Resolves a TVDB ID to a TMDB TV ID via the configured TMDB provider.
+    /// Returns `Ok(None)` when TMDB is not configured or has no match.
+    pub async fn resolve_tv_tmdb_by_tvdb(
+        &self,
+        tvdb_id: i32,
+        settings: &SettingsService,
+    ) -> Result<Option<i32>, CoreError> {
+        let Ok(tmdb) = settings.tmdb_client().await else {
+            return Ok(None);
+        };
+        let hit = tmdb
+            .find_tv_by_tvdb_id(tvdb_id)
+            .await
+            .map_err(|e| CoreError::External(e.to_string()))?;
+        Ok(hit.map(|h| h.tmdb_id).filter(|id| *id > 0))
+    }
+
+    /// Resolves an IMDb ID to a TMDB Movie ID via the configured TMDB provider.
+    /// Returns `Ok(None)` when TMDB is not configured or has no match.
+    pub async fn resolve_movie_tmdb_by_imdb(
+        &self,
+        imdb_id: &str,
+        settings: &SettingsService,
+    ) -> Result<Option<i32>, CoreError> {
+        let Ok(tmdb) = settings.tmdb_client().await else {
+            return Ok(None);
+        };
+        let hit = tmdb
+            .find_movie_by_imdb_id(imdb_id)
+            .await
+            .map_err(|e| CoreError::External(e.to_string()))?;
+        Ok(hit.map(|h| h.tmdb_id).filter(|id| *id > 0))
+    }
+
     pub async fn refresh_metadata_with_tmdb(
         &self,
         id: MediaItemId,
@@ -629,7 +699,6 @@ impl CatalogService {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_domain::{EpisodeOrdering, SeriesType};
     use marquee_integrations::http::HttpClientFactory;
     use marquee_integrations::metadata::FribbEntry;
@@ -751,7 +820,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db.clone(), EventBus::new());
         let config = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let settings = SettingsService::new(config, HttpClientFactory::new_default());

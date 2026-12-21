@@ -656,7 +656,6 @@ fn sort_person_credits(credits: &mut [PersonCreditItemView]) {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_domain::{
         ExternalIdProvider, MediaType, MinimumAvailability, MonitorPreset, ScanProfileMode,
         SourceKind,
@@ -750,7 +749,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let config = ConfigStore::new(db.clone(), key);
         let http = HttpClientFactory::new_default();
@@ -881,7 +880,7 @@ mod tests {
         assert_eq!(dv.credit_type, "crew");
         assert_eq!(dv.job.as_deref(), Some("Director · Screenplay"));
 
-        let rm = ReadModelService::new(db, settings, http);
+        let rm = ReadModelService::new(db, settings);
 
         // 2. list_library_people returns credited people with count = 1
         let lib_people = rm.list_library_people(Some(lib.id), None, 20).await.unwrap();

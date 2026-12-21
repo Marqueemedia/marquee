@@ -561,7 +561,6 @@ mod tests {
     #[tokio::test]
     async fn load_tracked_episodes_map_chunks_over_500_ids() {
         use chrono::Utc;
-        use marquee_db::DbPools;
         use marquee_db::entities::{
             episodes, media_items, seasons, tracked_download_episodes, tracked_downloads,
         };
@@ -572,7 +571,7 @@ mod tests {
             "sqlite://{}?mode=rwc",
             dir.path().join("chunk_test.db").display()
         );
-        let db = DbPools::connect_and_migrate(&db_url).await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap(&db_url).await.unwrap();
         let now = Utc::now().fixed_offset();
 
         let (rows, ep_id) = db

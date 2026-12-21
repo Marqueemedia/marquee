@@ -336,7 +336,7 @@ impl SettingsService {
             .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
     }
 
-    pub async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
+    pub(crate) async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
         let key = secrets.tmdb_api_key.clone().ok_or_else(|| {
@@ -357,7 +357,7 @@ impl SettingsService {
         .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))
     }
 
-    pub async fn tvdb_client(&self) -> Result<TvdbClient, CoreError> {
+    pub(crate) async fn tvdb_client(&self) -> Result<TvdbClient, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
         let key = secrets.tvdb_api_key.clone().ok_or_else(|| {
@@ -811,7 +811,6 @@ impl JobHandler for ImdbRatingsSyncJobHandler {
 mod tests {
     use std::sync::Arc;
 
-    use marquee_db::DbPools;
     use marquee_integrations::http::HttpClientFactory;
     use marquee_integrations::resilience::HttpResilience;
     use tempfile::TempDir;
@@ -825,7 +824,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("meta_etag.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let cfg = ConfigStore::new(pools, key);
         let svc = SettingsService::new(cfg, HttpClientFactory::new_default())
@@ -893,7 +892,7 @@ mod tests {
         use crate::runtime::AppRuntime;
         use crate::settings::{JOB_ANIME_MAPPING_SYNC, MetadataSettings};
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let rt = Arc::new(AppRuntime::new(
             db,
             Arc::new(SecretKey::ephemeral_for_tests()),

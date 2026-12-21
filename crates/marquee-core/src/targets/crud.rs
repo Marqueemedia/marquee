@@ -852,7 +852,6 @@ async fn seed_target_episodes_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marquee_db::DbPools;
     use marquee_db::entities::outbox_events;
     use marquee_domain::{MinimumAvailability, MonitorPreset, SourceKind};
     use tempfile::TempDir;
@@ -868,7 +867,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("targets_unit.sqlite");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
         let key = Arc::new(SecretKey::ephemeral_for_tests());
         let rt = Arc::new(AppRuntime::new(pools, key));
         (dir, rt)

@@ -438,3 +438,16 @@ pub struct PersonDetailView {
     pub total_credits_count: usize,
     pub credits: Vec<PersonCreditItemView>,
 }
+
+/// Enriched external TV metadata returned by [`super::ReadModelService::fetch_tv_lookup_enrichment`]
+/// so protocol bridges (e.g. `marquee-arr-v3`) never touch raw metadata clients directly.
+#[derive(Debug, Clone)]
+pub struct TvLookupEnrichment {
+    pub tvdb_id: Option<i32>,
+    pub imdb_id: Option<String>,
+    pub status: String,
+    pub network_name: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub genres: Vec<String>,
+    pub season_numbers: Vec<i32>,
+}

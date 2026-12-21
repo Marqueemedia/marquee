@@ -452,7 +452,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
 
     // 3. Virtual library CRUD & evaluation
     let vl = runtime
-        .read_models
+        .libraries
         .create_virtual_library(SaveVirtualLibraryInput {
             name: "Missing Movies".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -477,7 +477,7 @@ async fn read_models_dashboard_browse_virtual_libraries_wanted_and_calendar() {
     assert_eq!(vl_browse.items[0].title, "Arrival");
 
     let vl_rated = runtime
-        .read_models
+        .libraries
         .create_virtual_library(SaveVirtualLibraryInput {
             name: "PG-13 & TV-MA".to_string(),
             media_type: VirtualMediaType::Any,
@@ -570,7 +570,7 @@ async fn read_models_audit_vl_validation_calendar_wanted_and_local_alias_lookup(
 
     // 1. Virtual library validation: reject control chars & inverted year_min/year_max; allow CJK.
     let bad_ctrl = runtime
-        .read_models
+        .libraries
         .create_virtual_library(SaveVirtualLibraryInput {
             name: "Bad\nVL".to_string(),
             media_type: VirtualMediaType::Any,
@@ -584,7 +584,7 @@ async fn read_models_audit_vl_validation_calendar_wanted_and_local_alias_lookup(
     ));
 
     let bad_years = runtime
-        .read_models
+        .libraries
         .create_virtual_library(SaveVirtualLibraryInput {
             name: "Inverted Years".to_string(),
             media_type: VirtualMediaType::Movie,
@@ -602,7 +602,7 @@ async fn read_models_audit_vl_validation_calendar_wanted_and_local_alias_lookup(
     ));
 
     let cjk_vl = runtime
-        .read_models
+        .libraries
         .create_virtual_library(SaveVirtualLibraryInput {
             name: "進".repeat(100),
             media_type: VirtualMediaType::Anime,

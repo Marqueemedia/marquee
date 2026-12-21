@@ -44,13 +44,7 @@ async fn assert_schema_and_constraints(pools: &DbPools) {
         );
     }
 
-    // 2. Seed idempotency.
-    marquee_db::seed::seed_defaults(pools)
-        .await
-        .expect("re-running seed_defaults must be idempotent");
-    assert_eq!(roles::Entity::find().count(pools.read().conn()).await.unwrap(), 5);
-
-    // 3. CHECK constraint rejects invalid enum values.
+    // 2. CHECK constraint rejects invalid enum values.
     let now = Utc::now().to_rfc3339();
     let bad_media_sql = format!(
         "INSERT INTO media_items (media_type, title, sort_title, status, created_at, updated_at) \
@@ -1120,11 +1114,16 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
                 }
                 .insert(tx)
                 .await?;
-                let role = roles::Entity::find()
-                    .filter(roles::Column::Name.eq("Requester"))
-                    .one(tx)
-                    .await?
-                    .expect("Requester built-in role seeded");
+                let role = roles::ActiveModel {
+                    name: Set(format!("ParityRequester_{}", uuid::Uuid::new_v4())),
+                    description: Set("Parity fixture role".to_string()),
+                    is_system: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
                 Ok::<_, sea_orm::DbErr>((qp.id, role.id))
             })
         })
@@ -1345,6 +1344,7 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
                     .exec(tx)
                     .await?;
                 role_request_quotas::Entity::delete_by_id(role_id).exec(tx).await?;
+                roles::Entity::delete_by_id(role_id).exec(tx).await?;
                 users::Entity::delete_by_id(uid).exec(tx).await?;
                 quality_profiles::Entity::delete_by_id(profile_id).exec(tx).await?;
                 Ok::<_, sea_orm::DbErr>(())

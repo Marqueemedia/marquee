@@ -87,7 +87,7 @@ jobs:
         run: |
           cargo run --locked -q -p marquee-server --bin marquee -- openapi -o ui/openapi.json
           (cd ui && npm run api:gen)
-          git diff --exit-code ui/openapi.json ui/src/api/schema.d.ts
+          git -c safe.directory='*' diff --exit-code -- ui/openapi.json ui/src/api/schema.d.ts
 
   test-postgres:
     name: Dual-DB Verification (PostgreSQL 17)
@@ -121,11 +121,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run PostgreSQL 17 parity tests (marquee-db)
+      - name: Run PostgreSQL 17 parity tests (marquee-db & bootstrap)
         env:
           TEST_POSTGRES_URL: postgres://marquee:marquee@postgres:5432/marquee_test?sslmode=disable
           REQUIRE_POSTGRES_PARITY: "true"
-        run: cargo nextest run --profile ci -p marquee-db
+        run: |
+          cargo nextest run --profile ci -p marquee-db
+          cargo nextest run --profile ci -p marquee-core bootstrap_defaults_idempotent_on_postgres
 
   docker-build:
     name: Build, Scan & Push Digest (${{ matrix.platform }})

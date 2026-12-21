@@ -1086,9 +1086,8 @@ mod tests {
     #[tokio::test]
     async fn record_security_audit_offloads_to_background_and_drops_when_saturated() {
         use marquee_core::{AuditLogFilter, SecretKey};
-        use marquee_db::DbPools;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = marquee_core::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let secret = Arc::new(SecretKey::ephemeral_for_tests());
         let runtime = Arc::new(AppRuntime::new(db, secret));
         let state = ServerState {

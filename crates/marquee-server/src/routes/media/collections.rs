@@ -357,11 +357,10 @@ async fn sync_collection(
     Path(id): Path<i64>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tmdb = state.runtime.settings.tmdb_client().await?;
     let col = state
         .runtime
         .catalog
-        .sync_collection_by_id(&tmdb, CollectionId::new(id))
+        .sync_collection(CollectionId::new(id), &state.runtime.settings)
         .await?;
     Ok(Json(col.into()))
 }

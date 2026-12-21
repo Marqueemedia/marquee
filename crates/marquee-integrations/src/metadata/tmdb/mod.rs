@@ -1,7 +1,7 @@
 //! Hardened TMDB v3/v4 metadata provider client and shared HTTP/projection utilities.
 //!
 //! Owns `TmdbClient` configuration, v3 API-key / v4 bearer auth dispatch, `HttpResilience`
-//! GET helpers (`get_json`, `get_json_opt`), `MetadataProvider` impl, and shared string/image/
+//! GET helpers (`get_json`, `get_json_opt`), and shared string/image/
 //! status/credit helpers. Does *not* own endpoint-specific movie (`tmdb::movies`), TV/episode
 //! (`tmdb::tv`), discover/person (`tmdb::discover`), or raw DTO definitions (`tmdb::dto`).
 //! Invariants: validates base URLs against SSRF/embedded credentials, disables HTTP redirects,
@@ -17,17 +17,14 @@ use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
-
-use marquee_domain::MediaType;
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
     validate_base_url,
 };
-use crate::metadata::{MetadataProvider, MetadataSearchResult, send_with_resilience};
+use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
 
 pub use self::dto::{
@@ -231,64 +228,6 @@ impl TmdbClient {
             token_type: self.token_type_label().to_string(),
             latency_ms: started.elapsed().as_millis() as u64,
         })
-    }
-}
-
-#[async_trait]
-impl MetadataProvider for TmdbClient {
-    async fn search(
-        &self,
-        query: &str,
-        media_type: Option<MediaType>,
-    ) -> Result<Vec<MetadataSearchResult>> {
-        match media_type {
-            Some(MediaType::Movie) => {
-                let items = self.search_movie(query, None).await?;
-                Ok(items
-                    .into_iter()
-                    .map(|r| MetadataSearchResult {
-                        external_id: r.tmdb_id.to_string(),
-                        media_type: MediaType::Movie,
-                        title: r.title,
-                        year: r.year,
-                        overview: r.overview,
-                        poster_url: r.poster_url,
-                    })
-                    .collect())
-            }
-            Some(mt @ (MediaType::Series | MediaType::Anime)) => {
-                let items = self.search_tv(query, None).await?;
-                Ok(items
-                    .into_iter()
-                    .map(|r| MetadataSearchResult {
-                        external_id: r.tmdb_id.to_string(),
-                        media_type: mt,
-                        title: r.title,
-                        year: r.year,
-                        overview: r.overview,
-                        poster_url: r.poster_url,
-                    })
-                    .collect())
-            }
-            None => {
-                let items = self.search_multi(query).await?;
-                Ok(items
-                    .into_iter()
-                    .map(|r| MetadataSearchResult {
-                        external_id: r.tmdb_id.to_string(),
-                        media_type: if r.media_type == "movies" {
-                            MediaType::Movie
-                        } else {
-                            MediaType::Series
-                        },
-                        title: r.title,
-                        year: r.year,
-                        overview: r.overview,
-                        poster_url: r.poster_url,
-                    })
-                    .collect())
-            }
-        }
     }
 }
 

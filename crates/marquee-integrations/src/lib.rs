@@ -61,7 +61,7 @@ pub use metadata::{
     MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListItemsPage,
     MdbListMediaInfo,
     MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
-    MetadataProvider, MetadataSearchResult, ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
+    ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
     TmdbCollectionDetails,
     TmdbCollectionPart, TmdbCreditPerson, TmdbDiscoverEntry, TmdbEpisodeGroupDetails,
     TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,

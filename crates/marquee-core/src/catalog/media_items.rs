@@ -703,14 +703,13 @@ impl CatalogService {
 
 #[cfg(test)]
 mod tests {
-    use marquee_db::DbPools;
 
     use super::*;
     use crate::events::EventBus;
 
     #[tokio::test]
     async fn upsert_movie_and_series_merge_non_destructively_on_secondary_updates() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db, EventBus::new());
 
         // 1. Movie: initial rich upsert, followed by sparse secondary upsert (e.g., Arr v3 / scanner)
@@ -837,7 +836,7 @@ mod tests {
 
     #[tokio::test]
     async fn media_item_image_urls_reject_unsafe_schemes_and_control_chars() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let catalog = CatalogService::new(db, EventBus::new());
 
         for bad in [

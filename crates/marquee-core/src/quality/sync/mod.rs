@@ -919,7 +919,6 @@ impl JobHandler for ProfileSyncJobHandler {
 mod tests {
     use std::collections::BTreeMap;
 
-    use marquee_db::DbPools;
     use marquee_domain::quality::{FormatCondition, QualityTierConfig};
     use marquee_integrations::quality_sync::{SyncedCustomFormat, SyncedQualityProfile};
 
@@ -978,7 +977,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_sync_bundle_skips_unchanged_noop_updates_and_writes_only_deltas() {
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let jobs = JobEngine::new(db.clone(), EventBus::new());
         let quality = QualityService::new(db.clone()).with_jobs(jobs);
 
@@ -1110,7 +1109,7 @@ mod tests {
         use crate::config_store::ConfigStore;
         use crate::crypto::SecretKey;
 
-        let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let db = crate::connect_migrate_and_bootstrap("sqlite::memory:").await.unwrap();
         let store = ConfigStore::new(db.clone(), Arc::new(SecretKey::ephemeral_for_tests()));
         let quality = QualityService::new(db).with_config_store(store);
 
