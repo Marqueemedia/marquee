@@ -19,7 +19,8 @@ use marquee_db::rollups::{
 };
 use marquee_domain::quality::{CompiledRuleset, QualityProfile};
 use marquee_domain::{
-    ExternalIdProvider, MediaItemId, MediaType, QualityProfileId, VersionTargetId,
+    ExternalIdProvider, MediaItemId, MediaType, QualityProfileId, QueueClass, UserId,
+    VersionTargetId,
 };
 use marquee_integrations::metadata::TmdbClient;
 use sea_orm::{
@@ -33,7 +34,9 @@ use super::types::{MediaItemDetail, UpsertAliasInput, UpsertSeasonInput};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
 use crate::hooks::TargetLifecycleHook;
+use crate::jobs::EnqueueJobRequest;
 use crate::quality::{QualityService, load_compiled_ruleset_from_db};
+use crate::scanner::JOB_LIBRARY_RESCAN;
 use crate::settings::SettingsService;
 
 /// Heuristic to auto-detect `SeriesType::Daily` (e.g. *The Daily Show*, *The Late Show*,
@@ -335,6 +338,53 @@ impl CatalogService {
     ) -> Result<MediaItemDetail, CoreError> {
         self.refresh_or_rematch_inner(id, tmdb, Some(tmdb_id), merge_if_exists, quality, settings)
             .await
+    }
+
+    /// Re-match a media item to `tmdb_id` and, for non-movie items, enqueue a deduplicated
+    /// post-rematch library rescan job so episode file linkages catch up with the new episode tree.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rematch_media_item_and_schedule_rescan(
+        &self,
+        id: MediaItemId,
+        tmdb: &TmdbClient,
+        tmdb_id: i32,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: Option<&SettingsService>,
+        created_by_user_id: Option<UserId>,
+    ) -> Result<MediaItemDetail, CoreError> {
+        let updated = self
+            .rematch_media_item_with_settings(
+                id,
+                tmdb,
+                tmdb_id,
+                merge_if_exists,
+                quality,
+                settings,
+            )
+            .await?;
+        let surviving_id = updated.id;
+        if updated.media_type != MediaType::Movie
+            && let Some(ref jobs) = self.jobs
+            && let Err(err) = jobs
+                .enqueue(EnqueueJobRequest {
+                    kind: JOB_LIBRARY_RESCAN.to_string(),
+                    queue_class: QueueClass::DiskIo,
+                    dedup_key: Some(format!("rescan:media:{surviving_id}")),
+                    priority: 5,
+                    payload: serde_json::json!({ "media_item_id": surviving_id }),
+                    max_attempts: 1,
+                    created_by_user_id,
+                })
+                .await
+        {
+            tracing::warn!(
+                media_item_id = %surviving_id,
+                error = %err,
+                "failed enqueuing post-rematch library rescan job"
+            );
+        }
+        Ok(updated)
     }
 
     async fn resolve_refresh_tmdb_id(

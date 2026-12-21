@@ -38,7 +38,9 @@ use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::SettingsService;
 
 pub use self::backups::{
-    BackupEntryView, BackupRestoreSummary, ConfigBackupJobHandler, JOB_CONFIG_BACKUP,
+    BackupEntryView, BackupPolicy, BackupRestoreSummary, ConfigBackupJobHandler,
+    JOB_CONFIG_BACKUP, KeyRotationSummary, SettingDescriptor, find_setting_descriptor,
+    rotate_database_secret_key, setting_descriptors,
 };
 pub use self::logs::{LogFileView, LogTailView};
 
@@ -923,10 +925,20 @@ fn evaluate_storage_topology(
 }
 
 fn is_hidden_data_dir_file(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "secret.key" | "marquee.db" | "marquee.db-wal" | "marquee.db-shm" | "marquee.db-journal"
-    )
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".secret.key")
+        || matches!(
+            lower.as_str(),
+            "secret.key"
+                | "marquee.sqlite"
+                | "marquee.sqlite-wal"
+                | "marquee.sqlite-shm"
+                | "marquee.sqlite-journal"
+                | "marquee.db"
+                | "marquee.db-wal"
+                | "marquee.db-shm"
+                | "marquee.db-journal"
+        )
 }
 
 pub(super) fn validate_safe_filename(filename: &str) -> Result<String, CoreError> {

@@ -22,7 +22,9 @@
     "monitored": "Monitored",
     "unmonitored": "Unmonitored",
     "demoPreview": "Preview Mode",
-    "demoPreviewDesc": "Backend API unreachable in standalone Vite dev mode — running interactive local preview."
+    "demoPreviewDesc": "Backend API unreachable in standalone Vite dev mode — running interactive local preview.",
+    "accessDenied": "Access restricted",
+    "accessDeniedDesc": "You do not have permission to open that page."
   },
   "status": {
     "ok": "Cutoff Met",

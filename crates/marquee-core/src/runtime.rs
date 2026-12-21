@@ -2,10 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use marquee_domain::QualityProfileId;
-use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -43,17 +40,17 @@ use crate::importer::{
     OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };
 use crate::invites::{InviteRoleDeleteGuard, InviteService};
-use crate::jobs::{JobContext, JobEngine, JobHandler};
+use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
-use crate::media_fs::{
-    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
-};
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
 use crate::notifications::{NotificationOutboxHandler, NotificationService};
-use crate::outbox::{OutboxDispatcher, OutboxHandler, RoutingOutboxHandler};
+use crate::outbox::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxHandler, RoutingOutboxHandler,
+};
 use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
+    RecomputeProfileCutoffsHandler,
 };
 use crate::read_models::ReadModelService;
 use crate::requests::{RequestService, RequestTargetLifecycleHook};
@@ -77,28 +74,6 @@ use crate::tags::TagService;
 use crate::targets::{
     JOB_TARGET_MOVE, TargetLockRegistry, TargetMoveJobHandler, TargetService,
 };
-
-struct RecomputeProfileCutoffsHandler;
-
-#[async_trait]
-impl JobHandler for RecomputeProfileCutoffsHandler {
-    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-        let profile_id = ctx
-            .payload
-            .get("quality_profile_id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
-            .ok_or_else(|| anyhow::anyhow!("Missing quality_profile_id in job payload"))?;
-        let recomputed = ctx
-            .runtime
-            .targets
-            .recompute_cutoffs_for_profile(QualityProfileId::new(profile_id))
-            .await?;
-        Ok(Some(json!({
-            "quality_profile_id": profile_id,
-            "targets_recomputed": recomputed,
-        })))
-    }
-}
 
 /// Instance-owned runtime container holding all pools, services, semaphores,
 /// event buses, and cooperative shutdown primitives (zero process-global `OnceLock` statics).
@@ -176,15 +151,18 @@ impl AppRuntime {
         let auth = AuthService::new(db.clone())
             .with_task_tracker(tasks.clone())
             .with_config_store(config_store.clone());
+        let http_resilience = HttpResilience::new();
         let jobs = JobEngine::new(db.clone(), events.clone());
         let quality = QualityService::new(db.clone())
             .with_jobs(jobs.clone())
-            .with_config_store(config_store.clone());
+            .with_config_store(config_store.clone())
+            .with_http(http_factory.clone(), http_resilience.clone());
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
         let request_target_hook = Arc::new(RequestTargetLifecycleHook);
         let catalog = CatalogService::new(db.clone(), events.clone())
+            .with_jobs(jobs.clone())
             .with_target_hook(request_target_hook.clone());
         let target_locks = Arc::new(TargetLockRegistry::new());
         let targets = TargetService::new(
@@ -199,7 +177,6 @@ impl AppRuntime {
         .with_target_hook(request_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
-        let http_resilience = HttpResilience::new();
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
             .with_http_resilience(http_resilience.clone());
         let scanner = ScannerService::new(
@@ -346,6 +323,10 @@ impl AppRuntime {
         jobs.register_handler_sync(JOB_CONFIG_BACKUP, Arc::new(ConfigBackupJobHandler));
         jobs.register_handler_sync(JOB_SESSION_CLEANUP, Arc::new(SessionCleanupJobHandler));
         jobs.register_handler_sync(JOB_AUDIT_LOG_PRUNING, Arc::new(AuditLogPruningJobHandler));
+        jobs.register_handler_sync(
+            JOB_HOUSEKEEPING_PRUNING,
+            Arc::new(HousekeepingPruningJobHandler),
+        );
         jobs.register_handler_sync(JOB_TARGET_MOVE, Arc::new(TargetMoveJobHandler));
         jobs.register_handler_sync(
             JOB_ROUTING_RECONCILE_APPLY,

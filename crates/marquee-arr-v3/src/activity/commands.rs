@@ -16,14 +16,13 @@ use serde_json::{Map, Value, json};
 
 use marquee_core::jobs::{
     DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_MISSING_UPGRADE_SWEEP,
-    DEDUP_RSS_SYNC, library_scan_dedup_key, target_search_dedup_key,
+    DEDUP_RSS_SYNC, is_library_job_kind, is_queue_job_kind, library_scan_dedup_key,
+    target_search_dedup_key,
 };
 use marquee_core::{
-    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COLLECTION_SYNC,
-    JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN,
-    JOB_LIBRARY_SCAN_ALL, JOB_METADATA_REFRESH, JOB_MISSING_UPGRADE_SWEEP, JOB_ORGANIZE_APPLY,
-    JOB_ORGANIZE_APPLY_BULK, JOB_ROUTING_RECONCILE_APPLY, JOB_RSS_SYNC, JOB_TARGET_MOVE,
-    JOB_TARGET_SEARCH, JobView, PageRequest,
+    AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
+    JOB_CONFIG_BACKUP, JOB_LIBRARY_RESCAN, JOB_MISSING_UPGRADE_SWEEP, JOB_ORGANIZE_APPLY,
+    JOB_ORGANIZE_APPLY_BULK, JOB_RSS_SYNC, JOB_TARGET_SEARCH, JobView, PageRequest,
 };
 use marquee_domain::{JobId, JobState, LibraryId, MediaItemId, MediaType, QueueClass, VersionTargetId};
 
@@ -49,30 +48,6 @@ const ALLOWED_ARR_COMMAND_FIELDS: &[&str] = &[
     "isTypeExclusive",
     "files",
 ];
-
-fn is_library_job_kind(kind: &str) -> bool {
-    kind.starts_with("library.")
-        || matches!(
-            kind,
-            JOB_LIBRARY_SCAN
-                | JOB_LIBRARY_RESCAN
-                | JOB_LIBRARY_SCAN_ALL
-                | JOB_ORGANIZE_APPLY
-                | JOB_ORGANIZE_APPLY_BULK
-                | JOB_ROUTING_RECONCILE_APPLY
-                | JOB_TARGET_MOVE
-                | JOB_TARGET_SEARCH
-                | JOB_COLLECTION_SYNC
-                | JOB_METADATA_REFRESH
-        )
-}
-
-fn is_queue_job_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        JOB_RSS_SYNC | JOB_COMPLETED_DOWNLOAD_HANDLING | JOB_MISSING_UPGRADE_SWEEP
-    )
-}
 
 fn job_visible_to_principal(job: &JobView, principal: &AuthPrincipal) -> bool {
     if principal.has_permission("system.settings") {

@@ -13,9 +13,10 @@ mod transfer;
 
 pub const CONFIG_KEY_MEDIA_MANAGEMENT: &str = "media_management";
 pub const CONFIG_KEY_HYGIENE_POLICY: &str = "hygiene_policy";
-pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
-pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
-pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
+pub use crate::outbox::{
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
+    OUTBOX_TOPIC_NOTIFICATION_DISPATCH,
+};
 
 pub use metadata::{ExtractedFileMetadata, extract_file_metadata};
 pub use paths::{

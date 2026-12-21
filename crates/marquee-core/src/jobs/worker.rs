@@ -1,12 +1,22 @@
+//! Background job worker loop, lease management, housekeeping handler, and scheduler ticker.
+//!
+//! Owns queue claiming (`write_tx_retry` + `FOR UPDATE SKIP LOCKED` on Postgres), lease heartbeats,
+//! shutdown-vs-user-cancel differentiation, secret redaction on persisted job errors, and
+//! [`HousekeepingPruningJobHandler`].
+//! Does *not* own job metadata definitions (`spec.rs`) or domain handlers.
+
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
+use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
     job_schedules, jobs, media_items, outbox_events, pending_delayed_grabs, version_targets,
 };
 use marquee_domain::{DelayedGrabState, JobId, JobState, LibraryId, OutboxState, QueueClass};
+use marquee_integrations::http::{redact_secrets_in_text, redact_urls_in_text};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
@@ -18,7 +28,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::types::{EnqueueJobRequest, JobContext};
+use super::spec::{schedule_priority, schedule_queue_class};
+use super::types::{EnqueueJobRequest, JobContext, JobHandler};
 use super::{JobEngine, advance_schedule_from_payload_in_tx, canonical_schedule_dedup_key};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
@@ -41,6 +52,35 @@ pub struct HousekeepingPruneSummary {
     pub outbox_dead_pruned: u64,
     pub delayed_grabs_pruned: u64,
     pub orphaned_media_items_pruned: u64,
+}
+
+/// Registered `JobHandler` for `JOB_HOUSEKEEPING_PRUNING`.
+pub struct HousekeepingPruningJobHandler;
+
+#[async_trait]
+impl JobHandler for HousekeepingPruningJobHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let summary = ctx.runtime.jobs.prune_housekeeping(&ctx.cancel).await?;
+        Ok(Some(json!({
+            "jobs_pruned": summary.jobs_pruned,
+            "outbox_sent_pruned": summary.outbox_sent_pruned,
+            "outbox_dead_pruned": summary.outbox_dead_pruned,
+            "delayed_grabs_pruned": summary.delayed_grabs_pruned,
+            "orphaned_media_items_pruned": summary.orphaned_media_items_pruned,
+            "message": format!(
+                "Pruned {} jobs, {} sent + {} dead outbox events, {} delayed grabs, {} orphaned media items",
+                summary.jobs_pruned,
+                summary.outbox_sent_pruned,
+                summary.outbox_dead_pruned,
+                summary.delayed_grabs_pruned,
+                summary.orphaned_media_items_pruned
+            ),
+        })))
+    }
+}
+
+fn redact_job_error(raw: &str) -> String {
+    redact_secrets_in_text(&redact_urls_in_text(raw))
 }
 
 impl JobEngine {
@@ -502,7 +542,7 @@ impl JobEngine {
         let lease_until = (now + Duration::seconds(LEASE_DURATION_SECS)).fixed_offset();
 
         self.db
-            .write_tx(|tx| {
+            .write_tx_retry(|tx| {
                 Box::pin(async move {
                     let mut q = jobs::Entity::find()
                         .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
@@ -565,14 +605,35 @@ impl JobEngine {
             })
             .map(LibraryId::new);
 
-        let cancel = runtime.shutdown.child_token();
+        let user_cancel = CancellationToken::new();
+        let cancel = user_cancel.child_token();
         self.active_cancellations
             .write()
             .await
-            .insert(job_id, cancel.clone());
+            .insert(job_id, user_cancel.clone());
         if self.pending_cancellations.remove(&job_id).await.is_some() {
-            cancel.cancel();
+            user_cancel.cancel();
         }
+        // Propagate server shutdown into `cancel` without marking `user_cancel`, so graceful
+        // shutdown cleanly requeues interrupted jobs without burning attempts or advancing schedules.
+        let shutdown_triggered = Arc::new(AtomicBool::new(false));
+        let shutdown_bridge = {
+            let shutdown_tok = runtime.shutdown.clone();
+            let exec_cancel = cancel.clone();
+            let triggered = shutdown_triggered.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = exec_cancel.cancelled() => {}
+                    _ = shutdown_tok.cancelled() => {
+                        if !exec_cancel.is_cancelled() {
+                            triggered.store(true, Ordering::SeqCst);
+                            exec_cancel.cancel();
+                        }
+                    }
+                }
+            })
+        };
 
         tracing::info!(
             job_id = %job_id,
@@ -597,7 +658,7 @@ impl JobEngine {
                     _ = heartbeat_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let new_lease = (Utc::now() + Duration::seconds(LEASE_DURATION_SECS)).fixed_offset();
-                        match heartbeat_db.write_tx(|tx| {
+                        match heartbeat_db.write_tx_retry(|tx| {
                             let id = job_id.as_i64();
                             Box::pin(async move {
                                 let res = jobs::Entity::update_many()
@@ -651,12 +712,13 @@ impl JobEngine {
             kind = %kind,
             attempt = job_attempt,
         );
+        let missing_kind = kind.clone();
         let exec_handle = tokio::spawn(
             async move {
                 if let Some(handler) = custom_handler {
                     handler.handle(ctx).await
                 } else {
-                    run_builtin_job(ctx).await
+                    anyhow::bail!("Unknown job kind '{missing_kind}' (no handler registered)")
                 }
             }
             .instrument(job_span),
@@ -668,158 +730,190 @@ impl JobEngine {
         };
 
         heartbeat_handle.abort();
+        shutdown_bridge.abort();
         self.active_cancellations.write().await.remove(&job_id);
         self.pending_cancellations.invalidate(&job_id).await;
 
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let finished_at = Utc::now().fixed_offset();
+        let user_cancelled = user_cancel.is_cancelled();
+        let shutdown_interrupted = !user_cancelled && shutdown_triggered.load(Ordering::SeqCst);
         let cancelled = cancel.is_cancelled();
 
-        let (final_state, retry_run_after, result_json, error_message, sched_status, sched_message) =
-            match outcome {
-                Ok(val) => {
-                    let msg = val
-                        .as_ref()
-                        .and_then(|v| v.get("message").and_then(Value::as_str))
-                        .map(str::to_string);
-                    let rjson = val.as_ref().and_then(|v| serde_json::to_string(v).ok());
-                    if cancelled {
-                        (
-                            JobState::Cancelled,
-                            None,
-                            rjson,
-                            Some("Job cancelled".to_string()),
-                            "cancelled".to_string(),
-                            msg.or_else(|| Some("Job cancelled".to_string())),
-                        )
-                    } else {
-                        (
-                            JobState::Succeeded,
-                            None,
-                            rjson,
-                            None,
-                            "ok".to_string(),
-                            msg,
-                        )
-                    }
-                }
-                Err(err) => {
-                    let err_str = err.to_string();
-                    if cancelled {
-                        (
-                            JobState::Cancelled,
-                            None,
-                            None,
-                            Some(err_str.clone()),
-                            "error".to_string(),
-                            Some(err_str),
-                        )
-                    } else if job_attempt < max_attempts {
-                        let exp = (job_attempt - 1).clamp(0, 6) as u32;
-                        let backoff_secs = (10i64.saturating_mul(1i64 << exp)).min(600);
-                        let next_run = (Utc::now() + Duration::seconds(backoff_secs)).fixed_offset();
-                        (
-                            JobState::Queued,
-                            Some(next_run),
-                            None,
-                            Some(err_str.clone()),
-                            "error".to_string(),
-                            Some(err_str),
-                        )
-                    } else {
-                        (
-                            JobState::Failed,
-                            None,
-                            None,
-                            Some(err_str.clone()),
-                            "error".to_string(),
-                            Some(err_str),
-                        )
-                    }
-                }
-            };
-
-        let mut commit_applied = false;
-        for attempt_idx in 0..2 {
-            let db_res = self
-                .db
-                .write_tx(|tx| {
-                    let schedule_key = schedule_key.clone();
-                    let result_json = result_json.clone();
-                    let error_message = error_message.clone();
-                    let sched_status = sched_status.clone();
-                    let sched_message = sched_message.clone();
-                    Box::pin(async move {
-                        let mut q = jobs::Entity::update_many()
-                            .col_expr(
-                                jobs::Column::LeasedUntil,
-                                Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
-                            )
-                            .col_expr(jobs::Column::State, Expr::value(final_state.as_str()))
-                            .col_expr(jobs::Column::ResultJson, Expr::value(result_json))
-                            .col_expr(jobs::Column::ErrorMessage, Expr::value(error_message));
-
-                        if let Some(next_run) = retry_run_after {
-                            q = q
-                                .col_expr(jobs::Column::RunAfter, Expr::value(next_run))
-                                .col_expr(
-                                    jobs::Column::FinishedAt,
-                                    Expr::value(
-                                        Option::<chrono::DateTime<chrono::FixedOffset>>::None,
-                                    ),
-                                );
-                        } else {
-                            q = q.col_expr(jobs::Column::FinishedAt, Expr::value(Some(finished_at)));
-                        }
-
-                        let res = q
-                            .filter(jobs::Column::Id.eq(job_id.as_i64()))
-                            .filter(jobs::Column::State.eq(JobState::Running.as_str()))
-                            .filter(jobs::Column::Attempts.eq(job_attempt))
-                            .exec(tx)
-                            .await?;
-
-                        if res.rows_affected > 0
-                            && final_state != JobState::Queued
-                            && let Some(sk) = schedule_key
-                            && let Some(sched) = job_schedules::Entity::find_by_id(&sk).one(tx).await?
-                        {
-                            let next_run = (Utc::now()
-                                + Duration::seconds(i64::from(sched.interval_secs.max(15))))
-                            .fixed_offset();
-                            let mut active: job_schedules::ActiveModel = sched.into();
-                            active.last_run_at = Set(Some(finished_at));
-                            active.next_run_at = Set(next_run);
-                            active.last_duration_ms = Set(Some(duration_ms));
-                            active.last_status = Set(Some(sched_status));
-                            active.last_message = Set(sched_message);
-                            active.update(tx).await?;
-                        }
-
-                        Ok::<bool, CoreError>(res.rows_affected > 0)
-                    })
-                })
-                .await;
-
-            match db_res {
-                Ok(applied) => {
-                    commit_applied = applied;
-                    break;
-                }
-                Err(err) => {
-                    tracing::error!(
-                        job_id = %job_id,
-                        kind = %kind,
-                        attempt_idx,
-                        error = ?err,
-                        "failed committing job completion state"
-                    );
-                    if attempt_idx == 0 {
-                        tokio::time::sleep(StdDuration::from_millis(250)).await;
-                    }
+        let (
+            final_state,
+            retry_run_after,
+            requeue_without_attempt,
+            result_json,
+            error_message,
+            sched_status,
+            sched_message,
+        ) = match outcome {
+            Ok(val) => {
+                let msg = val
+                    .as_ref()
+                    .and_then(|v| v.get("message").and_then(Value::as_str))
+                    .map(str::to_string);
+                let rjson = val.as_ref().and_then(|v| serde_json::to_string(v).ok());
+                if shutdown_interrupted {
+                    (
+                        JobState::Queued,
+                        Some(finished_at),
+                        true,
+                        None,
+                        None,
+                        "requeued".to_string(),
+                        None,
+                    )
+                } else if cancelled {
+                    (
+                        JobState::Cancelled,
+                        None,
+                        false,
+                        rjson,
+                        Some("Job cancelled".to_string()),
+                        "cancelled".to_string(),
+                        msg.or_else(|| Some("Job cancelled".to_string())),
+                    )
+                } else {
+                    (
+                        JobState::Succeeded,
+                        None,
+                        false,
+                        rjson,
+                        None,
+                        "ok".to_string(),
+                        msg,
+                    )
                 }
             }
-        }
+            Err(err) => {
+                let err_str = redact_job_error(&err.to_string());
+                if shutdown_interrupted {
+                    (
+                        JobState::Queued,
+                        Some(finished_at),
+                        true,
+                        None,
+                        None,
+                        "requeued".to_string(),
+                        None,
+                    )
+                } else if cancelled {
+                    (
+                        JobState::Cancelled,
+                        None,
+                        false,
+                        None,
+                        Some(err_str.clone()),
+                        "error".to_string(),
+                        Some(err_str),
+                    )
+                } else if job_attempt < max_attempts {
+                    let exp = (job_attempt - 1).clamp(0, 6) as u32;
+                    let backoff_secs = (10i64.saturating_mul(1i64 << exp)).min(600);
+                    let next_run = (Utc::now() + Duration::seconds(backoff_secs)).fixed_offset();
+                    (
+                        JobState::Queued,
+                        Some(next_run),
+                        false,
+                        None,
+                        Some(err_str.clone()),
+                        "error".to_string(),
+                        Some(err_str),
+                    )
+                } else {
+                    (
+                        JobState::Failed,
+                        None,
+                        false,
+                        None,
+                        Some(err_str.clone()),
+                        "error".to_string(),
+                        Some(err_str),
+                    )
+                }
+            }
+        };
+
+        let commit_applied = match self
+            .db
+            .write_tx_retry(|tx| {
+                let schedule_key = schedule_key.clone();
+                let result_json = result_json.clone();
+                let error_message = error_message.clone();
+                let sched_status = sched_status.clone();
+                let sched_message = sched_message.clone();
+                Box::pin(async move {
+                    let mut q = jobs::Entity::update_many()
+                        .col_expr(
+                            jobs::Column::LeasedUntil,
+                            Expr::value(Option::<chrono::DateTime<chrono::FixedOffset>>::None),
+                        )
+                        .col_expr(jobs::Column::State, Expr::value(final_state.as_str()))
+                        .col_expr(jobs::Column::ResultJson, Expr::value(result_json))
+                        .col_expr(jobs::Column::ErrorMessage, Expr::value(error_message));
+
+                    if requeue_without_attempt {
+                        q = q.col_expr(
+                            jobs::Column::Attempts,
+                            Expr::value((job_attempt - 1).max(0)),
+                        );
+                    }
+
+                    if let Some(next_run) = retry_run_after {
+                        q = q
+                            .col_expr(jobs::Column::RunAfter, Expr::value(next_run))
+                            .col_expr(
+                                jobs::Column::FinishedAt,
+                                Expr::value(
+                                    Option::<chrono::DateTime<chrono::FixedOffset>>::None,
+                                ),
+                            );
+                    } else {
+                        q = q.col_expr(jobs::Column::FinishedAt, Expr::value(Some(finished_at)));
+                    }
+
+                    let res = q
+                        .filter(jobs::Column::Id.eq(job_id.as_i64()))
+                        .filter(jobs::Column::State.eq(JobState::Running.as_str()))
+                        .filter(jobs::Column::Attempts.eq(job_attempt))
+                        .exec(tx)
+                        .await?;
+
+                    if res.rows_affected > 0
+                        && final_state != JobState::Queued
+                        && let Some(sk) = schedule_key
+                        && let Some(sched) = job_schedules::Entity::find_by_id(&sk).one(tx).await?
+                    {
+                        let next_run = (Utc::now()
+                            + Duration::seconds(i64::from(sched.interval_secs.max(15))))
+                        .fixed_offset();
+                        let mut active: job_schedules::ActiveModel = sched.into();
+                        active.last_run_at = Set(Some(finished_at));
+                        active.next_run_at = Set(next_run);
+                        active.last_duration_ms = Set(Some(duration_ms));
+                        active.last_status = Set(Some(sched_status));
+                        active.last_message = Set(sched_message);
+                        active.update(tx).await?;
+                    }
+
+                    Ok::<bool, CoreError>(res.rows_affected > 0)
+                })
+            })
+            .await
+        {
+            Ok(applied) => applied,
+            Err(err) => {
+                tracing::error!(
+                    job_id = %job_id,
+                    kind = %kind,
+                    error = ?err,
+                    "failed committing job completion state"
+                );
+                false
+            }
+        };
 
         if !commit_applied {
             return;
@@ -835,6 +929,13 @@ impl JobEngine {
                     "background job succeeded"
                 );
                 self.events.publish(DomainEvent::JobCompleted { job_id, kind });
+            }
+            JobState::Queued if requeue_without_attempt => {
+                tracing::info!(
+                    job_id = %job_id,
+                    kind = %kind,
+                    "requeued in-flight job cleanly for server shutdown"
+                );
             }
             JobState::Queued => {
                 tracing::warn!(
@@ -873,44 +974,6 @@ impl JobEngine {
             }
             _ => {}
         }
-    }
-}
-
-async fn run_builtin_job(ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
-    match ctx.kind.as_str() {
-        "session_cleanup" => {
-            let removed = ctx.runtime.auth.cleanup_expired_sessions().await?;
-            Ok(Some(json!({
-                "removed": removed,
-                "message": format!("Removed {removed} expired session(s)"),
-            })))
-        }
-        "audit_log_pruning" => {
-            let removed = ctx.runtime.auth.prune_audit_logs(90).await?;
-            Ok(Some(json!({
-                "removed": removed,
-                "message": format!("Pruned {removed} audit log entry(ies) older than 90 days"),
-            })))
-        }
-        "housekeeping_pruning" => {
-            let summary = ctx.runtime.jobs.prune_housekeeping(&ctx.cancel).await?;
-            Ok(Some(json!({
-                "jobs_pruned": summary.jobs_pruned,
-                "outbox_sent_pruned": summary.outbox_sent_pruned,
-                "outbox_dead_pruned": summary.outbox_dead_pruned,
-                "delayed_grabs_pruned": summary.delayed_grabs_pruned,
-                "orphaned_media_items_pruned": summary.orphaned_media_items_pruned,
-                "message": format!(
-                    "Pruned {} jobs, {} sent + {} dead outbox events, {} delayed grabs, {} orphaned media items",
-                    summary.jobs_pruned,
-                    summary.outbox_sent_pruned,
-                    summary.outbox_dead_pruned,
-                    summary.delayed_grabs_pruned,
-                    summary.orphaned_media_items_pruned
-                ),
-            })))
-        }
-        other => anyhow::bail!("Unknown job kind '{other}' (no handler registered)"),
     }
 }
 
@@ -970,35 +1033,4 @@ async fn enqueue_due_schedules(runtime: &Arc<AppRuntime>) -> Result<(), CoreErro
         }
     }
     Ok(())
-}
-
-pub(super) fn schedule_priority(task_key: &str) -> i32 {
-    match task_key {
-        "completed_download_handling" | "process_delayed_grabs" => 10,
-        "rss_sync" | "missing_upgrade_sweep" => 5,
-        _ => 0,
-    }
-}
-
-pub(super) fn schedule_queue_class(task_key: &str) -> QueueClass {
-    match task_key {
-        "library_rescan"
-        | "config_backup"
-        | "recycle_bin_cleanup"
-        | "completed_download_handling" => QueueClass::DiskIo,
-        "rss_sync"
-        | "missing_upgrade_sweep"
-        | "profile_sync"
-        | "prowlarr_sync"
-        | "anime_mapping_sync"
-        | "imdb_ratings_sync"
-        | "metadata_refresh"
-        | "collection_sync"
-        | "plex_watchlist_sync"
-        | "import_list_sync_all"
-        | "mdblist_ratings_sync"
-        | "mdblist_watchlist_sync"
-        | "process_delayed_grabs" => QueueClass::ExternalApi,
-        _ => QueueClass::Fast,
-    }
 }

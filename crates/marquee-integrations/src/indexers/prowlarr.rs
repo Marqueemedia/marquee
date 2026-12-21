@@ -257,15 +257,13 @@ impl ProwlarrClient {
 
     pub async fn fetch_snapshot(&self) -> Result<ProwlarrSnapshot> {
         let status = self.test_connection().await?;
-        let (tags, raw_indexers, raw_clients): (
-            Vec<ProwlarrTag>,
-            Vec<ProwlarrIndexerRaw>,
-            Vec<ProwlarrDownloadClientRaw>,
-        ) = tokio::try_join!(
+        let (tags_res, indexers_res, clients_res) = tokio::join!(
             self.fetch_tags(),
-            self.get_json("/api/v1/indexer"),
-            self.get_json("/api/v1/downloadclient"),
-        )?;
+            self.get_json::<Vec<ProwlarrIndexerRaw>>("/api/v1/indexer"),
+            self.get_json::<Vec<ProwlarrDownloadClientRaw>>("/api/v1/downloadclient"),
+        );
+        let tags = tags_res?;
+        let raw_indexers = indexers_res?;
 
         let tag_map: HashMap<i64, String> = tags
             .iter()
@@ -274,6 +272,17 @@ impl ProwlarrClient {
             .collect();
 
         let mut warnings = Vec::new();
+        let raw_clients = match clients_res {
+            Ok(clients) => clients,
+            Err(err) => {
+                // Decouple `/api/v1/downloadclient` failures from aborting indexer sync.
+                warnings.push(format!(
+                    "Prowlarr download clients could not be fetched (indexers synced normally): {}",
+                    crate::http::redact_urls_in_text(&err.to_string())
+                ));
+                Vec::new()
+            }
+        };
         let mut indexers = Vec::with_capacity(raw_indexers.len());
         for raw in raw_indexers {
             if raw.id <= 0 {
@@ -704,6 +713,67 @@ mod tests {
                 &[serde_json::json!({ "name": "torrentFolder", "value": "/downloads/../etc" })]
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_returns_indexers_with_warning_when_downloadclient_endpoint_fails() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/system/status"))
+            .and(header("X-Api-Key", "p-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "appName": "Prowlarr", "version": "1.30" })),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/tag"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/indexer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 7,
+                    "name": "ExampleTracker",
+                    "enable": true,
+                    "protocol": "torrent",
+                    "priority": 10,
+                    "tags": [],
+                    "fields": []
+                }
+            ])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/downloadclient"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&srv)
+            .await;
+
+        let client = ProwlarrClient::new(
+            HttpClientFactory::new_default(),
+            srv.uri(),
+            SecretString::from("p-key".to_string()),
+            false,
+        )
+        .unwrap();
+        let snap = client.fetch_snapshot().await.unwrap();
+        assert_eq!(snap.indexers.len(), 1);
+        assert_eq!(snap.indexers[0].name, "ExampleTracker");
+        assert!(snap.download_clients.is_empty());
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|w| w.contains("download clients could not be fetched")),
+            "expected warning for downloadclient failure: {:?}",
+            snap.warnings
         );
     }
 }

@@ -14,7 +14,9 @@ use axum::{
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower::ServiceBuilder;
-use tower_http::{compression::CompressionLayer, timeout::TimeoutLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer, compression::CompressionLayer, timeout::TimeoutLayer,
+};
 use tracing::Instrument;
 use utoipa::{
     Modify, OpenApi, ToSchema,
@@ -489,10 +491,14 @@ fn build_router_with_concurrency_semaphore(
         );
 
     let spa_proxy = proxy_handle.clone();
-    let core_app = core_app.fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
-        let proxy = spa_proxy.clone();
-        async move { crate::spa::spa_fallback(proxy, method, uri).await }
-    });
+    let core_app = core_app.fallback(
+        move |method: axum::http::Method,
+              uri: axum::http::Uri,
+              headers: axum::http::HeaderMap| {
+            let proxy = spa_proxy.clone();
+            async move { crate::spa::spa_fallback(proxy, method, uri, headers).await }
+        },
+    );
 
     // Apply bounded concurrency limiting + immediate 503 load shedding to application/API routes,
     // while keeping `/healthz` (and `{base_path}/healthz`) completely outside the limiter so
@@ -526,9 +532,34 @@ fn build_router_with_concurrency_semaphore(
         .layer(middleware::from_fn_with_state(
             proxy_handle,
             security_headers_middleware,
-        ));
+        ))
+        .layer(CatchPanicLayer::custom(handle_panic_response));
 
     combined.with_state(state).layer(outer_layers)
+}
+
+/// Convert any unexpected handler panic into a redacted `500 Internal Server Error` JSON envelope
+/// without leaking stack traces, secrets, or internal state to HTTP callers.
+fn handle_panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let raw = if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let redacted = marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(&raw));
+    tracing::error!(panic = %redacted, "HTTP handler panicked");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorEnvelope {
+            error: "Internal server error".to_string(),
+            code: "internal_error",
+            request_id: None,
+            details: None,
+        }),
+    )
+        .into_response()
 }
 
 fn is_low_signal_http_path(path: &str) -> bool {
@@ -703,5 +734,34 @@ mod tests {
         assert_eq!(json["error"], "Error response too large");
         assert_eq!(json["code"], "internal_error");
         assert_eq!(json["request_id"], "req_test_big_err");
+    }
+
+    #[tokio::test]
+    async fn catch_panic_layer_returns_redacted_500_json_envelope() {
+        let panicking_app = Router::new()
+            .route(
+                "/boom",
+                get(|| async {
+                    panic!("secret=super_secret_token_12345 exploded");
+                    #[allow(unreachable_code)]
+                    StatusCode::OK
+                }),
+            )
+            .layer(CatchPanicLayer::custom(handle_panic_response));
+
+        let res = panicking_app
+            .oneshot(Request::builder().uri("/boom").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            !body_str.contains("super_secret_token_12345"),
+            "panic payload must never leak into HTTP response body"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "Internal server error");
+        assert_eq!(json["code"], "internal_error");
     }
 }

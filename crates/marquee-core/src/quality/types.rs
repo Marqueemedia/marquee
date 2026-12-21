@@ -187,3 +187,23 @@ pub struct SyncApplySummary {
     pub warnings: Vec<String>,
 }
 
+/// Catalog entry returned by TRaSH Guides / Profilarr with local already-imported status.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogProfileEntryView {
+    pub name: String,
+    pub slug: String,
+    pub download_url: String,
+    pub kind: String,
+    pub media_type: String,
+    pub already_imported: bool,
+}
+
+/// Summary returned by selective TRaSH Guides / Profilarr catalog import.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogImportSummary {
+    pub kind: String,
+    pub formats_synced: usize,
+    pub profiles_synced: usize,
+    pub warnings: Vec<String>,
+}
+

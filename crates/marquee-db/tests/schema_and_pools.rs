@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use marquee_db::entities::{
@@ -41,6 +41,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "series_details",
     "media_external_ids",
     "media_aliases",
+    "media_ratings",
     "genres",
     "media_item_genres",
     "people",
@@ -87,6 +88,9 @@ const EXPECTED_TABLES: &[&str] = &[
     "user_watchlist_links",
     "user_watchlist_preferences",
     "user_invites",
+    "import_lists",
+    "import_list_items",
+    "import_list_tags",
 ];
 
 async fn open_sqlite_temp() -> (TempDir, DbPools) {
@@ -100,7 +104,7 @@ async fn open_sqlite_temp() -> (TempDir, DbPools) {
 }
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 78);
+    assert_eq!(EXPECTED_TABLES.len(), 82);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -545,14 +549,354 @@ async fn sqlite_rw_pool_schema_constraints_and_concurrency() {
 
 #[tokio::test]
 async fn postgres_parity_when_configured() {
-    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
-        return;
+    let pg_url = match std::env::var("TEST_POSTGRES_URL") {
+        Ok(u) if !u.trim().is_empty() => u,
+        _ => {
+            assert!(
+                std::env::var("REQUIRE_POSTGRES_PARITY")
+                    .ok()
+                    .is_none_or(|v| v != "true" && v != "1"),
+                "REQUIRE_POSTGRES_PARITY is set, but TEST_POSTGRES_URL is missing"
+            );
+            return;
+        }
     };
     let pools = DbPools::connect_and_migrate(&pg_url)
         .await
         .expect("connect and migrate postgres");
     assert_eq!(pools.engine(), marquee_db::DbEngine::Postgres);
     assert_schema_and_constraints(&pools).await;
+
+    // Cross-engine structural schema introspection parity (SQLite vs PostgreSQL).
+    let (_dir, sqlite_pools) = open_sqlite_temp().await;
+    let sqlite_schema = introspect_schema(&sqlite_pools).await;
+    let pg_schema = introspect_schema(&pools).await;
+    assert_schemas_equal(&sqlite_schema, &pg_schema);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexSpec {
+    unique: bool,
+    columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ForeignKeySpec {
+    from_columns: Vec<String>,
+    ref_table: String,
+    to_columns: Vec<String>,
+    on_delete: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableSchema {
+    columns: BTreeMap<String, bool>,
+    indexes: BTreeSet<IndexSpec>,
+    foreign_keys: BTreeSet<ForeignKeySpec>,
+}
+
+async fn introspect_schema(pools: &DbPools) -> BTreeMap<String, TableSchema> {
+    let backend = pools.read().conn().get_database_backend();
+    let conn = pools.read().conn();
+    let mut tables = BTreeMap::new();
+
+    match pools.engine() {
+        marquee_db::DbEngine::Sqlite => {
+            let tbl_rows = conn
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'seaql_migrations' ORDER BY name",
+                ))
+                .await
+                .expect("sqlite tables");
+            for row in tbl_rows {
+                let table: String = row.try_get_by_index(0).unwrap();
+
+                let mut columns = BTreeMap::new();
+                let col_rows = conn
+                    .query_all_raw(Statement::from_string(
+                        backend,
+                        format!("PRAGMA table_info(\"{table}\")"),
+                    ))
+                    .await
+                    .expect("sqlite table_info");
+                for c in col_rows {
+                    let name: String = c.try_get_by_index(1).unwrap();
+                    let notnull: i32 = c.try_get_by_index(3).unwrap();
+                    let pk: i32 = c.try_get_by_index(5).unwrap();
+                    columns.insert(name, notnull != 0 || pk > 0);
+                }
+
+                let mut indexes = BTreeSet::new();
+                let idx_rows = conn
+                    .query_all_raw(Statement::from_string(
+                        backend,
+                        format!("PRAGMA index_list(\"{table}\")"),
+                    ))
+                    .await
+                    .expect("sqlite index_list");
+                for idx in idx_rows {
+                    let idx_name: String = idx.try_get_by_index(1).unwrap();
+                    let unique: i32 = idx.try_get_by_index(2).unwrap();
+                    let origin: String = idx.try_get_by_index(3).unwrap();
+                    if origin == "pk" {
+                        continue;
+                    }
+                    let info_rows = conn
+                        .query_all_raw(Statement::from_string(
+                            backend,
+                            format!("PRAGMA index_info(\"{idx_name}\")"),
+                        ))
+                        .await
+                        .expect("sqlite index_info");
+                    let mut cols = Vec::new();
+                    for ic in info_rows {
+                        let col_name: Option<String> = ic.try_get_by_index(2).unwrap();
+                        cols.push(col_name.unwrap_or_else(|| "<expr>".to_string()));
+                    }
+                    if !cols.is_empty() {
+                        indexes.insert(IndexSpec {
+                            unique: unique != 0,
+                            columns: cols,
+                        });
+                    }
+                }
+
+                type FkColPair = (i32, String, String);
+                type FkGroupMap = BTreeMap<i32, (String, String, Vec<FkColPair>)>;
+                let mut fk_groups: FkGroupMap = BTreeMap::new();
+                let fk_rows = conn
+                    .query_all_raw(Statement::from_string(
+                        backend,
+                        format!("PRAGMA foreign_key_list(\"{table}\")"),
+                    ))
+                    .await
+                    .expect("sqlite foreign_key_list");
+                for fk in fk_rows {
+                    let id: i32 = fk.try_get_by_index(0).unwrap();
+                    let seq: i32 = fk.try_get_by_index(1).unwrap();
+                    let ref_table: String = fk.try_get_by_index(2).unwrap();
+                    let from_col: String = fk.try_get_by_index(3).unwrap();
+                    let to_col: String = fk.try_get_by_index(4).unwrap();
+                    let on_delete: String = fk.try_get_by_index(6).unwrap();
+                    fk_groups
+                        .entry(id)
+                        .or_insert_with(|| (ref_table, on_delete.to_ascii_uppercase(), Vec::new()))
+                        .2
+                        .push((seq, from_col, to_col));
+                }
+                let mut foreign_keys = BTreeSet::new();
+                for (_id, (ref_table, on_delete, mut pairs)) in fk_groups {
+                    pairs.sort_by_key(|(seq, _, _)| *seq);
+                    let from_columns = pairs.iter().map(|(_, f, _)| f.clone()).collect();
+                    let to_columns = pairs.iter().map(|(_, _, t)| t.clone()).collect();
+                    foreign_keys.insert(ForeignKeySpec {
+                        from_columns,
+                        ref_table,
+                        to_columns,
+                        on_delete,
+                    });
+                }
+
+                tables.insert(
+                    table,
+                    TableSchema {
+                        columns,
+                        indexes,
+                        foreign_keys,
+                    },
+                );
+            }
+        }
+        marquee_db::DbEngine::Postgres => {
+            let tbl_rows = conn
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename != 'seaql_migrations' ORDER BY tablename",
+                ))
+                .await
+                .expect("pg tables");
+            for row in tbl_rows {
+                let table: String = row.try_get_by_index(0).unwrap();
+
+                let mut columns = BTreeMap::new();
+                let col_rows = conn
+                    .query_all_raw(Statement::from_sql_and_values(
+                        backend,
+                        "SELECT column_name, (is_nullable = 'NO') AS not_null FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
+                        [table.clone().into()],
+                    ))
+                    .await
+                    .expect("pg columns");
+                for c in col_rows {
+                    let name: String = c.try_get_by_index(0).unwrap();
+                    let not_null: bool = c.try_get_by_index(1).unwrap();
+                    columns.insert(name, not_null);
+                }
+
+                let mut indexes = BTreeSet::new();
+                let idx_rows = conn
+                    .query_all_raw(Statement::from_sql_and_values(
+                        backend,
+                        "SELECT ic.relname, i.indisunique, \
+                         COALESCE((SELECT string_agg(COALESCE(a.attname, '<expr>'), ',' ORDER BY k.ord) \
+                                   FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+                                   LEFT JOIN pg_attribute a ON a.attrelid = tc.oid AND a.attnum = k.attnum \
+                                   WHERE k.ord <= i.indnkeyatts), '') AS cols \
+                         FROM pg_index i \
+                         JOIN pg_class ic ON ic.oid = i.indexrelid \
+                         JOIN pg_class tc ON tc.oid = i.indrelid \
+                         JOIN pg_namespace n ON n.oid = tc.relnamespace \
+                         WHERE n.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary",
+                        [table.clone().into()],
+                    ))
+                    .await
+                    .expect("pg indexes");
+                for idx in idx_rows {
+                    let unique: bool = idx.try_get_by_index(1).unwrap();
+                    let cols_csv: String = idx.try_get_by_index(2).unwrap();
+                    let cols: Vec<String> = cols_csv
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !cols.is_empty() {
+                        indexes.insert(IndexSpec {
+                            unique,
+                            columns: cols,
+                        });
+                    }
+                }
+
+                let mut foreign_keys = BTreeSet::new();
+                let fk_rows = conn
+                    .query_all_raw(Statement::from_sql_and_values(
+                        backend,
+                        "SELECT rt.relname AS ref_table, c.confdeltype::text AS del_type, \
+                         (SELECT string_agg(a.attname, ',' ORDER BY u.ord) \
+                          FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum) AS from_cols, \
+                         (SELECT string_agg(a.attname, ',' ORDER BY u.ord) \
+                          FROM unnest(c.confkey) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = rt.oid AND a.attnum = u.attnum) AS to_cols \
+                         FROM pg_constraint c \
+                         JOIN pg_class t ON t.oid = c.conrelid \
+                         JOIN pg_class rt ON rt.oid = c.confrelid \
+                         JOIN pg_namespace n ON n.oid = t.relnamespace \
+                         WHERE c.contype = 'f' AND n.nspname = current_schema() AND t.relname = $1",
+                        [table.clone().into()],
+                    ))
+                    .await
+                    .expect("pg fks");
+                for fk in fk_rows {
+                    let ref_table: String = fk.try_get_by_index(0).unwrap();
+                    let del_code: String = fk.try_get_by_index(1).unwrap();
+                    let from_csv: String = fk.try_get_by_index(2).unwrap();
+                    let to_csv: String = fk.try_get_by_index(3).unwrap();
+                    let on_delete = match del_code.as_str() {
+                        "a" => "NO ACTION",
+                        "r" => "RESTRICT",
+                        "c" => "CASCADE",
+                        "n" => "SET NULL",
+                        "d" => "SET DEFAULT",
+                        other => other,
+                    }
+                    .to_string();
+                    foreign_keys.insert(ForeignKeySpec {
+                        from_columns: from_csv.split(',').map(str::to_string).collect(),
+                        ref_table,
+                        to_columns: to_csv.split(',').map(str::to_string).collect(),
+                        on_delete,
+                    });
+                }
+
+                tables.insert(
+                    table,
+                    TableSchema {
+                        columns,
+                        indexes,
+                        foreign_keys,
+                    },
+                );
+            }
+        }
+    }
+
+    tables
+}
+
+fn assert_schemas_equal(
+    sqlite: &BTreeMap<String, TableSchema>,
+    postgres: &BTreeMap<String, TableSchema>,
+) {
+    let sqlite_names: BTreeSet<&String> = sqlite.keys().collect();
+    let pg_names: BTreeSet<&String> = postgres.keys().collect();
+    assert_eq!(
+        sqlite_names, pg_names,
+        "SQLite and PostgreSQL table sets must match exactly"
+    );
+    for (table, s_tbl) in sqlite {
+        let p_tbl = &postgres[table];
+        assert_eq!(
+            s_tbl.columns, p_tbl.columns,
+            "Column/nullability mismatch on table '{table}' (SQLite vs Postgres)"
+        );
+        assert_eq!(
+            s_tbl.indexes, p_tbl.indexes,
+            "Index/unique-index mismatch on table '{table}' (SQLite vs Postgres)"
+        );
+        assert_eq!(
+            s_tbl.foreign_keys, p_tbl.foreign_keys,
+            "Foreign key / ON DELETE mismatch on table '{table}' (SQLite vs Postgres)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sqlite_schema_introspection_verifies_critical_rebuilt_indexes_and_fks() {
+    let (_dir, pools) = open_sqlite_temp().await;
+    let schema = introspect_schema(&pools).await;
+    assert_eq!(schema.len(), EXPECTED_TABLES.len());
+
+    // Guard against silent index/FK loss on SQLite-rebuilt tables (m0016..m0020).
+    let mr = &schema["media_requests"];
+    assert!(
+        mr.indexes
+            .contains(&IndexSpec {
+                unique: false,
+                columns: vec!["version_target_id".to_string()],
+            }),
+        "media_requests must preserve idx_media_requests_target after SQLite rebuilds"
+    );
+    let ms = &schema["media_servers"];
+    assert!(
+        ms.columns.contains_key("machine_id"),
+        "media_servers must expose machine_id"
+    );
+    assert!(
+        ms.indexes
+            .contains(&IndexSpec {
+                unique: true,
+                columns: vec!["name".to_string()],
+            }),
+        "media_servers must preserve unique index on name after m0020 SQLite rebuild"
+    );
+    let ui = &schema["user_identities"];
+    assert!(
+        ui.columns.contains_key("provider_issuer"),
+        "user_identities must expose provider_issuer"
+    );
+    assert!(
+        ui.indexes.contains(&IndexSpec {
+            unique: true,
+            columns: vec![
+                "provider".to_string(),
+                "provider_issuer".to_string(),
+                "provider_subject".to_string(),
+            ],
+        }),
+        "user_identities must preserve issuer-scoped unique index"
+    );
 }
 
 #[tokio::test]

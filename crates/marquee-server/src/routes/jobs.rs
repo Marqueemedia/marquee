@@ -119,21 +119,7 @@ pub struct ListJobsQuery {
 }
 
 pub(crate) fn is_library_job_kind(kind: &str) -> bool {
-    kind.starts_with("library.")
-        || matches!(
-            kind,
-            marquee_core::JOB_LIBRARY_SCAN
-                | marquee_core::JOB_LIBRARY_RESCAN
-                | marquee_core::JOB_LIBRARY_SCAN_ALL
-                | marquee_core::JOB_ORGANIZE_APPLY
-                | marquee_core::JOB_ORGANIZE_APPLY_BULK
-                | marquee_core::JOB_ROUTING_RECONCILE_APPLY
-                | marquee_core::JOB_TARGET_MOVE
-                | marquee_core::JOB_TARGET_SEARCH
-                | marquee_core::JOB_COLLECTION_SYNC
-                | marquee_core::JOB_METADATA_REFRESH
-                | marquee_core::JOB_IMDB_RATINGS_SYNC
-        )
+    marquee_core::jobs::is_library_job_kind(kind)
 }
 
 #[utoipa::path(

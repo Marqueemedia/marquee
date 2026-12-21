@@ -46,6 +46,9 @@ enum Commands {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Offline secret key rotation: re-encrypt every AEAD-encrypted database column from
+    /// `MARQUEE_PREVIOUS_SECRET_KEY` onto the active `MARQUEE_SECRET_KEY` (or `CONFIG_DIR/secret.key`).
+    RotateKey,
 }
 
 #[tokio::main]
@@ -59,6 +62,7 @@ async fn main() -> Result<()> {
             username,
             password_stdin,
         } => run_recover_admin(&username, password_stdin).await,
+        Commands::RotateKey => run_rotate_key().await,
     }
 }
 
@@ -247,6 +251,58 @@ async fn run_recover_admin(username: &str, password_stdin: bool) -> Result<()> {
     Ok(())
 }
 
+async fn run_rotate_key() -> Result<()> {
+    let config_dir = non_empty_env("CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./config"));
+    let database_url = match non_empty_env("DATABASE_URL") {
+        Some(url) => url,
+        None => {
+            let db_path = config_dir.join("marquee.sqlite");
+            if !db_path.is_file() {
+                bail!(
+                    "Database file '{}' does not exist. Set CONFIG_DIR or DATABASE_URL.",
+                    db_path.display()
+                );
+            }
+            marquee_db::pools::sqlite_url_for_path(&db_path)
+        }
+    };
+    let prev_raw = non_empty_env("MARQUEE_PREVIOUS_SECRET_KEY").ok_or_else(|| {
+        anyhow::anyhow!(
+            "MARQUEE_PREVIOUS_SECRET_KEY must be set to the old 32-byte key before running `marquee rotate-key`"
+        )
+    })?;
+    let old_key = SecretKey::parse_env_value(&prev_raw, "MARQUEE_PREVIOUS_SECRET_KEY")?;
+    let new_env = non_empty_env("MARQUEE_SECRET_KEY");
+    let new_key = SecretKey::load_or_create(new_env.as_deref(), &config_dir)?;
+
+    let db = DbPools::connect_and_migrate(&database_url).await?;
+    let summary = marquee_core::rotate_database_secret_key(&db, &old_key, &new_key)
+        .await
+        .context("Secret key rotation failed (transaction rolled back cleanly)")?;
+    db.close_gracefully().await;
+    eprintln!(
+        "Secret key rotation succeeded: re-encrypted {} row(s) (settings={}, indexers={}, download_clients={}, pending_delayed_grabs={}, media_servers={}, notification_channels={}, user_identities={}, user_watchlist_links={}, user_invites={}, import_lists={}, user_calendar_tokens={}).",
+        summary.total(),
+        summary.settings,
+        summary.indexers,
+        summary.download_clients,
+        summary.pending_delayed_grabs,
+        summary.media_servers,
+        summary.notification_channels,
+        summary.user_identities,
+        summary.user_watchlist_links,
+        summary.user_invites,
+        summary.import_lists,
+        summary.user_calendar_tokens,
+    );
+    eprintln!(
+        "You may now remove MARQUEE_PREVIOUS_SECRET_KEY and start `marquee serve` with the new key."
+    );
+    Ok(())
+}
+
 async fn run_server() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
@@ -263,8 +319,17 @@ async fn run_server() -> Result<()> {
         .parse()
         .context("Invalid MARQUEE_BIND socket address")?;
     let secret_env = non_empty_env("MARQUEE_SECRET_KEY");
+    let prev_secret_env = non_empty_env("MARQUEE_PREVIOUS_SECRET_KEY");
 
-    let secret_key = Arc::new(SecretKey::load_or_create(secret_env.as_deref(), &config_dir)?);
+    let secret_key = Arc::new(
+        SecretKey::load_or_create(secret_env.as_deref(), &config_dir)?
+            .with_previous_env(prev_secret_env.as_deref())?,
+    );
+    if secret_key.has_previous() {
+        tracing::info!(
+            "MARQUEE_PREVIOUS_SECRET_KEY configured as fallback decryption key; run `marquee rotate-key` to re-encrypt stored secrets onto the primary key"
+        );
+    }
     let db = DbPools::connect_and_migrate(&database_url).await?;
     let runtime = Arc::new(AppRuntime::with_options(
         db,
@@ -326,28 +391,46 @@ async fn run_server() -> Result<()> {
         .into_future()
     );
 
+    let mut background_drained = false;
     tokio::select! {
         res = &mut serve_fut => {
             res.context("HTTP server exited with error")?;
         }
         _ = shutdown_rx => {
-            tracing::info!("shutdown signal received; draining active HTTP connections (max 6s)");
-            match tokio::time::timeout(Duration::from_secs(6), &mut serve_fut).await {
+            // Overlap HTTP graceful drain and background task drain inside a single bounded
+            // shutdown window (<= 12s, well inside Docker's 20s stop_grace_period).
+            runtime.tasks.close();
+            tracing::info!(
+                "shutdown signal received; draining active HTTP connections and background tasks in parallel (max 12s)"
+            );
+            let (http_res, tasks_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(6), &mut serve_fut),
+                tokio::time::timeout(Duration::from_secs(12), runtime.tasks.wait()),
+            );
+            match http_res {
                 Ok(res) => {
                     res.context("HTTP server exited with error during drain")?;
                 }
                 Err(_) => {
                     tracing::warn!(
-                        "HTTP graceful drain timeout (6s) elapsed with active client connections; proceeding to runtime shutdown"
+                        "HTTP graceful drain timeout (6s) elapsed with active client connections"
                     );
                 }
+            }
+            background_drained = tasks_res.is_ok();
+            if !background_drained {
+                tracing::warn!(
+                    "graceful shutdown drain timeout (12s) elapsed with active background tasks"
+                );
             }
         }
     }
 
-    let drained = runtime.shutdown_gracefully(Duration::from_secs(10)).await;
-    if !drained {
-        tracing::warn!("graceful shutdown drain timeout elapsed with active background tasks");
+    if !background_drained {
+        let drained = runtime.shutdown_gracefully(Duration::from_secs(10)).await;
+        if !drained {
+            tracing::warn!("graceful shutdown drain timeout elapsed with active background tasks");
+        }
     }
     runtime.db.close_gracefully().await;
     tracing::info!("marquee v2 shut down cleanly");

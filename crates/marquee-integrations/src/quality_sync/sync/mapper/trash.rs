@@ -1,191 +1,23 @@
-//! Pure TRaSH Guides (JSON) and Profilarr/Dictionarry (YAML) schema converters and slug helpers.
+//! Pure TRaSH Guides (JSON) Custom Format and Quality Profile schema converters.
 //!
-//! Owns `convert_profilarr_cf`, `convert_trash_cf`, `convert_profilarr_profile`,
-//! `convert_trash_profile`, `map_trash_implementation`, `map_arr_numeric_field`, `slug_from_url`,
-//! and `slugify`. Does *not* perform HTTP or DB I/O (`sync::fetch`, `marquee-core`).
+//! Owns `convert_trash_cf`, `convert_trash_profile`, `map_trash_implementation`, and
+//! `map_arr_numeric_field`. Does *not* own Profilarr/Dictionarry YAML mapping
+//! (`mapper::profilarr`) or HTTP/DB operations.
 //! Invariant: Radarr v5 and Sonarr v4 diverge on numeric `SourceSpecification` and
-//! `LanguageSpecification` IDs >= 26; `is_sonarr` must be passed accurately.
+//! `LanguageSpecification` IDs >= 26; callers must pass `is_sonarr` accurately.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use marquee_domain::quality::{
     CANONICAL_QUALITIES, FormatCondition, QualityTierConfig, normalize_external_quality,
 };
 
-use super::MAX_QUALITY_NESTING_DEPTH;
-use super::dto::{
-    ProfilarrCustomFormat, ProfilarrCutoff, ProfilarrQualityEntry, ProfilarrQualityProfile,
+use super::{build_ordered_tiers, merge_tier_entry, slugify};
+use crate::quality_sync::sync::dto::{
     SyncedCustomFormat, SyncedQualityProfile, TrashCustomFormat, TrashQualityProfile,
 };
 
-pub(super) fn is_sonarr_media_type(media_type: &str) -> bool {
-    matches!(
-        media_type.trim().to_ascii_lowercase().as_str(),
-        "tv" | "series" | "anime"
-    )
-}
-
-fn map_profilarr_source(raw: &str) -> (&'static str, String) {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "bluray" | "blu-ray" => ("source", "BluRay".to_string()),
-        "bluray_raw" | "blurayraw" | "remux" => ("quality_modifier", "REMUX".to_string()),
-        "webdl" | "web_dl" | "web-dl" | "web" => ("source", "WEB-?DL".to_string()),
-        "webrip" | "web_rip" | "web-rip" => ("source", "WEBRip".to_string()),
-        "hdtv" | "tv" | "television" => ("source", "HDTV".to_string()),
-        "television_raw" | "televisionraw" | "raw_hd" | "rawhd" => {
-            ("quality_modifier", "Raw-?HD".to_string())
-        }
-        "dvd" => ("source", "DVD".to_string()),
-        "cam" => ("source", "CAM".to_string()),
-        "telesync" => ("source", "TELESYNC".to_string()),
-        "telecine" => ("release_title", r"\b(?:TELECINE|TC)\b".to_string()),
-        "workprint" => ("release_title", r"\b(?:WORKPRINT|WP)\b".to_string()),
-        other => ("source", other.to_string()),
-    }
-}
-
-fn map_profilarr_quality_modifier(raw: &str) -> (&'static str, String) {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "remux" => ("quality_modifier", "REMUX".to_string()),
-        "brdisk" | "br-disk" | "br_disk" => ("quality_modifier", "BR-?DISK".to_string()),
-        "rawhd" | "raw-hd" | "raw_hd" => ("quality_modifier", "RAW-?HD".to_string()),
-        "regional" => ("quality_modifier", "REGIONAL".to_string()),
-        "screener" => (
-            "release_title",
-            r"\b(?:SCREENER|SCR|DVDSCR|BDSCR)\b".to_string(),
-        ),
-        other => ("quality_modifier", other.to_string()),
-    }
-}
-
-pub(super) fn convert_profilarr_cf(
-    cf: &ProfilarrCustomFormat,
-    external_id: &str,
-) -> std::result::Result<SyncedCustomFormat, String> {
-    let mut conditions = Vec::with_capacity(cf.conditions.len());
-    for c in &cf.conditions {
-        let fallback_pat = c
-            .pattern
-            .as_deref()
-            .or(c.regex.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let type_lower = c.cond_type.trim().to_ascii_lowercase();
-        let resolved: Option<(String, String, bool)> = match type_lower.as_str() {
-            "size" => {
-                let min = c.min.filter(|&v| v.is_finite() && v >= 0.0);
-                let max = c.max.filter(|&v| v.is_finite() && v >= 0.0);
-                if min.is_some() || max.is_some() {
-                    let min_v = min.unwrap_or(0.0);
-                    let pat = match max {
-                        Some(max_v) if max_v > 0.0 && max_v >= min_v => format!("{min_v}..{max_v}"),
-                        _ => format!("{min_v}.."),
-                    };
-                    Some(("size".to_string(), pat, c.negate))
-                } else {
-                    fallback_pat.map(|p| ("size".to_string(), p.to_string(), c.negate))
-                }
-            }
-            "source" => {
-                if let Some(src) = c.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let (ct, pat) = map_profilarr_source(src);
-                    Some((ct.to_string(), pat, c.negate))
-                } else {
-                    fallback_pat.map(|p| ("source".to_string(), p.to_string(), c.negate))
-                }
-            }
-            "resolution" => {
-                if let Some(res) = c
-                    .resolution
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let pat = if res.bytes().all(|b| b.is_ascii_digit()) {
-                        format!("{res}p")
-                    } else {
-                        res.to_string()
-                    };
-                    Some(("resolution".to_string(), pat, c.negate))
-                } else {
-                    fallback_pat.map(|p| ("resolution".to_string(), p.to_string(), c.negate))
-                }
-            }
-            "quality_modifier" => {
-                if let Some(qm) = c
-                    .quality_modifier
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let (ct, pat) = map_profilarr_quality_modifier(qm);
-                    Some((ct.to_string(), pat, c.negate))
-                } else {
-                    fallback_pat.map(|p| ("quality_modifier".to_string(), p.to_string(), c.negate))
-                }
-            }
-            "language" => {
-                let lang = c
-                    .language
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(fallback_pat);
-                lang.map(|p| {
-                    (
-                        "language".to_string(),
-                        p.to_string(),
-                        c.negate ^ c.except_language,
-                    )
-                })
-            }
-            "indexer_flag" => {
-                let fl = c
-                    .flag
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(fallback_pat);
-                fl.map(|p| ("indexer_flag".to_string(), p.to_string(), c.negate))
-            }
-            _ => fallback_pat.map(|p| (c.cond_type.clone(), p.to_string(), c.negate)),
-        };
-
-        let Some((condition_type, pattern, negate)) = resolved else {
-            if c.required {
-                return Err(format!(
-                    "Skipped Profilarr CF '{}': required condition '{}' has no pattern",
-                    cf.name, c.name
-                ));
-            }
-            continue;
-        };
-        conditions.push(FormatCondition {
-            name: if c.name.trim().is_empty() {
-                condition_type.clone()
-            } else {
-                c.name.clone()
-            },
-            condition_type,
-            pattern,
-            negate,
-            required: c.required,
-        });
-    }
-
-    Ok(SyncedCustomFormat {
-        external_id: external_id.to_string(),
-        name: cf.name.clone(),
-        description: cf.description.clone(),
-        include_when_renaming: cf.include_when_renaming,
-        conditions,
-        source: "profilarr".to_string(),
-        trash_scores: BTreeMap::new(),
-    })
-}
-
-pub(super) fn convert_trash_cf(
+pub(in crate::quality_sync::sync) fn convert_trash_cf(
     cf: &TrashCustomFormat,
     is_sonarr: bool,
 ) -> std::result::Result<SyncedCustomFormat, String> {
@@ -275,184 +107,7 @@ pub(super) fn convert_trash_cf(
     })
 }
 
-fn merge_tier_entry(
-    order: &mut Vec<String>,
-    allowed_map: &mut BTreeMap<String, QualityTierConfig>,
-    canon: String,
-    allowed: bool,
-    min_mb_per_min: Option<f64>,
-    max_mb_per_min: Option<f64>,
-    group: Option<String>,
-) {
-    if let Some(existing) = allowed_map.get_mut(&canon) {
-        let was_allowed = existing.allowed;
-        existing.allowed |= allowed;
-        if allowed && !was_allowed {
-            if min_mb_per_min.is_some() {
-                existing.min_mb_per_min = min_mb_per_min;
-            }
-            if max_mb_per_min.is_some() {
-                existing.max_mb_per_min = max_mb_per_min;
-            }
-            if group.is_some() {
-                existing.group = group;
-            }
-        } else {
-            if existing.min_mb_per_min.is_none() {
-                existing.min_mb_per_min = min_mb_per_min;
-            }
-            if existing.max_mb_per_min.is_none() {
-                existing.max_mb_per_min = max_mb_per_min;
-            }
-            if existing.group.is_none() {
-                existing.group = group;
-            }
-        }
-    } else {
-        order.push(canon.clone());
-        allowed_map.insert(
-            canon.clone(),
-            QualityTierConfig {
-                name: canon,
-                allowed,
-                min_mb_per_min,
-                max_mb_per_min,
-                group,
-            },
-        );
-    }
-}
-
-pub(super) fn convert_profilarr_profile(
-    prof: &ProfilarrQualityProfile,
-    media_type: &str,
-    is_sonarr: bool,
-    external_id: &str,
-    external_slug: Option<String>,
-    name_to_ext_id: &BTreeMap<String, String>,
-) -> SyncedQualityProfile {
-    let mut order = Vec::new();
-    let mut allowed_map: BTreeMap<String, QualityTierConfig> = BTreeMap::new();
-    let mut group_to_best: BTreeMap<String, String> = BTreeMap::new();
-
-    fn collect_profilarr_qualities(
-        entries: &[ProfilarrQualityEntry],
-        parent_allowed: bool,
-        parent_group: Option<&str>,
-        depth: usize,
-        order: &mut Vec<String>,
-        out: &mut BTreeMap<String, QualityTierConfig>,
-        group_to_best: &mut BTreeMap<String, String>,
-    ) {
-        if depth >= MAX_QUALITY_NESTING_DEPTH {
-            return;
-        }
-        for q in entries {
-            let effective_allowed = parent_allowed && q.allowed;
-            if q.qualities.is_empty() {
-                if let Some(canon) = normalize_external_quality(&q.name) {
-                    if effective_allowed && let Some(grp) = parent_group {
-                        let key = grp.to_ascii_lowercase();
-                        let new_rank = CANONICAL_QUALITIES
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(&canon))
-                            .unwrap_or(usize::MAX);
-                        let replace = group_to_best.get(&key).is_none_or(|prev| {
-                            let prev_rank = CANONICAL_QUALITIES
-                                .iter()
-                                .position(|c| c.eq_ignore_ascii_case(prev))
-                                .unwrap_or(usize::MAX);
-                            new_rank < prev_rank
-                        });
-                        if replace {
-                            group_to_best.insert(key, canon.clone());
-                        }
-                    }
-                    let (sanitized_min, sanitized_max) =
-                        sanitize_mb_per_min_bounds(q.min_mb_per_min, q.max_mb_per_min);
-                    merge_tier_entry(
-                        order,
-                        out,
-                        canon,
-                        effective_allowed,
-                        sanitized_min,
-                        sanitized_max,
-                        parent_group.map(str::to_string),
-                    );
-                }
-            } else {
-                let grp_name = q.name.trim();
-                let next_group = if grp_name.is_empty() {
-                    parent_group
-                } else {
-                    Some(grp_name)
-                };
-                collect_profilarr_qualities(
-                    &q.qualities,
-                    effective_allowed,
-                    next_group,
-                    depth + 1,
-                    order,
-                    out,
-                    group_to_best,
-                );
-            }
-        }
-    }
-
-    collect_profilarr_qualities(
-        &prof.qualities,
-        true,
-        None,
-        0,
-        &mut order,
-        &mut allowed_map,
-        &mut group_to_best,
-    );
-
-    let tiers = build_ordered_tiers(&order, &allowed_map);
-    let cutoff = prof
-        .cutoff_quality
-        .as_ref()
-        .and_then(ProfilarrCutoff::as_name)
-        .and_then(|c| {
-            group_to_best
-                .get(&c.trim().to_ascii_lowercase())
-                .cloned()
-                .or_else(|| normalize_external_quality(c))
-        })
-        .or_else(|| tiers.iter().find(|t| t.allowed).map(|t| t.name.clone()))
-        .unwrap_or_else(|| "Bluray-1080p".to_string());
-
-    let mut format_scores = BTreeMap::new();
-    for entry in prof.effective_custom_formats(is_sonarr) {
-        let lower = entry.name.to_ascii_lowercase();
-        let key = name_to_ext_id
-            .get(&lower)
-            .cloned()
-            .unwrap_or_else(|| format!("profilarr:{}", slugify(&entry.name)));
-        format_scores.insert(key, entry.score);
-    }
-
-    SyncedQualityProfile {
-        external_id: external_id.to_string(),
-        external_slug,
-        name: prof.name.clone(),
-        media_type: media_type.to_string(),
-        upgrade_allowed: prof.upgrade_allowed,
-        cutoff_quality: cutoff,
-        min_format_score: prof.min_format_score,
-        cutoff_format_score: prof.cutoff_format_score,
-        min_upgrade_increment: prof.min_upgrade_increment.max(1),
-        qualities: tiers,
-        format_scores,
-        source: "profilarr".to_string(),
-        trash_score_set: None,
-        format_items: BTreeMap::new(),
-    }
-}
-
-pub(super) fn convert_trash_profile(
+pub(in crate::quality_sync::sync) fn convert_trash_profile(
     prof: &TrashQualityProfile,
     media_type: &str,
     external_slug: Option<String>,
@@ -582,37 +237,6 @@ pub(super) fn convert_trash_profile(
         trash_score_set: prof.trash_score_set.clone(),
         format_items: prof.format_items.clone(),
     }
-}
-
-fn build_ordered_tiers(
-    order: &[String],
-    map: &BTreeMap<String, QualityTierConfig>,
-) -> Vec<QualityTierConfig> {
-    let mut tiers = Vec::with_capacity(CANONICAL_QUALITIES.len());
-    let mut seen = BTreeSet::new();
-
-    for name in order {
-        if let Some(cfg) = map.get(name)
-            && seen.insert(cfg.name.to_ascii_lowercase())
-        {
-            tiers.push(cfg.clone());
-        }
-    }
-
-    for &q in CANONICAL_QUALITIES {
-        if seen.insert(q.to_ascii_lowercase()) {
-            tiers.push(
-                map.get(q).cloned().unwrap_or_else(|| QualityTierConfig {
-                    name: q.to_string(),
-                    allowed: false,
-                    min_mb_per_min: None,
-                    max_mb_per_min: None,
-                    group: None,
-                }),
-            );
-        }
-    }
-    tiers
 }
 
 /// Maps a TRaSH Guides / Arr specification implementation class name to Marquee's condition type.
@@ -787,17 +411,6 @@ pub fn map_arr_numeric_field(
     }
 }
 
-fn sanitize_mb_per_min_bounds(min: Option<f64>, max: Option<f64>) -> (Option<f64>, Option<f64>) {
-    let clean_min = min.filter(|&v| v.is_finite() && v >= 0.0);
-    let mut clean_max = max.filter(|&v| v.is_finite() && v >= 0.0);
-    if let (Some(mn), Some(mx)) = (clean_min, clean_max)
-        && mx < mn
-    {
-        clean_max = None;
-    }
-    (clean_min, clean_max)
-}
-
 fn resolve_trash_numeric_spec(
     impl_name: &str,
     n: &serde_json::Number,
@@ -824,63 +437,4 @@ fn resolve_trash_numeric_spec(
     }
     map_arr_numeric_field(impl_name, n, is_sonarr)
         .map(|pat| (map_trash_implementation(impl_name).to_string(), pat))
-}
-
-pub(super) fn decode_percent(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub(super) fn url_filename_stem(url: &str) -> String {
-    let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let raw_file = without_query.rsplit('/').next().unwrap_or("item");
-    let stem = raw_file
-        .rsplit_once('.')
-        .map(|(s, _)| s)
-        .unwrap_or(raw_file);
-    decode_percent(stem)
-}
-
-/// Extract a stable slug from a URL filename stem using `rsplit_once('.')` and `%XX` decoding.
-pub fn slug_from_url(url: &str, fallback_name: &str) -> String {
-    let stem = url_filename_stem(url);
-    let slug = slugify(&stem);
-    if slug.is_empty() {
-        slugify(fallback_name)
-    } else {
-        slug
-    }
-}
-
-pub fn slugify(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_dash = true;
-    for c in input.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
 }

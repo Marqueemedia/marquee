@@ -1,19 +1,23 @@
 //! Hardened Anime metadata adapter combining AniList GraphQL, Fribb `anime-lists`, and TheXEM.
 //!
-//! Owns `AnimeClient` construction, instance-scoped `FribbIndex` cache/sync lock, and public
-//! re-exports. Does *not* own DTOs/index storage (`anime::dto`), episode correlation logic
-//! (`anime::correlate`), or HTTP fetchers/parsers (`anime::sources`).
+//! Owns `AnimeClient` construction, instance-scoped `FribbIndex` and short-TTL AniList/TheXEM
+//! Moka caches, and public re-exports. Does *not* own DTOs/index storage (`anime::dto`), episode
+//! correlation logic (`anime::correlate`), or provider HTTP fetchers (`anime::anilist`,
+//! `anime::fribb`, `anime::xem`).
 //! Invariants: zero process-global `OnceLock` state; all remote endpoints validate against
 //! cloud-metadata SSRF and execute through `HttpResilience`.
 
+mod anilist;
 mod correlate;
 mod dto;
-mod sources;
+mod fribb;
+mod xem;
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
+use moka::future::Cache;
 
 use crate::http::{
     HttpClientFactory, redact_url_secrets, reject_cloud_metadata_url, validate_base_url,
@@ -36,9 +40,12 @@ pub(super) const ANILIST_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const FRIBB_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const FRIBB_MAX_BYTES: usize = 50 * 1024 * 1024;
 pub(super) const XEM_TIMEOUT: Duration = Duration::from_secs(10);
+const ANIME_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const ANIME_CACHE_MAX_CAPACITY: u64 = 512;
 
 /// Hardened Anime metadata adapter combining AniList GraphQL, Fribb `anime-lists`, and TheXEM.
-/// Owns its in-memory `FribbIndex` lock cleanly with zero process-global `OnceLock`.
+/// Owns its in-memory `FribbIndex` and short-TTL AniList/TheXEM caches cleanly with zero
+/// process-global `OnceLock`.
 #[derive(Clone)]
 pub struct AnimeClient {
     pub(super) http: HttpClientFactory,
@@ -48,6 +55,8 @@ pub struct AnimeClient {
     pub(super) xem_base_url: String,
     pub(super) fribb_cache: Arc<RwLock<Option<Arc<FribbIndex>>>>,
     pub(super) fribb_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) anilist_by_id_cache: Cache<i32, Option<AniListMediaInfo>>,
+    pub(super) xem_cache: Cache<(String, i32), Vec<XemEpisodeMapping>>,
 }
 
 impl std::fmt::Debug for AnimeClient {
@@ -82,6 +91,14 @@ impl AnimeClient {
             xem_base_url,
             fribb_cache: Arc::new(RwLock::new(None)),
             fribb_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            anilist_by_id_cache: Cache::builder()
+                .max_capacity(ANIME_CACHE_MAX_CAPACITY)
+                .time_to_live(ANIME_CACHE_TTL)
+                .build(),
+            xem_cache: Cache::builder()
+                .max_capacity(ANIME_CACHE_MAX_CAPACITY)
+                .time_to_live(ANIME_CACHE_TTL)
+                .build(),
         })
     }
 
@@ -434,5 +451,86 @@ mod tests {
         assert_eq!(xem_rows.len(), 1);
         assert_eq!(xem_rows[0].anidb_absolute, Some(5));
         assert_eq!(xem_rows[0].scene_episode, Some(5));
+    }
+
+    #[tokio::test]
+    async fn fribb_preserves_if_none_match_across_safe_redirect_and_caches_anilist_xem() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/fribb-start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/fribb-cdn.json", server.uri())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/fribb-cdn.json"))
+            .and(header("If-None-Match", "\"fribb-etag-1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "Media": {
+                        "id": 154587,
+                        "idMal": 52991,
+                        "format": "TV",
+                        "status": "FINISHED",
+                        "episodes": 28,
+                        "title": { "romaji": "Sousou no Frieren", "english": "Frieren" },
+                        "synonyms": []
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/xem/map/all"))
+            .and(query_param("id", "424536"))
+            .and(query_param("origin", "tvdb"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "success",
+                "data": [{ "tvdb": { "season": 1, "episode": 1, "absolute": 1 } }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AnimeClient::new(
+            HttpClientFactory::new_default(),
+            format!("{}/graphql", server.uri()),
+            format!("{}/fribb-start", server.uri()),
+            format!("{}/xem", server.uri()),
+        )
+        .unwrap();
+
+        let res = client
+            .sync_fribb_index(Some("\"fribb-etag-1\""))
+            .await
+            .unwrap();
+        assert!(matches!(res, FribbSyncResult::SkippedNotModified));
+
+        // Repeat calls hit instance-owned Moka caches (wiremock expects exactly 1 hit each).
+        let a1 = client.fetch_anilist_by_id(154587).await.unwrap().unwrap();
+        let a2 = client.fetch_anilist_by_id(154587).await.unwrap().unwrap();
+        assert_eq!(a1.title_english.as_deref(), Some("Frieren"));
+        assert_eq!(a2.anilist_id, 154587);
+
+        let x1 = client.fetch_xem_by_tvdb(424536).await.unwrap();
+        let x2 = client.fetch_xem_by_tvdb(424536).await.unwrap();
+        assert_eq!(x1.len(), 1);
+        assert_eq!(x2.len(), 1);
     }
 }

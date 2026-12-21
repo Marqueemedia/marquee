@@ -6,17 +6,13 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    EnqueueJobRequest, JOB_LIBRARY_RESCAN, UnmatchedCountView, UnmatchedFileView,
-    UnmatchedItemView, UnmatchedSummaryView,
+    UnmatchedCountView, UnmatchedFileView, UnmatchedItemView, UnmatchedSummaryView,
 };
-use marquee_domain::{
-    EpisodeId, LibraryId, MediaFileId, MediaItemId, MediaType, QueueClass, VersionTargetId,
-};
+use marquee_domain::{EpisodeId, LibraryId, MediaFileId, MediaItemId, MediaType, VersionTargetId};
 
 use super::catalog::MediaItemDetailResponse;
 use super::{MAX_EPISODE_IDS, validate_vec_bound};
@@ -248,37 +244,16 @@ async fn rematch_media_item(
     let updated = state
         .runtime
         .catalog
-        .rematch_media_item_with_settings(
+        .rematch_media_item_and_schedule_rescan(
             mid,
             &tmdb,
             body.tmdb_id,
             body.merge_if_exists,
             Some(&state.runtime.quality),
             Some(&state.runtime.settings),
+            Some(principal.user_id),
         )
         .await?;
-    let surviving_id = updated.id;
-    if updated.media_type != MediaType::Movie
-        && let Err(err) = state
-            .runtime
-            .jobs
-            .enqueue(EnqueueJobRequest {
-                kind: JOB_LIBRARY_RESCAN.to_string(),
-                queue_class: QueueClass::DiskIo,
-                dedup_key: Some(format!("rescan:media:{surviving_id}")),
-                priority: 5,
-                payload: json!({ "media_item_id": surviving_id }),
-                max_attempts: 1,
-                created_by_user_id: Some(principal.user_id),
-            })
-            .await
-    {
-        tracing::warn!(
-            media_item_id = %surviving_id,
-            error = %err,
-            "failed enqueuing post-rematch library rescan job"
-        );
-    }
     Ok(Json(updated.into()))
 }
 

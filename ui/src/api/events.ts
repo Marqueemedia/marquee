@@ -41,6 +41,11 @@ export interface SseEventMap {
     status: string;
   };
   'watchlist.updated': { type: 'watchlist_updated'; user_id: string };
+  'import_list.synced': {
+    type: 'import_list_synced';
+    import_list_id: string;
+    item_count: number;
+  };
   /** Emitted when the client lagged behind the broadcast buffer; refetch everything. */
   'system.resync': { missed: number };
 }
@@ -60,6 +65,7 @@ export const SSE_EVENT_NAMES: SseEventName[] = [
   'request.created',
   'request.updated',
   'watchlist.updated',
+  'import_list.synced',
   'system.resync',
 ];
 

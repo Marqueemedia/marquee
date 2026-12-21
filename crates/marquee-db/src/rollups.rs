@@ -1,3 +1,11 @@
+//! Transactional `version_targets` and `version_target_episodes` rollup maintenance.
+//!
+//! Owns atomic rollup recomputation (file counts, sizes, best resolution/HDR, episode availability,
+//! and cutoff status) inside an active `DatabaseTransaction` on both SQLite and PostgreSQL.
+//! Does *not* own quality profile CRUD or settings management (`marquee-core::quality`); callers
+//! can pass an explicit [`RollupPolicy`] resolved by `marquee-core` so scoring/cutoff policy is
+//! injected rather than hardcoded inside `marquee-db`.
+
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
@@ -22,9 +30,39 @@ use crate::entities::{
 
 const CONFIG_KEY_BAD_GROUPS_FEED: &str = "quality.bad_groups_feed";
 const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
-/// Minimum score delta above offline Simple scoring that indicates a persisted SeaDex bonus
+/// Default score delta above offline Simple scoring that indicates a persisted SeaDex bonus
 /// (`+1500` Alt / `+3000` Best) when rescoring without live SeaDex metadata.
-const SEADEX_MIN_BONUS_DELTA: i32 = 1500;
+pub const DEFAULT_SEADEX_MIN_BONUS_DELTA: i32 = 1500;
+
+/// Policy inputs resolved by `marquee-core` and injected into rollup/cutoff evaluation.
+///
+/// Passing `Some(&policy)` to [`recompute_target_rollups_with_policy`] avoids implicit settings
+/// lookups inside `marquee-db` and lets `marquee-core` remain the single source of truth for
+/// scoring policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupPolicy {
+    pub bad_groups: Vec<String>,
+    pub seadex_min_bonus_delta: i32,
+}
+
+impl Default for RollupPolicy {
+    fn default() -> Self {
+        Self {
+            bad_groups: BadGroupsFeed::default().groups,
+            seadex_min_bonus_delta: DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        }
+    }
+}
+
+impl RollupPolicy {
+    /// Load effective rollup policy from the current transaction when a caller did not inject one.
+    pub async fn load_from_tx(tx: &DatabaseTransaction) -> Result<Self, DbErr> {
+        Ok(Self {
+            bad_groups: load_bad_groups_in_tx(tx).await?,
+            seadex_min_bonus_delta: DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetRollupSnapshot {
@@ -187,6 +225,7 @@ fn file_meets_cutoff(
     profile: Option<&QualityProfile>,
     ruleset: Option<&CompiledRuleset>,
     community_bad_groups: &[String],
+    seadex_min_bonus_delta: i32,
 ) -> bool {
     let Some(profile) = profile else {
         return true;
@@ -235,7 +274,7 @@ fn file_meets_cutoff(
         }
         let file_score = if simple_cfg.prefer_seadex
             && let Some(prev) = file.custom_format_score
-            && prev >= computed_score.saturating_add(SEADEX_MIN_BONUS_DELTA)
+            && prev >= computed_score.saturating_add(seadex_min_bonus_delta)
         {
             prev
         } else {
@@ -364,6 +403,28 @@ pub async fn recompute_target_rollups_with_options(
     ruleset: Option<&CompiledRuleset>,
     rescore_files: bool,
 ) -> Result<Option<TargetRollupSnapshot>, DbErr> {
+    recompute_target_rollups_with_policy(
+        tx,
+        version_target_id,
+        profile,
+        ruleset,
+        rescore_files,
+        None,
+    )
+    .await
+}
+
+/// Recompute episode availability/cutoff status and `version_targets` rollup columns inside `tx`
+/// using an explicit [`RollupPolicy`] resolved by `marquee-core` (or falling back to loading
+/// defaults from `tx` when `policy` is `None`).
+pub async fn recompute_target_rollups_with_policy(
+    tx: &DatabaseTransaction,
+    version_target_id: VersionTargetId,
+    profile: Option<&QualityProfile>,
+    ruleset: Option<&CompiledRuleset>,
+    rescore_files: bool,
+    policy: Option<&RollupPolicy>,
+) -> Result<Option<TargetRollupSnapshot>, DbErr> {
     // Serialize concurrent rollup updates for the same target on PostgreSQL (SQLite already
     // serializes all write transactions via `BEGIN IMMEDIATE` on its single-connection pool).
     let mut vt_query = version_targets::Entity::find_by_id(version_target_id.as_i64());
@@ -390,10 +451,23 @@ pub async fn recompute_target_rollups_with_options(
     let needs_bad_groups = profile
         .and_then(|p| p.simple_config.as_ref())
         .is_some_and(|c| c.enabled && c.block_known_bad_groups);
-    let community_bad_groups = if needs_bad_groups {
-        load_bad_groups_in_tx(tx).await?
-    } else {
-        Vec::new()
+    let (community_bad_groups, seadex_min_bonus_delta) = match policy {
+        Some(p) => (
+            if needs_bad_groups {
+                p.bad_groups.clone()
+            } else {
+                Vec::new()
+            },
+            p.seadex_min_bonus_delta,
+        ),
+        None => (
+            if needs_bad_groups {
+                load_bad_groups_in_tx(tx).await?
+            } else {
+                Vec::new()
+            },
+            DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        ),
     };
 
     let mut files = media_files::Entity::find()
@@ -417,7 +491,7 @@ pub async fn recompute_target_rollups_with_options(
                     if simple_cfg.prefer_seadex
                         && accepted
                         && let Some(prev) = file.custom_format_score
-                        && prev >= computed.saturating_add(SEADEX_MIN_BONUS_DELTA)
+                        && prev >= computed.saturating_add(seadex_min_bonus_delta)
                     {
                         // Preserve SeaDex-boosted score when rescoring offline without live SeaDex data.
                         prev
@@ -503,6 +577,7 @@ pub async fn recompute_target_rollups_with_options(
                 profile,
                 ruleset,
                 &community_bad_groups,
+                seadex_min_bonus_delta,
             ),
         );
     }
@@ -808,7 +883,15 @@ mod tests {
             Some(400),
         );
         assert!(
-            file_meets_cutoff(&regular_bd, Some(24), Some("ja"), Some(&archival), None, &[]),
+            file_meets_cutoff(
+                &regular_bd,
+                Some(24),
+                Some("ja"),
+                Some(&archival),
+                None,
+                &[],
+                super::DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            ),
             "archival_bd Bluray-1080p must meet cutoff without live SeaDex matching"
         );
 
@@ -824,7 +907,15 @@ mod tests {
             Some(400),
         );
         assert!(
-            !file_meets_cutoff(&subbed_bd, Some(24), Some("ja"), Some(&dual_audio), None, &[]),
+            !file_meets_cutoff(
+                &subbed_bd,
+                Some(24),
+                Some("ja"),
+                Some(&dual_audio),
+                None,
+                &[],
+                super::DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            ),
             "subbed-only file must remain below dual_audio cutoff (2000)"
         );
         let dual_bd = make_file(
@@ -833,7 +924,15 @@ mod tests {
             Some(2400),
         );
         assert!(
-            file_meets_cutoff(&dual_bd, Some(24), Some("ja"), Some(&dual_audio), None, &[]),
+            file_meets_cutoff(
+                &dual_bd,
+                Some(24),
+                Some("ja"),
+                Some(&dual_audio),
+                None,
+                &[],
+                super::DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            ),
             "Dual Audio Bluray-1080p must meet dual_audio cutoff without waiting for unreachable SeaDex +3000"
         );
     }
@@ -901,7 +1000,15 @@ mod tests {
         };
 
         assert!(
-            file_meets_cutoff(&file, Some(120), Some("en"), Some(&profile), None, &[]),
+            file_meets_cutoff(
+                &file,
+                Some(120),
+                Some("en"),
+                Some(&profile),
+                None,
+                &[],
+                super::DEFAULT_SEADEX_MIN_BONUS_DELTA,
+            ),
             "1080p WEB-DL file must meet cutoff even with stale disallowed Bluray-1080p cutoff and stale negative CF score"
         );
     }

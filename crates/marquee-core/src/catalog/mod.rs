@@ -4,6 +4,7 @@ use marquee_db::DbPools;
 
 use crate::events::EventBus;
 use crate::hooks::TargetLifecycleHook;
+use crate::jobs::JobEngine;
 
 mod anime_mappings;
 mod collections;
@@ -43,6 +44,7 @@ pub use types::{
 pub struct CatalogService {
     pub(super) db: DbPools,
     pub(super) events: EventBus,
+    pub(super) jobs: Option<JobEngine>,
     pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
@@ -51,8 +53,14 @@ impl CatalogService {
         Self {
             db,
             events,
+            jobs: None,
             target_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_jobs(mut self, jobs: JobEngine) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {

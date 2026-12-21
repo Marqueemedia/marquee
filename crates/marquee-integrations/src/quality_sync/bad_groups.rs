@@ -1,8 +1,15 @@
+//! Community bad release groups feed fetcher and parser (TRaSH Guides, Dictionarry/Profilarr, custom).
+//!
+//! Owns SSRF-safe HTTP fetching with optional `If-None-Match` (`304 Not Modified`) ETag support
+//! and format-specific group extraction (JSON, YAML, plain-text). Does *not* own DB persistence.
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures::future::join_all;
+use reqwest::StatusCode;
+use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 
 use crate::http::{
@@ -24,6 +31,7 @@ const BAD_GROUPS_TIMEOUT: Duration = Duration::from_secs(12);
 pub struct BadGroupsFeedOverrides<'a> {
     pub trash_urls: Option<&'a [&'a str]>,
     pub dictionarry_url: Option<&'a str>,
+    pub if_none_match: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,6 +39,10 @@ pub struct BadGroupsFetchResult {
     pub source: String,
     pub groups: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub not_modified: bool,
 }
 
 #[derive(Deserialize)]
@@ -152,27 +164,52 @@ pub fn extract_groups_from_custom_body(body: &str) -> Vec<String> {
     out.into_values().collect()
 }
 
+enum FeedFetchOutcome {
+    NotModified,
+    Updated { text: String, etag: Option<String> },
+}
+
 async fn fetch_feed_text(
     http: &HttpClientFactory,
     resilience: &HttpResilience,
     raw_url: &str,
-) -> Result<String> {
+    if_none_match: Option<&str>,
+) -> Result<FeedFetchOutcome> {
     let trimmed = raw_url.trim();
     reject_cloud_metadata_url(trimmed)?;
     let client = http.get_or_build_no_redirects(false, None).await?;
     let safe_url = redact_url_secrets(trimmed);
+    let etag_req = if_none_match
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let res = resilience
         .send_with_retry("bad_groups", || {
-            client.get(trimmed).timeout(BAD_GROUPS_TIMEOUT)
+            let mut req = client.get(trimmed).timeout(BAD_GROUPS_TIMEOUT);
+            if let Some(ref tag) = etag_req {
+                req = req.header(IF_NONE_MATCH, tag);
+            }
+            req
         })
         .await
         .with_context(|| format!("Request failed for {safe_url}"))?;
+    if res.status() == StatusCode::NOT_MODIFIED {
+        return Ok(FeedFetchOutcome::NotModified);
+    }
     if !res.status().is_success() {
         bail!("Feed {safe_url} returned HTTP {}", res.status());
     }
-    read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
+    let etag = res
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text = read_limited_text(res, SMALL_MAX_RESPONSE_BYTES)
         .await
-        .with_context(|| format!("Failed reading feed body from {safe_url}"))
+        .with_context(|| format!("Failed reading feed body from {safe_url}"))?;
+    Ok(FeedFetchOutcome::Updated { text, etag })
 }
 
 #[derive(Clone, Copy)]
@@ -234,18 +271,33 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         targets.push((url, FeedFormat::Custom));
     }
 
+    let single_target = targets.len() == 1;
+    let if_none_match = if single_target {
+        overrides.if_none_match
+    } else {
+        None
+    };
+
     let results = join_all(targets.into_iter().map(|(url, fmt)| async move {
-        (fmt, fetch_feed_text(http, resilience, url).await)
+        (fmt, fetch_feed_text(http, resilience, url, if_none_match).await)
     }))
     .await;
 
     let mut collected = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut succeeded_parses = 0usize;
+    let mut not_modified_count = 0usize;
+    let mut captured_etag: Option<String> = None;
 
     for (fmt, res) in results {
         match res {
-            Ok(text) => {
+            Ok(FeedFetchOutcome::NotModified) => {
+                not_modified_count += 1;
+            }
+            Ok(FeedFetchOutcome::Updated { text, etag }) => {
+                if single_target {
+                    captured_etag = etag;
+                }
                 let (groups, parse_warn) = match fmt {
                     FeedFormat::Trash => parse_trash_json_with_warnings(&text),
                     FeedFormat::Dictionarry => parse_dictionarry_yaml_with_warnings(&text),
@@ -264,6 +316,16 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         }
     }
 
+    if single_target && not_modified_count == 1 {
+        return Ok(BadGroupsFetchResult {
+            source: normalized,
+            groups: Vec::new(),
+            warnings,
+            etag: if_none_match.map(str::to_string),
+            not_modified: true,
+        });
+    }
+
     if succeeded_parses == 0 {
         bail!(
             "All bad-groups feed requests failed ({})",
@@ -275,6 +337,8 @@ pub async fn fetch_bad_groups_feed_with_resilience(
         source: normalized,
         groups: collected.into_values().collect(),
         warnings,
+        etag: captured_etag,
+        not_modified: false,
     })
 }
 
@@ -315,5 +379,35 @@ conditions:
             extract_groups_from_dictionarry_yaml(yaml),
             vec!["4K4U", "FGT"]
         );
+    }
+
+    #[tokio::test]
+    async fn custom_feed_honors_if_none_match_304_not_modified() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bad-groups.txt"))
+            .and(header("If-None-Match", "\"bg-v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&srv)
+            .await;
+
+        let url = format!("{}/bad-groups.txt", srv.uri());
+        let res = super::fetch_bad_groups_feed(
+            &crate::http::HttpClientFactory::new_default(),
+            "custom",
+            Some(&url),
+            super::BadGroupsFeedOverrides {
+                if_none_match: Some("\"bg-v1\""),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res.not_modified);
+        assert!(res.groups.is_empty());
+        assert_eq!(res.etag.as_deref(), Some("\"bg-v1\""));
     }
 }

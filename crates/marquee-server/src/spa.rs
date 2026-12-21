@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use axum::{
     body::Body,
-    http::{HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use rust_embed::RustEmbed;
@@ -87,13 +87,47 @@ fn index_response(base_path: &str, head_only: bool) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn asset_response(path: &str, data: Cow<'static, [u8]>, etag: String, head_only: bool) -> Response {
+/// Compare an `If-None-Match` header against a strong entity tag (`"..."`),
+/// supporting `*`, comma-separated tag lists, and weak `W/` validators per RFC 9110 §13.1.2.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    for candidate in if_none_match.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let normalized = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        if normalized == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn asset_response(
+    path: &str,
+    data: Cow<'static, [u8]>,
+    etag: String,
+    if_none_match: Option<&str>,
+    head_only: bool,
+) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let cache = if path.starts_with("assets/") {
         IMMUTABLE_CACHE
     } else {
         NO_CACHE
     };
+    if if_none_match.is_some_and(|header_val| etag_matches(header_val, &etag)) {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, cache);
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            builder = builder.header(header::ETAG, val);
+        }
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let body = if head_only { Body::empty() } else { Body::from(data) };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -108,7 +142,12 @@ fn asset_response(path: &str, data: Cow<'static, [u8]>, etag: String, head_only:
 }
 
 /// Router fallback serving embedded UI files and SPA deep links.
-pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: Uri) -> Response {
+pub async fn spa_fallback(
+    proxy_handle: ProxyConfigHandle,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     let proxy = proxy_handle.snapshot();
     let path = uri.path();
     if is_api_path(path) {
@@ -133,7 +172,10 @@ pub async fn spa_fallback(proxy_handle: ProxyConfigHandle, method: Method, uri: 
             "\"{}\"",
             hash.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
         );
-        return asset_response(rel, file.data, etag, head_only);
+        let if_none_match = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok());
+        return asset_response(rel, file.data, etag, if_none_match, head_only);
     }
 
     // Missing hashed bundles must 404 instead of returning HTML (prevents MIME confusion).
@@ -170,5 +212,47 @@ mod tests {
         let hostile = inject_base_path(html, "/a\"><script>");
         assert!(!hostile.contains("<script>"));
         assert!(hostile.contains("&quot;&gt;&lt;script&gt;"));
+    }
+
+    #[test]
+    fn etag_matching_returns_304_for_strong_weak_and_wildcard_headers() {
+        let etag = "\"0123456789abcdef\"";
+        assert!(etag_matches("\"0123456789abcdef\"", etag));
+        assert!(etag_matches("W/\"0123456789abcdef\"", etag));
+        assert!(etag_matches("\"other\", \"0123456789abcdef\"", etag));
+        assert!(etag_matches("*", etag));
+        assert!(!etag_matches("\"different\"", etag));
+
+        let not_mod = asset_response(
+            "assets/app.js",
+            Cow::Borrowed(b"console.log(1);"),
+            etag.to_string(),
+            Some("W/\"0123456789abcdef\""),
+            false,
+        );
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag)
+        );
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(IMMUTABLE_CACHE)
+        );
+
+        let fresh = asset_response(
+            "assets/app.js",
+            Cow::Borrowed(b"console.log(1);"),
+            etag.to_string(),
+            Some("\"stale\""),
+            false,
+        );
+        assert_eq!(fresh.status(), StatusCode::OK);
     }
 }

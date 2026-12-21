@@ -9,21 +9,27 @@
 mod apply;
 mod prefilter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use marquee_db::entities::{custom_formats, profile_sync_sources};
 use marquee_domain::ProfileSyncSourceId;
+use marquee_domain::quality::BadGroupsFeed;
+use marquee_integrations::http::{redact_urls_in_text, reject_cloud_metadata_url};
 use marquee_integrations::quality_sync::{
-    ParsedRawPayload, QualitySyncClient, QualitySyncResult, SyncedQualityProfile,
+    BadGroupsFeedOverrides, ParsedRawPayload, QualitySyncClient, QualitySyncResult,
+    SyncedQualityProfile, fetch_bad_groups_feed_with_resilience,
 };
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use secrecy::SecretString;
 use serde_json::json;
 
 use super::QualityService;
-use super::types::{ProfileSyncSourceView, SaveProfileSyncSourceInput, SyncApplySummary};
+use super::types::{
+    CatalogImportSummary, CatalogProfileEntryView, ProfileSyncSourceView,
+    SaveProfileSyncSourceInput, SyncApplySummary,
+};
 use super::validation::validate_sync_source_input;
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
@@ -433,6 +439,218 @@ impl QualityService {
         self.apply_sync_bundle(None, &bundle).await
     }
 
+    /// Update the community bad release groups feed source/custom URL and optionally fetch fresh
+    /// entries from upstream (using instance-owned HTTP resilience and SSRF validation).
+    pub async fn update_bad_groups_feed(
+        &self,
+        source: &str,
+        custom_url: Option<&str>,
+        refresh: bool,
+    ) -> Result<BadGroupsFeed, CoreError> {
+        let source = source.trim().to_ascii_lowercase();
+        if !matches!(source.as_str(), "trash" | "dictionarry" | "both" | "custom") {
+            return Err(CoreError::validation(
+                "source must be 'trash', 'dictionarry', 'both', or 'custom'",
+                Some("source"),
+            ));
+        }
+        let validated_custom_url = if source == "custom" {
+            Some(validate_bad_groups_custom_url(custom_url)?)
+        } else {
+            None
+        };
+
+        let mut feed = self.get_bad_groups_feed().await?;
+        feed.source = source;
+        feed.custom_url = validated_custom_url;
+
+        if refresh {
+            let (http_factory, http_resilience) = self.require_http()?;
+            match fetch_bad_groups_feed_with_resilience(
+                http_factory,
+                http_resilience,
+                &feed.source,
+                feed.custom_url.as_deref(),
+                BadGroupsFeedOverrides::default(),
+            )
+            .await
+            {
+                Ok(res) => {
+                    if !res.groups.is_empty() {
+                        feed.groups = res.groups;
+                    }
+                    feed.last_synced_at = Some(Utc::now().to_rfc3339());
+                    feed.last_error = if res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(redact_urls_in_text(&res.warnings.join("; ")))
+                    };
+                }
+                Err(err) => {
+                    feed.last_error = Some(redact_urls_in_text(&err.to_string()));
+                }
+            }
+        }
+        self.save_bad_groups_feed(&feed).await?;
+        Ok(feed)
+    }
+
+    /// Re-fetch the configured community bad release groups feed from upstream while guarding
+    /// against concurrent source/URL configuration updates.
+    pub async fn refresh_bad_groups_feed(&self) -> Result<BadGroupsFeed, CoreError> {
+        let (http_factory, http_resilience) = self.require_http()?;
+        let initial = self.get_bad_groups_feed().await?;
+        let fetch_res = fetch_bad_groups_feed_with_resilience(
+            http_factory,
+            http_resilience,
+            &initial.source,
+            initial.custom_url.as_deref(),
+            BadGroupsFeedOverrides::default(),
+        )
+        .await;
+
+        // Re-read current config so a concurrent update cannot be clobbered.
+        let mut feed = self.get_bad_groups_feed().await?;
+        if feed.source != initial.source || feed.custom_url != initial.custom_url {
+            return Ok(feed);
+        }
+        match fetch_res {
+            Ok(res) => {
+                if !res.groups.is_empty() {
+                    feed.groups = res.groups;
+                }
+                feed.last_synced_at = Some(Utc::now().to_rfc3339());
+                feed.last_error = if res.warnings.is_empty() {
+                    None
+                } else {
+                    Some(redact_urls_in_text(&res.warnings.join("; ")))
+                };
+            }
+            Err(err) => {
+                feed.last_error = Some(redact_urls_in_text(&err.to_string()));
+            }
+        }
+        self.save_bad_groups_feed(&feed).await?;
+        Ok(feed)
+    }
+
+    /// Fetch available TRaSH Guides / Profilarr profiles from a repository and annotate each
+    /// entry with whether a matching profile is already imported locally.
+    pub async fn list_sync_catalog_profiles(
+        &self,
+        kind: &str,
+        repo_url: &str,
+        branch: &str,
+        media_type: &str,
+    ) -> Result<Vec<CatalogProfileEntryView>, CoreError> {
+        let client = self.build_quality_sync_client().await?;
+        let entries = client
+            .list_catalog_profiles(kind, repo_url.trim(), branch.trim(), media_type.trim())
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+        let existing = self.list_profiles().await?;
+        let existing_ext: HashSet<String> = existing
+            .iter()
+            .filter_map(|p| p.external_id.as_ref().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        let existing_slugs: HashSet<String> = existing
+            .iter()
+            .filter_map(|p| p.external_slug.as_ref().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        let existing_names: HashSet<String> = existing
+            .iter()
+            .map(|p| p.name.to_ascii_lowercase())
+            .collect();
+
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                let slug_low = e.slug.to_ascii_lowercase();
+                let ext_key = format!("{}:{}", e.kind, slug_low).to_ascii_lowercase();
+                let already_imported = existing_ext.contains(&ext_key)
+                    || existing_ext.contains(&slug_low)
+                    || existing_slugs.contains(&slug_low)
+                    || existing_names.contains(&e.name.to_ascii_lowercase());
+                CatalogProfileEntryView {
+                    name: e.name,
+                    slug: e.slug,
+                    download_url: e.download_url,
+                    kind: e.kind,
+                    media_type: e.media_type,
+                    already_imported,
+                }
+            })
+            .collect())
+    }
+
+    /// Selectively fetch and import one or more TRaSH Guides / Profilarr profiles into the DB.
+    pub async fn import_sync_catalog_profiles(
+        &self,
+        kind: &str,
+        repo_url: &str,
+        branch: &str,
+        media_type: &str,
+        selected_urls: &[String],
+    ) -> Result<CatalogImportSummary, CoreError> {
+        if selected_urls.is_empty() {
+            return Err(CoreError::validation(
+                "Select at least one profile to import",
+                Some("selected_urls"),
+            ));
+        }
+        let client = self.build_quality_sync_client().await?;
+        let bundle = client
+            .fetch_sync_bundle(
+                kind,
+                repo_url.trim(),
+                branch.trim(),
+                media_type.trim(),
+                selected_urls,
+                None,
+            )
+            .await
+            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+
+        let summary = self.apply_sync_bundle(None, &bundle).await?;
+        Ok(CatalogImportSummary {
+            kind: bundle.kind,
+            formats_synced: summary.custom_formats_upserted,
+            profiles_synced: summary.profiles_upserted,
+            warnings: summary.warnings,
+        })
+    }
+
+    fn require_http(
+        &self,
+    ) -> Result<
+        (
+            &marquee_integrations::http::HttpClientFactory,
+            &marquee_integrations::resilience::HttpResilience,
+        ),
+        CoreError,
+    > {
+        let factory = self.http_factory.as_ref().ok_or_else(|| {
+            CoreError::Internal(anyhow::anyhow!(
+                "HttpClientFactory is not configured on QualityService"
+            ))
+        })?;
+        let resilience = self.http_resilience.as_ref().ok_or_else(|| {
+            CoreError::Internal(anyhow::anyhow!(
+                "HttpResilience is not configured on QualityService"
+            ))
+        })?;
+        Ok((factory, resilience))
+    }
+
+    async fn build_quality_sync_client(&self) -> Result<QualitySyncClient, CoreError> {
+        let (http_factory, http_resilience) = self.require_http()?;
+        let github_token = self.get_quality_github_token().await.ok().flatten();
+        Ok(QualitySyncClient::new(http_factory.clone())
+            .with_resilience(http_resilience.clone())
+            .with_github_token(github_token))
+    }
+
     /// Resolve TRaSH `formatItems` scores against already-synced DB Custom Formats (using persisted
     /// `trash_scores_json`) and return explicit warnings for any unresolved CFs or missing scores.
     async fn resolve_direct_paste_profile_scores(
@@ -524,6 +742,42 @@ impl QualityService {
 
 /// Scheduled and on-demand job handler for `profile_sync` (TRaSH Guides / Profilarr).
 pub struct ProfileSyncJobHandler;
+
+fn validate_bad_groups_custom_url(raw: Option<&str>) -> Result<String, CoreError> {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::validation(
+                "custom_url is required when source is 'custom'",
+                Some("custom_url"),
+            )
+        })?;
+    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "custom_url must be at most 512 characters and contain no control characters",
+            Some("custom_url"),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        CoreError::validation(
+            "custom_url must be a valid http:// or https:// URL",
+            Some("custom_url"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(CoreError::validation(
+            "custom_url must use http:// or https:// without embedded credentials",
+            Some("custom_url"),
+        ));
+    }
+    reject_cloud_metadata_url(trimmed)
+        .map_err(|e| CoreError::validation(e.to_string(), Some("custom_url")))?;
+    Ok(trimmed.to_string())
+}
 
 #[async_trait]
 impl JobHandler for ProfileSyncJobHandler {

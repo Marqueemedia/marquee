@@ -1,3 +1,10 @@
+//! Dual SQLite + PostgreSQL connection pools with compile-time `ReadDb` separation.
+//!
+//! Owns [`DbPools`], [`ReadDb`], [`DbEngine`], `BEGIN IMMEDIATE` SQLite serialization,
+//! PostgreSQL session timeout/advisory-lock guardrails, and [`DbPools::write_tx_retry`].
+//! Does *not* own SeaORM entities (`entities/`), migrations (`migration/`), or domain policies
+//! (`marquee-core`).
+
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -48,6 +55,13 @@ impl<'a> ReadDb<'a> {
 }
 
 const DEFAULT_SQLITE_MMAP_SIZE: u64 = 134_217_728;
+const DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT: i64 = 67_108_864;
+const DEFAULT_PG_MAX_CONNECTIONS: u32 = 20;
+const MIN_PG_MAX_CONNECTIONS: u32 = 2;
+const MAX_PG_MAX_CONNECTIONS: u32 = 100;
+/// Deterministic 64-bit PostgreSQL session advisory lock key (`"MQ_MIGRA"`) serializing
+/// startup migrations and default seeding when multiple processes connect concurrently.
+const PG_STARTUP_MIGRATION_LOCK_KEY: i64 = 0x4d51_5f4d_4947_5241;
 const WRITE_TX_RETRY_BASE_DELAYS_MS: [u64; 3] = [15, 40, 100];
 
 #[derive(Clone)]
@@ -135,6 +149,10 @@ impl DbPools {
                 .busy_timeout(Duration::from_secs(15))
                 .pragma("cache_size", "-32000")
                 .pragma("temp_store", "MEMORY")
+                .pragma(
+                    "journal_size_limit",
+                    DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT.to_string(),
+                )
                 .pragma("mmap_size", mmap_size_str.clone());
             writer_opts = SqlxConnectOptions::disable_statement_logging(writer_opts);
 
@@ -197,22 +215,39 @@ impl DbPools {
         } else {
             // Parse with sqlx directly (never via SeaORM ConnectOptions::new(url)) so raw
             // DATABASE_URL credentials cannot leak into trace spans or parse error strings.
+            let max_connections = resolve_pg_max_connections(
+                std::env::var("MARQUEE_DB_MAX_CONNECTIONS").ok().as_deref(),
+            );
             let mut writer_opts = PgConnectOptions::from_str(trimmed)
                 .map_err(|_| {
                     anyhow::anyhow!(
                         "Invalid PostgreSQL database URL (credentials redacted; verify scheme, host, port, and percent-encoding)"
                     )
                 })?
-                .application_name("marquee");
+                .application_name("marquee")
+                .options([
+                    ("lock_timeout", "10000"),
+                    ("idle_in_transaction_session_timeout", "60000"),
+                    ("statement_timeout", "120000"),
+                ]);
             writer_opts = SqlxConnectOptions::disable_statement_logging(writer_opts);
 
-            let mut reader_opts = writer_opts
-                .clone()
-                .options([("default_transaction_read_only", "on")]);
+            let mut reader_opts = PgConnectOptions::from_str(trimmed)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Invalid PostgreSQL database URL (credentials redacted; verify scheme, host, port, and percent-encoding)"
+                    )
+                })?
+                .application_name("marquee")
+                .options([
+                    ("default_transaction_read_only", "on"),
+                    ("idle_in_transaction_session_timeout", "30000"),
+                    ("statement_timeout", "60000"),
+                ]);
             reader_opts = SqlxConnectOptions::disable_statement_logging(reader_opts);
 
             let writer_pool = PgPoolOptions::new()
-                .max_connections(20)
+                .max_connections(max_connections)
                 .min_connections(1)
                 .acquire_timeout(Duration::from_secs(10))
                 .idle_timeout(Some(Duration::from_secs(300)))
@@ -222,38 +257,65 @@ impl DbPools {
                 .await
                 .context("Failed to connect to PostgreSQL database")?;
 
+            // Serialize startup migrations + default seeding across processes via a dedicated
+            // session-level PostgreSQL advisory lock so concurrent boots cannot race.
+            let mut lock_conn = writer_pool
+                .acquire()
+                .await
+                .context("Failed to acquire PostgreSQL migration advisory lock connection")?;
+            sea_orm::sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(PG_STARTUP_MIGRATION_LOCK_KEY)
+                .execute(&mut *lock_conn)
+                .await
+                .context("Failed to acquire PostgreSQL startup migration advisory lock")?;
+
             let writer = SqlxPostgresConnector::from_sqlx_postgres_pool(writer_pool);
 
-            Migrator::up(&writer, None)
-                .await
-                .context("Failed to run PostgreSQL migrations")?;
+            let migrate_and_seed = async {
+                Migrator::up(&writer, None)
+                    .await
+                    .context("Failed to run PostgreSQL migrations")?;
 
-            let reader_pool = PgPoolOptions::new()
-                .max_connections(20)
-                .min_connections(1)
-                .acquire_timeout(Duration::from_secs(10))
-                .idle_timeout(Some(Duration::from_secs(300)))
-                .max_lifetime(Some(Duration::from_secs(1800)))
-                .test_before_acquire(false)
-                .connect_with(reader_opts)
-                .await
-                .context("Failed to connect to PostgreSQL read-only pool")?;
+                let reader_pool = PgPoolOptions::new()
+                    .max_connections(max_connections)
+                    .min_connections(1)
+                    .acquire_timeout(Duration::from_secs(10))
+                    .idle_timeout(Some(Duration::from_secs(300)))
+                    .max_lifetime(Some(Duration::from_secs(1800)))
+                    .test_before_acquire(false)
+                    .connect_with(reader_opts)
+                    .await
+                    .context("Failed to connect to PostgreSQL read-only pool")?;
 
-            let reader = SqlxPostgresConnector::from_sqlx_postgres_pool(reader_pool);
+                let reader = SqlxPostgresConnector::from_sqlx_postgres_pool(reader_pool);
 
-            let pools = Self {
-                reader,
-                writer,
-                engine: DbEngine::Postgres,
-                is_in_memory_sqlite: false,
-                sqlite_network_fs_type: None,
-                sqlite_network_fs_warning: None,
-            };
-            seed::seed_defaults(&pools)
-                .await
-                .context("Failed to seed default v2 records")?;
+                let pools = Self {
+                    reader,
+                    writer,
+                    engine: DbEngine::Postgres,
+                    is_in_memory_sqlite: false,
+                    sqlite_network_fs_type: None,
+                    sqlite_network_fs_warning: None,
+                };
+                seed::seed_defaults(&pools)
+                    .await
+                    .context("Failed to seed default v2 records")?;
+                Ok::<Self, anyhow::Error>(pools)
+            }
+            .await;
 
-            tracing::info!(engine = ?pools.engine, "database connected, migrated, and seeded");
+            let _ = sea_orm::sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(PG_STARTUP_MIGRATION_LOCK_KEY)
+                .execute(&mut *lock_conn)
+                .await;
+            drop(lock_conn);
+
+            let pools = migrate_and_seed?;
+            tracing::info!(
+                engine = ?pools.engine,
+                max_connections,
+                "database connected, migrated, and seeded"
+            );
             Ok(pools)
         }
     }
@@ -602,6 +664,23 @@ fn is_transient_error_text(debug_text: &str) -> bool {
         || lower.contains("(code: 6)")
 }
 
+fn resolve_pg_max_connections(raw: Option<&str>) -> u32 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_PG_MAX_CONNECTIONS;
+    };
+    match raw.parse::<u32>() {
+        Ok(val) => val.clamp(MIN_PG_MAX_CONNECTIONS, MAX_PG_MAX_CONNECTIONS),
+        Err(_) => {
+            tracing::warn!(
+                value = %raw,
+                default = DEFAULT_PG_MAX_CONNECTIONS,
+                "Invalid MARQUEE_DB_MAX_CONNECTIONS (expected positive integer); falling back to default"
+            );
+            DEFAULT_PG_MAX_CONNECTIONS
+        }
+    }
+}
+
 fn resolve_sqlite_mmap_size(raw: Option<&str>) -> u64 {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_SQLITE_MMAP_SIZE;
@@ -817,9 +896,10 @@ mod tests {
     use sea_orm::DbErr;
 
     use super::{
-        DEFAULT_SQLITE_MMAP_SIZE, DbPools, detect_network_fs_from_mountinfo, is_transient_db_err,
-        is_transient_error_text, normalize_sqlite_url, resolve_sqlite_mmap_size,
-        sqlite_path_from_url, sqlite_url_for_path,
+        DEFAULT_PG_MAX_CONNECTIONS, DEFAULT_SQLITE_MMAP_SIZE, DbPools, MAX_PG_MAX_CONNECTIONS,
+        MIN_PG_MAX_CONNECTIONS, detect_network_fs_from_mountinfo, is_transient_db_err,
+        is_transient_error_text, normalize_sqlite_url, resolve_pg_max_connections,
+        resolve_sqlite_mmap_size, sqlite_path_from_url, sqlite_url_for_path,
     };
 
     #[test]
@@ -971,6 +1051,16 @@ mod tests {
         assert_eq!(resolve_sqlite_mmap_size(Some(" 67108864 ")), 67_108_864);
         assert_eq!(resolve_sqlite_mmap_size(Some("not-a-num")), DEFAULT_SQLITE_MMAP_SIZE);
         assert_eq!(resolve_sqlite_mmap_size(Some("-1")), DEFAULT_SQLITE_MMAP_SIZE);
+    }
+
+    #[test]
+    fn resolve_pg_max_connections_clamps_and_handles_invalid_values() {
+        assert_eq!(resolve_pg_max_connections(None), DEFAULT_PG_MAX_CONNECTIONS);
+        assert_eq!(resolve_pg_max_connections(Some("")), DEFAULT_PG_MAX_CONNECTIONS);
+        assert_eq!(resolve_pg_max_connections(Some("1")), MIN_PG_MAX_CONNECTIONS);
+        assert_eq!(resolve_pg_max_connections(Some(" 32 ")), 32);
+        assert_eq!(resolve_pg_max_connections(Some("999")), MAX_PG_MAX_CONNECTIONS);
+        assert_eq!(resolve_pg_max_connections(Some("invalid")), DEFAULT_PG_MAX_CONNECTIONS);
     }
 
     #[test]

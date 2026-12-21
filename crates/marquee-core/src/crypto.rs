@@ -1,3 +1,9 @@
+//! Cryptographic primitives: XChaCha20-Poly1305 AEAD, secret key lifecycle, Argon2id hashing, and token generation.
+//!
+//! Owns [`SecretKey`] (including optional `MARQUEE_PREVIOUS_SECRET_KEY` decryption fallback for
+//! zero-downtime key rotation), Argon2id password hashing, and CSPRNG token helpers.
+//! Does *not* own database row re-encryption (`system::backups::rotate_database_secret_key`).
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,6 +43,7 @@ pub enum SecretKeySource {
 #[derive(Clone)]
 pub struct SecretKey {
     bytes: Arc<Zeroizing<[u8; 32]>>,
+    previous: Option<Arc<Zeroizing<[u8; 32]>>>,
     pub source: SecretKeySource,
 }
 
@@ -44,6 +51,7 @@ impl std::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretKey")
             .field("source", &self.source)
+            .field("has_previous", &self.previous.is_some())
             .field("bytes", &"[REDACTED]")
             .finish()
     }
@@ -56,6 +64,7 @@ impl SecretKey {
                 .context("Invalid MARQUEE_SECRET_KEY (expected 32-byte base64 or 64-char hex)")?;
             return Ok(Self {
                 bytes: Arc::new(bytes),
+                previous: None,
                 source: SecretKeySource::EnvVar,
             });
         }
@@ -87,6 +96,7 @@ impl SecretKey {
         if let Some(loaded) = read_existing_secret_file(&key_path)? {
             return Ok(Self {
                 bytes: Arc::new(loaded),
+                previous: None,
                 source: SecretKeySource::File,
             });
         }
@@ -102,6 +112,7 @@ impl SecretKey {
                 tracing::info!(path = %key_path.display(), "generated new secret.key");
                 Ok(Self {
                     bytes: Arc::new(bytes),
+                    previous: None,
                     source: SecretKeySource::File,
                 })
             }
@@ -110,11 +121,49 @@ impl SecretKey {
                     .context("secret.key vanished concurrently")?;
                 Ok(Self {
                     bytes: Arc::new(loaded),
+                    previous: None,
                     source: SecretKeySource::File,
                 })
             }
             Err(err) => Err(err).with_context(|| format!("Failed to create {}", key_path.display())),
         }
+    }
+
+    /// Parses an explicit 32-byte key string (hex or base64) without touching disk.
+    pub fn parse_env_value(raw: &str, label: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("{label} must not be empty");
+        }
+        let bytes = decode_key_material(trimmed)
+            .with_context(|| format!("Invalid {label} (expected 32-byte base64 or 64-char hex)"))?;
+        Ok(Self {
+            bytes: Arc::new(bytes),
+            previous: None,
+            source: SecretKeySource::EnvVar,
+        })
+    }
+
+    /// Attaches an optional fallback decryption key (`MARQUEE_PREVIOUS_SECRET_KEY`) used only when
+    /// decrypting ciphertexts that have not yet been rotated onto the primary key.
+    pub fn with_previous_env(mut self, env_value: Option<&str>) -> Result<Self> {
+        if let Some(raw) = env_value.map(str::trim).filter(|s| !s.is_empty()) {
+            let bytes = decode_key_material(raw).context(
+                "Invalid MARQUEE_PREVIOUS_SECRET_KEY (expected 32-byte base64 or 64-char hex)",
+            )?;
+            self.previous = Some(Arc::new(bytes));
+        }
+        Ok(self)
+    }
+
+    /// Attaches an explicit fallback decryption key (primarily for rotation workflows and tests).
+    pub fn with_previous(mut self, previous: SecretKey) -> Self {
+        self.previous = Some(previous.bytes);
+        self
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.previous.is_some()
     }
 
     pub fn ephemeral_for_tests() -> Self {
@@ -124,6 +173,7 @@ impl SecretKey {
             .expect("OS CSPRNG unavailable");
         Self {
             bytes: Arc::new(bytes),
+            previous: None,
             source: SecretKeySource::Ephemeral,
         }
     }
@@ -131,6 +181,7 @@ impl SecretKey {
     pub fn from_bytes(bytes: [u8; 32], source: SecretKeySource) -> Self {
         Self {
             bytes: Arc::new(Zeroizing::new(bytes)),
+            previous: None,
             source,
         }
     }
@@ -174,59 +225,73 @@ impl SecretKey {
     }
 
     pub fn decrypt_with_aad(&self, encoded: &str, aad: &[u8]) -> Result<SecretString> {
-        let plaintext = if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V2) {
-            let payload = STANDARD
-                .decode(b64)
-                .context("Failed to decode base64 ciphertext")?;
-            if payload.len() <= NONCE_LEN_V2 {
-                bail!("Ciphertext payload too short");
+        match decrypt_with_key_bytes(self.bytes.as_slice(), encoded, aad) {
+            Ok(plain) => Ok(plain),
+            Err(primary_err) => {
+                if let Some(ref prev) = self.previous
+                    && let Ok(plain) = decrypt_with_key_bytes(prev.as_slice(), encoded, aad)
+                {
+                    return Ok(plain);
+                }
+                Err(primary_err)
             }
-            let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V2);
-            let cipher = XChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
-                .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
-            let nonce = XNonce::try_from(nonce_bytes)
-                .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
-            cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| {
-                    anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
-                })?
-        } else if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V1) {
-            let payload = STANDARD
-                .decode(b64)
-                .context("Failed to decode base64 ciphertext")?;
-            if payload.len() <= NONCE_LEN_V1 {
-                bail!("Ciphertext payload too short");
-            }
-            let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V1);
-            let cipher = ChaCha20Poly1305::new_from_slice(self.bytes.as_slice())
-                .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
-            let nonce = Nonce::try_from(nonce_bytes)
-                .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
-            cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad,
-                    },
-                )
-                .map_err(|_| {
-                    anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
-                })?
-        } else {
-            bail!("Unsupported ciphertext version prefix");
-        };
-
-        let s = String::from_utf8(plaintext).context("Decrypted secret is not valid UTF-8")?;
-        Ok(SecretString::from(s))
+        }
     }
+}
+
+fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result<SecretString> {
+    let plaintext = if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V2) {
+        let payload = STANDARD
+            .decode(b64)
+            .context("Failed to decode base64 ciphertext")?;
+        if payload.len() <= NONCE_LEN_V2 {
+            bail!("Ciphertext payload too short");
+        }
+        let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V2);
+        let cipher = XChaCha20Poly1305::new_from_slice(key_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+        let nonce = XNonce::try_from(nonce_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
+            })?
+    } else if let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX_V1) {
+        let payload = STANDARD
+            .decode(b64)
+            .context("Failed to decode base64 ciphertext")?;
+        if payload.len() <= NONCE_LEN_V1 {
+            bail!("Ciphertext payload too short");
+        }
+        let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN_V1);
+        let cipher = ChaCha20Poly1305::new_from_slice(key_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD key length"))?;
+        let nonce = Nonce::try_from(nonce_bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid AEAD nonce length"))?;
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("AEAD decryption failed (wrong key, AAD, or tampered data)")
+            })?
+    } else {
+        bail!("Unsupported ciphertext version prefix");
+    };
+
+    let s = String::from_utf8(plaintext).context("Decrypted secret is not valid UTF-8")?;
+    Ok(SecretString::from(s))
 }
 
 fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
@@ -438,5 +503,41 @@ mod tests {
         std::fs::write(&outside_key, "00".repeat(32)).unwrap();
         std::os::unix::fs::symlink(&outside_key, real_dir.join("secret.key")).unwrap();
         assert!(SecretKey::load_or_create(None, &real_dir).is_err());
+    }
+
+    #[test]
+    fn previous_secret_key_fallback_decrypts_legacy_and_encrypts_with_primary() {
+        let old_key = SecretKey::from_bytes([0x11; 32], SecretKeySource::EnvVar);
+        let new_key_only = SecretKey::from_bytes([0x22; 32], SecretKeySource::EnvVar);
+        let rotating_key = new_key_only.clone().with_previous(old_key.clone());
+        assert!(rotating_key.has_previous());
+
+        let old_ct = old_key
+            .encrypt_with_aad("top-secret-token", b"setting:test")
+            .unwrap();
+        assert!(
+            new_key_only
+                .decrypt_with_aad(&old_ct, b"setting:test")
+                .is_err()
+        );
+        assert_eq!(
+            rotating_key
+                .decrypt_with_aad(&old_ct, b"setting:test")
+                .unwrap()
+                .expose_secret(),
+            "top-secret-token"
+        );
+
+        let new_ct = rotating_key
+            .encrypt_with_aad("fresh-secret", b"setting:test")
+            .unwrap();
+        assert_eq!(
+            new_key_only
+                .decrypt_with_aad(&new_ct, b"setting:test")
+                .unwrap()
+                .expose_secret(),
+            "fresh-secret"
+        );
+        assert!(old_key.decrypt_with_aad(&new_ct, b"setting:test").is_err());
     }
 }

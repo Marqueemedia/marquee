@@ -14,16 +14,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use async_trait::async_trait;
 use marquee_db::DbPools;
 use marquee_db::entities::{custom_formats as cf_entity, release_profile_tags, release_profiles as rp_entity};
+use marquee_db::rollups::{DEFAULT_SEADEX_MIN_BONUS_DELTA, RollupPolicy};
 use marquee_domain::quality::{CompiledRuleset, CustomFormat, ReleaseProfileRule};
 use marquee_domain::{JobId, QualityProfileId, QueueClass, TagId};
+use marquee_integrations::http::HttpClientFactory;
+use marquee_integrations::resilience::HttpResilience;
 use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder, TransactionTrait};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
-use crate::jobs::{EnqueueJobRequest, JobEngine};
+use crate::jobs::{EnqueueJobRequest, JobContext, JobEngine, JobHandler};
 
 use self::custom_formats::model_to_domain_custom_format;
 use self::release_profiles::model_to_domain_release_profile;
@@ -31,10 +35,11 @@ use self::release_profiles::model_to_domain_release_profile;
 pub use self::profiles::profile_view_to_domain;
 pub use self::sync::ProfileSyncJobHandler;
 pub use self::types::{
-    CustomFormatView, DelayProfileView, PreferredProtocol, ProfileSyncSourceView,
-    QualityDefinitionView, QualityProfileView, ReleaseProfileView, SaveCustomFormatInput,
-    SaveDelayProfileInput, SaveProfileSyncSourceInput, SaveQualityProfileInput,
-    SaveReleaseProfileInput, SyncApplySummary, UpdateQualityDefinitionInput,
+    CatalogImportSummary, CatalogProfileEntryView, CustomFormatView, DelayProfileView,
+    PreferredProtocol, ProfileSyncSourceView, QualityDefinitionView, QualityProfileView,
+    ReleaseProfileView, SaveCustomFormatInput, SaveDelayProfileInput, SaveProfileSyncSourceInput,
+    SaveQualityProfileInput, SaveReleaseProfileInput, SyncApplySummary,
+    UpdateQualityDefinitionInput,
 };
 
 pub const JOB_RECOMPUTE_PROFILE_CUTOFFS: &str = "recompute_profile_cutoffs";
@@ -50,6 +55,8 @@ pub struct QualityService {
     pub(super) db: DbPools,
     pub(super) jobs: Option<JobEngine>,
     pub(super) config_store: Option<ConfigStore>,
+    pub(super) http_factory: Option<HttpClientFactory>,
+    pub(super) http_resilience: Option<HttpResilience>,
     ruleset_cache: RulesetCacheSlot,
     ruleset_epoch: Arc<AtomicU64>,
 }
@@ -60,6 +67,8 @@ impl QualityService {
             db,
             jobs: None,
             config_store: None,
+            http_factory: None,
+            http_resilience: None,
             ruleset_cache: Arc::new(RwLock::new(None)),
             ruleset_epoch: Arc::new(AtomicU64::new(0)),
         }
@@ -73,6 +82,26 @@ impl QualityService {
     pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
         self.config_store = Some(config_store);
         self
+    }
+
+    pub fn with_http(
+        mut self,
+        http_factory: HttpClientFactory,
+        http_resilience: HttpResilience,
+    ) -> Self {
+        self.http_factory = Some(http_factory);
+        self.http_resilience = Some(http_resilience);
+        self
+    }
+
+    /// Resolve the active [`RollupPolicy`] (community bad release groups + SeaDex bonus floor)
+    /// so rollup/cutoff evaluation receives policy explicitly from `marquee-core`.
+    pub async fn resolve_rollup_policy(&self) -> Result<RollupPolicy, CoreError> {
+        let bad_groups = self.get_bad_groups_feed().await?.groups;
+        Ok(RollupPolicy {
+            bad_groups,
+            seadex_min_bonus_delta: DEFAULT_SEADEX_MIN_BONUS_DELTA,
+        })
     }
 
     pub fn invalidate_ruleset(&self) {
@@ -127,6 +156,29 @@ impl QualityService {
             })
             .await?;
         Ok(Some(res.job_id))
+    }
+}
+
+/// Registered `JobHandler` for `JOB_RECOMPUTE_PROFILE_CUTOFFS`.
+pub struct RecomputeProfileCutoffsHandler;
+
+#[async_trait]
+impl JobHandler for RecomputeProfileCutoffsHandler {
+    async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        let profile_id = ctx
+            .payload
+            .get("quality_profile_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()))
+            .ok_or_else(|| anyhow::anyhow!("Missing quality_profile_id in job payload"))?;
+        let recomputed = ctx
+            .runtime
+            .targets
+            .recompute_cutoffs_for_profile(QualityProfileId::new(profile_id))
+            .await?;
+        Ok(Some(json!({
+            "quality_profile_id": profile_id,
+            "targets_recomputed": recomputed,
+        })))
     }
 }
 

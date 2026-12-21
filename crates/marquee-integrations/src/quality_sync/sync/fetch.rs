@@ -105,6 +105,26 @@ impl QualitySyncClient {
         {
             return Ok((true, Some(tag.to_string())));
         }
+        if res.status() == StatusCode::TOO_MANY_REQUESTS
+            || (res.status() == StatusCode::FORBIDDEN
+                && res
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    == Some("0"))
+        {
+            let reset_hint = res
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .map(|ts| format!(" (resets at unix {ts})"))
+                .unwrap_or_default();
+            bail!(
+                "GitHub API rate limit exceeded (HTTP {}){reset_hint}; configure a GitHub Personal Access Token in Quality Sync Settings",
+                res.status().as_u16()
+            );
+        }
         if !res.status().is_success() {
             return Ok((false, None));
         }

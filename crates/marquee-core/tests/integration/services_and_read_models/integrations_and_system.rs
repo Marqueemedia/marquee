@@ -1151,3 +1151,162 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
         .expect("external auth pin uses shared persisted client_id");
     assert_eq!(login_pin.pin_id, 9191);
 }
+
+#[tokio::test]
+async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
+    let (runtime, _dir) = boot_runtime().await;
+
+    // 1. Seed settings across all major subsystems + encrypted secrets across multiple tables.
+    runtime
+        .settings
+        .update_general(GeneralSettings {
+            instance_name: "Backup Roundtrip Lab".to_string(),
+            public_url: "https://marquee.roundtrip.test".to_string(),
+            timezone: "UTC".to_string(),
+            language: "en".to_string(),
+            log_level: "info".to_string(),
+            analytics_enabled: false,
+            ..Default::default()
+        })
+        .await
+        .expect("general");
+    runtime
+        .settings
+        .update_automation(AutomationSettings {
+            rss_sync_interval_minutes: 30,
+            ..Default::default()
+        })
+        .await
+        .expect("automation");
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: Default::default(),
+            tmdb_api_key: Some("tmdb-backup-key-1".to_string()),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: Some("mdblist-backup-key-1".to_string()),
+        })
+        .await
+        .expect("metadata");
+    let _plex_cid = runtime
+        .config_store
+        .get_or_create_instance_client_id()
+        .await
+        .expect("plex client id");
+    runtime
+        .requests
+        .update_settings(marquee_core::UpdateRequestSettingsInput {
+            enabled: Some(true),
+            movie_limit: Some(5),
+            movie_window_days: Some(7),
+            tv_limit: Some(5),
+            tv_window_days: Some(7),
+            tv_quota_mode: None,
+            allow_requester_note: Some(true),
+            auto_search_on_approve: Some(true),
+        })
+        .await
+        .expect("requests settings");
+    runtime
+        .watchlist
+        .update_settings(marquee_core::UpdateWatchlistSettingsInput {
+            plex_watchlist_sync_enabled: Some(true),
+            plex_watchlist_sync_interval_secs: Some(1800),
+        })
+        .await
+        .expect("watchlist settings");
+    runtime
+        .quality
+        .set_quality_github_token(Some("ghp_backup_rotation_token"))
+        .await
+        .expect("quality github token");
+
+    let ms = runtime
+        .media_servers
+        .create(
+            SaveMediaServerInput {
+                name: "Rotation Silo".to_string(),
+                server_type: MediaServerType::Silo,
+                base_url: "http://silo.local:8090".to_string(),
+                api_token: Some("sa_rotate_me_123".to_string()),
+                plex_discovery_token: None,
+                plex_machine_id: None,
+                allow_insecure_tls: false,
+                enabled: true,
+                notify_on_import: true,
+                notify_on_upgrade: true,
+                notify_on_rename: true,
+                notify_on_delete: true,
+                path_mappings: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("create silo");
+    let ch = runtime
+        .notifications
+        .create(SaveNotificationChannelInput {
+            name: "Rotation Webhook".to_string(),
+            channel_type: NotificationChannelType::Webhook,
+            enabled: true,
+            allow_insecure_tls: false,
+            on_grab: true,
+            on_import: true,
+            on_upgrade: true,
+            on_rename: false,
+            on_delete: false,
+            on_download_failed: true,
+            on_health_issue: true,
+            config: ChannelPublicConfig {
+                url: Some("https://hooks.example.test/rotate".to_string()),
+                ..Default::default()
+            },
+            secrets: Some(ChannelSecretConfig {
+                signing_secret: Some("hmac-rotate-secret".to_string()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("create notification");
+
+    // 2. Full backup -> restore round-trip must pass cleanly with zero descriptor drift.
+    let backup = runtime
+        .system
+        .create_backup(Some("multi-subsystem"))
+        .await
+        .expect("create multi-subsystem backup");
+    let restored = runtime
+        .system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore multi-subsystem backup");
+    assert!(restored.settings_restored >= 6);
+
+    // 3. Atomic secret key rotation from old_key -> new_key; verify fresh runtime with ONLY new_key decrypts everything.
+    let new_key = std::sync::Arc::new(marquee_core::SecretKey::ephemeral_for_tests());
+    let rot = marquee_core::rotate_database_secret_key(
+        &runtime.db,
+        &runtime.secret_key,
+        &new_key,
+    )
+    .await
+    .expect("rotate database secret key");
+    assert!(rot.settings >= 2);
+    assert_eq!(rot.media_servers, 1);
+    assert_eq!(rot.notification_channels, 1);
+
+    let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
+    let meta = rotated_runtime
+        .settings
+        .get_metadata()
+        .await
+        .expect("decrypt metadata secrets with new key");
+    assert!(meta.has_tmdb_api_key);
+    assert!(meta.has_mdblist_api_key);
+    assert!(rotated_runtime.quality.has_quality_github_token().await.unwrap());
+    let ms_view = rotated_runtime.media_servers.get(ms.id).await.unwrap();
+    assert!(ms_view.has_api_token);
+    let ch_view = rotated_runtime.notifications.get(ch.id).await.unwrap();
+    assert!(ch_view.has_signing_secret);
+}
