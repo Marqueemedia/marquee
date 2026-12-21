@@ -14416,6 +14416,24 @@ export interface operations {
                     "application/json": components["schemas"]["PlexDiscoveryPollResponse"];
                 };
             };
+            /** @description Requires interactive session with system.settings or PIN belongs to another user */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Plex PIN is unknown, expired, or already consumed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     refresh_all_media_servers: {

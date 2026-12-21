@@ -13,10 +13,12 @@ mod watchlist;
 
 use std::sync::Arc;
 
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::error::ApiError;
-use crate::middleware::ServerState;
+use crate::middleware::{AuthUser, ServerState, SessionUser};
 
 pub use dto::*;
 
@@ -88,6 +90,66 @@ pub(super) fn require_request_policy_access(
         Err(ApiError::Forbidden(
             "Missing required permission 'system.users' or 'requests.manage'".to_string(),
         ))
+    }
+}
+
+pub(super) struct RequireRequestAccess(pub marquee_core::AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireRequestAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        require_request_access(&principal)?;
+        Ok(Self(principal))
+    }
+}
+
+pub(super) struct RequireWatchlistWriteAccess(pub marquee_core::AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireWatchlistWriteAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        require_watchlist_write_access(&principal)?;
+        Ok(Self(principal))
+    }
+}
+
+pub(super) struct SessionRequestPolicyAccess(pub marquee_core::AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for SessionRequestPolicyAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
+        require_request_policy_access(&principal)?;
+        Ok(Self(principal))
+    }
+}
+
+pub(super) struct SessionWatchlistWriteAccess(pub marquee_core::AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for SessionWatchlistWriteAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let SessionUser(principal) = SessionUser::from_request_parts(parts, state).await?;
+        require_watchlist_write_access(&principal)?;
+        Ok(Self(principal))
     }
 }
 

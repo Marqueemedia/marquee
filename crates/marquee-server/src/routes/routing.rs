@@ -33,6 +33,7 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -425,7 +426,7 @@ async fn get_routing_settings(
 async fn update_routing_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateVersionsSettingsBody>,
 ) -> Result<Json<VersionsSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -488,7 +489,7 @@ async fn list_routing_rules(
 async fn create_routing_rule(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CreateRoutingRuleBody>,
 ) -> Result<(StatusCode, Json<RoutingRuleResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -539,7 +540,7 @@ async fn create_routing_rule(
 async fn update_routing_rule(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRoutingRuleBody>,
 ) -> Result<Json<RoutingRuleResponse>, ApiError> {
@@ -629,7 +630,7 @@ async fn delete_routing_rule(
 async fn reorder_routing_rules(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ReorderRoutingRulesBody>,
 ) -> Result<Json<Vec<RoutingRuleResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -752,7 +753,7 @@ async fn preview_reconcile(
 async fn apply_reconcile(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<ReconcileApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;

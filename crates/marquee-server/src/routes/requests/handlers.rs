@@ -24,9 +24,11 @@ use super::dto::{
     MediaRequestResponse, RequestOptionsQuery, RequestOptionsResponse, RequestSummaryResponse,
     UserQuotaStatusResponse,
 };
+use super::{RequireRequestAccess};
 use super::{MAX_SEASONS_INPUT, require_request_access};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireRequestsManage};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -181,7 +183,7 @@ pub(super) async fn get_request(
 pub(super) async fn create_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireRequestAccess(principal): RequireRequestAccess,
     Json(body): Json<CreateRequestBody>,
 ) -> Result<(StatusCode, Json<MediaRequestResponse>), ApiError> {
     require_request_access(&principal)?;
@@ -248,7 +250,7 @@ pub(super) async fn create_request(
 pub(super) async fn approve_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireRequestsManage(principal): RequireRequestsManage,
     Path(id): Path<i64>,
     body: Option<Json<ApproveRequestBody>>,
 ) -> Result<Json<MediaRequestResponse>, ApiError> {
@@ -307,7 +309,7 @@ pub(super) async fn approve_request(
 pub(super) async fn decline_request(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireRequestsManage(principal): RequireRequestsManage,
     Path(id): Path<i64>,
     body: Option<Json<DeclineRequestBody>>,
 ) -> Result<Json<MediaRequestResponse>, ApiError> {

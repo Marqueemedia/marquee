@@ -19,6 +19,7 @@ use marquee_core::{AutomationSettings, AutomationSettingsView, UpdateAutomationS
 use super::default_true_dto;
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 fn default_max_stalled_mins_dto() -> i32 {
@@ -258,7 +259,7 @@ async fn get_automation(
 async fn update_automation(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateAutomationSettingsBody>,
 ) -> Result<Json<AutomationSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;

@@ -23,7 +23,7 @@ use super::{
     validate_vec_bound,
 };
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryView, ServerState};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct EvaluateReleaseBody {
@@ -85,7 +85,7 @@ pub struct SimulationResponse {
 )]
 async fn evaluate_release(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Json(body): Json<EvaluateReleaseBody>,
 ) -> Result<Json<ReleaseEvaluation>, ApiError> {
     principal.require_permission("library.view")?;
@@ -126,7 +126,7 @@ async fn evaluate_release(
 )]
 async fn simulate_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Json(body): Json<SimulateProfileBody>,
 ) -> Result<Json<SimulationResponse>, ApiError> {
     principal.require_permission("library.view")?;

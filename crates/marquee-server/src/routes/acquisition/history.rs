@@ -32,6 +32,7 @@ use super::queue::MarkFailedResponse;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireQueueManage};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -227,7 +228,7 @@ async fn list_blocklist(
 )]
 async fn add_blocklist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireQueueManage(principal): RequireQueueManage,
     Json(body): Json<AddBlocklistBody>,
 ) -> Result<(StatusCode, Json<BlocklistEntryResponse>), ApiError> {
     principal.require_permission("queue.manage")?;

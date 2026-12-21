@@ -36,6 +36,7 @@ use marquee_integrations::{MdbListSummary, TraktListSummary};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{RequireSystemSettings, SessionSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -331,7 +332,7 @@ async fn list_import_lists(
 async fn create_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CreateImportListBody>,
 ) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -418,7 +419,7 @@ async fn get_import_list(
 async fn update_import_list(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<ImportListId>,
     Json(body): Json<UpdateImportListBody>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
@@ -510,7 +511,7 @@ async fn delete_import_list(
 )]
 async fn test_import_list(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -657,7 +658,7 @@ async fn start_trakt_import_list_oauth(
 async fn poll_trakt_import_list_oauth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettings(principal): SessionSystemSettings,
     Json(body): Json<ImportListTraktOAuthPollBody>,
 ) -> Result<Json<ImportListTraktOAuthPollResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -699,7 +700,7 @@ async fn poll_trakt_import_list_oauth(
 )]
 async fn browse_trakt_lists(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<BrowseTraktListsBody>,
 ) -> Result<Json<Vec<TraktListSummary>>, ApiError> {
     principal.require_permission("system.settings")?;

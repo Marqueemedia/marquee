@@ -26,6 +26,7 @@ use super::{MAX_SELECTED_URLS, default_true, validate_vec_bound};
 use crate::error::ApiError;
 use crate::extractors::JsonObject;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -223,7 +224,7 @@ async fn list_sync_sources(
 async fn create_sync_source(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<(StatusCode, Json<ProfileSyncSourceResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -271,7 +272,7 @@ async fn create_sync_source(
 async fn update_sync_source(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveProfileSyncSourceBody>,
 ) -> Result<Json<ProfileSyncSourceResponse>, ApiError> {
@@ -422,7 +423,7 @@ async fn get_bad_groups_feed(
 async fn update_bad_groups_feed(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateBadGroupsFeedBody>,
 ) -> Result<Json<BadGroupsFeed>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -474,7 +475,7 @@ async fn refresh_bad_groups_feed(
 async fn import_raw_payload(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<DirectImportBody>,
 ) -> Result<Json<CatalogImportResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -538,7 +539,7 @@ async fn get_sync_settings(
 async fn update_sync_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(body): JsonObject<UpdateQualitySyncSettingsBody>,
 ) -> Result<Json<QualitySyncSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -580,7 +581,7 @@ async fn update_sync_settings(
 )]
 async fn list_catalog(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CatalogQueryBody>,
 ) -> Result<Json<Vec<CatalogProfileEntryResponse>>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -606,7 +607,7 @@ async fn list_catalog(
 async fn import_catalog(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<CatalogImportBody>,
 ) -> Result<Json<CatalogImportResponse>, ApiError> {
     principal.require_permission("system.settings")?;

@@ -27,6 +27,7 @@ use marquee_integrations::{MdbListTestOutcome, TmdbTestOutcome, TraktTestOutcome
 use super::default_true_dto;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -270,7 +271,7 @@ async fn get_metadata(
 async fn update_metadata(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateMetadataSettingsBody>,
 ) -> Result<Json<MetadataSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -350,7 +351,7 @@ async fn update_metadata(
 )]
 async fn test_tmdb(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTmdbBody>>>,
 ) -> Result<Json<TmdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -382,7 +383,7 @@ async fn test_tmdb(
 )]
 async fn test_tvdb(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTvdbBody>>>,
 ) -> Result<Json<TvdbTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -487,7 +488,7 @@ async fn trigger_imdb_ratings_sync(
 )]
 async fn test_mdblist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTmdbBody>>>,
 ) -> Result<Json<MdbListTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -547,7 +548,7 @@ async fn trigger_mdblist_ratings_sync(
 )]
 async fn test_trakt(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<TestTraktBody>>>,
 ) -> Result<Json<TraktTestOutcome>, ApiError> {
     principal.require_permission("system.settings")?;

@@ -23,12 +23,13 @@ use super::dto::{
     UpdateRoleRequestPolicyBody, UpdateUserRequestPolicyBody, UpdateUserRequestPreferencesBody,
     UserRequestPolicyResponse, UserRequestPreferencesResponse,
 };
+use super::{RequireRequestAccess, SessionRequestPolicyAccess};
 use super::{
     MAX_POLICY_GRANTS_INPUT, require_request_access, require_request_policy_access,
     require_request_settings_access,
 };
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{AuthUser, RequireSystemSettings, ServerState};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -66,7 +67,7 @@ pub(super) async fn get_request_settings(
 pub(super) async fn update_request_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateRequestSettingsBody>,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -190,7 +191,7 @@ pub(super) async fn get_role_request_policy(
 pub(super) async fn put_role_request_policy(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRoleRequestPolicyBody>,
 ) -> Result<Json<RoleRequestPolicyResponse>, ApiError> {
@@ -309,7 +310,7 @@ pub(super) async fn get_user_request_policy(
 pub(super) async fn put_user_request_policy(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Path(id): Path<UserId>,
     Json(body): Json<UpdateUserRequestPolicyBody>,
 ) -> Result<Json<UserRequestPolicyResponse>, ApiError> {
@@ -409,7 +410,7 @@ pub(super) async fn get_account_request_preferences(
 )]
 pub(super) async fn put_account_request_preferences(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireRequestAccess(principal): RequireRequestAccess,
     Json(body): Json<UpdateUserRequestPreferencesBody>,
 ) -> Result<Json<UserRequestPreferencesResponse>, ApiError> {
     require_request_access(&principal)?;

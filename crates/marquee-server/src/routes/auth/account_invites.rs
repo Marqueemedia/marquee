@@ -36,7 +36,7 @@ pub(super) async fn get_my_preferences(
 )]
 pub(super) async fn update_my_preferences(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(prefs): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     if principal.auth_method != AuthMethod::Session {

@@ -619,6 +619,18 @@ pub async fn create_discovery_pin(
     })
 }
 
+/// Typed client/state errors returned by [`poll_discovery_pin`] so callers can distinguish
+/// unknown/expired or cross-user PINs (`404`/`403`) from upstream Plex.tv outages (`503`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PlexDiscoveryPinError {
+    #[error("Plex sign-in PIN is unknown or expired. Please start again.")]
+    UnknownOrExpired,
+    #[error("Plex sign-in PIN belongs to another user")]
+    WrongUser,
+    #[error("Plex sign-in PIN has already been consumed or expired")]
+    AlreadyConsumed,
+}
+
 /// Poll a previously created discovery PIN and, once authorized, fetch the user's Plex Media Servers.
 pub async fn poll_discovery_pin(
     http: &HttpClientFactory,
@@ -627,11 +639,11 @@ pub async fn poll_discovery_pin(
     pin_id: i64,
 ) -> Result<PlexDiscoveryPollResponse> {
     let Some(pending) = store.pins.get(&pin_id).await else {
-        bail!("Plex sign-in PIN is unknown or expired. Please start again.");
+        return Err(PlexDiscoveryPinError::UnknownOrExpired.into());
     };
 
     if pending.user_id != user_id {
-        bail!("Plex sign-in PIN belongs to another user");
+        return Err(PlexDiscoveryPinError::WrongUser.into());
     }
 
     let plex = PlexTvClient::new(http.clone(), &pending.api_base_url, &pending.client_identifier);
@@ -646,7 +658,7 @@ pub async fn poll_discovery_pin(
     // Atomically consume the authorized PIN before fetching resources so concurrent polls
     // cannot mint duplicate discovery sessions (MED-4).
     if store.pins.remove(&pin_id).await.is_none() {
-        bail!("Plex sign-in PIN has already been consumed or expired");
+        return Err(PlexDiscoveryPinError::AlreadyConsumed.into());
     }
 
     let auth_token = auth_token_sec.expose_secret().to_string();

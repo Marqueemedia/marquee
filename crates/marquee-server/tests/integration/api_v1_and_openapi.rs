@@ -1321,4 +1321,172 @@ async fn schemathesis_regression_guards() {
         Some("string"),
         "backup download response schema should not declare string: {dl_schema}"
     );
+
+    // 6. Unknown Plex discovery PIN returns 404 Not Found (not 503)
+    let (st, _, _, body) = send(
+        &app,
+        Method::GET,
+        "/api/v1/media-servers/plex/pin/99999999",
+        &hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+    assert_eq!(body["code"], "not_found");
+
+    // 7. PUT /api/v1/account/mdblist maps MDBList 401/403 key rejection to 400 validation_error (not 503)
+    {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mdblist_mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("Invalid API key"))
+            .mount(&mdblist_mock)
+            .await;
+
+        let (st, _, _, mut meta) =
+            send(&app, Method::GET, "/api/v1/settings/metadata", &hdrs, None).await;
+        assert_eq!(st, StatusCode::OK);
+        meta["mdblist_base_url"] = json!(mdblist_mock.uri());
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            &hdrs,
+            Some(meta),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+
+        let (st, _, _, body) = send(
+            &app,
+            Method::PUT,
+            "/api/v1/account/mdblist",
+            &hdrs,
+            Some(json!({ "api_key": "bad-mdblist-key" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert_eq!(body["code"], "validation_error");
+    }
+
+    // 8. Pass 3 RBAC-before-body: Viewer sending `{}` to protected admin routes gets 403 (never 422)
+    let (st, _, _, roles) = send(&app, Method::GET, "/api/v1/iam/roles", &hdrs, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_role_id = roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Viewer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/iam/users",
+        &hdrs,
+        Some(json!({
+            "username": "viewer_probe",
+            "password": "ViewerPassword123!",
+            "role_ids": [viewer_role_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, viewer_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "viewer_probe",
+            "password": "ViewerPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_cookie = viewer_cookie.expect("viewer cookie");
+    let viewer_hdrs = [
+        ("Cookie", viewer_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    let nil_uuid = uuid::Uuid::nil().to_string();
+    for (method, uri) in [
+        (Method::POST, "/api/v1/iam/roles".to_string()),
+        (Method::POST, "/api/v1/iam/users".to_string()),
+        (Method::PUT, format!("/api/v1/iam/users/{nil_uuid}/overrides")),
+        (Method::PUT, "/api/v1/settings/general".to_string()),
+        (Method::PUT, "/api/v1/settings/auth".to_string()),
+        (Method::PUT, "/api/v1/settings/automation".to_string()),
+        (Method::PUT, "/api/v1/settings/metadata".to_string()),
+        (Method::POST, "/api/v1/settings/auth/jellyfin/test".to_string()),
+        (Method::POST, "/api/v1/settings/auth/oidc/test".to_string()),
+        (
+            Method::POST,
+            "/api/v1/settings/auth/providers/plex/users/grant".to_string(),
+        ),
+    ] {
+        let (st, _, _, body) = send(&app, method.clone(), &uri, &viewer_hdrs, Some(json!({}))).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Viewer sending {{}} to {method} {uri} must get 403 before JSON deserialization, got {st}: {body}"
+        );
+        assert_eq!(body["code"], "forbidden");
+    }
+
+    // 9. Axum Path/Query/Json rejections on /api/v1/* return structured JSON ErrorEnvelope (never text/plain)
+    {
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/people/-2147483649")
+            .header("Cookie", admin_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["code"], "bad_request");
+        assert!(!env["error"].as_str().unwrap_or("").contains("i32"));
+        assert!(env["request_id"].is_string());
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/tags")
+            .header("Cookie", admin_cookie.as_str())
+            .header("X-Requested-With", "Marquee")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{invalid json"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["code"], "bad_request");
+        assert!(env["request_id"].is_string());
+    }
 }

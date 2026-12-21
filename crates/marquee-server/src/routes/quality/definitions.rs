@@ -19,6 +19,7 @@ use marquee_domain::QualityDefinitionId;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 
 const MAX_MB_PER_MIN: f64 = 10_000.0;
 
@@ -124,7 +125,7 @@ async fn list_definitions(
 )]
 async fn update_definition(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<UpdateQualityDefinitionBody>,
 ) -> Result<Json<QualityDefinitionResponse>, ApiError> {
@@ -162,7 +163,7 @@ async fn update_definition(
 )]
 async fn apply_definition_preset(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ApplySizePresetBody>,
 ) -> Result<Json<Vec<QualityDefinitionResponse>>, ApiError> {
     principal.require_permission("system.settings")?;

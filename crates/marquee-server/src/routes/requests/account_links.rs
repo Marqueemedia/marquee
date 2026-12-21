@@ -21,6 +21,7 @@ use super::dto::{
     TraktAccountLinkStatusResponse, TraktDeviceLinkPollBody, TraktDeviceLinkPollResponse,
     TraktDeviceLinkStartResponse, UpdateAccountMdbListBody, UpdateAccountTraktBody,
 };
+use super::{SessionWatchlistWriteAccess};
 use super::require_watchlist_write_access;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{ServerState, SessionUser};
@@ -165,7 +166,7 @@ pub(super) async fn get_account_mdblist_status(
 )]
 pub(super) async fn put_account_mdblist(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
     Json(body): Json<UpdateAccountMdbListBody>,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
     require_watchlist_write_access(&principal)?;
@@ -322,7 +323,7 @@ pub(super) async fn start_account_trakt_link(
 pub(super) async fn poll_account_trakt_link(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
     Json(body): Json<TraktDeviceLinkPollBody>,
 ) -> Result<Json<TraktDeviceLinkPollResponse>, ApiError> {
     require_watchlist_write_access(&principal)?;
@@ -362,7 +363,7 @@ pub(super) async fn poll_account_trakt_link(
 pub(super) async fn put_account_trakt(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
     Json(body): Json<UpdateAccountTraktBody>,
 ) -> Result<Json<TraktAccountLinkStatusResponse>, ApiError> {
     require_watchlist_write_access(&principal)?;

@@ -50,6 +50,7 @@ pub(super) use marquee_domain::{
 pub(super) use crate::error::ApiError;
 use crate::extractors::JsonObject;
 pub(super) use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 pub(super) use crate::proxy::RequestContext;
 pub(super) use crate::routes::jobs::AsyncJobAcceptedResponse;
 pub(super) use crate::routes::media::MediaFileResponse;
@@ -174,7 +175,7 @@ async fn get_config(
 async fn update_config(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -245,7 +246,7 @@ async fn get_hygiene(
 async fn update_hygiene(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     JsonObject(pol): JsonObject<HygienePolicy>,
 ) -> Result<Json<HygienePolicy>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -319,7 +320,7 @@ async fn naming_reference(
     responses((status = 200, description = "Sample rendered movie, series, and anime file paths", body = NamingPreviewSet))
 )]
 async fn naming_preview(
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<NamingPreviewSet>, ApiError> {
     principal.require_permission("system.settings")?;

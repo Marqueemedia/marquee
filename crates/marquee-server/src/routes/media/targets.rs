@@ -38,6 +38,7 @@ use super::{
 };
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 use crate::routes::routing::{MoveCollisionActionBody, RoutingSuggestionResponse};
@@ -366,7 +367,7 @@ pub struct DeleteTargetQuery {
 )]
 async fn create_target(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<CreateTargetBody>,
 ) -> Result<(StatusCode, Json<VersionTargetDetailResponse>), ApiError> {
@@ -510,7 +511,7 @@ async fn get_target(
 )]
 async fn update_target(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateTargetBody>,
 ) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
@@ -559,7 +560,7 @@ async fn update_target(
 async fn move_target(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<MoveTargetBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
@@ -732,7 +733,7 @@ async fn delete_target(
 )]
 async fn apply_target_monitor_preset(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<ApplyMonitorPresetBody>,
 ) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
@@ -761,7 +762,7 @@ async fn apply_target_monitor_preset(
 )]
 async fn set_season_monitoring(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path((id, season_number)): Path<(i64, i32)>,
     Json(body): Json<SetSeasonMonitoringBody>,
 ) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
@@ -786,7 +787,7 @@ async fn set_season_monitoring(
 )]
 async fn set_episodes_monitoring(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<SetEpisodesMonitoringBody>,
 ) -> Result<Json<VersionTargetDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -812,7 +813,7 @@ async fn set_episodes_monitoring(
 async fn bulk_edit_targets(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<BulkEditTargetsBody>,
 ) -> Result<Json<Vec<VersionTargetSummaryResponse>>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -960,7 +961,7 @@ async fn get_media_file(
 async fn update_media_file(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateMediaFileBody>,
 ) -> Result<Json<MediaFileResponse>, ApiError> {

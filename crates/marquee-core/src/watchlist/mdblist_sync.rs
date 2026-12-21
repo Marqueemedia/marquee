@@ -144,10 +144,14 @@ impl WatchlistService {
             .settings
             .mdblist_client_with_key(Some(clean_key))
             .await?;
-        let info = client
-            .get_user_info()
-            .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+        let info = client.get_user_info().await.map_err(|e| {
+            if let Some(api_err) = e.downcast_ref::<MdbListApiError>()
+                && api_err.is_unauthorized()
+            {
+                return CoreError::validation(api_err.message.clone(), Some("api_key"));
+            }
+            CoreError::External(redact_urls_in_text(&e.to_string()))
+        })?;
 
         let subject = info
             .user_id

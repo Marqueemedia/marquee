@@ -1,6 +1,7 @@
 //! Single-target and bulk organize preview/apply HTTP handlers and DTOs.
 
 use super::*;
+use crate::middleware::{RequireLibraryManage};
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OrganizePreviewItemResponse {
@@ -201,7 +202,7 @@ pub(super) async fn organize_apply(
 )]
 pub(super) async fn organize_preview_bulk(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<BulkOrganizePreviewBody>,
 ) -> Result<Json<BulkOrganizePreviewPageResponse>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -238,7 +239,7 @@ pub(super) async fn organize_preview_bulk(
 pub(super) async fn organize_apply_bulk(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<BulkOrganizeApplyBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("library.manage")?;

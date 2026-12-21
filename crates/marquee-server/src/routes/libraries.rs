@@ -30,6 +30,7 @@ use marquee_domain::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage, RequireLibraryManageAndSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -220,7 +221,7 @@ async fn list_libraries(
 async fn create_library(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -313,7 +314,7 @@ async fn get_library(
 )]
 async fn update_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateLibraryBody>,
 ) -> Result<Json<LibraryResponse>, ApiError> {
@@ -399,7 +400,7 @@ async fn delete_library(
 async fn add_root_folder(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManageAndSystemSettings(principal): RequireLibraryManageAndSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<AddRootFolderBody>,
 ) -> Result<(StatusCode, Json<RootFolderResponse>), ApiError> {

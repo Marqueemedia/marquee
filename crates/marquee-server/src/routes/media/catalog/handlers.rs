@@ -34,6 +34,7 @@ use super::dto::{
 };
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -138,7 +139,7 @@ pub(super) async fn list_media(
 )]
 pub(super) async fn upsert_movie(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<UpsertMovieBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -201,7 +202,7 @@ pub(super) async fn upsert_movie(
 )]
 pub(super) async fn upsert_series(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<UpsertSeriesBody>,
 ) -> Result<(StatusCode, Json<MediaItemDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -315,7 +316,7 @@ pub(super) async fn get_media_item(
 )]
 pub(super) async fn update_media_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateMediaItemBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
@@ -449,7 +450,7 @@ pub(super) async fn delete_media_item(
 )]
 pub(super) async fn sync_media_episodes(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<SyncEpisodesBody>,
 ) -> Result<Json<EpisodeSyncResponse>, ApiError> {

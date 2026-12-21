@@ -31,6 +31,7 @@ use marquee_domain::{
 use super::{deserialize_double_option, validate_image_url_opt, validate_overview_opt};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -201,7 +202,7 @@ async fn list_collections(
 )]
 async fn upsert_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<UpsertCollectionBody>,
 ) -> Result<(StatusCode, Json<CollectionDetailResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -292,7 +293,7 @@ async fn get_collection(
 )]
 async fn update_collection(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<UpdateCollectionBody>,
 ) -> Result<Json<CollectionDetailResponse>, ApiError> {

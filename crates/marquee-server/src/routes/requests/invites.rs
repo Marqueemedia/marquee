@@ -16,6 +16,7 @@ use marquee_core::CreateInviteInput;
 use marquee_domain::UserInviteId;
 
 use super::dto::{CreateInviteBody, UserInviteResponse};
+use super::{SessionRequestPolicyAccess};
 use super::{MAX_POLICY_GRANTS_INPUT, require_request_policy_access};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{ServerState, SessionUser};
@@ -55,7 +56,7 @@ pub(super) async fn list_invites(
 pub(super) async fn create_invite(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionRequestPolicyAccess(principal): SessionRequestPolicyAccess,
     Json(body): Json<CreateInviteBody>,
 ) -> Result<(StatusCode, Json<UserInviteResponse>), ApiError> {
     require_request_policy_access(&principal)?;

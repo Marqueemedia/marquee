@@ -36,6 +36,7 @@ use marquee_integrations::{
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{RequireLibraryManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 fn default_true() -> bool {
@@ -361,7 +362,7 @@ async fn list_media_servers(
 async fn create_media_server(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<(StatusCode, Json<MediaServerResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -425,7 +426,7 @@ async fn get_media_server(
 async fn update_media_server(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<Json<MediaServerResponse>, ApiError> {
@@ -518,7 +519,7 @@ async fn test_media_server(
 )]
 async fn test_unsaved_media_server(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveMediaServerBody>,
 ) -> Result<Json<MediaServerTestResult>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -543,7 +544,7 @@ async fn test_unsaved_media_server(
 )]
 async fn refresh_media_server(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<MediaServerRefreshOutcomeResponse>, ApiError> {
@@ -570,7 +571,7 @@ async fn refresh_media_server(
 )]
 async fn refresh_all_media_servers(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     body: Option<Json<Option<RefreshMediaServerBody>>>,
 ) -> Result<Json<Vec<MediaServerRefreshOutcomeResponse>>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -609,7 +610,11 @@ async fn create_plex_pin(
     tag = "MediaServers",
     params(("pin_id" = i64, Path, description = "Plex PIN ID")),
     security(("CookieAuth" = [])),
-    responses((status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse))
+    responses(
+        (status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse),
+        (status = 403, description = "Requires interactive session with system.settings or PIN belongs to another user", body = crate::error::ErrorEnvelope),
+        (status = 404, description = "Plex PIN is unknown, expired, or already consumed", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn poll_plex_pin(
     State(state): State<Arc<ServerState>>,
@@ -657,7 +662,7 @@ async fn list_notifications(
 async fn create_notification(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<(StatusCode, Json<NotificationChannelResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -713,7 +718,7 @@ async fn get_notification(
 async fn update_notification(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<Json<NotificationChannelResponse>, ApiError> {
@@ -785,7 +790,7 @@ async fn delete_notification(
 )]
 async fn test_unsaved_notification(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveNotificationChannelBody>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;

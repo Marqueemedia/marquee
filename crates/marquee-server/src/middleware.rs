@@ -1038,6 +1038,74 @@ impl FromRequestParts<Arc<ServerState>> for AdminSessionUser {
     }
 }
 
+macro_rules! define_perm_extractor {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident($base:ident, [$($perm:literal),+ $(,)?]);
+    ) => {
+        $(#[$meta])*
+        pub struct $name(pub AuthPrincipal);
+
+        impl FromRequestParts<Arc<ServerState>> for $name {
+            type Rejection = ApiError;
+
+            async fn from_request_parts(
+                parts: &mut Parts,
+                state: &Arc<ServerState>,
+            ) -> Result<Self, Self::Rejection> {
+                let $base(principal) = $base::from_request_parts(parts, state).await?;
+                $(principal.require_permission($perm)?;)+
+                Ok(Self(principal))
+            }
+        }
+    };
+}
+
+define_perm_extractor!(
+    /// Authenticated principal with `system.settings`, enforced before JSON body extraction.
+    pub struct RequireSystemSettings(AuthUser, ["system.settings"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.manage`, enforced before JSON body extraction.
+    pub struct RequireLibraryManage(AuthUser, ["library.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `queue.manage`, enforced before JSON body extraction.
+    pub struct RequireQueueManage(AuthUser, ["queue.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `requests.manage`, enforced before JSON body extraction.
+    pub struct RequireRequestsManage(AuthUser, ["requests.manage"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.view`, enforced before JSON body extraction.
+    pub struct RequireLibraryView(AuthUser, ["library.view"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `library.manage` + `system.settings`, enforced before JSON body extraction.
+    pub struct RequireLibraryManageAndSystemSettings(AuthUser, ["library.manage", "system.settings"]);
+);
+define_perm_extractor!(
+    /// Authenticated principal with `queue.manage` + `library.manage` + `library.delete`, enforced before JSON body extraction.
+    pub struct RequireManualImportPerms(AuthUser, ["queue.manage", "library.manage", "library.delete"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.users`, enforced before JSON body extraction.
+    pub struct SessionSystemUsers(SessionUser, ["system.users"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.settings`, enforced before JSON body extraction.
+    pub struct SessionSystemSettings(SessionUser, ["system.settings"]);
+);
+define_perm_extractor!(
+    /// Interactive session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
+    pub struct SessionSystemSettingsAndUsers(SessionUser, ["system.settings", "system.users"]);
+);
+define_perm_extractor!(
+    /// Interactive effective-Admin session principal with `system.settings` + `system.users`, enforced before JSON body extraction.
+    pub struct AdminSessionSystemSettingsAndUsers(AdminSessionUser, ["system.settings", "system.users"]);
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

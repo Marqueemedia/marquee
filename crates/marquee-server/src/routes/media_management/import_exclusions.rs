@@ -1,6 +1,7 @@
 //! File import, manual import scan, release parsing, recycle bin cleanup, and import exclusion routes.
 
 use super::*;
+use crate::middleware::{RequireLibraryManage, RequireLibraryView};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -123,7 +124,7 @@ pub struct AddImportExclusionBody {
 pub(super) async fn import_file(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<ImportFileBody>,
 ) -> Result<Json<ImportFileResultResponse>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -283,7 +284,7 @@ pub(super) async fn list_exclusions(
 )]
 pub(super) async fn add_exclusion(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<AddImportExclusionBody>,
 ) -> Result<(StatusCode, Json<ImportExclusionResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -398,7 +399,7 @@ impl From<marquee_core::ManualImportCandidateView> for ManualImportCandidateResp
 )]
 pub(super) async fn scan_manual_import(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<ManualImportScanBody>,
 ) -> Result<Json<Vec<ManualImportCandidateResponse>>, ApiError> {
     principal.require_permission("library.manage")?;
@@ -481,7 +482,7 @@ pub struct ParseReleaseResponse {
     responses((status = 200, description = "Parsed release metadata and resolved quality tier", body = ParseReleaseResponse))
 )]
 pub(super) async fn parse_release_title(
-    AuthUser(principal): AuthUser,
+    RequireLibraryView(principal): RequireLibraryView,
     Json(body): Json<ParseReleaseBody>,
 ) -> Result<Json<ParseReleaseResponse>, ApiError> {
     principal.require_permission("library.view")?;

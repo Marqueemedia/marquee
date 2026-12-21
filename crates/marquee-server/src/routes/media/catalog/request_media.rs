@@ -14,7 +14,7 @@ use marquee_core::QuickAddMediaInput;
 use super::super::{validate_image_url_opt, validate_overview_opt};
 use super::dto::{RequestMediaBody, RequestMediaResponse};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage, ServerState};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -31,7 +31,7 @@ use crate::proxy::RequestContext;
 pub(super) async fn request_media(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<RequestMediaBody>,
 ) -> Result<(StatusCode, Json<RequestMediaResponse>), ApiError> {
     principal.require_permission("library.manage")?;

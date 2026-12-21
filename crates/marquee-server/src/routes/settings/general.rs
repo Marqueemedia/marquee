@@ -18,6 +18,7 @@ use marquee_core::GeneralSettings;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::{
     RequestContext, parse_public_url_strict, parse_trusted_proxies_strict,
     validate_frame_ancestors,
@@ -181,7 +182,7 @@ async fn get_general(
 async fn update_general(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<UpdateGeneralSettingsBody>,
 ) -> Result<Json<GeneralSettingsDto>, ApiError> {
     principal.require_permission("system.settings")?;

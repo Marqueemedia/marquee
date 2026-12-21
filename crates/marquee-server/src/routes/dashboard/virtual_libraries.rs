@@ -1,6 +1,7 @@
 //! Virtual library CRUD HTTP handlers (delegating to `LibraryService`) and DTOs.
 
 use super::*;
+use crate::middleware::{RequireLibraryManage};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct VirtualLibraryRulesDto {
@@ -177,7 +178,7 @@ pub(super) async fn list_virtual_libraries(
 )]
 pub(super) async fn create_virtual_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<SaveVirtualLibraryBody>,
 ) -> Result<(StatusCode, Json<VirtualLibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -234,7 +235,7 @@ pub(super) async fn get_virtual_library(
 )]
 pub(super) async fn update_virtual_library(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<SaveVirtualLibraryBody>,
 ) -> Result<Json<VirtualLibraryResponse>, ApiError> {

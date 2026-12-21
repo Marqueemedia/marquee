@@ -32,6 +32,7 @@ const RESTORE_UPLOAD_BODY_LIMIT_BYTES: usize = 24 * 1024 * 1024;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AdminSessionUser, AuthUser, ServerState};
+use crate::middleware::{AdminSessionSystemSettingsAndUsers, RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -529,7 +530,7 @@ async fn list_backups(
 async fn trigger_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     body: Option<Json<Option<CreateBackupBody>>>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -694,7 +695,7 @@ async fn download_backup(
 async fn restore_backup_upload(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AdminSessionUser(principal): AdminSessionUser,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
     Json(body): Json<RestoreBackupUploadBody>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;

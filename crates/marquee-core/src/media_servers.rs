@@ -32,7 +32,8 @@ use marquee_integrations::media_servers::{
     MediaServerSectionCache, MediaServerTestResult, PathMapping, PlexDiscoveryStore,
     build_media_server_client, media_server_capabilities,
     plex_discovery::{
-        PlexDiscoveryPollResponse, PlexPinResponse, create_discovery_pin, poll_discovery_pin,
+        PlexDiscoveryPinError, PlexDiscoveryPollResponse, PlexPinResponse, create_discovery_pin,
+        poll_discovery_pin,
     },
 };
 use marquee_integrations::resilience::ClassifiedHttpError;
@@ -1047,7 +1048,20 @@ impl MediaServerService {
     ) -> Result<PlexDiscoveryPollResponse, CoreError> {
         poll_discovery_pin(&self.http, &self.plex_discovery, user_id, pin_id)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+            .map_err(|e| {
+                if let Some(pin_err) = e.downcast_ref::<PlexDiscoveryPinError>() {
+                    return match pin_err {
+                        PlexDiscoveryPinError::UnknownOrExpired
+                        | PlexDiscoveryPinError::AlreadyConsumed => {
+                            CoreError::NotFound(pin_err.to_string())
+                        }
+                        PlexDiscoveryPinError::WrongUser => {
+                            CoreError::Forbidden(pin_err.to_string())
+                        }
+                    };
+                }
+                CoreError::External(redact_urls_in_text(&e.to_string()))
+            })
     }
 }
 

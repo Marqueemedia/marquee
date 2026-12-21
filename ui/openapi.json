@@ -9240,6 +9240,26 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings or PIN belongs to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Plex PIN is unknown, expired, or already consumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [

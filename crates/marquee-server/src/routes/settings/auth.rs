@@ -22,7 +22,7 @@ use marquee_core::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{AuthUser, ServerState, SessionSystemSettingsAndUsers};
 use crate::proxy::RequestContext;
 
 const MAX_ALLOWED_MACHINE_IDS: usize = 128;
@@ -392,7 +392,7 @@ async fn get_auth(
 async fn update_auth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Json(body): Json<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -510,7 +510,7 @@ async fn update_auth(
 )]
 async fn test_oidc_discovery(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Json(body): Json<TestOidcDiscoveryBody>,
 ) -> Result<Json<TestOidcDiscoveryResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -541,7 +541,7 @@ async fn test_oidc_discovery(
 )]
 async fn test_jellyfin_auth(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Json(body): Json<TestJellyfinAuthBody>,
 ) -> Result<Json<TestJellyfinAuthResponse>, ApiError> {
     principal.require_permission("system.settings")?;

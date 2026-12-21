@@ -25,6 +25,7 @@ use marquee_domain::{CustomFormatId, ProfileMode, QualityProfileId, VirtualMedia
 use super::{MAX_FORMAT_SCORES, MAX_QUALITIES, default_true, validate_vec_bound};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 
 fn default_vmt() -> VirtualMediaType {
@@ -157,7 +158,7 @@ async fn list_profiles(
 )]
 async fn create_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveQualityProfileBody>,
 ) -> Result<(StatusCode, Json<QualityProfileResponse>), ApiError> {
     principal.require_permission("system.settings")?;
@@ -219,7 +220,7 @@ async fn get_profile(
 )]
 async fn update_profile(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     Json(body): Json<SaveQualityProfileBody>,
 ) -> Result<Json<QualityProfileResponse>, ApiError> {
@@ -310,7 +311,7 @@ async fn get_simple_catalog(
 async fn clone_profile_to_advanced(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Path(id): Path<i64>,
     body: Option<Json<CloneAdvancedBody>>,
 ) -> Result<(StatusCode, Json<QualityProfileResponse>), ApiError> {

@@ -191,29 +191,68 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
     res
 }
 
+fn error_code_for_status(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::REQUEST_TIMEOUT => "request_timeout",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ if status.is_client_error() => "bad_request",
+        _ => "internal_error",
+    }
+}
+
+fn sanitize_plain_rejection_message(status: StatusCode, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return status
+            .canonical_reason()
+            .unwrap_or("Request failed")
+            .to_string();
+    }
+    // Avoid exposing Rust primitive type names (e.g. `i32`, `i64`, `u64`) from Axum Path rejections.
+    if trimmed.starts_with("Invalid URL:") {
+        return "Invalid URL path parameter".to_string();
+    }
+    marquee_core::redact_secrets_in_text(&marquee_core::redact_urls_in_text(trimmed))
+}
+
 async fn error_request_id_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let is_head = req.method() == axum::http::Method::HEAD;
     let request_id = req
         .headers()
         .get(&REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let res = next.run(req).await;
-    let Some(req_id) = request_id else {
-        return res;
-    };
     let status = res.status();
     if !(status.is_client_error() || status.is_server_error()) {
         return res;
     }
-    let is_json = res
+    let content_type = res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_json = content_type
+        .as_deref()
         .is_some_and(|ct| ct.starts_with("application/json"));
-    if !is_json {
+    let is_plain_or_empty = content_type
+        .as_deref()
+        .is_none_or(|ct| ct.starts_with("text/plain"));
+
+    if !is_json && !is_plain_or_empty {
         return res;
     }
     if res
@@ -225,6 +264,35 @@ async fn error_request_id_middleware(
     {
         return res;
     }
+
+    if is_plain_or_empty {
+        let (mut parts, body) = res.into_parts();
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let raw = String::from_utf8_lossy(&bytes);
+        let message = sanitize_plain_rejection_message(status, &raw);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        if is_head {
+            return Response::from_parts(parts, axum::body::Body::empty());
+        }
+        let encoded = serde_json::to_vec(&ErrorEnvelope {
+            error: message,
+            code: error_code_for_status(status),
+            request_id,
+            details: None,
+        })
+        .unwrap_or_else(|_| b"{\"error\":\"Request failed\",\"code\":\"bad_request\"}".to_vec());
+        return Response::from_parts(parts, axum::body::Body::from(encoded));
+    }
+
+    let Some(req_id) = request_id else {
+        return res;
+    };
     let (mut parts, body) = res.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         parts.headers.remove(header::CONTENT_LENGTH);

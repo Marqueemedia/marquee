@@ -25,6 +25,7 @@ use marquee_domain::MediaServerId;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState, SessionUser};
+use crate::middleware::{SessionSystemSettingsAndUsers};
 use crate::proxy::RequestContext;
 
 const MAX_EXTERNAL_ID_LEN: usize = 256;
@@ -197,7 +198,7 @@ fn validate_bounded_text(
 )]
 async fn list_plex_auth_users(
     State(state): State<Arc<ServerState>>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     body: Option<Json<Option<PlexAuthUsersBody>>>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -254,7 +255,7 @@ async fn list_jellyfin_auth_users(
 async fn grant_external_auth_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemSettingsAndUsers(principal): SessionSystemSettingsAndUsers,
     Path(provider): Path<String>,
     Json(body): Json<GrantExternalUserBody>,
 ) -> Result<Json<ExternalLinkedUserResponse>, ApiError> {

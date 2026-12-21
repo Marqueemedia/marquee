@@ -19,6 +19,7 @@ use marquee_core::{
 use marquee_domain::{MediaType, QueueClass};
 
 use super::dto::{AddWatchlistItemBody, WatchlistItemResponse};
+use super::{RequireWatchlistWriteAccess};
 use super::{require_watchlist_access, require_watchlist_write_access};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
@@ -70,7 +71,7 @@ pub(super) async fn list_watchlist(
 )]
 pub(super) async fn add_watchlist_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireWatchlistWriteAccess(principal): RequireWatchlistWriteAccess,
     Json(body): Json<AddWatchlistItemBody>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
     require_watchlist_write_access(&principal)?;

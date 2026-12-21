@@ -27,6 +27,7 @@ use marquee_domain::{PermissionEffect, RoleId, UserId, UserIdentityId};
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser};
+use crate::middleware::{SessionSystemUsers};
 use crate::proxy::RequestContext;
 use crate::routes::security::SessionResponse;
 
@@ -257,7 +258,7 @@ async fn list_users(
 async fn create_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemUsers(principal): SessionSystemUsers,
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
     principal.require_permission("system.users")?;
@@ -323,7 +324,7 @@ async fn get_user(
 async fn update_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemUsers(principal): SessionSystemUsers,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateUserBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
@@ -402,7 +403,7 @@ async fn delete_user(
 async fn set_user_overrides(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemUsers(principal): SessionSystemUsers,
     Path(id): Path<Uuid>,
     Json(body): Json<SetOverridesBody>,
 ) -> Result<Json<UserResponse>, ApiError> {
@@ -454,7 +455,7 @@ async fn list_roles(
 async fn create_role(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemUsers(principal): SessionSystemUsers,
     Json(body): Json<SaveRoleBody>,
 ) -> Result<(StatusCode, Json<RoleResponse>), ApiError> {
     principal.require_permission("system.users")?;
@@ -493,7 +494,7 @@ async fn create_role(
 async fn update_role(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    SessionUser(principal): SessionUser,
+    SessionSystemUsers(principal): SessionSystemUsers,
     Path(id): Path<i64>,
     Json(body): Json<SaveRoleBody>,
 ) -> Result<Json<RoleResponse>, ApiError> {

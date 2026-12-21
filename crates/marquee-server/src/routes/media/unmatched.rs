@@ -24,6 +24,7 @@ use super::catalog::MediaItemDetailResponse;
 use super::{MAX_EPISODE_IDS, validate_vec_bound};
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct UnmatchedQuery {
@@ -232,7 +233,7 @@ async fn refresh_media_metadata(
 )]
 async fn rematch_media_item(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<RematchMediaBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
@@ -287,7 +288,7 @@ async fn rematch_media_item(
 )]
 async fn assign_file_episodes(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<AssignFileEpisodesBody>,
 ) -> Result<StatusCode, ApiError> {

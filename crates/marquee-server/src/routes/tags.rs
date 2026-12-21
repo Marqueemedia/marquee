@@ -21,6 +21,7 @@ use marquee_domain::TagId;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireLibraryManage};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -93,7 +94,7 @@ async fn list_tags(
 )]
 async fn create_tag(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Json(body): Json<CreateTagBody>,
 ) -> Result<(StatusCode, Json<TagResponse>), ApiError> {
     principal.require_permission("library.manage")?;
@@ -116,7 +117,7 @@ async fn create_tag(
 )]
 async fn rename_tag(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManage(principal): RequireLibraryManage,
     Path(id): Path<i64>,
     Json(body): Json<RenameTagBody>,
 ) -> Result<Json<TagResponse>, ApiError> {

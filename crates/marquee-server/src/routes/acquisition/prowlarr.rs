@@ -24,6 +24,7 @@ use marquee_domain::QueueClass;
 use super::default_true;
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -143,7 +144,7 @@ async fn get_prowlarr_config(
 async fn save_prowlarr_config(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<SaveProwlarrConfigBody>,
 ) -> Result<Json<ProwlarrConfigResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -186,7 +187,7 @@ async fn save_prowlarr_config(
 )]
 async fn test_prowlarr(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ProwlarrActionBody>,
 ) -> Result<Json<ProwlarrTestResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -212,7 +213,7 @@ async fn test_prowlarr(
 async fn sync_prowlarr(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    RequireSystemSettings(principal): RequireSystemSettings,
     Json(body): Json<ProwlarrActionBody>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
