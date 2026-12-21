@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Public user-invitation redemption view (`/invite/:code`).
+ *
+ * Previews an invite code and completes local, Plex, Jellyfin, or OIDC sign-up/linking,
+ * adopting the resulting session via `useAuthStore` and initializing `useShellStore`.
+ * Public route (`meta.public`, no AppShell chrome).
+ */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import {

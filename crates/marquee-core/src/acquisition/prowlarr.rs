@@ -1,3 +1,10 @@
+//! Prowlarr configuration persistence, connection testing, and one-way indexer/client sync.
+//!
+//! Owns `get_prowlarr_config`, `save_prowlarr_config`, `test_prowlarr_connection`, and
+//! `sync_prowlarr` on `AcquisitionService`. Does *not* own Prowlarr HTTP wire calls
+//! (`marquee-integrations::indexers`) or scheduled job wrapping (`acquisition::cdh::jobs`).
+//! Invariants: requires an explicit `api_key` when changing origin (anti-credential-exfiltration) and redacts URLs in errors.
+
 use std::collections::HashMap;
 
 use chrono::Utc;

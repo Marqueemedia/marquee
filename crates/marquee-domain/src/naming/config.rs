@@ -1,3 +1,10 @@
+//! Naming template configuration, presets, context inputs, and token reference metadata.
+//!
+//! Owns `MediaManagementConfig` (with `preset_trash`, `preset_plex`, `preset_jellyfin`),
+//! `ColonReplacement`, `MultiEpisodeStyle`, `NamingContext`, `NamingPreviewSet`, and `token_reference`.
+//! Does *not* own template expansion (`template.rs`), sanitization (`sanitize.rs`), or persistence (`marquee-core`).
+//! Invariant: `Default` matches `preset_trash()` and keeps `read_only_mode` explicit for safe-mode guards.
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

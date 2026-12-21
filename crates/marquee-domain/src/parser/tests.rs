@@ -1,3 +1,10 @@
+//! Unit test suite for the `marquee-domain::parser` release and filename parser.
+//!
+//! Covers editions, false-positive title guards, season packs vs. single episodes, years/CRC32,
+//! anime batches, target language/edition matching, and release groups. Does *not* contain
+//! production parser logic (`parser/{mod,episodes,metadata,release_group,title,target_match}.rs`).
+//! Invariant: pure deterministic tests with zero external I/O or global state.
+
 use std::path::Path;
 
 use super::*;

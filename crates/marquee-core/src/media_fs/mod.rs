@@ -1,3 +1,10 @@
+//! Shared media filesystem utilities, media-management config, and hygiene policy persistence.
+//!
+//! Owns `CONFIG_KEY_MEDIA_MANAGEMENT` / `CONFIG_KEY_HYGIENE_POLICY` load/save helpers,
+//! `MARQUEE_READ_ONLY` safe-mode detection, `hash_dedup_key`, and re-exports from `paths`,
+//! `transfer`, and `metadata`. Does *not* own DB catalog rows (`importer/`, `scanner/`).
+//! Invariants: validates octal chmod modes and recycle-bin path safety before persisting config.
+
 use std::path::Path;
 
 use marquee_domain::hygiene::HygienePolicy;

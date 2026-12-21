@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Initial instance onboarding and guided setup wizard view (`/setup`).
+ *
+ * Uses `useAuthStore`, `useShellStore`, and `useMetadataSettingsForm` to create the first
+ * Admin account and optionally configure metadata providers, libraries, download clients,
+ * indexers, and media servers. Public before initialization; re-entry requires `system.settings`.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Loader2 } from 'lucide-vue-next';

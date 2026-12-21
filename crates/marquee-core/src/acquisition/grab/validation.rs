@@ -1,3 +1,10 @@
+//! Grab validation, tag-based client/delay-profile selection, claim keys, and URL/SSRF checks.
+//!
+//! Owns `select_download_client_by_tags`, `select_delay_profile`, `compute_delay_minutes`,
+//! `build_claim_keys`, target/episode ownership validation, and grab URL/DNS guards.
+//! Does *not* perform HTTP downloads or DB writes (`acquisition::grab`, `acquisition::grab::delayed`).
+//! Invariants: rejects cloud metadata SSRF targets and verifies all `episode_ids` belong to the target's `media_item`.
+
 use std::collections::{BTreeSet, HashMap};
 
 use marquee_db::entities::{download_clients, episodes, media_items, version_targets};

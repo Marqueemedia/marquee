@@ -1,3 +1,9 @@
+//! Unit and integration tests for Completed Download Handling (CDH) poll cycles.
+//!
+//! Owns tests covering stall/slow hygiene classification, vanish-grace matching, import execution,
+//! outbox emissions, and state transitions across `acquisition::cdh`. Does *not* contain production code.
+//! Invariant: compiled only under `#[cfg(test)]` using isolated `AppRuntime` and `wiremock` servers.
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};

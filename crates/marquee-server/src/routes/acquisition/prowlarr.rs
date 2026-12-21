@@ -1,3 +1,9 @@
+//! Prowlarr sync configuration, connectivity test, and manual sync HTTP routes (`/indexers/prowlarr/*`).
+//!
+//! Delegates config persistence, connection tests, and deduplicated background sync jobs to
+//! `marquee-core::acquisition` and `marquee-core::jobs`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and redact API keys in logs.
+
 use std::fmt;
 use std::sync::Arc;
 

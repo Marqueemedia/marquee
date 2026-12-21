@@ -1,3 +1,9 @@
+/**
+ * Composable for multi-select batch selection state inside `LibraryView.vue`.
+ *
+ * Tracks selected `version_target_id` sets, enforces single-library eligibility for mass-edit
+ * actions, prunes disappeared targets after reloads, and refreshes after bulk removals.
+ */
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import type { BrowseTargetCardResponse, LibraryResponse } from '@/api/libraries';
 

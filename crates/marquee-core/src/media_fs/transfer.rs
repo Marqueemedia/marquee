@@ -1,3 +1,9 @@
+//! Atomic file transfer, hardlink/reflink/copy/move execution, and recycle-bin operations.
+//!
+//! Owns `atomic_transfer_file`, `move_to_recycle_bin`, `cleanup_expired_recycle_bin`, and
+//! `prune_empty_dirs_up_to`. Does *not* own path confinement rules (`media_fs::paths`) or DB updates.
+//! Invariants: refuses symlinks/non-regular files, handles `EXDEV`/`ENAMETOOLONG` (eCryptfs) and SMB lock retries.
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

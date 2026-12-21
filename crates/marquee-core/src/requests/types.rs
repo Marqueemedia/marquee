@@ -1,3 +1,10 @@
+//! Settings, quota, policy, request-option, and workflow DTOs for the `requests` sidecar.
+//!
+//! Owns `RequestSettings`, `UserQuotaStatus`, `RoleRequestPolicyView`, `UserRequestPolicyView`,
+//! `RequestOptionsView`, `MediaRequestView`, and request create/approve/decline inputs. Does *not*
+//! own policy evaluation (`requests::policy`) or persistence (`requests::service`).
+//! Invariants: quota defaults align with `marquee_domain::DEFAULT_QUOTA_WINDOW_DAYS`.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     DEFAULT_QUOTA_WINDOW_DAYS, LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId,

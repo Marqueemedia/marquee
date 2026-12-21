@@ -1,3 +1,8 @@
+//! Quality tier catalog, anime presets, and size-limit definition HTTP routes (`/quality/tiers`, `/quality/definitions/*`).
+//!
+//! Delegates tier metadata, size-limit updates, and preset resets to `marquee-core::quality`.
+//! Invariants: read endpoints require `library.view`; definition updates and preset resets require `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{

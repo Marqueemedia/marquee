@@ -1,3 +1,9 @@
+//! Multi-library routing settings, rules, evaluation, and reconciliation HTTP routes (`/routing/*`).
+//!
+//! Delegates version definitions, routing rule CRUD/reordering, dry-run evaluation, and reconcile
+//! preview/apply jobs to `marquee-core::routing` and `marquee-core::jobs`.
+//! Invariants: settings and rules require `system.settings`; evaluate/reconcile require `library.manage` (and `library.delete` for destructive reconcile actions).
+
 use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 

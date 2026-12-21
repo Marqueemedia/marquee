@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Indexers and release-filtering settings view (`/settings/indexers`).
+ *
+ * Coordinates Indexers, Prowlarr Sync, Release Profiles, Delay Profiles, and Search Automation
+ * tabs along with indexer and delay-profile form modals. Route requires `system.settings`.
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

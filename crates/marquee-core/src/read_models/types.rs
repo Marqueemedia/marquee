@@ -1,3 +1,10 @@
+//! Read-only query filters and view DTOs shared across `ReadModelService` projections.
+//!
+//! Owns structs/enums for dashboard summaries, virtual library rules, library browse queries/facets,
+//! wanted pages, calendar entries, people credits, discover shelves, and media lookup results.
+//! Does *not* own query execution (`read_models::{browse,calendar,dashboard,discover,lookup,people,wanted}`).
+//! Invariants: pure serializable projection types with zero DB or write-side side effects.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     ActivityEventType, ActivityHistoryId, EpisodeId, GenreId, ImportListId, LibraryId, MediaItemId,

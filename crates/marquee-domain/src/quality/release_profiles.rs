@@ -1,3 +1,10 @@
+//! Sonarr-style release-profile required/ignored term parsing, validation, and evaluation.
+//!
+//! Owns `ReleaseProfileRule`, `RegexFlags`, `normalize_terms`, `validate_term`, `parse_regex_literal`,
+//! `term_matches`, and `evaluate_release_profiles`. Does *not* own custom-format scoring
+//! (`scorer.rs`) or DB persistence (`marquee-core::quality`).
+//! Invariant: enforces indexer and tag scoping and compiles `/pattern/[flags]` terms through `CompiledPattern` bounds.
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

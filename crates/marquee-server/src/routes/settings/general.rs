@@ -1,3 +1,10 @@
+//! General settings and reverse-proxy diagnostics HTTP routes (`/settings/general*`).
+//!
+//! Delegates persistence to `marquee-core::settings` and coordinates serialized runtime reloads of
+//! `ProxyConfigHandle` and active tracing log levels.
+//! Invariants: requires `system.settings`; changing security fields (`trusted_proxies`, `public_url`,
+//! `frame_ancestors`) requires an interactive Admin session with `system.users` and invalidates Forward-Auth streams on trust changes.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

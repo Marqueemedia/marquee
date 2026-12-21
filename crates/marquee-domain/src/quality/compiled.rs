@@ -1,3 +1,10 @@
+//! Pre-compiled custom-format and release-profile regex rulesets with ReDoS safety limits.
+//!
+//! Owns `CompiledRuleset`, `CompiledCustomFormat`, `CompiledCondition`, `CompiledPattern`,
+//! `ConditionKind`, and `CompileWarning`. Does *not* evaluate releases against profiles
+//! (`conditions.rs`, `scorer.rs`) or fetch external guide rules (`marquee-integrations`).
+//! Invariants: linear-time `regex` DFA first, bounded `fancy-regex` fallback (25k backtracks), 4 KiB pattern cap, and fail-closed on `Invalid`.
+
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;

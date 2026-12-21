@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Full-page unified search view across local libraries, TMDB movies/TV, and people (`/search`).
+ *
+ * Uses `useAuthStore` to render tabbed search results and launch `AddMediaModal` or
+ * `RequestMediaModal` for external matches.
+ * Route requires `library.view`; adding requires `library.manage`, requesting requires `canCreateRequests`.
+ */
 import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { Film, Loader2, Plus, Search, Tv, User, X } from 'lucide-vue-next';

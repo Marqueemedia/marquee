@@ -1,3 +1,9 @@
+//! Delay profile CRUD HTTP routes (`/quality/delay-profiles/*`).
+//!
+//! Owns delay profile DTOs and tag bounds while delegating protocol/delay rule persistence to
+//! `marquee-core::quality` and auditing deletions.
+//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{

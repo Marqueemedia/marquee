@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Media management settings view for naming, importing safety, bulk organize, and exclusions (`/settings/media-management`).
+ *
+ * Uses `useAuthStore` (refreshing Read-Only Safe Mode state on save) and `useJobsStore`
+ * across Naming Templates, Importing & Safety, Bulk Organize, and Import Exclusions tabs.
+ * Route requires `system.settings`.
+ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

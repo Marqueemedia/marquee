@@ -1,3 +1,9 @@
+/**
+ * Composable for subscribing to typed `/api/v1/events` SSE domain events with automatic cleanup.
+ *
+ * Registers handlers on `useShellStore().onEvent` and unsubscribes on `onScopeDispose` when
+ * invoked inside an active Vue component or effect scope.
+ */
 import { getCurrentScope, onScopeDispose } from 'vue';
 import type { SseEventName, SseHandler } from '@/api/events';
 import { useShellStore } from '@/stores/shell';

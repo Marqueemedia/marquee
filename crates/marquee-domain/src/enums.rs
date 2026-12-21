@@ -1,3 +1,10 @@
+//! Canonical closed domain enums serialized across DB columns, `/api/v1/*`, and OpenAPI schemas.
+//!
+//! Owns `MediaType`, `VirtualMediaType`, `SeriesType`, `EpisodeOrdering`, `MinimumAvailability`,
+//! `MonitorPreset`, `ScanProfileMode`, `ScanLabelMode`, `SourceKind`, `ExternalIdProvider`,
+//! `ProfileMode`, and related string-backed enums. Does *not* own RBAC enums (`permissions.rs`)
+//! or download states (`download_state.rs`). Invariant: case-insensitive `FromStr` + snake_case `serde`/`utoipa` parity.
+
 use std::fmt;
 use std::str::FromStr;
 

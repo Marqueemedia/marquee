@@ -1,3 +1,10 @@
+//! Top-level Axum router assembly, OpenAPI 3.1 aggregation, and global middleware stack.
+//!
+//! Mounts `/healthz`, `/api/docs`, `/api/v1/*`, Arr v3 compatibility bridges (`/api/v3`, `/radarr`,
+//! `/sonarr`, `/arr/library/{library_id}`), and embedded SPA assets under optional `PUBLIC_URL` subpaths.
+//! Invariants: enforces request-ID propagation, concurrency load shedding, CSRF guards on `/api/v1/*`,
+//! security headers, and mounts SSE outside the 120s HTTP request timeout layer.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

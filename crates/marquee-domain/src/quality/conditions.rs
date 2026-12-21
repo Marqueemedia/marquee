@@ -1,3 +1,10 @@
+//! Custom-format condition evaluator implementing Radarr/Sonarr v3 required/optional group semantics.
+//!
+//! Owns `matches_custom_format`, `matches_custom_format_with_context`, `normalize_language_code_or_name`,
+//! and individual specification matchers (title, group, resolution, source, HDR, codecs, size, flags).
+//! Does *not* own regex compilation (`compiled.rs`) or overall profile scoring (`scorer.rs`).
+//! Invariant: required conditions AND together; optional conditions OR within a type and AND across types; malformed specs fail closed even when negated.
+
 use crate::parser::ParsedRelease;
 
 use super::compiled::{CompiledCondition, CompiledCustomFormat, ConditionKind};

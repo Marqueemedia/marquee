@@ -17,9 +17,9 @@ marquee-domain ──▶ marquee-db ──────────────�
 ```
 
 - **`marquee-domain`:** Pure Rust types, typed ID newtypes, enums, release parser, quality scorer, naming templates, hygiene checks, and download state machines. **Zero** `sqlx`/`sea-orm`, **zero** `axum`, **zero** `tokio`, **zero** HTTP clients.
-- **`marquee-db`:** Squashed v2 migrations, SeaORM entities, `DbPools` (SQLite R/W split + PostgreSQL), SQL repositories, and atomic rollup maintenance.
-- **`marquee-integrations`:** Trait definitions (`DownloadClient`, `IndexerClient`, `MetadataProvider`, `MediaServerClient`, `NotificationChannel`), adapters, and `HttpResilience` (rate limits, retries, circuit breakers, persistent ETag cache). **No** direct DB table ownership for core domain entities.
-- **`marquee-core`:** Application services (`AuthService`, `ConfigStore`, `LibraryService`, `CatalogService`, `TargetService`, `TagService`, `QualityService`, `ScannerService`, `ImportService`, `AcquisitionService`, `IntegrationService`, `JobEngine`, `OutboxDispatcher`, `HealthService`). Single source of truth for all business rules and transactions.
+- **`marquee-db`:** Squashed & incremental v2 migrations, SeaORM entities, `DbPools` (SQLite R/W split + PostgreSQL), `PgLockExt` / `acquire_tx_advisory_lock_key` dialect helpers, SQL pagination, and atomic rollup maintenance.
+- **`marquee-integrations`:** Pluggable target traits & adapters (`DownloadClient`, `IndexerClient`, `MediaServerClient`, `NotificationChannel`, `ImportListProvider`, `AuthProvider`), metadata/quality-sync clients, `ffprobe` wrapper, and `HttpResilience` (rate limits, retries, circuit breakers, persistent ETag cache). **No** direct DB table ownership for core domain entities.
+- **`marquee-core`:** Application services (`AuthService`, `ConfigStore`, `LibraryService`, `CatalogService`, `TargetService`, `TagService`, `QualityService`, `ScannerService`, `ImportService`, `AcquisitionService`, `IntegrationService`, `JobEngine`, `OutboxDispatcher`, `HealthService`, read-only `ReadModelService`), plus `bootstrap` (initial roles/defaults/`ALL_JOB_SPECS` schedules) and `http_cache`. Single source of truth for all business rules and transactions.
 - **`marquee-arr-v3`:** Pure DTO compatibility bridge (`/api/v3/*`, `/radarr/api/v3/*`, `/sonarr/api/v3/*`, `/arr/library/{library_id}/api/v3/*`) delegating exclusively to `marquee-core` services. **Never** query SeaORM directly from `marquee-arr-v3`.
 - **`marquee-server`:** Thin binary entry point, CLI, Axum `/api/v1/*` handlers, `utoipa` OpenAPI 3.1 generation, SSE stream, security middleware, and embedded `ui/dist/`.
 
@@ -70,12 +70,13 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
 3. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
    - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
    - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
-4. **Workspace Skills & Master Architecture Docs:**
+4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
+   - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, and architectural guard test map.
    - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), and `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs).
-   - Reference [`docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md`](./docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md), [`docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md`](./docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md), [`docs/IAM_AND_IDENTITY_ARCHITECTURE.md`](./docs/IAM_AND_IDENTITY_ARCHITECTURE.md), and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md).
-5. **File/Module Headers (Required on All New & Refactored Files):**
-   - **Rust:** Start every module (`mod.rs` and feature files) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks).
-   - **TypeScript / Vue:** Add a concise top-of-file `/** ... */` JSDoc block on composables, helpers, and views/components describing its role, state ownership, and key props/RBAC expectations.
+   - Reference [`docs/V2_DESIGN.md`](./docs/V2_DESIGN.md) (system architecture & 82-table schema overview) and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) (external API endpoints & **Never Use** rules).
+5. **File/Module Headers (Required & CI-Enforced):**
+   - **Rust:** Start every non-generated module (`crates/*/src/**/*.rs`, excluding `entities/` and `migration/`) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks). Enforced by `crates/marquee-core/tests/sidecar_boundaries.rs`.
+   - **TypeScript / Vue:** Add a concise top-of-file `/** ... */` JSDoc block on `ui/src/{api,stores,lib,composables,views}/` and reusable components describing role, state ownership, and key props/RBAC expectations.
 6. **Public Contract Docs (`///`):**
    - Document public types/enums in `marquee-domain`, trait contracts and adapter quirks in `marquee-integrations`, and primary service/orchestrator entry points in `marquee-core`—focusing on **invariants, side effects (outbox/events/jobs), and error conditions** rather than restating function names.
    - Skip redundant prose comments on mechanical SeaORM entity fields or self-explanatory `utoipa` DTO structs.
@@ -85,6 +86,33 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
 
 ---
 
-## 4. Git & Remote Policy
+## 4. Fast Verification Cheatsheet
+
+```bash
+# Fast local Rust inner loop (cargo-nextest, 15s slow-timeout)
+cargo nextest run -P fast --build-jobs 2 -p marquee-core -E 'test(foo)'
+
+# Full workspace CI test suite (SQLite + boundary/header/RBAC/OpenAPI guards)
+cargo nextest run -P ci --build-jobs 2 --workspace
+
+# Optional heavy 3,000-movie + 50-show scale soak benchmark (ignored by default)
+cargo nextest run -P soak --run-ignored only
+
+# PostgreSQL 17 dual-DB parity (when TEST_POSTGRES_URL is set)
+cargo nextest run -P ci -p marquee-db -p marquee-core -p marquee-server
+
+# Lint, rustdoc & supply-chain checks
+cargo clippy -j 2 --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc -j 2 --workspace --no-deps
+cargo deny check
+
+# Regenerate OpenAPI & TypeScript schema after /api/v1/* DTO or route changes
+cargo run -p marquee-server -- openapi --output ui/openapi.json
+cd ui && npm run api:gen && npm run build && npm run i18n:check && npm test
+```
+
+---
+
+## 5. Git & Remote Policy
 
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.

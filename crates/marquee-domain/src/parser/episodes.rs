@@ -1,3 +1,10 @@
+//! Season, episode, multi-episode, daily air-date, and anime batch/range token extractors.
+//!
+//! Owns `extract_season_from_folder`, `extract_bare_episode_number`, and internal `SxxExx`,
+//! `NxNN`, season-pack, air-date, and fansub episode parsers used by `parser/mod.rs`. Does *not*
+//! own codec/quality metadata (`metadata.rs`) or title cleanup (`title.rs`).
+//! Invariant: disambiguates product/year tokens (e.g. `S24 2024`) from TV seasons without false positives.
+
 use std::borrow::Cow;
 
 use super::metadata::{TECH_TOKENS, extract_crc32, find_first_technical_token};

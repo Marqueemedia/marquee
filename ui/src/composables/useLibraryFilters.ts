@@ -1,3 +1,9 @@
+/**
+ * Composable for library browse filters, sorting, view mode, and bidirectional URL query sync.
+ *
+ * Persists view mode, density, and A-Z scrubber visibility in storage, debounces search and year
+ * range inputs, and keeps filter state synchronized with Vue Router query parameters without loops.
+ */
 import { computed, nextTick, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useDebounceFn, useStorage } from '@vueuse/core';

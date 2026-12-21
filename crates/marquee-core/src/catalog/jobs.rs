@@ -1,3 +1,9 @@
+//! Background job handlers for periodic metadata refresh and monitored collection sync.
+//!
+//! Owns `MetadataRefreshJobHandler`, `CollectionSyncJobHandler`, and `movie_meets_minimum_availability`.
+//! Does *not* own single-item refresh logic (`catalog::refresh`) or dataset syncs (`catalog::sync_jobs`).
+//! Invariants: uses portable SQLite/PostgreSQL priority ordering and runs external TMDB calls outside DB write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;

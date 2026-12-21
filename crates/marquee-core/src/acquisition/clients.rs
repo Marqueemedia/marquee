@@ -1,3 +1,10 @@
+//! Download client and remote path mapping CRUD, secret encryption, and connection testing.
+//!
+//! Owns `download_clients`, `download_client_tags`, and `remote_path_mappings` persistence and
+//! client adapter construction on `AcquisitionService`. Does *not* own wire adapters
+//! (`marquee-integrations::downloads`) or queue polling (`acquisition::cdh`).
+//! Invariants: encrypts secrets with per-row AAD, enforces same-origin on credential reuse, and runs HTTP tests outside write TXs.
+
 use marquee_db::PgLockExt;
 use std::collections::HashMap;
 

@@ -1,3 +1,9 @@
+/**
+ * Composable for operational actions and routing suggestions on `MediaDetailView.vue`.
+ *
+ * Owns automatic search, metadata refresh, rescan, target monitoring/routing pin actions,
+ * delayed grab controls, queue removal confirmation state, and inline status banners/toasts.
+ */
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import {
   automaticSearch,

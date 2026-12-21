@@ -1,3 +1,9 @@
+//! Built-in self-contained API explorer served at `/api/docs`.
+//!
+//! Serves static HTML, CSS, and JavaScript assets that render `/api/v1/openapi.json` without
+//! external CDN dependencies. Requests sent from the explorer attach `X-Requested-With: Marquee`
+//! and optional `X-Api-Key` headers to comply with the server's CSRF and auth middleware.
+
 use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Redirect},

@@ -1,3 +1,9 @@
+/**
+ * Theme preset definitions, corner-radius tokens, DOM application, and `localStorage` persistence.
+ *
+ * Owns the built-in color palettes, system dark-mode resolution, and strict normalization of saved
+ * appearance preferences before applying `data-theme` / `data-radius` attributes to `documentElement`.
+ */
 export type ThemePresetId =
   | 'neutral'
   | 'amber'

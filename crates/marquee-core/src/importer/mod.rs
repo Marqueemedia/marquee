@@ -1,3 +1,10 @@
+//! Media file importer, rename/organize engine, and recycle-bin management (`ImportService`).
+//!
+//! Owns `ImportService`, request/report DTOs, job constants, and submodule wiring for
+//! `import_flow`, `organize`, `relocation`, `scan`, `transfer`, `naming`, `jobs`, and `cross_seed`.
+//! Does *not* own download-client polling (`acquisition::cdh`) or low-level FS primitives (`media_fs/`).
+//! Invariants: serializes per-target mutations via `TargetLockRegistry` and notifies sidecars via `TargetLifecycleHook`.
+
 mod cross_seed;
 mod import_flow;
 mod jobs;

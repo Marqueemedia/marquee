@@ -1,3 +1,9 @@
+//! Unmatched media resolution, metadata refresh, and file-episode assignment HTTP routes (`/library/unmatched*`, `/media/{id}/rematch`, `/files/{id}/assign-episodes`).
+//!
+//! Delegates unmatched item/file queries, TMDB metadata refreshes, rematch/merge flows, and manual
+//! episode assignments to `marquee-core::catalog`.
+//! Invariants: read endpoints require `library.view`; refresh, rematch, and assign endpoints require `library.manage`.
+
 use std::sync::Arc;
 
 use axum::{

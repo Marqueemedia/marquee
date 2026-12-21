@@ -1,3 +1,10 @@
+//! Media server and notification channel HTTP routes (`/media-servers/*`, `/notifications/*`).
+//!
+//! Delegates CRUD, connectivity tests, Plex PIN auth flow, and library refresh triggers to
+//! `marquee-core::media_servers` and `marquee-core::notifications`.
+//! Invariants: configuration/test endpoints require `system.settings`; refreshes require `library.manage`;
+//! Plex PIN creation/polling require an interactive `SessionUser` with `system.settings`.
+
 use std::fmt;
 use std::sync::Arc;
 

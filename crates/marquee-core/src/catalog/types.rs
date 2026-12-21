@@ -1,3 +1,10 @@
+//! Data transfer views, filter inputs, and monitor-preset evaluation for `CatalogService`.
+//!
+//! Owns catalog summary/detail DTOs, collection/episode/unmatched view types, upsert inputs,
+//! and `evaluate_monitor_preset`. Does *not* own DB queries (`catalog::media_queries`,
+//! `catalog::episodes`, `catalog::collections`) or input sanitization (`catalog::validation`).
+//! Invariant: pure serializable types and deterministic helpers with zero DB or network I/O.
+
 use chrono::{DateTime, NaiveDate, Utc};
 use marquee_domain::{
     AnimeMappingId, CollectionId, EpisodeId, EpisodeOrdering, ExternalIdProvider, GenreId,

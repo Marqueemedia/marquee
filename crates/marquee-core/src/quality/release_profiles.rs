@@ -1,3 +1,11 @@
+//! Release profile CRUD (required/ignored terms, indexer/tag scoping) and domain mapping.
+//!
+//! Owns `list_release_profiles`, `get_release_profile`, `create_release_profile`,
+//! `update_release_profile`, and `delete_release_profile` over `release_profiles` and
+//! `release_profile_tags`. Does *not* own tag deletion guards (`tags`) or rule matching (`marquee_domain`).
+//! Invariants: mutations verify referenced tags/indexers inside `write_tx` and invalidate the
+//! compiled ruleset cache after commit.
+
 use std::collections::HashMap;
 
 use chrono::Utc;

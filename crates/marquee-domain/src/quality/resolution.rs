@@ -1,3 +1,10 @@
+//! Canonical quality-tier resolution from parsed releases and external Arr/TRaSH quality names.
+//!
+//! Owns `resolve_quality_name` and `normalize_external_quality`, mapping parsed resolution,
+//! source, and modifier fields onto `CANONICAL_QUALITIES` names. Does *not* own tier ordering
+//! or group ranks (`types.rs`) or Arr numeric ID mapping (`marquee-arr-v3::quality`).
+//! Invariant: always resolves to a canonical tier name (never empty) with deterministic fallbacks.
+
 use crate::parser::ParsedRelease;
 
 /// Map a parsed release into its canonical quality tier name (e.g. `Remux-2160p`, `WEBDL-1080p`, `SD`).

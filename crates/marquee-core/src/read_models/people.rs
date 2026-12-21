@@ -1,3 +1,10 @@
+//! Strictly read-only (`ReadDb`) people search, local library cast/crew listings, and person detail views.
+//!
+//! Owns `ReadModelService::search_people`, person credit/filmography hydration, and local-plus-TMDB
+//! cross-referencing. Does *not* own syncing `people` / `media_item_credits` rows (`catalog`).
+//! Invariants: zero DB writes; remote TMDB person lookups are cached in instance-owned Moka caches
+//! and redact URLs in warning logs.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 

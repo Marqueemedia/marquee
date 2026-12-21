@@ -33,7 +33,7 @@
 | **Download Client** | Deluge Web JSON-RPC | https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html | `marquee-integrations/src/downloads/deluge.rs` | `_session_id` cache (20m) + 1× auth/daemon reconnect retry | Auto-reconnects via `web.connected`/`web.connect` on restarted `deluged` (**done in Step 4**) |
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
 | **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth (**done in Step 3**) |
-| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/settings/mod.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**); configurable `allow_insecure_tls` optional future enhancement |
+| **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**) & outbox handler moved out of `settings/` into `importer/cross_seed.rs`; configurable `allow_insecure_tls` optional future enhancement |
 
 ---
 
@@ -527,7 +527,7 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 
 ### 7.2 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api
-- **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/settings/mod.rs`
+- **Code Locations:** `crates/marquee-integrations/src/cross_seed.rs`, `crates/marquee-core/src/importer/cross_seed.rs`
 - **Current Usage:** `POST <cross_seed_webhook_url>` (10s timeout, optional `X-Api-Key` header), JSON `{"path": "...", "infoHash"?: "..."}` via `CrossSeedOutboxHandler` delegating to `send_cross_seed_webhook`.
 - **Known Gaps:** Hardcodes `allow_insecure_tls = false`.
 - **Possible Future Usage:** `POST /api/announce` or `POST /api/webhook` with `includeSingleEpisodes` / `includeNonVideos` options if needed; configurable `allow_insecure_tls`.
@@ -543,12 +543,12 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
    - **Plex:** Single persisted `auth.plex_client_id` shared across PMS & external auth, unified `PlexTvClient`, `MediaServerEvent::Delete` parent-dir refresh, `machineIdentifier` persistence, `/identity` 401/403 probe, `includeIPv6=1`, local HTTPS ranking, surfaced `/api/users` & `/api/v2/home/users` logs.
    - **OIDC (`auth_providers/oidc.rs`):** 15m discovery TTL cache, `client_secret_basic` + `client_secret_post`, safe `id_token` fallback on transient `userinfo` errors.
    - **Notifications & Import Lists:** Per-target modular frameworks (`notifications/{discord,ntfy,gotify,pushover,telegram,webhook}.rs`, `lists/mdblist.rs`), ntfy Basic Auth, Telegram `{"ok": false}` inspection, MDBList post-filter pagination offset fix, and zero `reqwest` dependency in `marquee-core`.
-2. **Remaining P0/P1 (Tracked for Step 4):**
-   - **MDBList (`metadata/mdblist.rs`):** Switch `self.http.build()` → `get_or_build_no_redirects()`, unify `unified=1`.
-   - **IMDb (`metadata/imdb.rs`):** Replace `factory.build()` auto-redirects with manual SSRF-safe redirects.
-   - **Plex Watchlist (`plex/watchlist.rs` & `plex_sync.rs`):** Detect truncation (>2,000 items) and skip pruning when truncated.
-   - **Deluge / qBittorrent / Prowlarr / GitHub Quality Sync:** `deluge` reconnect on restarted daemon, `qbittorrent` share-limit axis preservation + `sort`, `prowlarr` decoupled `/downloadclient` errors, GitHub `403` rate-limit short-circuit.
-3. **P2 — Performance & Forward Compatibility:**
-   - **Transmission 4.1+:** Add `X-Transmission-Rpc-Version` detection and JSON-RPC 2.0 (`snake_case`) support.
+2. **Completed in Step 4:**
+   - **MDBList (`metadata/mdblist.rs`):** Switched `self.http.build()` → `get_or_build_no_redirects()`, unified `unified=1`.
+   - **IMDb (`metadata/imdb.rs`):** Replaced `factory.build()` auto-redirects with manual SSRF-safe redirects.
+   - **Plex Watchlist (`plex/watchlist.rs` & `plex_sync.rs`):** Detects truncation (>2,000 items) and skips pruning when truncated.
+   - **Deluge / qBittorrent / Prowlarr / GitHub Quality Sync / Anime:** `deluge` reconnect on restarted daemon, `qbittorrent` share-limit axis preservation + `sort=added_on`, `prowlarr` decoupled `/downloadclient` errors, GitHub `403`/`429` rate-limit short-circuit + `bad_groups` ETag `304`, AniList/TheXEM split + 15m TTL caches, and `Transmission` `X-Transmission-Rpc-Version` detection.
+3. **Remaining P2 — Performance & Forward Compatibility:**
+   - **Transmission 4.1+:** Add full JSON-RPC 2.0 (`snake_case`) request/response mode when Transmission drops legacy RPC.
    - **Plex:** Coalesce bursty partial scans; test `includeGuids=1` / batched `/library/metadata/{k1},{k2}` on Discover.
-   - **MDBList / GitHub / Anime:** Adopt MDBList batch `/tmdb/...` lookup, GitHub `/git/trees?recursive=1`, and TTL caches for AniList/TheXEM.
+   - **MDBList / GitHub:** Adopt MDBList batch `/tmdb/...` lookup and GitHub `/git/trees?recursive=1` for faster syncs.

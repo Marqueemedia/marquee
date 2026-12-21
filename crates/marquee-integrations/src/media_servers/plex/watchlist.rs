@@ -1,3 +1,10 @@
+//! Plex Discover Watchlist API client (`discover.provider.plex.tv`) with paginated GUID parsing.
+//!
+//! Owns `PlexWatchlistClient`, `PlexWatchlistFetchResult`, `PlexWatchlistEntry`, `PlexWatchlistGuids`,
+//! `PlexWatchlistError`, and `parse_plex_guid_strings`. Does *not* own Plex Media Server library
+//! refreshes (`media_servers/plex/mod.rs`), OAuth PINs (`cloud.rs`), or sync state (`marquee-core::watchlist`).
+//! Invariants: rate-limited via `HttpResilience`, SSRF-checked no-redirect HTTP, and flags `truncated` at page cap so callers skip pruning.
+
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};

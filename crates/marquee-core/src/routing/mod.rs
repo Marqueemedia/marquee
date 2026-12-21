@@ -1,3 +1,11 @@
+//! Library routing engine service (`RoutingService`), version placement settings, and reconcile jobs.
+//!
+//! Owns `RoutingService`, `CONFIG_KEY_VERSIONS_SETTINGS`, `JOB_ROUTING_RECONCILE_APPLY`, and
+//! submodule re-exports (`rules`, `evaluate`, `jobs`, `types`). Does *not* own pure rule matching
+//! (`marquee_domain::routing`) or on-disk target moves (`targets::relocation`).
+//! Invariants: evaluation and reconcile previews are strictly `ReadDb`; actual moves delegate to
+//! `TargetService::move_target` via async `DiskIo` jobs.
+
 use marquee_db::DbPools;
 
 use crate::config_store::ConfigStore;

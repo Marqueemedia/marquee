@@ -1,3 +1,11 @@
+//! Global tag registry (`TagService`), name normalization, and cross-resource usage accounting.
+//!
+//! Owns tag CRUD (`tags`), usage aggregation across libraries, targets, indexers, clients,
+//! profiles, routing rules, and import lists, and `TagSummary::has_admin_usages`. Does *not* own
+//! per-resource tag assignment (owned by each resource's service).
+//! Invariants: `rename_for_actor` and `delete_for_actor` enforce `system.settings` inside
+//! `write_tx` (zero TOCTOU), guard sole-tag enabled release profiles, and disable emptied rules.
+
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};

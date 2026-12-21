@@ -1,3 +1,9 @@
+//! Interactive release scoring and draft quality profile simulation HTTP routes (`/quality/evaluate`, `/quality/simulate`).
+//!
+//! Validates bounded release titles, indexer flags, and draft profile inputs, delegating evaluation
+//! and simulation runs to `marquee-core::quality` without mutating persisted state.
+//! Invariants: requires `AuthUser` with `library.view`.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

@@ -1,3 +1,10 @@
+//! Persistent background job handler for scheduled and on-demand import list syncs.
+//!
+//! Owns `ImportListSyncJobHandler`, dispatching `import_list_sync` (single list) and
+//! `import_list_sync_all` (due lists) to `ImportListService`. Does *not* own sync matching
+//! or remote fetching (`import_lists::sync`).
+//! Invariant: forwards `ctx.cancel` for graceful job cancellation.
+
 use async_trait::async_trait;
 use marquee_domain::ImportListId;
 use serde_json::{Value, json};

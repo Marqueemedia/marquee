@@ -1,3 +1,11 @@
+//! Version-target monitor preset application and per-episode monitoring toggles.
+//!
+//! Owns `TargetService::apply_monitor_preset`, `TargetService::set_episode_monitoring`, and
+//! `apply_monitor_preset_to_episodes_in_tx` over `version_targets` and `version_target_episodes`.
+//! Does *not* own pure preset evaluation rules (`catalog::evaluate_monitor_preset`).
+//! Invariants: backfills missing `version_target_episodes` rows as unmonitored before toggling,
+//! recomputes target rollups inside `write_tx`, and publishes `DomainEvent::MediaUpdated` post-commit.
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 

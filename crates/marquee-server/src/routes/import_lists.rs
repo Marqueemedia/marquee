@@ -1,3 +1,9 @@
+//! External import list HTTP routes (`/import-lists/*`).
+//!
+//! Owns DTO mapping, provider testing, MDBList browsing, and manual/bulk sync triggers while
+//! delegating all list persistence and sync orchestration to `marquee-core::import_lists`.
+//! Invariants: every endpoint requires `AuthUser` with `system.settings` and records audit events on CRUD.
+
 use std::fmt;
 use std::sync::Arc;
 

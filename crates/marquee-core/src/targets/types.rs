@@ -1,3 +1,10 @@
+//! DTOs, filters, and mutation inputs for version targets, media files, moves, and exclusions.
+//!
+//! Owns `VersionTargetSummary`, `VersionTargetDetail`, `MediaFileView`, `TargetEpisodeView`,
+//! `CreateVersionTargetInput`, `UpdateVersionTargetInput`, `MoveTargetRequest`/`MoveTargetResult`,
+//! `MoveCollisionAction`, and `ImportExclusionView`. Does *not* own persistence (`targets::*`).
+//! Invariants: double-option fields distinguish omitted updates from explicit `null` clears.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     EpisodeId, ImportExclusionId, LibraryId, MediaFileId, MediaItemId, MediaType,

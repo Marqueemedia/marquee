@@ -1,3 +1,11 @@
+//! Confined application log listing, tailing, level filtering, and redacted log downloads.
+//!
+//! Owns `LogFileView`, `LogTailView`, and `SystemService` log methods (`list_log_files`,
+//! `tail_logs`, `read_log_file_redacted`). Does *not* own tracing subscriber setup (`marquee-server`)
+//! or backup archive reading (`system::backups`).
+//! Invariants: all file access is confined to `log_dir` (rejecting symlinks/traversal), bounded in
+//! size, executed on `spawn_blocking`, and scrubbed via `redact_secrets_in_text`.
+
 use std::io::{Read, Seek, SeekFrom};
 
 use chrono::{DateTime, Utc};

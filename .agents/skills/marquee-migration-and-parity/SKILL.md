@@ -13,16 +13,19 @@ description: >-
 Use this runbook whenever touching `marquee-db`, migrations, `settings`/`ConfigStore`, `system/backups.rs`, or `jobs/`.
 
 ## Canonical References
-- Backbone & Parity Audit: [docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md](../../../docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md)
-- Architecture Direction: [docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md](../../../docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md)
+- Live Codebase Map: [docs/CODEBASE_MAP.md](../../../docs/CODEBASE_MAP.md)
+- System Architecture Blueprint: [docs/V2_DESIGN.md](../../../docs/V2_DESIGN.md)
 - SQLite Rebuild Helper: [crates/marquee-db/src/migration/sqlite_rebuild.rs](../../../crates/marquee-db/src/migration/sqlite_rebuild.rs)
+- Dialect Lock Helpers: [crates/marquee-db/src/pools.rs](../../../crates/marquee-db/src/pools.rs) (`PgLockExt`, `acquire_tx_advisory_lock_key`)
+- Seed & Default Schedules: [crates/marquee-core/src/bootstrap.rs](../../../crates/marquee-core/src/bootstrap.rs)
 
 ## Non-Negotiable Rules
 
 1. **Exact SQLite ↔ PostgreSQL Schema Parity:**
    - Every migration must work identically on **both** SQLite and PostgreSQL (`up` AND `down`).
    - When modifying `CHECK` constraints or columns on SQLite via `run_sqlite_table_rebuild`, **audit the original table migration(s) and recreate EVERY index, unique index, and foreign key** on the rebuilt table (missing index recreation causes silent SQLite/Postgres parity drift, as occurred with `idx_media_requests_target` in `m0016`).
-   - Keep `marquee-db` free of domain heuristics and application policy — pass policy structs from `marquee-core` instead of parsing raw `settings` JSON inside `marquee-db`.
+   - Keep `marquee-db` free of domain heuristics and application policy — pass policy structs from `marquee-core` instead of parsing raw `settings` JSON inside `marquee-db`, and put default seed rows/schedules in `marquee-core::bootstrap` (not `marquee-db`).
+   - Confine all SQLite/PostgreSQL dialect differences (such as `FOR UPDATE` / `pg_advisory_xact_lock`) inside `marquee-db` via `PgLockExt` and `acquire_tx_advisory_lock_key`.
 
 2. **Settings, `ConfigStore` & Backup Round-Trip Safety:**
    - **Never** write dynamic per-entity rows (e.g. `invite.target_plex.{id}`) into the global `settings` KV table — add proper typed columns or a dedicated table with proper foreign keys instead.
@@ -37,13 +40,13 @@ Use this runbook whenever touching `marquee-db`, migrations, `settings`/`ConfigS
 4. **Background Jobs & Shutdown Hygiene:**
    - Always redact job error strings via `redact_secrets_in_text()` before persisting to `jobs.error_message`, `job_schedules.last_message`, or publishing `DomainEvent::JobFailed`.
    - Honor `CancellationToken` cleanly and distinguish server shutdown (requeue cleanly) from user cancellation.
-   - Keep scheduled job metadata (`kind`, default interval, dedup key, queue class, priority, RBAC permission, handler) synchronized in one place (and update `marquee-core`, `marquee-server`, and `marquee-arr-v3` until unified into `JobSpec`).
+   - Register every scheduled job in the unified `JobSpec` registry (`ALL_JOB_SPECS` in `crates/marquee-core/src/jobs/spec.rs`) so `bootstrap.rs`, `JobEngine`, `/api/v1/*`, and `/api/v3/*` stay in lockstep.
 
 ## Verification Checklist
 1. Run migration + schema parity tests on SQLite (and PostgreSQL whenever `TEST_POSTGRES_URL` is available):
    ```bash
-   cargo test -p marquee-db
-   cargo test -p marquee-core --test integration
+   cargo nextest run -P fast -p marquee-db
+   cargo nextest run -P fast -p marquee-core --test integration
    ```
 2. Verify `create_backup` → `restore_backup` passes if any `settings` key was touched.
-3. Verify `cargo clippy --workspace --tests -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+3. Verify `cargo clippy --workspace --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.

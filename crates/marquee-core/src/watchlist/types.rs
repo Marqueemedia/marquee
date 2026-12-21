@@ -1,3 +1,10 @@
+//! DTOs, inputs, and Plex sync summary types for the `watchlist` sidecar.
+//!
+//! Owns `AddWatchlistItemInput`, `WatchlistItemView`, `PlexWatchlistSyncUserResult`, and
+//! `PlexWatchlistSyncBatchResult`. Does *not* own MDBList sync types (`watchlist::mdblist_sync`)
+//! or watchlist settings (`watchlist::settings`).
+//! Invariants: pure serializable DTOs representing merged multi-source (`local`/`plex`/`mdblist`) views.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     MediaItemId, MediaRequestId, MediaType, QualityProfileId, RequestStatus, UserId,

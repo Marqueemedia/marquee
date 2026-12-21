@@ -1,3 +1,11 @@
+//! In-process domain event definitions (`DomainEvent`) and broadcast `EventBus`.
+//!
+//! Owns all typed live event payloads and wire event names (`event_name`) emitted by Core and
+//! sidecar services. Does *not* own SSE transport, per-user RBAC filtering (`marquee-server`),
+//! or durable external side effects (`outbox`).
+//! Invariants: events are published strictly after DB commit; wire names stay in test-verified
+//! parity with `ui/src/api/events.ts`.
+
 use serde::Serialize;
 use tokio::sync::broadcast;
 

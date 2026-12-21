@@ -1,3 +1,10 @@
+//! Core media catalog service (`CatalogService`) for movies, series, anime, and collections.
+//!
+//! Owns `CatalogService`, batch chunking constants, job names, and submodule wiring for media
+//! CRUD/queries, episodes, collections, anime mappings, ratings sync, merge, refresh, and unmatched items.
+//! Does *not* own version targets (`targets/`), file imports (`importer/`), or sidecars (`requests/`).
+//! Invariant: stays strictly one-way from Core to sidecars via `TargetLifecycleHook`.
+
 use std::sync::Arc;
 
 use marquee_db::DbPools;

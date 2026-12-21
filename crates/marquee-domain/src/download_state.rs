@@ -1,3 +1,10 @@
+//! Pure finite-state machine for tracked downloads (`DownloadState` + `DownloadEvent`).
+//!
+//! Owns legal state transitions (`DownloadState::transition`), active-claim lock predicates
+//! (`holds_active_claim`), terminal state checks, and snake_case string parsing. Does *not*
+//! own download-client polling, DB updates, or CDH orchestration (`marquee-core::acquisition`).
+//! Invariant: invalid transitions fail deterministically with `InvalidTransitionError`.
+
 use std::fmt;
 use std::str::FromStr;
 

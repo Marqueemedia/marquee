@@ -1,3 +1,9 @@
+//! Binary entry point and CLI dispatcher for Marquee v2.
+//!
+//! Owns `clap` subcommands (`serve`, `healthcheck`, `openapi`, `recover-admin`, `rotate-key`),
+//! database/runtime bootstrap, graceful signal shutdown, and Axum TCP listener binding.
+//! Delegates domain services, background jobs, and recovery mutations to `marquee-core` and `marquee-db`.
+
 use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;

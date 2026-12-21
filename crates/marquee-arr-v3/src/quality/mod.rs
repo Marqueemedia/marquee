@@ -1,3 +1,10 @@
+//! Arr v3 quality bridge (`/qualityprofile`, `/customformat`, `/qualitydefinition`, `/delayprofile`, `/releaseprofile`).
+//!
+//! Owns mapping between `CANONICAL_QUALITIES` and stable Radarr/Sonarr numeric quality IDs/JSON
+//! objects (`canonical_quality_id`, `quality_object_json`) and re-exports `quality/*` handlers.
+//! Does *not* own quality scoring or persistence (`marquee-domain::quality`, `marquee-core::quality`).
+//! Invariant: pure DTO compatibility layer; zero direct SeaORM queries.
+
 mod custom_formats;
 mod definitions;
 mod delay_release;

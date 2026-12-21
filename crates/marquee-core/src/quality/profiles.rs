@@ -1,3 +1,11 @@
+//! Quality profile CRUD, domain conversion, and effective global size-limit merging.
+//!
+//! Owns `QualityService` profile queries/mutations (`list_profiles`, `get_profile`, `create_profile`,
+//! `update_profile`, `delete_profile`, `get_effective_domain_profile`) and `profile_view_to_domain`.
+//! Does *not* own custom formats (`quality::custom_formats`) or profile sync (`quality::sync`).
+//! Invariants: reads use `ReadDb`; writes atomically replace tier/score children in `write_tx`,
+//! invalidate the compiled ruleset cache, and enqueue cutoff recomputation.
+
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;

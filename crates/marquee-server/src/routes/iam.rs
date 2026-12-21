@@ -1,3 +1,10 @@
+//! Identity & Access Management HTTP routes (`/iam/users/*`, `/iam/roles/*`).
+//!
+//! Owns user/role/override DTOs and delegates user CRUD, role CRUD, anti-escalation checks,
+//! admin session inspection, and external identity unlinking to `marquee-core::iam`.
+//! Invariants: requires `system.users`; all mutations and session/identity management require an
+//! interactive `SessionUser` (rejecting `AuthMethod::ApiKey`).
+
 use std::sync::Arc;
 
 use axum::{

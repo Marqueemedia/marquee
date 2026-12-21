@@ -1,3 +1,10 @@
+//! Data transfer types for import list views, mutations, provider tests, and sync reports.
+//!
+//! Owns `ImportListView`, `CreateImportListInput`, `UpdateImportListInput`,
+//! `ImportListTestOutcome`, and `ImportListSyncOutcome`. Does *not* own DB persistence
+//! (`import_lists::service`) or sync execution (`import_lists::sync`).
+//! Invariant: custom `Debug` impls redact `secret_override` so secrets never leak to logs.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,

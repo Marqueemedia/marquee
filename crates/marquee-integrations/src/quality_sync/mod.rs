@@ -1,3 +1,10 @@
+//! External quality-guide sync, bad-groups feeds, and SeaDex anime release recommendation clients.
+//!
+//! Owns module wiring and re-exports for `bad_groups`, `seadex`, and `sync` (TRaSH Guides /
+//! Profilarr / Dictionarry). Does *not* own quality scoring (`marquee-domain::quality`) or
+//! persisting synced profiles/formats (`marquee-core::quality`).
+//! Invariant: all external guide fetches live here—never raw `reqwest` calls in `marquee-core`.
+
 pub mod bad_groups;
 pub mod seadex;
 pub mod sync;

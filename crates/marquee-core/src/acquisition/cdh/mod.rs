@@ -1,3 +1,10 @@
+//! Completed Download Handling (CDH), live queue management, and acquisition background job wiring.
+//!
+//! Owns CDH shared helpers (`external_ids_match`, `apply_mapped_path`, seeding-completion checks),
+//! `QueueEntryView`, `CdhCycleSummary`, job constants, and submodule wiring. Does *not* own
+//! poll-cycle control flow (`cycle`), manual import (`manual_import`), or queue mutations (`queue`).
+//! Invariant: delegates client-specific external-ID matching to `marquee-integrations::downloads`.
+
 mod cycle;
 #[cfg(test)]
 mod cycle_tests;

@@ -1,3 +1,8 @@
+//! Quality engine route composition (`/quality/*`) and shared payload size bounds.
+//!
+//! Merges `definitions`, `profiles`, `custom_formats`, `release_profiles`, `delay_profiles`,
+//! `evaluation`, and `sync` OpenAPI routers. Delegates all scoring and persistence to `marquee-core::quality`.
+
 use std::sync::Arc;
 
 use utoipa_axum::router::OpenApiRouter;

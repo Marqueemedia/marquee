@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Upcoming episodes and movie release calendar view (`/calendar`).
+ *
+ * Uses `useAuthStore` and `useShellStore` to browse month/agenda schedules, inspect release
+ * details in a slide-over, copy personal iCalendar feed URLs, and trigger searches.
+ * Route requires `calendar.view`; search triggers require `queue.manage` and `auth.canWrite`.
+ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {

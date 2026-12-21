@@ -1,3 +1,10 @@
+//! Cross-platform filename/folder segment sanitization and UTF-8 byte-length truncation.
+//!
+//! Owns `sanitize_segment`, `truncate_filename_bytes`, colon replacement modes, Windows reserved
+//! device-name neutralization, and extension cleaning. Does *not* own template token expansion
+//! (`template.rs`) or filesystem I/O (`marquee-core::importer`).
+//! Invariants: always strips path separators/NUL/BiDi/control chars, caps segments at 220 bytes, and cuts on UTF-8 boundaries.
+
 use std::sync::LazyLock;
 
 use regex::Regex;

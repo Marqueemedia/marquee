@@ -1,3 +1,9 @@
+//! External media-server user directory and login-access grant/revoke HTTP routes (`/settings/auth/{plex,jellyfin}/users`, `/settings/auth/providers/{provider}/users/*`).
+//!
+//! Delegates server user discovery, link/create access grants, and identity revocation to
+//! `marquee-core::external_auth` and `marquee-core::media_servers`.
+//! Invariants: requires both `system.settings` and `system.users`; interactive `SessionUser` is enforced on Plex listing, grant, and revoke mutations.
+
 use std::fmt;
 use std::sync::Arc;
 

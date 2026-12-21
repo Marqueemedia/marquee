@@ -1,3 +1,10 @@
+//! Series/anime season and episode synchronization, anime correlation, and file-episode mapping.
+//!
+//! Owns `sync_seasons_and_episodes`, `apply_anime_episode_correlation*`, `assign_file_episodes`,
+//! and episode queries on `CatalogService`. Does *not* fetch remote series metadata (`catalog::refresh::series`).
+//! Invariants: preserves existing PKs, backfills `version_target_episodes` per `monitor_preset`,
+//! and recomputes `version_targets` rollups atomically inside the write transaction.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 

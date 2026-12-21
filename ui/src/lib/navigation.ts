@@ -1,3 +1,9 @@
+/**
+ * Declarative navigation registry, topbar breadcrumb resolver, and URL safety helpers.
+ *
+ * Defines Activity and Settings sidebar structures with per-item RBAC permissions, resolves the
+ * first accessible settings path for a principal, and validates safe internal redirects and HTTP URLs.
+ */
 import type { LibraryResponse, VirtualLibrarySummary } from '@/api/libraries';
 
 export type ActivityIconName =

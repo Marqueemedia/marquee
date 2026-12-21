@@ -1,3 +1,10 @@
+//! Validation, URL/SSRF guards, path-mapping checks, secret redaction, and view mappers for acquisition.
+//!
+//! Owns indexer/client URL and parameter validation, error classification (`classify_indexer_error`),
+//! display URL redaction, and entity-to-view conversions. Does *not* own DB writes (`acquisition::clients`,
+//! `acquisition::indexers`) or release scoring (`acquisition::search`).
+//! Invariants: rejects embedded URL credentials, cloud metadata SSRF targets, control bytes, and `..` path traversal.
+
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 

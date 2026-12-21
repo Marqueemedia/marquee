@@ -1,3 +1,10 @@
+//! TVDB v4 REST API client (`api4.thetvdb.com/v4`) for series metadata and paginated episodes.
+//!
+//! Owns `TvdbClient`, `TvdbTestOutcome`, `TvdbSeriesExtended`, and `TvdbEpisode` with JWT
+//! authentication (project key or subscriber PIN). Does *not* own TMDB/TVMaze/anime metadata
+//! (`metadata/{tmdb,tvmaze,anime}.rs`) or catalog persistence (`marquee-core::catalog`).
+//! Invariants: caps episode pagination (`MAX_EPISODE_PAGES`, `MAX_SERIES_EPISODES`), uses `HttpResilience`, and keeps tokens in `SecretString`.
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

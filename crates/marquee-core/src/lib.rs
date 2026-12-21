@@ -1,3 +1,11 @@
+//! Core application services, business rules, and transaction boundaries for Marquee v2.
+//!
+//! Owns the crate module tree, public service/DTO re-exports, and shared input sanitizers
+//! (`non_empty_trimmed`, `sanitize_poster_url`). Does *not* own HTTP routing (`marquee-server`),
+//! *arr v3 DTO translation (`marquee-arr-v3`), or raw SQL migrations/entities (`marquee-db`).
+//! Invariants: Core Kernel modules never import sidecars (`requests`, `invites`, `watchlist`,
+//! `import_lists`); sidecars plug into Core via `hooks` and scoped service contracts.
+
 pub mod acquisition;
 pub mod auth;
 pub mod bootstrap;

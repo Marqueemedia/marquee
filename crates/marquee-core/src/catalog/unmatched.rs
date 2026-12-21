@@ -1,3 +1,9 @@
+//! Read-only queries for unmatched catalog items (missing TMDB ID) and unlinked series files.
+//!
+//! Owns `CatalogService::list_unmatched` and `count_unmatched` over `ReadDb`. Does *not* own
+//! TMDB rematching (`catalog::refresh`) or file-episode assignment (`catalog::episodes`).
+//! Invariants: read-only (`ReadDb`), shares identical SQL predicates between list and count, and hydrates in bounded chunks.
+
 use std::collections::{BTreeSet, HashMap};
 
 use marquee_db::entities::{

@@ -1,3 +1,10 @@
+//! Transactional media item merge (`merge_media_items_in_tx`) used during TMDB rematch/dedup.
+//!
+//! Owns moving `version_targets`, disambiguating target labels, re-pointing acquisition/history/alias
+//! rows, recomputing rollups, and invoking `TargetLifecycleHook` when merging duplicate items.
+//! Does *not* own external metadata fetching (`catalog::refresh`) or standalone target CRUD (`targets/`).
+//! Invariants: executes atomically inside caller's write TX and rejects cross-media-type merges.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;

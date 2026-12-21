@@ -1,3 +1,10 @@
+//! Arr v3 `/customformat` and `/customformat/schema` CRUD and specification translation handlers.
+//!
+//! Owns bidirectional translation between Radarr/Sonarr v3 custom-format specifications/fields
+//! (including Radarr vs. Sonarr source IDs and indexer flags) and Marquee `FormatCondition` models.
+//! Does *not* own custom-format evaluation or storage (`marquee-domain::quality`, `marquee-core::quality`).
+//! Invariant: enforces `library.view` for reads and `system.settings` for mutations; zero SeaORM access.
+
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};

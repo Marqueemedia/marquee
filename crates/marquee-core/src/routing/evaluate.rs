@@ -1,3 +1,10 @@
+//! Strictly read-only (`ReadDb`) routing rule evaluation and bulk reconciliation preview.
+//!
+//! Owns `RoutingService::evaluate_for_context` and `RoutingService::preview_reconcile`, resolving
+//! target placement, sibling collisions, and suggested folders/labels. Does *not* own rule CRUD
+//! (`routing::rules`) or applying target relocations (`routing::jobs`, `targets::relocation`).
+//! Invariants: zero DB writes; batch target hydration chunks `IN` queries by `ROUTING_BATCH_CHUNK_SIZE`.
+
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 

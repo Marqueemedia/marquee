@@ -1,3 +1,10 @@
+/**
+ * Pinia store for live background job telemetry and toast notifications.
+ *
+ * Subscribes to SSE `job.*` events from `useShellStore`, hydrates active jobs via `listJobs`,
+ * and tracks bounded job progress for scan strips and async `202 Accepted` operations while
+ * suppressing completion toasts for frequent scheduled housekeeping jobs.
+ */
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import type { SseEventMap } from '@/api/events';

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * System status, background tasks, backups, dead-outbox, and log viewer settings view (`/settings/system`).
+ *
+ * Uses `useAuthStore` and `useSseEvent` to monitor health, storage, schedules, jobs, and redacted logs.
+ * Route requires `system.settings`; restoring backups additionally requires an interactive Admin session (`system.users`).
+ */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   AlertTriangle,

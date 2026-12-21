@@ -1,3 +1,10 @@
+//! Read-only directory scanner for manual import candidate discovery and catalog matching.
+//!
+//! Owns `ImportService::scan_manual_import` and `ManualImportCandidateView`, parsing filenames,
+//! checking hygiene policy, and matching candidates against local items, targets, and episodes.
+//! Does *not* mutate files or DB state (`importer::import_flow`, `acquisition::cdh::manual_import`).
+//! Invariants: bounded depth/file caps, rejects `..` traversal, symlinks, system paths, and `data_dir`.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 

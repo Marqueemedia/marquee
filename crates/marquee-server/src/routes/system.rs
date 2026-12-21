@@ -1,3 +1,10 @@
+//! System status, health, diskspace, diagnostics, filesystem browser, backups, dead outbox, and log HTTP routes (`/system/*`, `/logs/*`).
+//!
+//! Delegates system telemetry, backup creation/restore, dead-outbox replay/dismissal, and log reading
+//! to `marquee-core::system`, `marquee-core::settings`, and `marquee-core::auth`.
+//! Invariants: `/system/status` requires `library.view`; operational endpoints require `system.settings`;
+//! backup restores require `AdminSessionUser` with `system.settings` + `system.users` and reject API keys.
+
 use std::sync::Arc;
 
 use axum::{

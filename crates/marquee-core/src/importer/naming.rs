@@ -1,3 +1,10 @@
+//! Naming context assembly, relative path rendering, and `MediaFileView` mapping for imports.
+//!
+//! Owns `build_naming_context`, `render_relative_path`, and `model_to_media_file_view` used by
+//! `importer::import_flow` and `importer::organize`. Does *not* own template token parsing
+//! (`marquee-domain::naming`) or disk transfers (`importer::transfer`).
+//! Invariant: disambiguates multi-target editions using target labels when `sibling_target_count > 1`.
+
 use chrono::Utc;
 use marquee_db::entities::{episodes, media_files};
 use marquee_domain::naming::{

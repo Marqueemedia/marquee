@@ -1,3 +1,10 @@
+//! DTOs, inputs, and settings types for library routing rules and reconciliation.
+//!
+//! Owns `VersionsSettings`, `RoutingRuleView`, `CreateRoutingRuleInput`, `UpdateRoutingRuleInput`,
+//! `EvaluateRoutingInput`/`EvaluateRoutingOutput`, and reconcile preview/apply payloads. Does *not*
+//! own pure condition evaluation types (`marquee_domain`) or DB queries (`routing::{rules,evaluate}`).
+//! Invariants: `RoutingRuleView::to_spec` provides a lossless projection into domain rule matching.
+
 use chrono::{DateTime, Utc};
 use marquee_domain::{
     CollisionAssessment, CollisionLevel, GenreId, HdrMatchMode, ImportConflictPolicy, LibraryId,

@@ -1,3 +1,10 @@
+//! Database persistence layer for Marquee v2 across SQLite and PostgreSQL.
+//!
+//! Owns `entities`, `migration`, `pagination`, `pools` (`DbPools`, `ReadDb`), and `rollups`
+//! for atomic denormalized counters. Does *not* own business rules, authorization, or HTTP
+//! handlers (`marquee-core` / `marquee-server`).
+//! Invariant: all SQLite vs. PostgreSQL dialect differences stay confined inside `marquee-db`.
+
 pub mod entities;
 pub mod migration;
 pub mod pagination;

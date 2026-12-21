@@ -1,3 +1,10 @@
+//! Technical release-metadata extractors (resolution, source, codecs, HDR, audio, edition, language, revision).
+//!
+//! Owns `TECH_TOKENS`, `find_first_technical_token`, `is_video_file`, `is_anime_extra_filename`,
+//! `extract_languages`, and internal token-span extractors called by `parser/mod.rs`. Does *not*
+//! own release-group extraction (`release_group.rs`) or episode parsing (`episodes.rs`).
+//! Invariant: gates short/ambiguous tokens (`DV`, `Proper`, `Opus`, editions) to the post-title metadata span.
+
 use std::path::Path;
 
 use super::release_group::extract_release_group;

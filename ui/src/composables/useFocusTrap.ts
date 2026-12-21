@@ -1,3 +1,9 @@
+/**
+ * Accessibility composable that traps keyboard `Tab` focus inside the top-most active overlay.
+ *
+ * Maintains a LIFO trap stack so nested modals do not fight over focus, skips hidden/inert controls,
+ * and restores focus to the previously focused trigger element when the overlay closes.
+ */
 import { onBeforeUnmount, watch, type Ref } from 'vue';
 
 const FOCUSABLE_SELECTOR = [

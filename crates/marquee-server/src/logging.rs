@@ -1,3 +1,10 @@
+//! Tracing subscriber initialization, daily log rotation, and live log-level reloading.
+//!
+//! Owns stdout and non-blocking rolling file appenders (`$CONFIG_DIR/logs/marquee.YYYY-MM-DD.log`),
+//! `LOG_FORMAT=json` toggling, panic hook installation, and `apply_log_level` runtime reloads.
+//! Invariants: every emitted log line passes through `marquee_core::redact_secrets_in_text`
+//! before writing, and `RUST_LOG` overrides persisted General Settings `log_level`.
+
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::OnceLock;

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Metadata providers and rating/anime sync settings view (`/settings/metadata`).
+ *
+ * Delegates TMDB, TVDB, TVmaze, and MDBList form state, connectivity tests, and manual sync
+ * actions to `useMetadataSettingsForm` alongside `TmdbConfigModal`. Route requires `system.settings`.
+ */
 import { onMounted, ref } from 'vue';
 import {
   CheckCircle2,

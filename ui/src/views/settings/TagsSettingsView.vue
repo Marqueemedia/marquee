@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * First-class entity tags settings view (`/settings/tags`).
+ *
+ * Uses `useAuthStore` and `TagsTab` to create, rename, and delete reusable tags shared across
+ * libraries, targets, indexers, and routing rules.
+ * Route requires `system.settings` or `library.manage`; deletions require `library.delete`.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { CheckCircle2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

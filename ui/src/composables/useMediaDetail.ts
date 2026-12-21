@@ -1,3 +1,9 @@
+/**
+ * Composable for `MediaDetailView.vue` data loading, active target selection, and SSE live updates.
+ *
+ * Fetches media detail, version targets, quality profiles, tags, item queue, delayed grabs, and
+ * paginated activity history; derives RBAC capability flags and tracks active item background jobs.
+ */
 import { computed, onUnmounted, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { LifecycleTone } from '@/components/primitives/types';

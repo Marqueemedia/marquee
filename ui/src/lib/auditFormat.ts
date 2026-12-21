@@ -1,3 +1,9 @@
+/**
+ * Human-readable formatter for security and operational audit log events (`AuditLogResponse`).
+ *
+ * Translates raw backend event keys and JSON metadata payloads into display labels and concise
+ * summaries for the Security Settings audit log viewer while preserving raw payloads for inspection.
+ */
 import type { AuditLogResponse } from '@/api/security';
 
 export interface FormattedAuditEvent {

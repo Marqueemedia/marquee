@@ -1,3 +1,10 @@
+//! Service-layer DTOs and save inputs for quality profiles, custom formats, definitions, and sync.
+//!
+//! Owns view/input structs for `quality_profiles`, `custom_formats`, `quality_definitions`,
+//! `release_profiles`, `delay_profiles`, and `profile_sync_sources`. Does *not* own pure domain
+//! scoring models (`marquee_domain::quality`) or persistence (`quality::{profiles,custom_formats,...}`).
+//! Invariants: view structs surface compile warnings and typed IDs without exposing raw DB rows.
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};

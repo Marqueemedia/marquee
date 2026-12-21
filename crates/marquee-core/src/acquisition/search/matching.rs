@@ -1,3 +1,10 @@
+//! Release-to-episode matching, upgrade eligibility scoring, and external-ID/title correlation.
+//!
+//! Owns `match_release_to_item_episodes`, per-episode size normalization, upgrade comparison
+//! against on-disk `media_files`, and title/external-ID match helpers. Does *not* query indexers
+//! (`query_and_rank`) or mutate DB state (`grab/`).
+//! Invariants: enforces strict scene-first precedence for episodes and strips transient `indexer_flags` in upgrade comparisons.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use marquee_db::entities::{episodes, media_external_ids, media_files};

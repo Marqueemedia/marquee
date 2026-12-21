@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Quality engine settings view (`/settings/quality`).
+ *
+ * Orchestrates Simple/Advanced quality profiles (`QualityProfileEditor`), custom formats,
+ * quality tier size definitions, and TRaSH/catalog sync sources. Route requires `system.settings`.
+ */
 import { computed, defineAsyncComponent, onMounted, reactive, ref } from 'vue';
 import {
   AlertTriangle,

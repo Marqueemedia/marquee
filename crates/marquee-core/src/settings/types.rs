@@ -1,3 +1,11 @@
+//! Typed settings schemas, encrypted secret structs, and update inputs for `settings`.
+//!
+//! Owns `GeneralSettings`, `AuthSettings`/`AuthSecrets`, `AutomationSettings`/`AutomationSecrets`,
+//! `MetadataSettings`/`MetadataSecrets`, and provider configs (`OidcPublicConfig`, `PlexAuthConfig`,
+//! `JellyfinAuthConfig`, `ForwardAuthConfig`). Does *not* own persistence (`settings::mod` / `ConfigStore`).
+//! Invariants: secret structs derive `Zeroize` + `#[zeroize(drop)]`; view types expose only
+//! `has_*` booleans and never return plaintext secrets.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

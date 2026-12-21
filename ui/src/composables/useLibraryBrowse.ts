@@ -1,3 +1,9 @@
+/**
+ * Composable for paginated library and virtual-library browsing with infinite scroll and SSE refresh.
+ *
+ * Owns `browseLibrary` fetching with `AbortController` cancellation, `IntersectionObserver` sentinel
+ * loading, facet/scrubber state, duplicate-target deduplication, and debounced SSE updates.
+ */
 import { nextTick, onUnmounted, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue';
 import { useDebounceFn } from '@vueuse/core';
 import {

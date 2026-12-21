@@ -1,3 +1,10 @@
+//! Automatic single-target search-and-grab and scheduled missing/upgrade backlog sweeps.
+//!
+//! Owns `auto_search_and_grab*`, missing/upgrade sweep orchestration, pre-air release guards,
+//! active download counting, and bulk search pacing on `AcquisitionService`. Does *not* own
+//! low-level indexer querying (`query_and_rank`) or RSS feed polling (`rss_sync`).
+//! Invariants: respects `broadcast_pre_air_guard_enabled`, season-pack precedence, and `CancellationToken`.
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 

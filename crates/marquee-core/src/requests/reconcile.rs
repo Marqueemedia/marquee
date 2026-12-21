@@ -1,3 +1,11 @@
+//! Transactional request availability reconciliation and `RequestTargetLifecycleHook`.
+//!
+//! Owns `reconcile_requests_for_target_tx` and the `TargetLifecycleHook` implementation wired into
+//! `CatalogService`, `TargetService`, `ScannerService`, and `ImportService` during `AppRuntime` bootstrap.
+//! Does *not* own request submission/approval (`requests::service`) or fulfillment (`requests::fulfill`).
+//! Invariants: executes entirely inside the caller's `DatabaseTransaction` with zero external I/O,
+//! enqueues `request_available` outbox notifications atomically, and returns post-commit `DomainEvent`s.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 

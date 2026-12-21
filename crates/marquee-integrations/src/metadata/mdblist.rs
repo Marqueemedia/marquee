@@ -1,3 +1,10 @@
+//! MDBList REST API client (`api.mdblist.com`) for account tests, lists, watchlists, and ratings.
+//!
+//! Owns `MdbListClient`, `MdbListTarget`, `MdbListSummary`, `MdbListItemsPage`, `MdbListItem`,
+//! `MdbListMediaInfo`, `MdbListNormalizedRating`, and `MdbListApiError`. Does *not* own import-list
+//! provider adaptation (`lists/mdblist.rs`) or DB persistence (`marquee-core`).
+//! Invariants: preserves `raw_count` before filtering for accurate offset pagination, enforces bounded response sizes, and redacts API keys.
+
 use std::fmt;
 use std::time::{Duration, Instant};
 

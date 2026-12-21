@@ -1,3 +1,9 @@
+/**
+ * Composable for metadata provider settings state, validation, connectivity tests, and sync triggers.
+ *
+ * Shared by `MetadataSettingsView.vue` and the guided `SetupView.vue` wizard to load/save TMDB,
+ * TVDB, TVmaze, and MDBList configuration without exposing stored secret keys.
+ */
 import { reactive, ref } from 'vue';
 import {
   getMetadataSettings,

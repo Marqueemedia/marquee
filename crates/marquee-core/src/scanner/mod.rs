@@ -1,3 +1,11 @@
+//! Disk library scanner service (`ScannerService`), job constants, and probe-failure sentinels.
+//!
+//! Owns `ScannerService` wiring (bounded `ffprobe` `MediaInfoProber`, shared `TargetLockRegistry`,
+//! `TargetLifecycleHook`s) and submodule re-exports (`library_scan`, `target_scan`, `discovery`,
+//! `scan_indexing`, `tmdb_match`, `jobs`, `types`). Does *not* own download imports (`importer`).
+//! Invariants: shares per-target locks with `TargetService` so scans and relocations never race;
+//! never imports sidecars directly.
+
 mod discovery;
 mod jobs;
 mod library_scan;

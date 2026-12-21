@@ -1,3 +1,9 @@
+/**
+ * Pure display and scoring helpers for quality tiers, profiles, custom formats, and size limits.
+ *
+ * Maps numeric custom-format scores to stance presets, groups quality categories, formats MB/min
+ * size limits, and provides condition-type metadata for the Quality Settings editors.
+ */
 export interface StanceOption {
   key: 'never' | 'avoid' | 'ignore' | 'prefer' | 'top';
   label: string;

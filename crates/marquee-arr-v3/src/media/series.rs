@@ -1,3 +1,10 @@
+//! Arr v3 `/series` and `/series/editor` CRUD and bulk-edit handlers.
+//!
+//! Owns translating Sonarr series list/get/add/update/delete/bulk payloads (including `?tvdbId=`
+//! fast-path lookups and `addOptions` search job dispatch) into `marquee-core` service calls.
+//! Does *not* own movie endpoints (`media/movies.rs`) or episode monitoring (`media/episodes.rs`).
+//! Invariant: enforces `ArrScope` episodic-library isolation, `library.*` + `queue.manage` RBAC, and `MAX_EDITOR_IDS` (200).
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;

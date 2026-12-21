@@ -1,3 +1,10 @@
+//! TVMaze REST API client (`api.tvmaze.com`) for show broadcast metadata and episode air timestamps.
+//!
+//! Owns `TvMazeClient`, `TvMazeShowMeta`, and `TvMazeEpisodeAir` for enriching series network info
+//! and precise UTC `airstamp` values. Does *not* own primary TVDB/TMDB catalog metadata
+//! (`metadata/{tvdb,tmdb}.rs`) or DB persistence (`marquee-core::catalog`).
+//! Invariants: follows `/lookup/shows` redirects manually (max 3 hops) with per-hop SSRF validation and `make_sort_title` match guards.
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};

@@ -1,3 +1,9 @@
+//! Metadata provider settings, connectivity tests, and rating/anime sync HTTP routes (`/settings/metadata/*`).
+//!
+//! Delegates TMDB/TVDB/TVmaze/MDBList config persistence, provider tests, and sync triggers to
+//! `marquee-core::settings` and `marquee-core::jobs`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and redact API keys in logs and responses.
+
 use std::fmt;
 use std::sync::Arc;
 

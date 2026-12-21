@@ -1,3 +1,9 @@
+/**
+ * Pure presentation and status helpers for TV/anime seasons and episodes.
+ *
+ * Owns monitoring preset options, timezone-safe air-date formatting, episode lifecycle tones,
+ * scene numbering badges, file quality labels, and queue status badges used by media detail views.
+ */
 import type { LifecycleTone } from '@/components/primitives/types';
 import type { PendingDelayedGrabResponse, QueueEntryResponse } from '@/api/acquisition';
 import type {

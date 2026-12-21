@@ -1,3 +1,9 @@
+//! Movie collection HTTP routes (`/collections/*`).
+//!
+//! Delegates collection CRUD, item membership, and TMDB collection sync triggers to
+//! `marquee-core::catalog` and `marquee-core::jobs`.
+//! Invariants: read endpoints require `library.view`; create, update, and sync endpoints require `library.manage`.
+
 use std::sync::Arc;
 
 use axum::{

@@ -1,3 +1,10 @@
+//! Arr v3 `/qualitydefinition` and `/qualitydefinition/update` size-limit compatibility handlers.
+//!
+//! Owns projecting `QualityDefinitionView` MB/min bounds into Radarr/Sonarr quality definition DTOs
+//! and validating single/bulk updates via `QualityService`. Does *not* own quality profiles
+//! (`quality/profiles.rs`) or size-check scoring (`marquee-domain::quality`).
+//! Invariant: rejects non-finite floats, caps bulk updates at `MAX_BULK_QUALITY_DEFINITIONS` (200), and requires `system.settings` on writes.
+
 use std::sync::Arc;
 
 use axum::{Json, extract::State};

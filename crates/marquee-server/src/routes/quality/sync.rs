@@ -1,3 +1,8 @@
+//! Quality sync sources, TRaSH/catalog import, bad-groups list, and sync settings HTTP routes (`/quality/sync-*`, `/quality/bad-groups*`, `/quality/catalog*`, `/quality/import`).
+//!
+//! Delegates upstream sync source management, catalog/raw JSON imports, and sync jobs to `marquee-core::quality`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and record audit entries on mutations.
+
 use std::sync::Arc;
 
 use axum::{

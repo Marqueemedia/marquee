@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Public sign-in view supporting local credentials, OIDC, Plex PIN, and Jellyfin auth (`/login`).
+ *
+ * Uses `useAuthStore` and `useShellStore` to authenticate users and redirect to sanitized
+ * internal targets after login. Public route (`meta.public`, no AppShell chrome).
+ */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';

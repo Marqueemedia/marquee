@@ -1,3 +1,11 @@
+//! Quality ruleset service (`QualityService`), compiled ruleset cache, and cutoff recompute jobs.
+//!
+//! Owns `QualityService`, instance-owned epoch-guarded `CompiledRuleset` caching, `RollupPolicy`
+//! resolution, and `RecomputeProfileCutoffsHandler`. Does *not* own pure scoring logic
+//! (`marquee_domain::quality`) or external TRaSH/Profilarr HTTP clients (`marquee_integrations`).
+//! Invariants: ruleset loads run on `ReadDb`; profile/CF/release-profile writes invalidate the
+//! cache and enqueue cutoff recomputation asynchronously.
+
 mod custom_formats;
 mod definitions;
 mod delay_profiles;

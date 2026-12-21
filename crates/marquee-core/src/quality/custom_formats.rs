@@ -1,3 +1,11 @@
+//! Custom format CRUD and conversion between SeaORM models, domain structs, and views.
+//!
+//! Owns `QualityService` custom-format queries/mutations (`list_custom_formats`, `get_custom_format`,
+//! `create_custom_format`, `update_custom_format`, `delete_custom_format`) and condition JSON parsing.
+//! Does *not* own profile score weights (`quality::profiles`) or regex evaluation (`marquee_domain`).
+//! Invariants: updates and deletes run in `write_tx`, invalidate the compiled ruleset cache, and
+//! enqueue cutoff recomputation for every quality profile referencing the mutated custom format.
+
 use chrono::Utc;
 use marquee_db::entities::{custom_formats, quality_profile_format_scores};
 use marquee_domain::quality::{

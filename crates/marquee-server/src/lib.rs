@@ -1,3 +1,9 @@
+//! HTTP server crate root for Marquee v2.
+//!
+//! Exposes the Axum router (`build_router`), OpenAPI 3.1 generator (`openapi_document`),
+//! reverse-proxy configuration (`ProxyConfig`), security middleware, SPA serving, and `/api/v1/*` routes.
+//! Delegates all business logic, persistence, and integrations to `marquee-core` and `marquee-arr-v3`.
+
 pub mod docs_ui;
 pub mod error;
 pub mod logging;

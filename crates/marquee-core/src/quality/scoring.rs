@@ -1,3 +1,11 @@
+//! Release scoring orchestration, community bad-groups feed storage, and draft profile simulation.
+//!
+//! Owns `score_releases_with_ruleset`, `score_release_for_profile`, `get_bad_groups_feed`,
+//! `save_bad_groups_feed`, `active_bad_groups`, and `simulate_draft_profile`. Does *not* own pure
+//! scoring algorithms (`marquee_domain::quality`) or profile CRUD (`quality::profiles`).
+//! Invariants: candidate batches `>= 16` offload regex evaluation to `spawn_blocking`; bad-groups
+//! penalties respect `AutomationSettings.bad_groups_enabled` and fall back to built-in seeds.
+
 use std::sync::Arc;
 
 use marquee_domain::QualityProfileId;

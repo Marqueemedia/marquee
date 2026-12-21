@@ -1,3 +1,10 @@
+//! Fribb anime external-ID mapping storage and cross-provider lookup queries.
+//!
+//! Owns `replace_fribb_mappings` and `lookup_anime_mappings*` on `CatalogService` over
+//! `anime_id_mappings`. Does *not* fetch the remote Fribb dataset (`catalog::sync_jobs`)
+//! or perform anime episode correlation (`catalog::episodes`).
+//! Invariants: diffs on `ReadDb` and applies chunked insert/delete write TXs with yields for SQLite responsiveness.
+
 use std::collections::HashMap;
 
 use chrono::Utc;

@@ -1,3 +1,9 @@
+//! Indexer CRUD, health testing, search, RSS sync, and sweep HTTP routes (`/indexers/*`).
+//!
+//! Owns `utoipa` DTOs, bounded vector validation, and URL/key redaction while delegating indexer
+//! management, interactive release search, and background job enqueuing to `marquee-core::acquisition`.
+//! Invariants: CRUD/testing require `system.settings`; search/sync/sweep enforce `library.manage` or `queue.manage`.
+
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;

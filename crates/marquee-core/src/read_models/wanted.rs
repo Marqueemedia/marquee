@@ -1,3 +1,11 @@
+//! Strictly read-only (`ReadDb`) wanted-missing and wanted-cutoff-unmet pagination projections.
+//!
+//! Owns `ReadModelService::wanted_missing` and `ReadModelService::wanted_cutoff` across
+//! `version_targets`, `version_target_episodes`, `episodes`, and `movie_details`. Does *not* own
+//! automated missing/upgrade searches (`acquisition`) or rollup maintenance (`marquee_db::rollups`).
+//! Invariants: SQL pre-filtering restricts to monitored targets with missing/unmet rollups before
+//! episode expansion and unreleased-date filtering.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 

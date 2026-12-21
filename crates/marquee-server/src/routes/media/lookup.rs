@@ -1,3 +1,9 @@
+//! External metadata lookup and anime ID cross-mapping HTTP routes (`/media/lookup`, `/media/anime-mappings`).
+//!
+//! Delegates movie/series/anime lookup to `marquee-core::read_models` and Fribb anime ID mapping
+//! queries to `marquee-core::catalog`.
+//! Invariants: accessible to `AuthUser` callers holding either `library.view` or `requests.create`.
+
 use std::sync::Arc;
 
 use axum::{

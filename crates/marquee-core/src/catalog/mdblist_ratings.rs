@@ -1,3 +1,10 @@
+//! Scheduled MDBList multi-source ratings sync job (`MdbListRatingsSyncJobHandler`).
+//!
+//! Owns candidate selection (prioritizing unrated then TTL-stale items) and `media_ratings`
+//! upserts on `JOB_MDBLIST_RATINGS_SYNC`. Does *not* own MDBList HTTP transport (`marquee-integrations`)
+//! or import list syncing (`import_lists/`).
+//! Invariants: reserves `QUOTA_SAFETY_BUFFER` daily requests, stops on rate limits, and runs HTTP calls outside write TXs.
+
 use std::collections::HashMap;
 use std::str::FromStr;
 

@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Media requests queue and personal request tracker view (`/requests`).
+ *
+ * Uses `useAuthStore`, `useShellStore`, `useSseEvent`, and `useToastStore` to list, filter,
+ * approve, decline, or cancel requests across My Requests, Pending, and All tabs.
+ * Route requires `requests.create` or `requests.manage`; review/approval controls require `requests.manage`.
+ */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import {

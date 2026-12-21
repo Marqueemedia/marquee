@@ -1,3 +1,10 @@
+//! Arr v3 `/movie` and `/movie/editor` CRUD and bulk-edit handlers.
+//!
+//! Owns translating Radarr movie list/get/add/update/delete/bulk payloads (including `?tmdbId=`
+//! fast-path lookups and `addOptions.searchForMovie` job dispatch) into `marquee-core` service calls.
+//! Does *not* own series endpoints (`media/series.rs`) or direct DB queries (`marquee-core`).
+//! Invariant: enforces `ArrScope` movie-library isolation, `library.*` + `queue.manage` RBAC, and `MAX_EDITOR_IDS` (200).
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;

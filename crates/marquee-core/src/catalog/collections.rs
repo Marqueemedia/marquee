@@ -1,3 +1,10 @@
+//! TMDB movie collection CRUD, part reconciliation, and collection-item linking.
+//!
+//! Owns `upsert_collection`, collection queries/updates, and `collection_parts` reconciliation on
+//! `CatalogService`. Does *not* own background collection auto-add sweeps (`catalog::jobs`) or
+//! movie metadata refreshes (`catalog::refresh::movie`).
+//! Invariants: validates image URLs before TXs and updates `media_items.collection_id` in bounded batches.
+
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;

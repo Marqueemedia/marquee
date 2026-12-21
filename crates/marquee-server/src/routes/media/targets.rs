@@ -1,3 +1,9 @@
+//! Version targets, monitoring, bulk edit, and tracked media file HTTP routes (`/targets/*`, `/files/*`, `/episodes/monitoring`).
+//!
+//! Delegates target CRUD, cross-library moves, monitoring toggles, bulk edits, and file management
+//! to `marquee-core::targets` and records audit events on destructive or bulk actions.
+//! Invariants: reads require `library.view`; mutations require `library.manage`; deletions require `library.delete`.
+
 use std::path::{Component, Path as FsPath};
 use std::sync::Arc;
 

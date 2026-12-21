@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Public OpenID Connect callback handler view (`/auth/oidc/callback`).
+ *
+ * Exchanges OIDC authorization code/state parameters with `/api/v1/auth/oidc/callback`,
+ * adopts the authenticated principal via `useAuthStore`, and redirects into the app.
+ * Public route (`meta.public`, no AppShell chrome).
+ */
 import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';

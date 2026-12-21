@@ -1,3 +1,8 @@
+//! Quality profile CRUD, simple-mode catalog, and clone-to-advanced HTTP routes (`/quality/profiles/*`, `/quality/simple-catalog`).
+//!
+//! Owns profile DTOs and delegates Simple/Advanced profile persistence and cloning to `marquee-core::quality`.
+//! Invariants: read endpoints and catalog lookup require `library.view`; mutations require `system.settings`.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

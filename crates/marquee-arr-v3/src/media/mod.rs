@@ -1,3 +1,10 @@
+//! Arr v3 media resource bridge (`/movie`, `/series`, `/episode`, `/moviefile`, `/episodefile`, `*/lookup`).
+//!
+//! Owns shared Arr JSON serialization (`movie_to_arr_json`, `series_to_arr_json`, file/media-info
+//! mappers), scoped target lookups, and root-folder/routing resolution helpers for `media/*` submodules.
+//! Does *not* own catalog persistence or filesystem scanning (`marquee-core::catalog` / `targets`).
+//! Invariant: every submodule enforces `ArrScope` boundaries and delegates strictly to `marquee-core`.
+
 mod episodes;
 mod files;
 mod lookup;

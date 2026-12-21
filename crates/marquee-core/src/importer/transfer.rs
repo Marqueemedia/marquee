@@ -1,3 +1,10 @@
+//! Blocking disk transfer, sidecar handling, collision resolution, and rollback for imports.
+//!
+//! Owns `prepare_and_transfer_import`, destination de-collision, sidecar/extra-file copying, and
+//! rollback on DB commit failure. Does *not* own DB commits (`importer::import_flow`) or primitive
+//! atomic moves (`media_fs::transfer`).
+//! Invariants: runs inside `spawn_blocking` outside DB write TXs; checks free space and root confinement before moving files.
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

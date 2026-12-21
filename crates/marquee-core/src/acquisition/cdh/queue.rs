@@ -1,3 +1,10 @@
+//! Live download-client queue listing, removal, blocklisting, and grab-retry actions.
+//!
+//! Owns `list_queue`, `remove_queue_item*`, and queue reconciliation helpers on `AcquisitionService`.
+//! Does *not* own automated CDH poll cycles (`acquisition::cdh::cycle`) or blocklist queries
+//! (`acquisition::history`).
+//! Invariants: blocks file deletion in `read_only_mode` and performs download-client HTTP calls outside DB write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{Duration, Utc};

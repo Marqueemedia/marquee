@@ -1,3 +1,10 @@
+//! Data transfer structs and entity-to-view mappers for grabs and delayed holds.
+//!
+//! Owns `GrabReleaseRequest`, `TrackedDownloadView`, `PendingDelayedGrabView`, `GrabOutcome`,
+//! `DelayedProcessSummary`, and `model_to_*_view` helpers. Does *not* own grab orchestration
+//! (`acquisition::grab`) or validation (`acquisition::grab::validation`).
+//! Invariant: view structs never expose encrypted or plaintext delayed `download_url` credentials.
+
 use chrono::{DateTime, Utc};
 use marquee_db::entities::{pending_delayed_grabs, tracked_downloads};
 use marquee_domain::{

@@ -1,3 +1,11 @@
+//! Media file CRUD, episode linkage, rollup recomputation, and on-disk file deletion for `targets`.
+//!
+//! Owns `TargetService` file operations (`upsert_media_file`, `update_media_file`, `list_media_files`,
+//! `delete_media_file`) over `media_files` and `media_file_episodes`. Does *not* own disk scanning
+//! (`scanner`) or download importing (`importer`).
+//! Invariants: file writes recompute target rollups and invoke `TargetLifecycleHook`s inside
+//! `write_tx`, enqueue media-server/notification outbox events atomically, and delete disk files outside `tx`.
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;

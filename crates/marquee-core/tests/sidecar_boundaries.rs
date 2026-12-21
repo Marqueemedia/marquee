@@ -1,15 +1,20 @@
-//! Automated CI architecture guard enforcing Marquee v2's Core-vs-Sidecar boundaries.
+//! Automated CI architecture guard enforcing Marquee v2's Core-vs-Sidecar boundaries,
+//! HTTP layer isolation, and workspace Rust `//!` module header coverage.
 //!
-//! Owns static source-level boundary checks across `crates/marquee-core/src/`:
+//! Owns static source-level checks across workspace crates:
 //! 1. Core Kernel modules must never import sidecar modules (`requests`, `invites`, `watchlist`,
 //!    `import_lists`) or sidecar SeaORM entities (`media_requests`, `user_invites`,
 //!    `user_watchlist_*`, `import_lists*`, etc.).
 //! 2. Sidecar modules must never import Core auth/RBAC/identity/settings/schedule SeaORM entities
 //!    (`users`, `roles`, `role_permissions`, `user_roles`, `user_permission_overrides`,
 //!    `user_identities`, `sessions`, `api_keys`, `settings`, `job_schedules`).
+//! 3. `marquee-core` must never depend on or reference `reqwest` directly.
+//! 4. Every non-generated Rust source file under `crates/*/src/` (excluding `entities/` and
+//!    `migration/`) must begin with a `//!` module header per `AGENTS.md` Section 3.5.
 //!
 //! Only the composition root (`lib.rs`, `runtime.rs`) and explicitly documented read-only /
-//! Track-4 allowlisted files may bridge those layers, so any accidental new coupling fails CI.
+//! Track-4 allowlisted files may bridge Core and Sidecar layers, so any accidental regression
+//! fails CI.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -372,5 +377,84 @@ fn marquee_core_never_depends_on_or_calls_reqwest() {
         violations.is_empty(),
         "HTTP layer boundary violations in marquee-core:\n{}",
         violations.join("\n")
+    );
+}
+
+fn collect_non_generated_crate_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).expect("read directory");
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "entities" | "migration") {
+                continue;
+            }
+            collect_non_generated_crate_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn has_module_doc_header(raw: &str) -> bool {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("#![") {
+            continue;
+        }
+        return trimmed.starts_with("//!") || trimmed.starts_with("/*!");
+    }
+    false
+}
+
+#[test]
+fn all_non_generated_workspace_rust_modules_have_doc_headers() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates workspace directory");
+
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(crates_dir)
+        .expect("read crates/")
+        .map(|entry| entry.expect("crate dir entry").path())
+        .filter(|path| path.is_dir() && path.join("src").is_dir())
+        .collect();
+    crate_dirs.sort();
+    assert!(
+        crate_dirs.len() >= 6,
+        "expected at least 6 workspace crates under {}",
+        crates_dir.display()
+    );
+
+    let mut checked_files = 0usize;
+    let mut missing = Vec::new();
+
+    for crate_dir in crate_dirs {
+        let mut files = Vec::new();
+        collect_non_generated_crate_rs_files(&crate_dir.join("src"), &mut files);
+        files.sort();
+
+        for file in files {
+            checked_files += 1;
+            let raw = fs::read_to_string(&file).expect("read rust source");
+            if !has_module_doc_header(&raw) {
+                let rel = file
+                    .strip_prefix(crates_dir)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                missing.push(format!("crates/{rel}"));
+            }
+        }
+    }
+
+    assert!(
+        checked_files >= 300,
+        "expected to audit at least 300 workspace Rust source files, audited {checked_files}"
+    );
+    assert!(
+        missing.is_empty(),
+        "Workspace Rust modules missing a top-of-file `//!` module header (AGENTS.md Section 3.5):\n{}",
+        missing.join("\n")
     );
 }

@@ -1,3 +1,10 @@
+//! Authentication provider settings and OIDC/Jellyfin connectivity test HTTP routes (`/settings/auth/*`).
+//!
+//! Delegates auth settings persistence, OIDC discovery tests, and Jellyfin login tests to
+//! `marquee-core::settings`, `marquee-core::auth`, and `marquee-core::external_auth`.
+//! Invariants: reads require `system.settings`; mutations and provider tests require an interactive
+//! `SessionUser` with both `system.settings` and `system.users` and never return plaintext secrets.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;

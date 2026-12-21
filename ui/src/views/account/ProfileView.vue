@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Signed-in user profile and self-service security view (`/account/profile`).
+ *
+ * Uses `useAuthStore` and `/api/v1/security/*` APIs to orchestrate password changes, active
+ * session management, personal API keys, and Plex/MDBList watchlist account links.
+ * Accessible to any authenticated user; session/API-key/watchlist mutations require a cookie session.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { CheckCircle2, Palette } from 'lucide-vue-next';

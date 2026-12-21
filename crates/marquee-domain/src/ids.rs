@@ -1,3 +1,10 @@
+//! Strongly typed integer and UUID identifier newtypes for every Marquee domain entity.
+//!
+//! Owns all `*Id` newtypes (such as `LibraryId`, `MediaItemId`, `VersionTargetId`, `UserId`),
+//! string-or-integer `/api/v1/*` JSON codecs, and `arr_int_serde` / `arr_opt_int_serde` helpers
+//! for Arr v3 integer wire compatibility. Does *not* own SeaORM column bindings (`marquee-db`).
+//! Invariant: serializes `i64` IDs as decimal strings in `/api/v1/*` while accepting either JSON integers or strings.
+
 use std::fmt;
 use std::num::ParseIntError;
 use std::str::FromStr;

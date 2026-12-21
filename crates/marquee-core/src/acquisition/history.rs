@@ -1,3 +1,10 @@
+//! Download blocklist, activity history queries, queue status aggregation, and mark-failed mutations.
+//!
+//! Owns `download_blocklist` CRUD, paginated `activity_history` filtering, and failure marking on
+//! `AcquisitionService`. Does *not* own live download-client queue removal (`acquisition::cdh::queue`)
+//! or release grabbing (`acquisition::grab`).
+//! Invariants: read queries use `ReadDb`; case-insensitive download ID matching stays SQLite/PostgreSQL portable.
+
 use chrono::Utc;
 use marquee_db::entities::{
     active_download_claims, activity_history, download_blocklist, media_items, tracked_downloads,

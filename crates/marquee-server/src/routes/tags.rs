@@ -1,3 +1,8 @@
+//! First-class entity tag HTTP routes (`/tags/*`).
+//!
+//! Delegates tag listing, creation, renaming, and deletion to `marquee-core::tags` and audits deletions.
+//! Invariants: reads require `library.view`; create/update require `library.manage`; delete requires `library.delete`.
+
 use std::sync::Arc;
 
 use axum::{

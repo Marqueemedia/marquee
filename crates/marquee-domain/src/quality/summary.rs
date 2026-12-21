@@ -1,3 +1,10 @@
+//! Plain-English quality-profile outcome narrative generator for UI summaries and simulations.
+//!
+//! Owns `ProfileOutcomeSummary` and `build_profile_summary`, translating allowed/blocked tiers,
+//! Simple Mode toggles, or Custom Format scores into readable download/block/upgrade stories.
+//! Does *not* score releases (`scorer.rs`) or simulate sample batches (`simulator.rs`).
+//! Invariant: read-only projection over `QualityProfile` and `CustomFormat` slices with deterministic ordering.
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

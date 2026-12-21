@@ -1,3 +1,9 @@
+//! Background job inspection, cancellation, and scheduled task HTTP routes (`/jobs/*`, `/schedules/*`).
+//!
+//! Exposes `AsyncJobAcceptedResponse` for `202 Accepted` handlers across the server and delegates
+//! job listing, cancellation, and manual schedule runs to `marquee-core::jobs`.
+//! Invariants: all endpoints require `AuthUser` with `system.settings` and audit cancellations/triggers.
+
 use std::sync::Arc;
 
 use axum::{

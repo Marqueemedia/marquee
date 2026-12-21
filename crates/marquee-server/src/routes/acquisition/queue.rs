@@ -1,3 +1,9 @@
+//! Download queue, release grabbing, delayed grabs, and CDH HTTP routes (`/downloads/queue/*`, `/downloads/grab`, `/downloads/delayed/*`).
+//!
+//! Delegates live queue polling, grab execution, manual import, mark-failed, and delayed grab
+//! management to `marquee-core::acquisition` and `marquee-core::jobs`.
+//! Invariants: queue reads require `queue.view`; mutations enforce `queue.manage`, `library.manage`, or `library.delete` when deleting files.
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -1,3 +1,9 @@
+//! Release profile (must-contain/must-not-contain/preferred terms) HTTP routes (`/quality/release-profiles/*`).
+//!
+//! Owns release profile DTOs and bounded term validation while delegating persistence to
+//! `marquee-core::quality` and auditing deletions.
+//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{

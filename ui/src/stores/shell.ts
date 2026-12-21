@@ -1,3 +1,10 @@
+/**
+ * Pinia store for application shell chrome, navigation libraries, global telemetry, and SSE transport.
+ *
+ * Owns sidebar/drawer state, library and virtual library lists, queue/unmatched/requests/health badges,
+ * and the single reconnecting `/api/v1/events` `EventSource` bus with exponential backoff and
+ * `401` session-revocation detection via `notifyUnauthorized`.
+ */
 import { computed, ref } from 'vue';
 import { useDebounceFn, useDocumentVisibility, useIntervalFn, useLocalStorage } from '@vueuse/core';
 import { defineStore } from 'pinia';

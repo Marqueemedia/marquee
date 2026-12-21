@@ -1,3 +1,10 @@
+//! Pure media-request profile-grant and rolling-quota resolution algorithms.
+//!
+//! Owns `RoleProfileGrantSpec`, `UserProfileGrantOverrideSpec`, `EffectiveProfileGrant`,
+//! `QuotaGlobalDefaults`, `QuotaOverrideSpec`, `resolve_effective_profile_grants`, and
+//! `resolve_effective_quotas`. Does *not* own request persistence or approval workflows (`marquee-core::requests`).
+//! Invariant: precedence is unrestricted managers > role union > user `Grant` > user `Deny` > global auto-approve fallback.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

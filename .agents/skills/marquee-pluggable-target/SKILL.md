@@ -13,8 +13,8 @@ description: >-
 Every multi-provider integration in Marquee v2 follows the **"Framework at the Top, One Target per File"** pattern proven in `crates/marquee-integrations/src/downloads/`.
 
 ## Canonical References
+- Live Codebase Map: [docs/CODEBASE_MAP.md](../../../docs/CODEBASE_MAP.md)
 - External API Reference (Current / Future / **Never Use**): [docs/EXTERNAL_API_REFERENCE.md](../../../docs/EXTERNAL_API_REFERENCE.md)
-- Target Framework Blueprints: [docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md](../../../docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md)
 - Gold-Standard Reference Adapter: [crates/marquee-integrations/src/downloads/mod.rs](../../../crates/marquee-integrations/src/downloads/mod.rs)
 
 ## Architecture Rules
@@ -41,8 +41,8 @@ Every multi-provider integration in Marquee v2 follows the **"Framework at the T
 
 ## Verification Checklist
 ```bash
-cargo test -p marquee-domain -p marquee-integrations -p marquee-core
-cargo clippy --workspace --tests -- -D warnings
+cargo nextest run -P fast -p marquee-domain -p marquee-integrations -p marquee-core
+cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 cd ui && npm run typecheck && npm test

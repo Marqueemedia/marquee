@@ -1,3 +1,10 @@
+//! Strict version-target language, edition, and search-term matching against parsed releases.
+//!
+//! Owns `SUPPORTED_TARGET_LANGUAGES`, `normalize_target_language`, `release_matches_target_language`,
+//! `release_matches_target_edition`, and `build_target_search_terms`. Does *not* own raw token
+//! parsing (`metadata.rs`) or quality-profile scoring (`quality/scorer.rs`).
+//! Invariants: rejects bare `MULTI` for non-English targets and rejects subtitle-only `SUBFRENCH`/`VOSTFR` for French audio.
+
 use super::types::tokenize_alnum;
 use super::{ParsedRelease, metadata_start_offset};
 

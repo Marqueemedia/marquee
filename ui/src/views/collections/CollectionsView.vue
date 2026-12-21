@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Movie collections overview and TMDB collection sync view (`/collections`).
+ *
+ * Uses `useAuthStore`, `useShellStore`, `useJobsStore`, and `useSseEvent` to browse collections,
+ * monitor or add missing collection movies, and track collection sync jobs.
+ * Route requires `library.view`; sync, monitoring, and add actions require `library.manage`.
+ */
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, Search } from 'lucide-vue-next';

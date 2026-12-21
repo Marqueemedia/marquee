@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * General instance and reverse-proxy network settings view (`/settings/general`).
+ *
+ * Orchestrates `InstanceIdentityCard`, `ProxyConfigCard`, and `ProxyDiagnosticsTab` for
+ * instance metadata, log level, `PUBLIC_URL`, trusted proxies, and framing policy.
+ * Route requires `system.settings`; saving security proxy fields requires an interactive Admin session (`system.users`).
+ */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { onBeforeRouteLeave } from 'vue-router';
 import { useI18n } from 'vue-i18n';

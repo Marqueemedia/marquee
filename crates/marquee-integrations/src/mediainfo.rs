@@ -1,3 +1,10 @@
+//! Bounded `ffprobe` media inspection runner and stream/HDR/language parser.
+//!
+//! Owns `MediaInfoProber`, `ProbedMediaInfo`, `ffprobe_available`, and `parse_ffprobe_json`
+//! for extracting resolution, codecs, bit depth, HDR, audio/subtitle languages, and runtime.
+//! Does *not* own filesystem scanning or DB persistence (`marquee-core::scanner` / `importer`).
+//! Invariants: instance-owned `Semaphore` concurrency cap, `-protocol_whitelist file`, 8 MiB stdout cap, and 15s timeout.
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;

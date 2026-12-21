@@ -1,3 +1,10 @@
+//! External service adapters, provider traits, and outbound HTTP resilience for Marquee v2.
+//!
+//! Owns pluggable integration modules (`auth_providers`, `downloads`, `indexers`, `lists`,
+//! `media_servers`, `metadata`, `notifications`, `quality_sync`, `cross_seed`), `mediainfo`,
+//! `http`, and `resilience`. Does *not* own DB tables or orchestration (`marquee-core`).
+//! Invariants: 100% `rustls` (zero OpenSSL), zero mutable globals, and SSRF/secret-redaction guards.
+
 pub mod auth_providers;
 pub mod cross_seed;
 pub mod downloads;

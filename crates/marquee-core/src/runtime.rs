@@ -1,3 +1,11 @@
+//! Instance-owned application runtime container (`AppRuntime`) and service wiring.
+//!
+//! Owns construction of all Core and sidecar services, hook/job/outbox handler registration,
+//! path-confinement checks (`ensure_path_within_configured_roots`), and cooperative shutdown.
+//! Does *not* own HTTP server startup (`marquee-server`) or initial DB seeding (`bootstrap`).
+//! Invariants: zero process-global `OnceLock` mutable state; Core services and lifecycle hooks
+//! are wired before sidecars so dependencies remain strictly one-way.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

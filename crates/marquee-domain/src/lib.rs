@@ -1,3 +1,10 @@
+//! Pure domain types, typed IDs, parsers, quality engine, naming templates, and RBAC models.
+//!
+//! Owns `download_state`, `enums`, `error`, `hygiene`, `ids`, `naming`, `parser`, `permissions`,
+//! `quality`, `requests`, and `routing`. Does *not* own database schemas (`marquee-db`),
+//! external HTTP adapters (`marquee-integrations`), or application services (`marquee-core`).
+//! Invariant: zero `sqlx`/`sea-orm`, zero `axum`, zero `tokio`, and zero HTTP clients.
+
 pub mod download_state;
 pub mod enums;
 pub mod error;

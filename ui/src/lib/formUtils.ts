@@ -1,3 +1,9 @@
+/**
+ * Pure form normalization, lookup-query parsing, and public/local origin URL helpers.
+ *
+ * Provides clamped finite number/integer parsers for Vue `v-model.number` inputs, `tmdb:`/`imdb:`
+ * search prefix parsing, and canonical external vs. local origin resolution respecting `PUBLIC_URL`.
+ */
 import { resolveBasePath } from '@/lib/api';
 
 export interface IntBounds {

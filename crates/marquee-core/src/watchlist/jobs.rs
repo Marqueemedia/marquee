@@ -1,3 +1,10 @@
+//! Background job handler for `plex_watchlist_sync` (scheduled all-users and per-user sync).
+//!
+//! Owns `PlexWatchlistSyncJobHandler`, routing optional `payload.user_id` triggers to
+//! `WatchlistService::sync_plex_watchlist_for_user` or full sweeps to `sync_all_plex_watchlists`.
+//! Does *not* own Plex Discover sync logic (`watchlist::plex_sync`) or MDBList sync (`watchlist::mdblist_sync`).
+//! Invariants: propagates `ctx.cancel` during all-user sweeps and serializes structured sync reports.
+
 use async_trait::async_trait;
 use marquee_domain::UserId;
 use serde_json::Value;

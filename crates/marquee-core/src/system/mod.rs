@@ -1,3 +1,11 @@
+//! System status, health diagnostics, storage topology checks, disk space, and filesystem browsing.
+//!
+//! Owns `SystemService` and read-only system probes (`status`, `health`, `diagnostics`, `disk_space`,
+//! `browse_fs`). Does *not* own backup/restore/key-rotation (`system::backups`) or log file reading
+//! (`system::logs`).
+//! Invariants: DB checks use `ReadDb`; blocking filesystem/process probes run via `spawn_blocking`
+//! or bounded caches with zero process-global state.
+
 mod backups;
 mod logs;
 

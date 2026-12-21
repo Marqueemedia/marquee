@@ -1,3 +1,9 @@
+//! Self-service API key, active session, and security audit log HTTP routes (`/security/*`).
+//!
+//! Delegates API key lifecycle, session revocation, and audit log queries to `marquee-core::auth`.
+//! Invariants: all API key and session endpoints require an interactive `SessionUser` (rejecting
+//! `AuthMethod::ApiKey`) and scope strictly to the signed-in user; `/security/audit-logs` requires `system.audit`.
+
 use std::sync::Arc;
 
 use axum::{

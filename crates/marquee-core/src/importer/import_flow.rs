@@ -1,3 +1,10 @@
+//! End-to-end single-file import orchestration (`ImportService::import_file`).
+//!
+//! Owns hygiene validation, optional `ffprobe` inspection, naming/relocation coordination,
+//! atomic `media_files` + `activity_history` + outbox commits, and post-commit hook/event dispatch.
+//! Does *not* own blocking disk transfers (`importer::transfer`) or relocation rules (`importer::relocation`).
+//! Invariants: honors Read-Only Safe Mode, acquires per-target lock, and runs ffprobe/disk I/O outside write TXs.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

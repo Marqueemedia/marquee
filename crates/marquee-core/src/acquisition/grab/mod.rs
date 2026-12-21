@@ -1,3 +1,10 @@
+//! Release grab execution (`AcquisitionService::grab_release`) and download-client submission.
+//!
+//! Owns client selection, payload resolution, `active_download_claims` / `tracked_downloads`
+//! creation, and outbox notification dispatch. Does *not* own delay-profile holding
+//! (`acquisition::grab::delayed`) or indexer searching (`acquisition::search`).
+//! Invariants: honors Read-Only Safe Mode, resolves torrent/NZB HTTP payloads outside write TXs, and guards concurrent grabs with claims.
+
 mod delayed;
 mod types;
 mod validation;

@@ -1,3 +1,10 @@
+/**
+ * Pinia store coordinating the per-user UI preferences document (`GET/PUT /api/v1/auth/me/preferences`).
+ *
+ * Merges feature-owned top-level sections (`appearance`, `dashboard`, etc.) into debounced,
+ * serialized full-document PUTs capped below the server's 64 KiB limit, preserving pre-load
+ * local mutations and degrading gracefully to local-only mode when unauthenticated.
+ */
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
 import { getPreferences, putPreferences } from '@/api/auth';

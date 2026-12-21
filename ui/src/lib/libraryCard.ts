@@ -1,3 +1,9 @@
+/**
+ * Pure presentation and grid helpers for library browse cards (`BrowseTargetCardResponse`).
+ *
+ * Defines view-mode/sort/filter types and derives lifecycle tones, availability labels, version
+ * summaries, progress bars, custom-format scores, and density-responsive shelf grid classes.
+ */
 import type { LifecycleTone, ObiVersionChip } from '@/components/primitives/types';
 import type { BrowseTargetCardResponse } from '@/api/libraries';
 

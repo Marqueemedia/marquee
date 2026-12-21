@@ -1,3 +1,9 @@
+//! Download client and remote path mapping HTTP routes (`/downloads/clients/*`, `/downloads/mappings/*`).
+//!
+//! Owns DTO mapping, secret redaction in `Debug`, and audit logging while delegating CRUD and
+//! connection tests to `marquee-core::acquisition`.
+//! Invariants: every endpoint requires `AuthUser` with `system.settings` permission.
+
 use std::fmt;
 use std::sync::Arc;
 

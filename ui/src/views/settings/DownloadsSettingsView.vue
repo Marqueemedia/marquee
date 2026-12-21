@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Downloads settings view managing download clients, remote path mappings, and CDH/file hygiene (`/settings/downloads`).
+ *
+ * Orchestrates `DownloadClientFormModal`, `FolderBrowser`, and `FileHygieneTab` across Clients,
+ * Remote Path Mappings, and Download Handling tabs. Route requires `system.settings`.
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { CheckCircle2, FlaskConical, FolderSearch, Loader2, Pencil, Plus, Power, RefreshCw, Save, Trash2 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

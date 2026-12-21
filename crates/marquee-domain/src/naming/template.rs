@@ -1,3 +1,10 @@
+//! Single-pass Arr/TRaSH naming template parser and token expander.
+//!
+//! Owns `render_template`, multi-episode `S{Season}E{Episode}` formatting, nested conditional
+//! `{prefix-{Token}}` / `[prefix-{Token}]` wrappers, and empty-bracket/separator cleanup. Does *not*
+//! own filesystem character sanitization (`sanitize.rs`) or config presets (`config.rs`).
+//! Invariants: never re-scans substituted user metadata values and caps recursion at `MAX_TEMPLATE_NESTING_DEPTH` (16).
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::LazyLock;

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Account appearance preferences view (`/account/appearance`).
+ *
+ * Manages theme preset, color mode, corner radius, and UI locale via `useAppearanceStore`
+ * and `useAuthStore`. Accessible to any authenticated user (persists locally in demo mode).
+ */
 import { computed, nextTick, ref } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { Check, Globe, Monitor, Moon, RotateCcw, Sun } from 'lucide-vue-next';

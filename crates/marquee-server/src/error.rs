@@ -1,3 +1,9 @@
+//! HTTP error types and structured `ErrorEnvelope` responses for `/api/v1/*`.
+//!
+//! Owns `ApiError` and its conversion from `marquee_core::CoreError` into JSON HTTP responses.
+//! Invariants: redacts secrets from `ServiceUnavailable` and `Internal` errors before logging or
+//! serializing, masks internal error details from clients, and emits `Retry-After: 60` on `429`.
+
 use axum::{
     Json,
     http::{HeaderValue, StatusCode, header},

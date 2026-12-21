@@ -1,3 +1,9 @@
+//! Automation cadence and cleanup settings HTTP routes (`/settings/automation`).
+//!
+//! Delegates RSS sync, search cadence, CDH, and retention settings persistence to `marquee-core::settings`
+//! and records an audit event on update.
+//! Invariants: all endpoints require `AuthUser` with `system.settings`.
+
 use std::fmt;
 use std::sync::Arc;
 

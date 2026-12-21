@@ -1,3 +1,10 @@
+//! Arr v3 `/moviefile` and `/episodefile` listing, detail, and deletion handlers.
+//!
+//! Owns projecting `MediaFileView` records into Radarr/Sonarr file DTOs and delegating deletions
+//! to `TargetService::remove_media_file`. Does *not* own disk scanning, `ffprobe` inspection, or
+//! physical file transfers (`marquee-core::scanner` / `importer`).
+//! Invariant: requires `library.view` for reads, `library.delete` for removals, and verifies `ArrScope`.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

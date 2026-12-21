@@ -1,3 +1,10 @@
+//! Arr v3 `/movie/lookup`, `/movie/lookup/tmdb`, `/movie/lookup/imdb`, and `/series/lookup` handlers.
+//!
+//! Owns parsing Arr lookup prefixes (`tmdb:`, `tvdb:`, `imdb:`, `tt*`), enriching matches already
+//! present in scoped libraries, and formatting unadded Radarr/Sonarr lookup DTOs. Does *not* call
+//! external metadata APIs directly (`marquee-core::catalog`).
+//! Invariant: read-only (`library.view`) with bounded metadata lookup timeouts and zero SeaORM access.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;

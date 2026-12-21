@@ -1,3 +1,10 @@
+//! DTOs, inputs, and status enums for the user invitations sidecar (`invites`).
+//!
+//! Owns `InviteStatus`, `UserInviteView`, `PublicInvitePreview`, `CreateInviteInput`, and
+//! `AcceptLocalInviteInput`. Does *not* own invite persistence (`invites::service`), redemption
+//! workflows (`invites::redeem`), or Core IAM user/role DTOs (`iam`).
+//! Invariants: custom `Debug` impls redact plaintext invite codes and passwords.
+
 use std::fmt;
 
 use chrono::{DateTime, Utc};

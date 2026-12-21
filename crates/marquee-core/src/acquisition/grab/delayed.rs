@@ -1,3 +1,10 @@
+//! Delay-profile evaluation, encrypted pending delayed grabs, and due-grab processing.
+//!
+//! Owns `hold_or_grab_release`, pending delayed grab CRUD, and scheduled due-hold dispatch on
+//! `AcquisitionService`. Does *not* own immediate client submission (`acquisition::grab`) or
+//! delay profile CRUD (`quality/`).
+//! Invariants: encrypts `download_url` with per-row AAD, locks `version_targets` in write TXs, and skips when active claims exist.
+
 use marquee_db::PgLockExt;
 use std::collections::{HashMap, HashSet};
 

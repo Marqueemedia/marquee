@@ -13,10 +13,10 @@ description: >-
 Use this runbook before designing or editing any code that touches authentication, permissions, user/role/identity tables, or HTTP endpoints.
 
 ## Canonical References
-- Zero-Escape RBAC Spec & Audit Matrix: [docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md](../../../docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md)
-- Core IAM, Federation & UI Audit: [docs/IAM_AND_IDENTITY_ARCHITECTURE.md](../../../docs/IAM_AND_IDENTITY_ARCHITECTURE.md)
-- Core-vs-Sidecar Boundaries: [docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md](../../../docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md)
+- Live Codebase Map: [docs/CODEBASE_MAP.md](../../../docs/CODEBASE_MAP.md)
+- System Architecture Blueprint: [docs/V2_DESIGN.md](../../../docs/V2_DESIGN.md)
 - Workspace Invariants: [AGENTS.md](../../../AGENTS.md)
+- Automated RBAC & Boundary Guards: [crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs](../../../crates/marquee-server/tests/integration/rbac_zero_escape_matrix.rs) · [crates/marquee-core/tests/sidecar_boundaries.rs](../../../crates/marquee-core/tests/sidecar_boundaries.rs)
 
 ## Non-Negotiable Rules
 
@@ -60,6 +60,6 @@ Use this runbook before designing or editing any code that touches authenticatio
 2. Add anti-escalation regression tests (non-Admin cannot grant/revoke/modify higher-privilege roles/users/sessions/invites; last-Admin lockout preserved).
 3. Run:
    ```bash
-   cargo test -p marquee-core -p marquee-server -p marquee-arr-v3
-   cargo clippy --workspace --tests -- -D warnings
+   cargo nextest run -P fast -p marquee-core -p marquee-server -p marquee-arr-v3
+   cargo clippy --workspace --all-targets -- -D warnings
    ```

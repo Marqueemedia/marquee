@@ -1,3 +1,9 @@
+/**
+ * Pure presentation helpers for multi-version target cards and file specifications.
+ *
+ * Computes display paths, lifecycle tones, status labels, codec/HDR spec chips, release groups,
+ * and custom-format cutoff badges from `VersionTargetDetailResponse` records.
+ */
 import type { LifecycleTone } from '@/components/primitives/types';
 import type { MediaType } from '@/api/media';
 import type { VersionTargetDetailResponse } from '@/api/targets';

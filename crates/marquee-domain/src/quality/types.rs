@@ -1,3 +1,10 @@
+//! Core quality-profile data models, canonical tier list, size-limit presets, and group-rank helpers.
+//!
+//! Owns `CANONICAL_QUALITIES`, `QualityProfile`, `QualityTierConfig`, `CustomFormat`,
+//! `FormatCondition`, `GlobalSizeLimits`, `TierSizeLimit`, `SeaDexMatch`, `preset_size_limits`,
+//! and effective rank/cutoff functions. Does *not* own scoring (`scorer.rs`) or DB entities (`marquee-db`).
+//! Invariant: quality tiers are ordered highest-first (rank `0` is best), and disallowed group members never skew effective group rank.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

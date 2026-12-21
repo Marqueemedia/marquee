@@ -1,3 +1,11 @@
+//! Cached, encrypted-at-rest key/value configuration store over the `settings` table.
+//!
+//! Owns `ConfigStore`, setting-bound ChaCha20-Poly1305 AAD encryption/decryption, atomic
+//! public+secret JSON upserts, and epoch-guarded Moka caching (`INSTANCE_CLIENT_ID_SETTING_KEY`).
+//! Does *not* own typed settings validation (`settings`) or backup/restore policy (`system::backups`).
+//! Invariants: reads use `ReadDb`; writes run in `write_tx` and bump `epoch` to prevent stale
+//! cache fills; plaintext writes cannot overwrite encrypted rows.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

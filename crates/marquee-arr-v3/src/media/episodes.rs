@@ -1,3 +1,10 @@
+//! Arr v3 `/episode` listing, detail, update, and `/episode/monitor` handlers.
+//!
+//! Owns translating Sonarr episode queries and monitoring updates into `marquee-core` target and
+//! catalog views, plus `format_single_episode_arr` for sibling modules. Does *not* own episode
+//! metadata sync or file records (`media/files.rs`, `marquee-core::targets`).
+//! Invariant: enforces `library.view`/`library.manage`, `ArrScope` checks, and `MAX_EPISODE_IDS` (500) cap.
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

@@ -1,3 +1,9 @@
+//! Media file metadata extraction combining release parsing, ffprobe output, and CF scoring.
+//!
+//! Owns `extract_file_metadata` and `ExtractedFileMetadata` used by `importer/` and `scanner/`.
+//! Does *not* spawn `ffprobe` (`marquee-integrations::mediainfo`) or persist `media_files` rows.
+//! Invariant: probed stream metadata overrides filename-parsed attributes when present.
+
 use std::collections::HashSet;
 
 use marquee_domain::parser::{ParsedRelease, parse_release_name};

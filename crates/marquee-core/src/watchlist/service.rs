@@ -1,3 +1,11 @@
+//! Local user watchlist CRUD, multi-source deduplication, and library/request status hydration.
+//!
+//! Owns `WatchlistService` local bookmark operations (`list_watchlist`, `add_local`, `remove_local`,
+//! status lookup) over `user_watchlist_items`. Does *not* own Plex/MDBList sync adapters
+//! (`watchlist::{plex_sync,mdblist_sync}`) or auto-request fulfillment (`watchlist::auto_request`).
+//! Invariants: reads use `ReadDb`; optional TMDB metadata enrichment runs outside `write_tx`;
+//! sidecar never queries Core IAM/identity tables directly.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 

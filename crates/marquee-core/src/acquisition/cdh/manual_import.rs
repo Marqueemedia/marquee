@@ -1,3 +1,10 @@
+//! Manual import execution and path validation for tracked downloads in `NeedsManualImport` state.
+//!
+//! Owns `AcquisitionService::manual_import_tracked_download`, episode claim reconciliation,
+//! and download-root confinement checks. Does *not* own read-only folder scanning (`importer::scan`)
+//! or automatic CDH importing (`acquisition::cdh::import_exec`).
+//! Invariants: blocks when `read_only_mode` is enabled, rejects `..` traversal, and transitions download state atomically.
+
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;

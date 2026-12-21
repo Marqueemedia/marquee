@@ -1,3 +1,10 @@
+//! Library, root folder, and scan trigger HTTP routes (`/libraries/*`).
+//!
+//! Delegates library/root-folder CRUD and asynchronous library scan enqueuing to
+//! `marquee-core::libraries` and `marquee-core::jobs`.
+//! Invariants: reads require `library.view`; creates/root-folder additions require `library.manage` +
+//! `system.settings`; updates/scans require `library.manage`; deletes require `library.delete`.
+
 use std::sync::Arc;
 
 use axum::{

@@ -1,3 +1,9 @@
+//! Filesystem path confinement, symlink rejection, system-path guards, and disk-space probes.
+//!
+//! Owns root/recycle-bin/data-dir boundary checks, `ensure_within_root`, `reject_ancestor_symlinks`,
+//! target directory resolution, and `probe_disk_usage`. Does *not* transfer files (`media_fs::transfer`).
+//! Invariants: rejects `..` traversal, symlinks, protected system prefixes, and `data_dir` overlap.
+
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 

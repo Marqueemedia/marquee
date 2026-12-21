@@ -1,3 +1,11 @@
+//! Version target service (`TargetService`) and instance-owned per-target lock registry.
+//!
+//! Owns `TargetService` wiring, `TargetLockRegistry` / `TargetLockGuard`, and submodule re-exports
+//! (`crud`, `bulk`, `delete`, `exclusions`, `files`, `monitoring`, `quick_add`, `relocation`).
+//! Does *not* own catalog metadata CRUD (`catalog`) or routing rule storage (`routing`).
+//! Invariants: `TargetLockRegistry` acquires multi-target locks in strictly ascending ID order to
+//! prevent deadlocks and drops idle weak entries without global state; Core never imports sidecars.
+
 mod bulk;
 mod crud;
 mod delete;

@@ -1,3 +1,9 @@
+//! Acquisition activity history and blocklist HTTP routes (`/downloads/history/*`, `/downloads/blocklist/*`).
+//!
+//! Delegates paginated history/blocklist queries, blocklist mutations, and mark-failed actions to
+//! `marquee-core::acquisition` (and enqueues fallback searches via `marquee-core::jobs`).
+//! Invariants: read endpoints require `queue.view`; mutations require `queue.manage`.
+
 use std::sync::Arc;
 
 use axum::{

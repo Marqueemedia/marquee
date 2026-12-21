@@ -1,3 +1,10 @@
+//! Arr v3 `/delayprofile` and `/releaseprofile` CRUD compatibility handlers.
+//!
+//! Owns translating Radarr/Sonarr delay-profile protocol timers/bypasses and Sonarr release-profile
+//! term rules into `QualityService` inputs and DTOs. Does *not* own delayed-grab scheduling or
+//! release-profile evaluation (`marquee-core::acquisition`, `marquee-domain::quality`).
+//! Invariant: requires `system.settings` permission on all reads/writes and clamps integer bounds safely.
+
 use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode};

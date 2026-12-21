@@ -1,3 +1,11 @@
+//! Filesystem video discovery, candidate grouping, and episode-to-file matching for `scanner`.
+//!
+//! Owns bounded directory walking (`discover_video_files_in_dir`), multi-part/multi-version movie
+//! and show folder grouping (`group_discovered_candidates`), and filename-to-episode matching.
+//! Does *not* own DB indexing (`scanner::scan_indexing`) or TMDB lookups (`scanner::tmdb_match`).
+//! Invariants: directory walks run on `spawn_blocking`, enforce root confinement (`ensure_within_root`),
+//! skip ignored/recycle-bin directories, and bound traversal depth to `MAX_SCAN_DEPTH`.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 

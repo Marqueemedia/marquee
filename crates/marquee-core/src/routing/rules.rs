@@ -1,3 +1,11 @@
+//! Routing rule CRUD, priority ordering, version settings persistence, and tag-delete cleanup.
+//!
+//! Owns `RoutingService` rule queries/mutations (`list_rules`, `get_rule`, `create_rule`,
+//! `update_rule`, `delete_rule`, `reorder_rules`), `versions.settings`, and
+//! `disable_emptied_routing_rules_tx`. Does *not* own rule evaluation (`routing::evaluate`).
+//! Invariants: rule writes validate library/root-folder/tag/genre/profile references inside
+//! `write_tx` and auto-disable rules left with zero conditions when tags are deleted.
+
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 

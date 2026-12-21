@@ -1,3 +1,11 @@
+//! Import exclusion list CRUD and transactional exclusion recording on media deletion.
+//!
+//! Owns `TargetService` methods (`list_import_exclusions`, `add_import_exclusion`,
+//! `remove_import_exclusion`, `is_excluded`) and `record_import_exclusion_in_tx` over
+//! `import_exclusions`. Does *not* own import-list sync scheduling (`import_lists`).
+//! Invariants: reads use `ReadDb`; `record_import_exclusion_in_tx` runs inside the caller's
+//! `DatabaseTransaction` using dual SQLite/PostgreSQL `ON CONFLICT DO NOTHING`.
+
 use chrono::Utc;
 use marquee_domain::{ExternalIdProvider, ImportExclusionId, MediaType};
 use sea_orm::sea_query::OnConflict;

@@ -1,3 +1,10 @@
+//! Radarr/Sonarr v3 HTTP compatibility bridge mounted under `/api/v3`, `/radarr`, `/sonarr`, and `/arr/library/{library_id}`.
+//!
+//! Owns router assembly, `ArrScope` isolation, API-key auth middleware (`FailedCredentialLimiter`),
+//! query/path extractors (`ArrQuery`, `ArrId`, `ArrPrincipal`), and `ArrError` mapping.
+//! Does *not* own business logic or direct SeaORM queries (`marquee-core` services only).
+//! Invariant: keeps `/api/v3/*` RBAC at least as strict as `/api/v1/*` and redacts secrets in error logs.
+
 mod activity;
 mod integrations;
 mod media;

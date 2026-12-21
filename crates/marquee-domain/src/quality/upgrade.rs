@@ -1,3 +1,10 @@
+//! Release upgrade decision logic and best-matching Simple profile selection for library scans.
+//!
+//! Owns `UpgradeDecision`, `ProfileMatchFile`, `normalize_release_stem`, `is_upgrade`, and
+//! `select_best_matching_simple_profile`. Does *not* score individual releases (`scorer.rs`) or
+//! trigger download grabs (`marquee-core::acquisition`).
+//! Invariants: prevents same-release churn via normalized stem guard, honors quality/CF cutoffs, and replaces disallowed/rejected files first.
+
 use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};

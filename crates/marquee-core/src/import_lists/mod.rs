@@ -1,3 +1,9 @@
+//! Import lists sidecar module: automated discovery list syncing into catalog or requests.
+//!
+//! Owns `ImportListService`, sync job constants, and public re-exports from `service`, `sync`,
+//! `jobs`, and `types`. Does *not* own core auth/RBAC tables (`iam/`) or `import_exclusions` (`targets/`).
+//! Invariant: operates as a strictly one-way sidecar delegating to Core services (`CatalogService`, `TargetService`, `RoutingService`).
+
 mod jobs;
 mod service;
 mod sync;

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * External API, Arr v3 compatibility bridges, and Cross-Seed integration setup view (`/settings/integrations`).
+ *
+ * Uses `useConnectionOrigin` to render copyable Radarr/Sonarr/per-library Arr v3 endpoints,
+ * Cross-Seed webhook snippets, and native OpenAPI docs links. Route requires `system.settings`.
+ */
 import { computed, onMounted, reactive, ref } from 'vue';
 import {
   Check,

@@ -1,3 +1,10 @@
+//! Input normalization, validation, and foreign-key checks for `QualityService` mutations.
+//!
+//! Owns validation of quality profiles (contiguous groups, cutoff allowlist, Simple mode config),
+//! custom formats, release/delay profiles, sync source URLs, and referenced tag/CF existence.
+//! Does *not* own DB persistence (`quality::{profiles,custom_formats,release_profiles,delay_profiles}`).
+//! Invariants: pure input checks run before `write_tx`; FK existence checks execute inside `tx`.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use marquee_db::entities::{custom_formats, tags};

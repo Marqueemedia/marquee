@@ -1,4 +1,11 @@
 <script setup lang="ts">
+/**
+ * Physical libraries and virtual smart-libraries settings view (`/settings/libraries`).
+ *
+ * Uses `useAuthStore`, `useShellStore`, `useJobsStore`, and `useSseEvent` to manage library CRUD,
+ * root folders, scans, and virtual library rules.
+ * Route requires `system.settings` or `library.manage`; deletions require `library.delete`.
+ */
 import { computed, onMounted, ref } from 'vue';
 import { Loader2, X } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';

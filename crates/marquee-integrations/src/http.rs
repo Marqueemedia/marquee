@@ -1,3 +1,10 @@
+//! Hardened `rustls` HTTP client factory, SSRF/DNS guardrails, bounded readers, and URL redaction.
+//!
+//! Owns `HttpClientFactory`, cloud-metadata IP/DNS blocking (`is_blocked_metadata_ip`,
+//! `SsrfBlockedError`), base-URL validation, `DEFAULT_MAX_RESPONSE_BYTES` caps, and secret
+//! redaction in URLs/logs. Does *not* own retry/rate-limit/circuit-breaker state (`resilience.rs`).
+//! Invariants: instance-owned Moka client cache (no globals) and strict `rustls` TLS only.
+
 use std::future::ready;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};

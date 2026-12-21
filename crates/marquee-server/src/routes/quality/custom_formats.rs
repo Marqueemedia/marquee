@@ -1,3 +1,9 @@
+//! Custom format CRUD HTTP routes (`/quality/formats/*`).
+//!
+//! Owns custom format request/response DTOs and specification bounds while delegating persistence
+//! and validation to `marquee-core::quality`.
+//! Invariants: read endpoints require `library.view`; create, update, and delete require `system.settings`.
+
 use std::sync::Arc;
 
 use axum::{

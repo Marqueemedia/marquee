@@ -1,3 +1,10 @@
+//! Prowlarr v1 REST API client for syncing indexers, tags, capabilities, and download clients.
+//!
+//! Owns `ProwlarrClient`, `ProwlarrSnapshot`, `SyncedProwlarrIndexer`, `SyncedProwlarrDownloadClient`,
+//! and tag/proxy-URL/masked-secret helpers. Does *not* perform Torznab/Newznab release searches
+//! (`indexers/client.rs`) or persist synced records (`marquee-core::integrations`).
+//! Invariants: wraps synced client credentials in `SecretString` with redacted `Debug` and enforces SSRF URL validation.
+
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::time::Duration;

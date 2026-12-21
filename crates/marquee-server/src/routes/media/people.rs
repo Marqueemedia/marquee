@@ -1,3 +1,9 @@
+//! People search, library credits, and filmography HTTP routes (`/people/*`).
+//!
+//! Delegates local + TMDB person search, library people listings, and cross-referenced person detail
+//! views to `marquee-core::read_models`.
+//! Invariants: search/library listing require `library.view`; person detail allows `library.view` or `requests.create`.
+
 use std::sync::Arc;
 
 use axum::{
