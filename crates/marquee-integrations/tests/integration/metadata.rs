@@ -866,7 +866,7 @@ async fn tmdb_search_movie_uses_primary_release_year_and_parses_original_title()
 
     Mock::given(method("GET"))
         .and(path("/tmdb/search/movie"))
-        .and(query_param("query", "Gold"))
+        .and(query_param("query", "gold"))
         .and(query_param("primary_release_year", "2022"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": [{
@@ -935,7 +935,7 @@ async fn tmdb_keyless_relay_omits_credentials_validates_json_and_blocks_official
 
     Mock::given(method("GET"))
         .and(path("/3/search/movie"))
-        .and(query_param("query", "Dune"))
+        .and(query_param("query", "dune"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": [{
                 "id": 438631,
@@ -1001,7 +1001,7 @@ async fn tvdb_keyless_relay_supports_search_extended_remote_updates_and_absolute
 
     Mock::given(method("GET"))
         .and(path("/v4/search"))
-        .and(query_param("query", "Breaking Bad"))
+        .and(query_param("query", "breaking bad"))
         .and(query_param("type", "series"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "status": "success",

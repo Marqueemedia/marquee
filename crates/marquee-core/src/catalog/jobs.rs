@@ -134,7 +134,24 @@ impl JobHandler for MetadataRefreshJobHandler {
                     Err(err) => {
                         tracing::debug!(
                             error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
-                            "TVDB /updates check failed during metadata refresh (non-fatal)"
+                            "TVDB /updates (series) check failed during metadata refresh (non-fatal)"
+                        );
+                    }
+                }
+                // TVDB `type=series` only reports series-level edits; also poll `type=episodes`
+                // so episode-only additions/edits boost their parent `seriesId` (non-fatal).
+                match tvdb.episode_updates(bucketed_since, 5).await {
+                    Ok(records) => {
+                        for rec in records {
+                            if let Some(sid) = rec.series_id {
+                                boosted_tvdb_ids.insert(sid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "TVDB /updates (episodes) check failed during metadata refresh (non-fatal)"
                         );
                     }
                 }

@@ -14,19 +14,21 @@ use super::dto::{
     TmdbPersonDetails, TmdbPersonSearchResult,
 };
 use super::{
-    TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, bool_str,
-    compact_search_fallback, image_url, merge_compact_fallback, non_empty, non_empty_trimmed,
-    normalize_compact_title, parse_year,
+    TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, compact_search_fallback,
+    image_url, merge_compact_fallback, non_empty, non_empty_trimmed, normalize_compact_title,
+    normalize_search_query, parse_year,
 };
 
 impl TmdbClient {
     async fn search_multi_raw(&self, query: &str) -> Result<Vec<TmdbMultiSearchResult>> {
-        let adult = bool_str(self.preferences.include_adult);
-        let params = [
-            ("query", query),
+        let clean_query = normalize_search_query(query);
+        let mut params = vec![
             ("language", self.preferences.language.as_str()),
-            ("include_adult", adult),
+            ("query", clean_query.as_str()),
         ];
+        if self.preferences.include_adult {
+            params.push(("include_adult", "true"));
+        }
         let data: TmdbPagedMulti = self
             .get_json("/search/multi", &params, "TMDB multi search failed")
             .await?;
@@ -87,8 +89,8 @@ impl TmdbClient {
         page: u32,
     ) -> Result<Vec<TmdbDiscoverEntry>> {
         let today = chrono::Utc::now().date_naive();
-        let page_str = page.max(1).to_string();
-        let adult_str = bool_str(self.preferences.include_adult);
+        let page_num = page.max(1);
+        let page_str = page_num.to_string();
 
         let (path, default_mt, supports_region, supports_include_adult, extra_params): (
             &str,
@@ -157,17 +159,17 @@ impl TmdbClient {
             _ => ("/trending/all/week", "movies", false, false, vec![]),
         };
 
-        // Only send query parameters documented for each TMDB route so caching relays share keys
-        // cleanly and strict parameter allowlists never reject unknown query fields.
-        let mut params: Vec<(&str, &str)> = vec![
-            ("language", self.preferences.language.as_str()),
-            ("page", page_str.as_str()),
-        ];
+        // Only send query parameters documented for each TMDB route, omitting defaults (`page=1`,
+        // `include_adult=false`), so caching relays share canonical Cloudflare Tier-0 keys.
+        let mut params: Vec<(&str, &str)> = vec![("language", self.preferences.language.as_str())];
+        if page_num > 1 {
+            params.push(("page", page_str.as_str()));
+        }
         if supports_region {
             params.push(("region", self.preferences.region.as_str()));
         }
-        if supports_include_adult {
-            params.push(("include_adult", adult_str));
+        if supports_include_adult && self.preferences.include_adult {
+            params.push(("include_adult", "true"));
         }
         for (k, v) in &extra_params {
             params.push((*k, v.as_str()));
@@ -198,10 +200,7 @@ impl TmdbClient {
             MediaType::Series | MediaType::Anime => ("tv", "tv"),
         };
         let path = format!("/{kind}/{tmdb_id}/recommendations");
-        let params = [
-            ("language", self.preferences.language.as_str()),
-            ("page", "1"),
-        ];
+        let params = [("language", self.preferences.language.as_str())];
         let Some(data) = self
             .get_json_opt::<TmdbDiscoverPaged>(
                 &path,
@@ -222,12 +221,14 @@ impl TmdbClient {
 
     /// Searches TMDB people (actors, directors, writers, etc.) by name.
     pub async fn search_person(&self, query: &str) -> Result<Vec<TmdbPersonSearchResult>> {
-        let adult = bool_str(self.preferences.include_adult);
-        let params = [
-            ("query", query),
+        let clean_query = normalize_search_query(query);
+        let mut params = vec![
             ("language", self.preferences.language.as_str()),
-            ("include_adult", adult),
+            ("query", clean_query.as_str()),
         ];
+        if self.preferences.include_adult {
+            params.push(("include_adult", "true"));
+        }
         let data: TmdbPagedPeople = self
             .get_json("/search/person", &params, "TMDB person search failed")
             .await?;

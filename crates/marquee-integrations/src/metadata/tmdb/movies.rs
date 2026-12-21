@@ -14,10 +14,10 @@ use super::dto::{
     TmdbSearchResult, collect_tmdb_alternative_titles,
 };
 use super::{
-    MAX_STORED_CAST, TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient, bool_str,
+    MAX_STORED_CAST, TMDB_BACKDROP_BASE, TMDB_IMAGE_BASE, TMDB_PROFILE_BASE, TmdbClient,
     compact_search_fallback, finalize_crew, image_url, is_valid_imdb_id, map_find_result,
     merge_compact_fallback, non_empty, non_empty_trimmed, normalize_compact_title,
-    normalize_status, parse_year, push_curated_crew,
+    normalize_search_query, normalize_status, parse_year, push_curated_crew,
 };
 
 impl TmdbClient {
@@ -26,13 +26,15 @@ impl TmdbClient {
         query: &str,
         year: Option<i32>,
     ) -> Result<Vec<TmdbSearchResult>> {
-        let adult = bool_str(self.preferences.include_adult);
+        let clean_query = normalize_search_query(query);
         let year_str = year.map(|y| y.to_string());
         let mut params = vec![
-            ("query", query),
             ("language", self.preferences.language.as_str()),
-            ("include_adult", adult),
+            ("query", clean_query.as_str()),
         ];
+        if self.preferences.include_adult {
+            params.push(("include_adult", "true"));
+        }
         if let Some(ref y) = year_str {
             // Use `primary_release_year` (not `year`, which matches regional/streaming re-releases)
             // and omit `region` so TMDB returns canonical primary release dates.
@@ -89,7 +91,7 @@ impl TmdbClient {
         let params = [
             (
                 "append_to_response",
-                "external_ids,release_dates,credits,alternative_titles",
+                "alternative_titles,credits,external_ids,release_dates",
             ),
             ("language", self.preferences.language.as_str()),
         ];

@@ -224,7 +224,7 @@ async fn tvdb_only_series_scan_lookup_refresh_unmatched_rematch_and_job() {
     // TVDB search for Breaking Bad
     Mock::given(method("GET"))
         .and(path("/v4/search"))
-        .and(query_param("query", "Breaking Bad"))
+        .and(query_param("query", "breaking bad"))
         .and(query_param("type", "series"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": "success",

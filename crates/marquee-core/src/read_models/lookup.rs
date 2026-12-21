@@ -925,7 +925,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/search/tv"))
-            .and(query_param("query", "Fallback Show"))
+            .and(query_param("query", "fallback show"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "results": [{
                     "id": 4444,

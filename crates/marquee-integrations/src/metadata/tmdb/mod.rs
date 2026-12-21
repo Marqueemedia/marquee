@@ -97,7 +97,7 @@ impl TmdbClient {
             resilience: HttpResilience::new(),
             base_url: clean_base,
             auth: TmdbAuth::ApiKey(api_key),
-            preferences,
+            preferences: normalize_tmdb_preferences(preferences),
         })
     }
 
@@ -130,7 +130,7 @@ impl TmdbClient {
             resilience: HttpResilience::new(),
             base_url: clean_base,
             auth: TmdbAuth::KeylessRelay,
-            preferences,
+            preferences: normalize_tmdb_preferences(preferences),
         })
     }
 
@@ -206,10 +206,12 @@ impl TmdbClient {
     ) -> Result<T> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
+        let mut sorted_query: Vec<(&str, &str)> = query.to_vec();
+        sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         let res = send_with_resilience(&self.resilience, "tmdb", || {
             let mut req = self.build_get(&client, &url);
-            if !query.is_empty() {
-                req = req.query(query);
+            if !sorted_query.is_empty() {
+                req = req.query(&sorted_query);
             }
             req
         })
@@ -233,10 +235,12 @@ impl TmdbClient {
     ) -> Result<Option<T>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
+        let mut sorted_query: Vec<(&str, &str)> = query.to_vec();
+        sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         let res = send_with_resilience(&self.resilience, "tmdb", || {
             let mut req = self.build_get(&client, &url);
-            if !query.is_empty() {
-                req = req.query(query);
+            if !sorted_query.is_empty() {
+                req = req.query(&sorted_query);
             }
             req
         })
@@ -293,6 +297,67 @@ impl TmdbClient {
             latency_ms: started.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Normalizes a BCP-47 language tag to canonical casing (`en-US`, `pt-BR`, `zh-Hant-TW`, `fr`)
+/// so Cloudflare Tier-0 edge caches share keys across clients.
+pub(super) fn normalize_bcp47_language(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .trim()
+        .split(['-', '_'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return DEFAULT_TMDB_LANGUAGE.to_string();
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (idx, seg) in parts.into_iter().enumerate() {
+        if idx == 0 {
+            out.push(seg.to_ascii_lowercase());
+        } else if seg.len() == 4 && seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = seg.chars();
+            let mut titled = String::with_capacity(4);
+            if let Some(first) = chars.next() {
+                titled.push(first.to_ascii_uppercase());
+            }
+            for ch in chars {
+                titled.push(ch.to_ascii_lowercase());
+            }
+            out.push(titled);
+        } else if seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push(seg.to_ascii_uppercase());
+        } else if seg.len() == 3 && seg.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(seg.to_string());
+        } else {
+            out.push(seg.to_ascii_lowercase());
+        }
+    }
+    out.join("-")
+}
+
+/// Normalizes an ISO 3166-1 alpha-2 region code to uppercase (`US`, `GB`, `CA`).
+pub(super) fn normalize_region_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TMDB_REGION.to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
+}
+
+fn normalize_tmdb_preferences(mut prefs: TmdbPreferences) -> TmdbPreferences {
+    prefs.language = normalize_bcp47_language(&prefs.language);
+    prefs.region = normalize_region_code(&prefs.region);
+    prefs
+}
+
+/// Canonicalizes a search query (trimmed, collapsed single spaces, lowercased) for edge cache reuse.
+pub(super) fn normalize_search_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 pub(super) fn normalize_compact_title(s: &str) -> String {
@@ -369,10 +434,6 @@ pub(super) fn is_valid_imdb_id(raw: &str) -> bool {
         && raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-pub(super) fn bool_str(b: bool) -> &'static str {
-    if b { "true" } else { "false" }
 }
 
 pub(super) fn non_empty(val: Option<String>) -> Option<String> {
@@ -710,12 +771,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        // 2. `/trending/all/week` must NOT send unsupported `region` or `include_adult` params.
+        // 2. `/trending/all/week` page 1 omits default `page=1` and unsupported `region`/`include_adult`.
         Mock::given(method("GET"))
             .and(path("/trending/all/week"))
             .and(header("accept", "application/json"))
             .and(query_param("language", "en-US"))
-            .and(query_param("page", "1"))
+            .and(query_param_is_missing("page"))
             .and(query_param_is_missing("region"))
             .and(query_param_is_missing("include_adult"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -725,9 +786,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        // 3. `/movie/upcoming` sends `region` but NOT unsupported `include_adult`.
+        // 3. `/movie/upcoming` page 2 sends `page=2` and `region`, omits `include_adult`.
         Mock::given(method("GET"))
             .and(path("/movie/upcoming"))
+            .and(query_param("page", "2"))
             .and(query_param("region", "US"))
             .and(query_param_is_missing("include_adult"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -737,12 +799,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        // 4. `theaters` shelf sends `with_release_type=2|3` (limited + wide theatrical).
+        // 4. `theaters` shelf sends `with_release_type=2|3` and omits default `include_adult=false` & `page=1`.
         Mock::given(method("GET"))
             .and(path("/discover/movie"))
             .and(query_param("with_release_type", "2|3"))
             .and(query_param("region", "US"))
-            .and(query_param("include_adult", "false"))
+            .and(query_param_is_missing("include_adult"))
+            .and(query_param_is_missing("page"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "results": [{ "id": 3, "title": "Theater Hit", "popularity": 75.0 }]
             })))
@@ -765,7 +828,11 @@ mod tests {
         let relay = TmdbClient::new_relay(
             HttpClientFactory::new_default(),
             server.uri(),
-            TmdbPreferences::default(),
+            TmdbPreferences {
+                language: "en_us".to_string(),
+                region: "us".to_string(),
+                include_adult: false,
+            },
         )
         .unwrap();
 
@@ -776,12 +843,45 @@ mod tests {
         assert_eq!(trending.len(), 1);
         assert_eq!(trending[0].title, "Trending Hit");
 
-        let upcoming = relay.fetch_discover_shelf("upcoming", 1).await.unwrap();
+        let upcoming = relay.fetch_discover_shelf("upcoming", 2).await.unwrap();
         assert_eq!(upcoming.len(), 1);
 
         let theaters = relay.fetch_discover_shelf("theaters", 1).await.unwrap();
         assert_eq!(theaters.len(), 1);
 
         assert!(relay.test_connection().await.is_err());
+
+        // Verify exact alphabetical wire ordering, normalized BCP-47/region casing, and gzip Accept-Encoding.
+        let received = server.received_requests().await.unwrap();
+        let tv_req = received.iter().find(|r| r.url.path() == "/tv/200").unwrap();
+        assert_eq!(
+            tv_req.url.query(),
+            Some(
+                "append_to_response=aggregate_credits%2Calternative_titles%2Ccontent_ratings%2Cexternal_ids&language=en-US"
+            )
+        );
+        assert!(
+            tv_req
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("gzip"))
+        );
+
+        let upcoming_req = received
+            .iter()
+            .find(|r| r.url.path() == "/movie/upcoming")
+            .unwrap();
+        assert_eq!(
+            upcoming_req.url.query(),
+            Some("language=en-US&page=2&region=US")
+        );
+
+        // Verify BCP-47 script/region casing and search query whitespace/lowercasing helpers.
+        assert_eq!(normalize_bcp47_language("pt_br"), "pt-BR");
+        assert_eq!(normalize_bcp47_language("zh-hant-tw"), "zh-Hant-TW");
+        assert_eq!(normalize_bcp47_language("FR"), "fr");
+        assert_eq!(normalize_region_code("gb"), "GB");
+        assert_eq!(normalize_search_query("  Breaking   Bad  "), "breaking bad");
     }
 }

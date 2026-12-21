@@ -149,6 +149,8 @@ pub struct TvdbEpisode {
 pub struct TvdbUpdateRecord {
     pub entity_type: String,
     pub record_id: i32,
+    #[serde(default)]
+    pub series_id: Option<i32>,
     pub method: String,
     pub timestamp: i64,
 }
@@ -541,7 +543,11 @@ pub(super) struct TvdbUpdateRaw {
     #[serde(default)]
     pub record_id: Option<i32>,
     #[serde(default)]
+    pub series_id: Option<i32>,
+    #[serde(default)]
     pub method: Option<String>,
+    #[serde(default)]
+    pub method_int: Option<i32>,
     #[serde(default)]
     pub time_stamp: Option<i64>,
 }

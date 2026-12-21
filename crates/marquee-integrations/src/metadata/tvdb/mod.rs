@@ -255,6 +255,9 @@ impl TvdbClient {
     ) -> Result<Option<T>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
+        let mut sorted_query: Vec<(&str, &str)> =
+            query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
 
         match &self.auth {
             TvdbAuth::KeylessRelay => {
@@ -263,8 +266,8 @@ impl TvdbClient {
                         .get(&url)
                         .header(reqwest::header::ACCEPT, "application/json")
                         .timeout(TVDB_TIMEOUT);
-                    if !query.is_empty() {
-                        req = req.query(query);
+                    if !sorted_query.is_empty() {
+                        req = req.query(&sorted_query);
                     }
                     req
                 })
@@ -296,8 +299,8 @@ impl TvdbClient {
                             .header(reqwest::header::ACCEPT, "application/json")
                             .bearer_auth(&token)
                             .timeout(TVDB_TIMEOUT);
-                        if !query.is_empty() {
-                            req = req.query(query);
+                        if !sorted_query.is_empty() {
+                            req = req.query(&sorted_query);
                         }
                         req
                     })
@@ -821,12 +824,16 @@ impl TvdbClient {
         query_text: &str,
         year: Option<i32>,
     ) -> Result<Vec<TvdbSearchResult>> {
-        let trimmed = query_text.trim();
-        if trimmed.is_empty() {
+        let clean_query = query_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if clean_query.is_empty() {
             return Ok(Vec::new());
         }
         let mut params = vec![
-            ("query", trimmed.to_string()),
+            ("query", clean_query),
             ("type", "series".to_string()),
         ];
         if let Some(y) = year.filter(|&y| (1870..=2100).contains(&y)) {
@@ -1036,10 +1043,10 @@ impl TvdbClient {
             .next())
     }
 
-    /// Fetches incremental TVDB series updates since `since_unix` (`GET /updates?since=...&type=series`).
-    pub async fn series_updates(
+    async fn updates_by_type(
         &self,
         since_unix: i64,
+        entity_type: &str,
         max_pages: usize,
     ) -> Result<Vec<TvdbUpdateRecord>> {
         if since_unix <= 0 {
@@ -1050,10 +1057,9 @@ impl TvdbClient {
         let mut seen = HashSet::new();
         for page in 0..capped_pages {
             let query = [
-                ("since", since_unix.to_string()),
-                ("type", "series".to_string()),
-                ("action", "update".to_string()),
                 ("page", page.to_string()),
+                ("since", since_unix.to_string()),
+                ("type", entity_type.to_string()),
             ];
             let Some(resp): Option<TvdbUpdatesResponse> =
                 self.authorized_get("/updates", &query).await?
@@ -1071,10 +1077,23 @@ impl TvdbClient {
                 if !seen.insert(record_id) {
                     continue;
                 }
+                let method = item
+                    .method
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| match item.method_int {
+                        Some(1) => "create".to_string(),
+                        Some(3) => "delete".to_string(),
+                        _ => "update".to_string(),
+                    });
                 out.push(TvdbUpdateRecord {
-                    entity_type: item.entity_type.unwrap_or_else(|| "series".to_string()),
+                    entity_type: item
+                        .entity_type
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| entity_type.to_string()),
                     record_id,
-                    method: item.method.unwrap_or_else(|| "update".to_string()),
+                    series_id: item.series_id.filter(|&id| id > 0),
+                    method,
                     timestamp: item.time_stamp.unwrap_or(since_unix),
                 });
                 added += 1;
@@ -1091,6 +1110,26 @@ impl TvdbClient {
             }
         }
         Ok(out)
+    }
+
+    /// Fetches incremental TVDB series updates since `since_unix` (`GET /updates?page=...&since=...&type=series`).
+    pub async fn series_updates(
+        &self,
+        since_unix: i64,
+        max_pages: usize,
+    ) -> Result<Vec<TvdbUpdateRecord>> {
+        self.updates_by_type(since_unix, "series", max_pages).await
+    }
+
+    /// Fetches incremental TVDB episode updates since `since_unix` (`GET /updates?page=...&since=...&type=episodes`),
+    /// exposing parent `series_id` when present so episode-only edits boost their parent series.
+    pub async fn episode_updates(
+        &self,
+        since_unix: i64,
+        max_pages: usize,
+    ) -> Result<Vec<TvdbUpdateRecord>> {
+        self.updates_by_type(since_unix, "episodes", max_pages)
+            .await
     }
 }
 
@@ -1322,7 +1361,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/search"))
-            .and(query_param("query", "Frieren"))
+            .and(query_param("query", "frieren"))
             .and(query_param("type", "series"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": [{
@@ -1422,6 +1461,74 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].record_id, 424536);
         assert_eq!(ext.status.as_deref(), Some("continuing"));
+    }
+
+    #[tokio::test]
+    async fn canonicalizes_tvdb_query_order_lowercase_search_gzip_and_episode_updates() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("query", "breaking bad"))
+            .and(query_param("type", "series"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "tvdb_id": "81189", "name": "Breaking Bad" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/updates"))
+            .and(query_param("page", "0"))
+            .and(query_param("since", "1700000400"))
+            .and(query_param("type", "episodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{
+                    "entityType": "episodes",
+                    "recordId": 99901,
+                    "seriesId": 81189,
+                    "methodInt": 1,
+                    "timeStamp": 1700000500
+                }],
+                "links": { "next": null }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let relay = TvdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TvdbPreferences::default(),
+        )
+        .unwrap();
+
+        let hits = relay.search_series("  Breaking   Bad  ", None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let ep_updates = relay.episode_updates(1_700_000_400, 2).await.unwrap();
+        assert_eq!(ep_updates.len(), 1);
+        assert_eq!(ep_updates[0].record_id, 99901);
+        assert_eq!(ep_updates[0].series_id, Some(81189));
+        assert_eq!(ep_updates[0].method, "create");
+
+        let received = server.received_requests().await.unwrap();
+        let search_req = received.iter().find(|r| r.url.path() == "/search").unwrap();
+        assert_eq!(search_req.url.query(), Some("query=breaking+bad&type=series"));
+        assert!(
+            search_req
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("gzip"))
+        );
+
+        let updates_req = received.iter().find(|r| r.url.path() == "/updates").unwrap();
+        assert_eq!(
+            updates_req.url.query(),
+            Some("page=0&since=1700000400&type=episodes")
+        );
     }
 
     #[tokio::test]
