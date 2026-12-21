@@ -47,6 +47,8 @@ pub struct PlexWatchlistSyncUserResult {
     pub skipped_unmatched: usize,
     pub auto_requested: usize,
     pub token_stale: bool,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<String>,
 }

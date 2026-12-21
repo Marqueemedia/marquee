@@ -134,6 +134,17 @@ define_str_enum!(ExternalIdProvider, "external_id_provider" {
     Mal => "mal",
 });
 
+impl ExternalIdProvider {
+    /// Returns the canonical TMDB external ID provider (`TmdbMovie` vs `TmdbTv`) for a media type.
+    #[must_use]
+    pub const fn tmdb_for(media_type: MediaType) -> Self {
+        match media_type {
+            MediaType::Movie => Self::TmdbMovie,
+            MediaType::Series | MediaType::Anime => Self::TmdbTv,
+        }
+    }
+}
+
 define_str_enum!(ProfileMode, "profile_mode" {
     Simple => "simple",
     Advanced => "advanced",

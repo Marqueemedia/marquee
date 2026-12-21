@@ -15,10 +15,6 @@ fn default_window_days() -> i32 {
     DEFAULT_QUOTA_WINDOW_DAYS
 }
 
-fn default_plex_sync_interval_secs() -> i64 {
-    1800
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestSettings {
     #[serde(default = "default_true")]
@@ -39,10 +35,6 @@ pub struct RequestSettings {
     pub allow_requester_note: bool,
     #[serde(default = "default_true")]
     pub auto_search_on_approve: bool,
-    #[serde(default)]
-    pub plex_watchlist_sync_enabled: bool,
-    #[serde(default = "default_plex_sync_interval_secs")]
-    pub plex_watchlist_sync_interval_secs: i64,
 }
 
 impl Default for RequestSettings {
@@ -56,8 +48,6 @@ impl Default for RequestSettings {
             tv_quota_mode: TvQuotaMode::Series,
             allow_requester_note: true,
             auto_search_on_approve: true,
-            plex_watchlist_sync_enabled: false,
-            plex_watchlist_sync_interval_secs: default_plex_sync_interval_secs(),
         }
     }
 }
@@ -83,8 +73,6 @@ pub struct UpdateRequestSettingsInput {
     pub tv_quota_mode: Option<TvQuotaMode>,
     pub allow_requester_note: Option<bool>,
     pub auto_search_on_approve: Option<bool>,
-    pub plex_watchlist_sync_enabled: Option<bool>,
-    pub plex_watchlist_sync_interval_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,25 +1,25 @@
-//! Shareable user invite management (`create`, `list`, `preview`, `revoke`, `delete`).
+//! Shareable user invite management (`create`, `list`, `preview`, `revoke`).
 //!
-//! Owns invite code generation/hashing, role/profile/quota snapshot validation, and anti-escalation
-//! checks. Does *not* own invite redemption or Plex PIN signup flows (`invites::redeem`).
-//! Invariants: plaintext invite codes are returned only at creation (stored as SHA-256 hashes);
-//! revoking/creating invites enforces RBAC anti-escalation so callers cannot grant higher privileges.
+//! Owns invite code generation/hashing, role/profile/quota snapshot validation, typed
+//! `target_plex_*` columns on `user_invites`, and anti-escalation checks.
+//! Does *not* own invite redemption or Plex PIN signup flows (`invites::redeem`), nor Core auth
+//! tables (`users`, `roles`, `role_permissions`, `user_identities`, `settings`) — delegates all
+//! Core reads and live-DB anti-escalation strictly through Core `IamService` and
+//! `ExternalAuthService` contracts.
+//! Invariants: plaintext invite codes are stored encrypted with per-row AAD and revealed only to
+//! callers authorized to grant the invite's role and policy privileges.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
-use marquee_db::entities::{
-    role_permissions, roles, settings as settings_entity, user_identities, user_invites, users,
-};
+use marquee_db::entities::user_invites;
 use marquee_domain::{
     PermissionEffect, QuotaOverrideSpec, RoleId, UserId, UserInviteId,
     UserProfileGrantOverrideSpec,
-    permissions::{RolePolicy, expand_role_permissions},
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::types::{CreateInviteInput, InviteStatus, PublicInvitePreview, UserInviteView};
@@ -29,6 +29,9 @@ use crate::auth::{
 };
 use crate::crypto::{generate_opaque_token, sha256_hex};
 use crate::error::CoreError;
+use crate::external_auth::ExternalAuthService;
+use crate::iam::{IamService, ManageRoleOptions, RoleRbacSummary};
+use crate::non_empty_trimmed;
 use crate::requests::{
     ensure_actor_can_grant_policy_privileges, validate_and_dedup_user_overrides,
     validate_quota_override,
@@ -38,32 +41,11 @@ const MAX_LABEL_CHARS: usize = 120;
 pub(super) const MAX_USERNAME_CHARS: usize = 64;
 const MAX_EXPIRES_HOURS: i64 = 8760;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct InvitePlexTarget {
-    pub plex_id: String,
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub email: Option<String>,
-}
-
-pub(super) fn invite_plex_target_key(invite_id: i64) -> String {
-    format!("invite.target_plex.{invite_id}")
-}
-
-pub(super) async fn load_invite_plex_target<C: sea_orm::ConnectionTrait>(
-    conn: &C,
-    invite_id: i64,
-) -> Result<Option<InvitePlexTarget>, CoreError> {
-    let key = invite_plex_target_key(invite_id);
-    let Some(row) = settings_entity::Entity::find_by_id(key).one(conn).await? else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str::<InvitePlexTarget>(&row.value_text).ok())
-}
-
-pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
+#[derive(Debug, Clone)]
+struct InvitePlexTarget {
+    plex_id: String,
+    username: Option<String>,
+    email: Option<String>,
 }
 
 pub(super) fn compute_invite_status(
@@ -96,11 +78,10 @@ fn invite_grants_unlimited(quota: &QuotaOverrideSpec) -> bool {
     quota.movie_limit == Some(0) || quota.tv_limit == Some(0)
 }
 
-fn actor_can_grant_role(
+fn actor_can_grant_role_summary(
     actor_is_admin: bool,
-    actor_perms: &std::collections::BTreeSet<String>,
-    role: &roles::Model,
-    role_perms: &[String],
+    actor_perms: &BTreeSet<String>,
+    role: &RoleRbacSummary,
 ) -> bool {
     if actor_is_admin {
         return true;
@@ -108,32 +89,27 @@ fn actor_can_grant_role(
     if role.is_system {
         return false;
     }
-    let expanded = expand_role_permissions(&RolePolicy {
-        name: role.name.clone(),
-        is_system: role.is_system,
-        permissions: role_perms.to_vec(),
-    });
-    // Moderators with `requests.manage` but without `system.users` cannot mint or manage
-    // peer moderator/admin invites granting `requests.manage` or `system.*` (F-14).
     if !actor_perms.contains("system.users")
-        && expanded
+        && role
+            .effective_permissions
             .iter()
             .any(|p| p == "requests.manage" || p.starts_with("system."))
     {
         return false;
     }
-    expanded.iter().all(|p| actor_perms.contains(p))
+    role.effective_permissions
+        .iter()
+        .all(|p| actor_perms.contains(p))
 }
 
 fn actor_can_manage_invite_privileges(
     actor: &AuthPrincipal,
-    role: Option<&roles::Model>,
-    role_perms: &[String],
+    role: Option<&RoleRbacSummary>,
     overrides: &[UserProfileGrantOverrideSpec],
     quota: &QuotaOverrideSpec,
 ) -> bool {
     let role_ok = role.is_some_and(|r| {
-        actor_can_grant_role(actor.is_effective_admin(), &actor.permissions, r, role_perms)
+        actor_can_grant_role_summary(actor.is_effective_admin(), &actor.permissions, r)
     });
     if !role_ok {
         return false;
@@ -170,44 +146,16 @@ impl InviteService {
             return Ok(Vec::new());
         }
 
-        let roles_by_id: HashMap<i64, roles::Model> = roles::Entity::find()
-            .all(conn)
+        let roles_by_id: HashMap<i64, RoleRbacSummary> = IamService::list_role_summaries_conn(conn)
             .await?
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
-        let mut perms_by_role: HashMap<i64, Vec<String>> = HashMap::new();
-        for rp in role_permissions::Entity::find().all(conn).await? {
-            perms_by_role.entry(rp.role_id).or_default().push(rp.permission);
-        }
         let creator_ids: Vec<String> = rows
             .iter()
             .filter_map(|r| r.created_by_user_id.clone())
             .collect();
-        let usernames: HashMap<String, String> = if creator_ids.is_empty() {
-            HashMap::new()
-        } else {
-            users::Entity::find()
-                .filter(users::Column::Id.is_in(creator_ids))
-                .all(conn)
-                .await?
-                .into_iter()
-                .map(|u| (u.id, u.username))
-                .collect()
-        };
-
-        let target_keys: Vec<String> = rows.iter().map(|r| invite_plex_target_key(r.id)).collect();
-        let targets_by_key: HashMap<String, InvitePlexTarget> = settings_entity::Entity::find()
-            .filter(settings_entity::Column::Key.is_in(target_keys))
-            .all(conn)
-            .await?
-            .into_iter()
-            .filter_map(|s| {
-                serde_json::from_str::<InvitePlexTarget>(&s.value_text)
-                    .ok()
-                    .map(|t| (s.key, t))
-            })
-            .collect();
+        let usernames = IamService::batch_usernames_conn(conn, &creator_ids).await?;
 
         let now = Utc::now();
         let mut views = Vec::with_capacity(rows.len());
@@ -218,14 +166,9 @@ impl InviteService {
             let quota_override: QuotaOverrideSpec =
                 serde_json::from_str(&row.quota_override_json).unwrap_or_default();
             let role = roles_by_id.get(&row.role_id);
-            let rperms = perms_by_role
-                .get(&row.role_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             let can_reveal_code = actor_can_manage_invite_privileges(
                 actor,
                 role,
-                rperms,
                 &profile_overrides,
                 &quota_override,
             );
@@ -248,7 +191,6 @@ impl InviteService {
                 .created_by_user_id
                 .as_deref()
                 .and_then(|s| UserId::from_str(s).ok());
-            let target = targets_by_key.get(&invite_plex_target_key(row.id));
             views.push(UserInviteView {
                 id: UserInviteId::new(row.id),
                 code,
@@ -271,15 +213,15 @@ impl InviteService {
                 created_by_user_id,
                 created_by_username,
                 created_at: row.created_at.with_timezone(&Utc),
-                target_plex_id: target.map(|t| t.plex_id.clone()),
-                target_plex_username: target.and_then(|t| t.username.clone()),
-                target_plex_email: target.and_then(|t| t.email.clone()),
+                target_plex_id: row.target_plex_id,
+                target_plex_username: row.target_plex_username,
+                target_plex_email: row.target_plex_email,
             });
         }
         Ok(views)
     }
 
-    /// Creates a new shareable invite link with strict anti-escalation enforcement.
+    /// Creates a new shareable invite link with strict live-DB anti-escalation enforcement.
     pub async fn create_invite(
         &self,
         actor: &AuthPrincipal,
@@ -419,21 +361,33 @@ impl InviteService {
                 let plex_target = plex_target.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let live_actor = crate::iam::users::resolve_actor_context_tx(
+                    let target_role_id = match input.role_id {
+                        Some(rid) => rid.as_i64(),
+                        None => IamService::find_role_summary_by_name_conn(tx, ROLE_REQUESTER)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::Internal(anyhow::anyhow!(
+                                    "Built-in Requester role is missing"
+                                ))
+                            })?
+                            .id,
+                    };
+
+                    let (live_actor_opt, target_role) = IamService::ensure_actor_can_manage_role_tx(
                         tx,
                         Some(actor_id),
                         Some(&actor_perms),
+                        target_role_id,
+                        ManageRoleOptions {
+                            required_any_perms: &["system.users", "requests.manage"],
+                            forbid_non_admin_system_roles: true,
+                            forbid_self_held_role: false,
+                            block_moderator_privileged_roles: true,
+                        },
                     )
-                    .await?
-                    .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
-                    if !live_actor.permissions.contains("system.users")
-                        && !live_actor.permissions.contains("requests.manage")
-                    {
-                        return Err(CoreError::Forbidden(
-                            "Creating invites requires 'system.users' or 'requests.manage' permission"
-                                .into(),
-                        ));
-                    }
+                    .await?;
+                    let live_actor = live_actor_opt
+                        .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
                     crate::requests::policy::ensure_actor_can_grant_policy_privileges_from_parts(
                         live_actor.is_effective_admin,
                         &live_actor.permissions,
@@ -442,58 +396,12 @@ impl InviteService {
                     )?;
 
                     if let Some(ref target) = plex_target
-                        && user_identities::Entity::find()
-                            .filter(user_identities::Column::Provider.eq("plex"))
-                            .filter(user_identities::Column::ProviderSubject.eq(&target.plex_id))
-                            .one(tx)
+                        && ExternalAuthService::has_login_identity_tx(tx, "plex", &target.plex_id)
                             .await?
-                            .is_some()
                     {
                         return Err(CoreError::Conflict(
                             "This Plex user already has a Marquee account".into(),
                         ));
-                    }
-
-                    let target_role = match input.role_id {
-                        Some(rid) => roles::Entity::find_by_id(rid.as_i64())
-                            .one(tx)
-                            .await?
-                            .ok_or_else(|| {
-                                CoreError::NotFound(format!("Role {} not found", rid.as_i64()))
-                            })?,
-                        None => roles::Entity::find()
-                            .filter(roles::Column::Name.eq(ROLE_REQUESTER))
-                            .one(tx)
-                            .await?
-                            .ok_or_else(|| {
-                                CoreError::Internal(anyhow::anyhow!(
-                                    "Built-in Requester role is missing"
-                                ))
-                            })?,
-                    };
-
-                    // Live-DB anti-escalation (F-14): non-Admin actors cannot invite to system
-                    // roles, peer Moderator roles (without `system.users`), or roles granting
-                    // permissions they do not hold.
-                    if !live_actor.is_effective_admin {
-                        let role_perm_rows: Vec<String> = role_permissions::Entity::find()
-                            .filter(role_permissions::Column::RoleId.eq(target_role.id))
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|rp| rp.permission)
-                            .collect();
-                        if !actor_can_grant_role(
-                            false,
-                            &live_actor.permissions,
-                            &target_role,
-                            &role_perm_rows,
-                        ) {
-                            return Err(CoreError::Forbidden(
-                                "Cannot create an invite granting roles or permissions you do not hold"
-                                    .into(),
-                            ));
-                        }
                     }
 
                     let dedup_overrides =
@@ -515,6 +423,11 @@ impl InviteService {
                         quota_override_json: Set(quota_json),
                         plex_auto_request_movies: Set(input.plex_auto_request_movies),
                         plex_auto_request_tv: Set(input.plex_auto_request_tv),
+                        target_plex_id: Set(plex_target.as_ref().map(|t| t.plex_id.clone())),
+                        target_plex_username: Set(
+                            plex_target.as_ref().and_then(|t| t.username.clone()),
+                        ),
+                        target_plex_email: Set(plex_target.as_ref().and_then(|t| t.email.clone())),
                         max_uses: Set(effective_max_uses),
                         uses_count: Set(0),
                         expires_at: Set(expires_at),
@@ -534,28 +447,6 @@ impl InviteService {
                     let mut active: user_invites::ActiveModel = created.into();
                     active.code_enc = Set(Some(enc));
                     let updated = active.update(tx).await?;
-
-                    if let Some(ref target) = plex_target {
-                        let target_json = serde_json::to_string(target)
-                            .map_err(|e| CoreError::Internal(anyhow::anyhow!(e)))?;
-                        settings_entity::Entity::insert(settings_entity::ActiveModel {
-                            key: Set(invite_plex_target_key(updated.id)),
-                            schema_version: Set(1),
-                            value_text: Set(target_json),
-                            encrypted: Set(false),
-                            updated_at: Set(now_fixed),
-                        })
-                        .on_conflict(
-                            sea_orm::sea_query::OnConflict::column(settings_entity::Column::Key)
-                                .update_columns([
-                                    settings_entity::Column::ValueText,
-                                    settings_entity::Column::UpdatedAt,
-                                ])
-                                .to_owned(),
-                        )
-                        .exec(tx)
-                        .await?;
-                    }
 
                     record_audit_tx(
                         tx,
@@ -601,9 +492,9 @@ impl InviteService {
             created_by_user_id: Some(actor.user_id),
             created_by_username: Some(actor_username),
             created_at: inserted.created_at.with_timezone(&Utc),
-            target_plex_id: plex_target.as_ref().map(|t| t.plex_id.clone()),
-            target_plex_username: plex_target.as_ref().and_then(|t| t.username.clone()),
-            target_plex_email: plex_target.as_ref().and_then(|t| t.email.clone()),
+            target_plex_id: inserted.target_plex_id,
+            target_plex_username: inserted.target_plex_username,
+            target_plex_email: inserted.target_plex_email,
         })
     }
 
@@ -642,54 +533,39 @@ impl InviteService {
                         )));
                     };
 
-                    let live_actor = crate::iam::users::resolve_actor_context_tx(
+                    let (live_actor_opt, _role) = IamService::ensure_actor_can_manage_role_tx(
                         tx,
                         Some(actor.user_id),
                         Some(&actor.permissions),
+                        row.role_id,
+                        ManageRoleOptions {
+                            required_any_perms: &["system.users", "requests.manage"],
+                            forbid_non_admin_system_roles: true,
+                            forbid_self_held_role: false,
+                            block_moderator_privileged_roles: true,
+                        },
                     )
-                    .await?
-                    .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
-                    if !live_actor.permissions.contains("system.users")
-                        && !live_actor.permissions.contains("requests.manage")
-                    {
-                        return Err(CoreError::Forbidden(
-                            "Revoking invites requires 'system.users' or 'requests.manage' permission"
-                                .into(),
-                        ));
-                    }
+                    .await?;
+                    let live_actor = live_actor_opt
+                        .ok_or_else(|| CoreError::Forbidden("Acting user does not exist".into()))?;
 
                     if !live_actor.is_effective_admin {
-                        let target_role = roles::Entity::find_by_id(row.role_id)
-                            .one(tx)
-                            .await?;
-                        let role_perms: Vec<String> = role_permissions::Entity::find()
-                            .filter(role_permissions::Column::RoleId.eq(row.role_id))
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|rp| rp.permission)
-                            .collect();
                         let profile_overrides: Vec<UserProfileGrantOverrideSpec> =
                             serde_json::from_str(&row.profile_overrides_json).unwrap_or_default();
                         let quota_override: QuotaOverrideSpec =
                             serde_json::from_str(&row.quota_override_json).unwrap_or_default();
-                        let role_ok = target_role.as_ref().is_some_and(|r| {
-                            actor_can_grant_role(false, &live_actor.permissions, r, &role_perms)
-                        });
-                        let policy_ok =
-                            crate::requests::policy::ensure_actor_can_grant_policy_privileges_from_parts(
-                                false,
-                                &live_actor.permissions,
-                                invite_grants_auto_approve(&profile_overrides),
-                                invite_grants_unlimited(&quota_override),
-                            )
-                            .is_ok();
-                        if !role_ok || !policy_ok {
-                            return Err(CoreError::Forbidden(
+                        crate::requests::policy::ensure_actor_can_grant_policy_privileges_from_parts(
+                            false,
+                            &live_actor.permissions,
+                            invite_grants_auto_approve(&profile_overrides),
+                            invite_grants_unlimited(&quota_override),
+                        )
+                        .map_err(|_| {
+                            CoreError::Forbidden(
                                 "Cannot revoke an invite granting privileges you do not hold"
                                     .into(),
-                            ));
-                        }
+                            )
+                        })?;
                     }
 
                     let now = Utc::now().fixed_offset();
@@ -731,8 +607,7 @@ impl InviteService {
             return Err(CoreError::NotFound("Invite not found".into()));
         };
 
-        let role_name = roles::Entity::find_by_id(row.role_id)
-            .one(conn)
+        let role_name = IamService::get_role_summary_conn(conn, row.role_id)
             .await?
             .map(|r| r.name)
             .unwrap_or_else(|| ROLE_REQUESTER.to_string());
@@ -740,8 +615,8 @@ impl InviteService {
         let remaining_uses = row.max_uses.map(|m| (m - row.uses_count).max(0));
 
         let auth_cfg = self.settings.get_auth().await?.settings;
-        let plex_target = load_invite_plex_target(conn, row.id).await?;
-        let allow_local = row.allow_local && auth_cfg.local_auth_enabled && plex_target.is_none();
+        let is_plex_targeted = row.target_plex_id.is_some();
+        let allow_local = row.allow_local && auth_cfg.local_auth_enabled && !is_plex_targeted;
         let allow_plex = row.allow_plex && auth_cfg.plex.enabled;
 
         Ok(PublicInvitePreview {
@@ -753,9 +628,9 @@ impl InviteService {
             allow_plex,
             expires_at: row.expires_at.map(|dt| dt.with_timezone(&Utc)),
             remaining_uses,
-            target_plex_username: plex_target.as_ref().and_then(|t| t.username.clone()),
-            target_plex_email: plex_target.as_ref().and_then(|t| t.email.clone()),
-            is_plex_targeted: plex_target.is_some(),
+            target_plex_username: row.target_plex_username,
+            target_plex_email: row.target_plex_email,
+            is_plex_targeted,
         })
     }
 }

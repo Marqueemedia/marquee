@@ -12,7 +12,7 @@ use std::str::FromStr;
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
     import_exclusions, import_list_items, import_lists, libraries, media_external_ids,
-    root_folders, users,
+    root_folders,
 };
 use marquee_domain::{
     EpisodeOrdering, ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter,
@@ -28,23 +28,16 @@ use tokio_util::sync::CancellationToken;
 use super::ImportListService;
 use super::types::ImportListSyncOutcome;
 use crate::acquisition::JOB_TARGET_SEARCH;
-use crate::auth::load_principal_conn;
 use crate::catalog::{UpsertMovieInput, UpsertSeriesInput};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
+use crate::iam::IamService;
 use crate::jobs::{EnqueueJobRequest, target_search_dedup_key};
 use crate::requests::CreateRequestInput;
 use crate::routing::EvaluateRoutingInput;
 use crate::targets::CreateVersionTargetInput;
 
 const MAX_EXTERNAL_ID_LOOKUPS_PER_SYNC: usize = 25;
-
-fn tmdb_provider_for(media_type: MediaType) -> ExternalIdProvider {
-    match media_type {
-        MediaType::Movie => ExternalIdProvider::TmdbMovie,
-        MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-    }
-}
 
 fn sanitize_folder_name(title: &str, year: Option<i32>) -> String {
     let cleaned: String = title
@@ -213,7 +206,7 @@ impl ImportListService {
                 tvdb_id: item.tvdb_id,
                 title: item.title,
                 year: item.year,
-                poster_url: item.poster_url,
+                poster_url: crate::sanitize_poster_url(item.poster_url.as_deref()),
                 overview: item.overview,
                 vote_average,
                 score: item.score,
@@ -327,10 +320,12 @@ impl ImportListService {
                 return Ok(outcome);
             }
             let conn = self.db.read().conn();
-            let user_model = match users::Entity::find_by_id(uid.to_string()).one(conn).await? {
-                Some(u) => u,
+            let principal = match IamService::load_active_principal_conn(conn, uid).await? {
+                Some(p) => p,
                 None => {
-                    let msg = "Configured request_user_id user no longer exists".to_string();
+                    let msg =
+                        "Configured request_user_id user no longer exists or is disabled"
+                            .to_string();
                     tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
                     outcome.errors += 1;
                     self.record_sync_status(id, "error", Some(msg), cached_count as i32)
@@ -342,23 +337,11 @@ impl ImportListService {
                     return Ok(outcome);
                 }
             };
-            if user_model.disabled {
-                let msg = "Configured request_user_id belongs to a disabled user".to_string();
-                tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
-                outcome.errors += 1;
-                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
-                    .await;
-                self.events.publish(DomainEvent::ImportListSynced {
-                    import_list_id: id,
-                    item_count: cached_count as i32,
-                });
-                return Ok(outcome);
-            }
-            let principal = load_principal_conn(conn, &user_model).await?;
-            if !principal.has_permission("requests.create") {
-                let msg =
-                    "Configured request_user_id no longer holds 'requests.create' permission"
-                        .to_string();
+            if !principal.has_permission("requests.create")
+                && !principal.has_permission("requests.manage")
+            {
+                let msg = "Configured request_user_id no longer holds 'requests.create' or 'requests.manage' permission"
+                    .to_string();
                 tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
                 outcome.errors += 1;
                 self.record_sync_status(id, "error", Some(msg), cached_count as i32)
@@ -494,7 +477,10 @@ impl ImportListService {
         let (library_id, root_folder_id, min_avail, use_season_folders, quality_profile_id) =
             self.resolve_destination(list, item).await?;
 
-        let mut ext_ids = vec![(tmdb_provider_for(item.media_type), item.tmdb_id.to_string())];
+        let mut ext_ids = vec![(
+            ExternalIdProvider::tmdb_for(item.media_type),
+            item.tmdb_id.to_string(),
+        )];
         if let Some(ref imdb) = item.imdb_id {
             ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));
         }

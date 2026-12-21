@@ -105,6 +105,17 @@ pub enum MdbListTarget {
     UserSlug { username: String, slug: String },
 }
 
+/// A single paginated page of items returned by MDBList list/watchlist endpoints.
+///
+/// Tracks `raw_count` (items returned by the upstream API *before* dropping entries with
+/// unsupported media types or missing external IDs) so callers advance `offset` accurately
+/// and never terminate pagination early on filtered pages.
+#[derive(Debug, Clone)]
+pub struct MdbListItemsPage {
+    pub items: Vec<MdbListItem>,
+    pub raw_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MdbListItem {
     pub rank: i32,
@@ -363,7 +374,9 @@ impl MdbListClient {
         extra_query: &[(&str, String)],
         max_bytes: usize,
     ) -> Result<(StatusCode, Vec<u8>)> {
-        let client = self.http.build(false, None)?;
+        // Use the pooled no-redirect client so connections are reused and `?apikey=` is never
+        // forwarded across 3xx redirects.
+        let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
         let key = self.api_key.expose_secret().trim().to_string();
         let res = send_with_resilience(&self.resilience, "mdblist", || {
@@ -509,7 +522,7 @@ impl MdbListClient {
         target: &MdbListTarget,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<MdbListItem>> {
+    ) -> Result<MdbListItemsPage> {
         let path = match target {
             MdbListTarget::ListId(id) => format!("/lists/{id}/items"),
             MdbListTarget::UserSlug { username, slug } => {
@@ -524,7 +537,7 @@ impl MdbListClient {
             }
         };
         let query = vec![
-            ("unified", "true".to_string()),
+            ("unified", "1".to_string()),
             ("limit", limit.clamp(1, 500).to_string()),
             ("offset", offset.to_string()),
         ];
@@ -535,7 +548,11 @@ impl MdbListClient {
         parse_list_items_payload(&bytes, offset as i32)
     }
 
-    pub async fn get_watchlist_items(&self, limit: u32, offset: u32) -> Result<Vec<MdbListItem>> {
+    pub async fn get_watchlist_items(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<MdbListItemsPage> {
         let query = vec![
             ("unified", "1".to_string()),
             ("limit", limit.clamp(1, 500).to_string()),
@@ -620,19 +637,22 @@ impl MdbListClient {
     }
 }
 
-fn parse_list_items_payload(bytes: &[u8], base_offset: i32) -> Result<Vec<MdbListItem>> {
+fn parse_list_items_payload(bytes: &[u8], base_offset: i32) -> Result<MdbListItemsPage> {
     // Handle both unified JSON array (`[...]`) and split `{ "movies": [...], "shows": [...] }`.
     if let Ok(unified) = serde_json::from_slice::<Vec<RawListItem>>(bytes) {
-        return Ok(unified
+        let raw_count = unified.len();
+        let items = unified
             .into_iter()
             .enumerate()
             .filter_map(|(idx, raw)| convert_raw_list_item(raw, None, base_offset + idx as i32 + 1))
-            .collect());
+            .collect();
+        return Ok(MdbListItemsPage { items, raw_count });
     }
 
     let split: RawSplitListItemsResponse =
         serde_json::from_slice(bytes).context("Failed to parse MDBList list items response")?;
-    let mut out = Vec::with_capacity(split.movies.len() + split.shows.len());
+    let raw_count = split.movies.len() + split.shows.len();
+    let mut out = Vec::with_capacity(raw_count);
     let mut idx = base_offset;
     for raw in split.movies {
         idx += 1;
@@ -646,7 +666,10 @@ fn parse_list_items_payload(bytes: &[u8], base_offset: i32) -> Result<Vec<MdbLis
             out.push(item);
         }
     }
-    Ok(out)
+    Ok(MdbListItemsPage {
+        items: out,
+        raw_count,
+    })
 }
 
 fn convert_raw_list_item(
@@ -783,7 +806,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/lists/123/items"))
             .and(query_param("apikey", "secret-key"))
-            .and(query_param("unified", "true"))
+            .and(query_param("unified", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
                 {
                     "rank": 1,
@@ -840,10 +863,12 @@ mod tests {
         assert!(outcome.is_supporter);
         assert_eq!(outcome.api_requests_remaining, Some(9750));
 
-        let items = client
+        let page = client
             .fetch_list_items(&MdbListTarget::ListId(123), 50, 0)
             .await
             .unwrap();
+        assert_eq!(page.raw_count, 2);
+        let items = page.items;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].media_type, MediaType::Movie);
         assert_eq!(items[0].tmdb_id, Some(603));

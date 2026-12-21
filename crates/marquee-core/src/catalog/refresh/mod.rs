@@ -32,6 +32,7 @@ use super::merge::merge_media_items_in_tx;
 use super::types::{MediaItemDetail, UpsertAliasInput, UpsertSeasonInput};
 use crate::error::CoreError;
 use crate::events::DomainEvent;
+use crate::hooks::TargetLifecycleHook;
 use crate::quality::{QualityService, load_compiled_ruleset_from_db};
 use crate::settings::SettingsService;
 
@@ -167,6 +168,7 @@ pub(super) async fn maybe_merge_rematch_owner_in_tx(
     merge_if_exists: bool,
     preloaded_ruleset: Option<Arc<CompiledRuleset>>,
     now_utc: DateTime<Utc>,
+    target_hooks: &[Arc<dyn TargetLifecycleHook>],
 ) -> Result<Option<MediaItemId>, CoreError> {
     if !is_rematch || !merge_if_exists {
         return Ok(None);
@@ -190,7 +192,7 @@ pub(super) async fn maybe_merge_rematch_owner_in_tx(
         return Ok(None);
     }
     let dest_id = MediaItemId::new(owner.media_item_id);
-    merge_media_items_in_tx(tx, id, dest_id, preloaded_ruleset, now_utc).await?;
+    merge_media_items_in_tx(tx, id, dest_id, preloaded_ruleset, now_utc, target_hooks).await?;
     Ok(Some(dest_id))
 }
 
@@ -436,11 +438,21 @@ impl CatalogService {
             None => None,
         };
         let now_utc = Utc::now();
+        let target_hooks = self.target_hooks.clone();
         self.db
             .write_tx(|tx| {
                 let preloaded_ruleset = preloaded_ruleset.clone();
+                let target_hooks = target_hooks.clone();
                 Box::pin(async move {
-                    merge_media_items_in_tx(tx, id, dest_id, preloaded_ruleset, now_utc).await?;
+                    merge_media_items_in_tx(
+                        tx,
+                        id,
+                        dest_id,
+                        preloaded_ruleset,
+                        now_utc,
+                        &target_hooks,
+                    )
+                    .await?;
                     Ok::<(), CoreError>(())
                 })
             })
@@ -466,10 +478,7 @@ impl CatalogService {
         settings: Option<&SettingsService>,
     ) -> Result<MediaItemDetail, CoreError> {
         let existing = self.get_item(id).await?;
-        let provider = match existing.media_type {
-            MediaType::Movie => ExternalIdProvider::TmdbMovie,
-            MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-        };
+        let provider = ExternalIdProvider::tmdb_for(existing.media_type);
         let existing_tmdb_id = existing
             .external_ids
             .iter()

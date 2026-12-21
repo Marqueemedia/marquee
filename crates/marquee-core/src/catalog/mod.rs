@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use marquee_db::DbPools;
 
 use crate::events::EventBus;
+use crate::hooks::TargetLifecycleHook;
 
 mod anime_mappings;
 mod collections;
@@ -40,10 +43,20 @@ pub use types::{
 pub struct CatalogService {
     pub(super) db: DbPools,
     pub(super) events: EventBus,
+    pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
 impl CatalogService {
     pub fn new(db: DbPools, events: EventBus) -> Self {
-        Self { db, events }
+        Self {
+            db,
+            events,
+            target_hooks: Vec::new(),
+        }
+    }
+
+    pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
+        self.target_hooks.push(hook);
+        self
     }
 }

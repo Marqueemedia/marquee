@@ -84,6 +84,8 @@ const EXPECTED_TABLES: &[&str] = &[
     "role_request_quotas",
     "user_request_quotas",
     "user_watchlist_items",
+    "user_watchlist_links",
+    "user_watchlist_preferences",
     "user_invites",
 ];
 
@@ -98,7 +100,7 @@ async fn open_sqlite_temp() -> (TempDir, DbPools) {
 }
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 76);
+    assert_eq!(EXPECTED_TABLES.len(), 78);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.
@@ -2898,8 +2900,6 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
                     movie_window_days: Set(None),
                     tv_limit: Set(None),
                     tv_window_days: Set(None),
-                    plex_auto_request_movies: Set(false),
-                    plex_auto_request_tv: Set(false),
                     updated_at: Set(now),
                 }
                 .insert(tx)
@@ -2988,4 +2988,298 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
         .await
         .expect("cleanup requests parity fixtures");
 }
+
+#[tokio::test]
+async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{
+        settings, user_identities, user_invites, user_request_quotas, user_watchlist_links,
+        user_watchlist_preferences, users,
+    };
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ColumnTrait, DatabaseBackend, QueryFilter, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0019_backfill.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    // 1. Connect, apply all migrations + seed defaults, then close to open single writer for Migrator::down(1).
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    marquee_db::seed::seed_defaults(&pools)
+        .await
+        .expect("seed defaults");
+    let role_id = roles::Entity::find()
+        .one(pools.read().conn())
+        .await
+        .unwrap()
+        .expect("seeded role")
+        .id;
+    pools.close_gracefully().await;
+
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    // 2. Roll back migration 0019 so legacy pre-0019 schema is active.
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0019::down must succeed cleanly");
+
+    let now = Utc::now().fixed_offset();
+    let now_str = Utc::now().to_rfc3339();
+    let uid_quota = uuid::Uuid::new_v4().to_string();
+    let uid_prefs_only = uuid::Uuid::new_v4().to_string();
+
+    for (uid, uname) in [
+        (&uid_quota, "m0019_user_quota"),
+        (&uid_prefs_only, "m0019_user_prefs"),
+    ] {
+        users::ActiveModel {
+            id: Set(uid.clone()),
+            username: Set(uname.to_string()),
+            email: Set(None),
+            password_hash: Set(None),
+            disabled: Set(false),
+            preferences_json: Set("{}".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+    }
+
+    // 2a. Legacy MDBList credential stored in user_identities (+ Plex login identity that must stay untouched).
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_identities (user_id, provider, provider_subject, metadata_json, access_token_enc, token_updated_at, created_at, updated_at) \
+             VALUES ('{uid_quota}', 'mdblist', 'mdb-777', '{{\"username\":\"legacy_mdb\",\"token_stale\":true}}', 'v2:enc-mdb', '{now_str}', '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy mdblist identity");
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_identities (user_id, provider, provider_subject, metadata_json, access_token_enc, token_updated_at, created_at, updated_at) \
+             VALUES ('{uid_quota}', 'plex', 'plex-555', '{{\"username\":\"plex_user\"}}', 'v2:enc-plex', '{now_str}', '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed plex login identity");
+
+    // 2b. Legacy user_request_quotas rows: one with quota + movie auto-request, one pure prefs (all quotas NULL).
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_request_quotas (user_id, movie_limit, movie_window_days, tv_limit, tv_window_days, plex_auto_request_movies, plex_auto_request_tv, updated_at) \
+             VALUES ('{uid_quota}', 5, 7, NULL, NULL, 1, 0, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed quota + prefs row");
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_request_quotas (user_id, movie_limit, movie_window_days, tv_limit, tv_window_days, plex_auto_request_movies, plex_auto_request_tv, updated_at) \
+             VALUES ('{uid_prefs_only}', NULL, NULL, NULL, NULL, 0, 1, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed pure prefs row");
+
+    // 2c. Legacy requests.settings containing plex_watchlist_sync_* keys.
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO settings (key, schema_version, value_text, encrypted, updated_at) \
+             VALUES ('requests.settings', 1, '{{\"enabled\":true,\"movie_limit\":4,\"plex_watchlist_sync_enabled\":true,\"plex_watchlist_sync_interval_secs\":600}}', 0, '{now_str}') \
+             ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text"
+        ),
+    ))
+    .await
+    .expect("seed legacy requests.settings");
+
+    // 2d. Legacy user_invites row + dynamic settings key invite.target_plex.<id>.
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO user_invites (code_hash, code_enc, label, role_id, allow_local, allow_plex, profile_overrides_json, quota_override_json, plex_auto_request_movies, plex_auto_request_tv, max_uses, uses_count, created_at, updated_at) \
+             VALUES ('hash-m0019', 'enc-code', 'Legacy Plex Invite', {role_id}, 0, 1, '[]', '{{}}', 0, 0, 1, 0, '{now_str}', '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy invite");
+    let invite_id: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT id FROM user_invites WHERE code_hash = 'hash-m0019'".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    conn.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "INSERT INTO settings (key, schema_version, value_text, encrypted, updated_at) \
+             VALUES ('invite.target_plex.{invite_id}', 1, '{{\"plex_id\":\"999123\",\"username\":\"plex_friend\",\"email\":\"friend@plex.test\"}}', 0, '{now_str}')"
+        ),
+    ))
+    .await
+    .expect("seed legacy invite.target_plex setting");
+
+    // 3. Apply migration 0019::up and verify ALL 4 backfills + cleanups!
+    Migrator::up(&conn, Some(1))
+        .await
+        .expect("m0019::up must migrate all legacy rows cleanly");
+
+    // 3a. MDBList migrated to user_watchlist_links; deleted from user_identities; Plex identity untouched.
+    let mdb_link = user_watchlist_links::Entity::find()
+        .filter(user_watchlist_links::Column::UserId.eq(&uid_quota))
+        .filter(user_watchlist_links::Column::Provider.eq("mdblist"))
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("mdblist row migrated to user_watchlist_links");
+    assert_eq!(mdb_link.external_subject, "mdb-777");
+    assert_eq!(mdb_link.external_username.as_deref(), Some("legacy_mdb"));
+    assert_eq!(mdb_link.api_key_enc, "v2:enc-mdb");
+    assert!(mdb_link.token_stale);
+
+    let remaining_identities = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&uid_quota))
+        .all(&conn)
+        .await
+        .unwrap();
+    assert_eq!(remaining_identities.len(), 1);
+    assert_eq!(remaining_identities[0].provider, "plex");
+
+    // 3b. Both users migrated to user_watchlist_preferences; pure-prefs row pruned from user_request_quotas.
+    let pref1 = user_watchlist_preferences::Entity::find_by_id(uid_quota.clone())
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("quota user prefs migrated");
+    assert!(pref1.plex_auto_request_movies);
+    assert!(!pref1.plex_auto_request_tv);
+    let pref2 = user_watchlist_preferences::Entity::find_by_id(uid_prefs_only.clone())
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("pure prefs user migrated");
+    assert!(!pref2.plex_auto_request_movies);
+    assert!(pref2.plex_auto_request_tv);
+
+    assert!(
+        user_request_quotas::Entity::find_by_id(uid_quota.clone())
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some(),
+        "user with real quota overrides must remain in user_request_quotas"
+    );
+    assert!(
+        user_request_quotas::Entity::find_by_id(uid_prefs_only.clone())
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none(),
+        "pure-prefs row with all NULL quotas must be pruned from user_request_quotas"
+    );
+
+    // 3c. watchlist.settings created with plex_watchlist_sync_* and stripped from requests.settings.
+    let wl_setting = settings::Entity::find_by_id("watchlist.settings")
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("watchlist.settings created");
+    let wl_json: serde_json::Value = serde_json::from_str(&wl_setting.value_text).unwrap();
+    assert_eq!(wl_json["plex_watchlist_sync_enabled"], true);
+    assert_eq!(wl_json["plex_watchlist_sync_interval_secs"], 600);
+
+    let req_setting = settings::Entity::find_by_id("requests.settings")
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("requests.settings preserved");
+    let req_json: serde_json::Value = serde_json::from_str(&req_setting.value_text).unwrap();
+    assert_eq!(req_json["movie_limit"], 4);
+    assert!(req_json.get("plex_watchlist_sync_enabled").is_none());
+    assert!(req_json.get("plex_watchlist_sync_interval_secs").is_none());
+
+    // 3d. invite.target_plex.<id> promoted to user_invites columns and deleted from settings.
+    let migrated_inv = user_invites::Entity::find_by_id(invite_id)
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("invite present");
+    assert_eq!(migrated_inv.target_plex_id.as_deref(), Some("999123"));
+    assert_eq!(
+        migrated_inv.target_plex_username.as_deref(),
+        Some("plex_friend")
+    );
+    assert_eq!(
+        migrated_inv.target_plex_email.as_deref(),
+        Some("friend@plex.test")
+    );
+    assert!(
+        settings::Entity::find_by_id(format!("invite.target_plex.{invite_id}"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_none(),
+        "dynamic invite.target_plex setting key must be deleted"
+    );
+
+    // 4. Roll back m0019::down and verify reverse migration restores legacy layout, then re-apply up!
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("second m0019::down must cleanly reverse-migrate data");
+
+    let restored_mdb = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(&uid_quota))
+        .filter(user_identities::Column::Provider.eq("mdblist"))
+        .one(&conn)
+        .await
+        .unwrap()
+        .expect("m0019::down restores mdblist into user_identities");
+    assert_eq!(restored_mdb.provider_subject, "mdb-777");
+    assert_eq!(restored_mdb.access_token_enc.as_deref(), Some("v2:enc-mdb"));
+
+    let restored_invite_setting =
+        settings::Entity::find_by_id(format!("invite.target_plex.{invite_id}"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .expect("m0019::down restores invite.target_plex.<id> setting");
+    assert!(restored_invite_setting.value_text.contains("999123"));
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("re-applying m0019::up after rollback must succeed cleanly");
+    assert!(
+        user_watchlist_links::Entity::find()
+            .filter(user_watchlist_links::Column::UserId.eq(&uid_quota))
+            .filter(user_watchlist_links::Column::Provider.eq("mdblist"))
+            .one(&conn)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 

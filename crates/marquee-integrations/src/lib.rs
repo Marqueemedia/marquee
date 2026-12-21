@@ -38,14 +38,15 @@ pub use lists::{
 pub use media_servers::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, MediaServerClient, MediaServerEvent,
     MediaServerTestResult, PathMapping, PlexDiscoveryStore, PlexWatchlistClient,
-    PlexWatchlistEntry, PlexWatchlistError, PlexWatchlistGuids, RemoteLibraryInfo,
-    apply_path_mappings, parse_plex_guid_strings,
+    PlexWatchlistEntry, PlexWatchlistError, PlexWatchlistFetchResult, PlexWatchlistGuids,
+    RemoteLibraryInfo, apply_path_mappings, parse_plex_guid_strings,
 };
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
     CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex, FribbSyncResult,
-    MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListMediaInfo,
+    MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListItemsPage,
+    MdbListMediaInfo,
     MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,
     MetadataProvider, MetadataSearchResult, ShowEpisodeKey, TMDB_PROFILE_BASE, TmdbClient,
     TmdbCollectionDetails,

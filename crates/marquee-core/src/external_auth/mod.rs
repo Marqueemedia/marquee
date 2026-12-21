@@ -7,6 +7,7 @@
 //! Invariants: all external HTTP requests run outside DB write transactions; identities for OIDC
 //! and Jellyfin are scoped by `(provider, provider_issuer, provider_subject)`.
 
+pub(crate) mod contracts;
 mod discovery;
 mod forward_auth;
 mod grants;
@@ -30,10 +31,14 @@ use marquee_db::{DbPools, entities::settings as settings_entity};
 use marquee_integrations::http::HttpClientFactory;
 
 use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
+use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
 use crate::hooks::IdentityLifecycleHook;
+use crate::media_servers::MediaServerService;
 use crate::settings::SettingsService;
+
+pub(crate) use self::contracts::IdentityMetadata;
 
 use self::oidc::PendingOidcState;
 use self::plex::{PendingPlexLinkPin, PendingPlexLoginPin};
@@ -163,7 +168,7 @@ pub fn plex_identity_token_aad(identity_id: i64) -> String {
 }
 
 pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
+    crate::non_empty_trimmed(raw)
 }
 
 /// Canonicalizes an issuer URL or server origin stored in `user_identities.provider_issuer`.
@@ -178,6 +183,8 @@ pub struct ExternalAuthService {
     auth: AuthService,
     settings: SettingsService,
     http: HttpClientFactory,
+    config_store: Option<ConfigStore>,
+    media_servers: Option<MediaServerService>,
     oidc_states: Cache<String, PendingOidcState>,
     jwks_cache: Cache<String, JwkSet>,
     plex_pins: Cache<i64, PendingPlexLoginPin>,
@@ -201,6 +208,8 @@ impl ExternalAuthService {
             auth,
             settings,
             http,
+            config_store: None,
+            media_servers: None,
             oidc_states: Cache::builder()
                 .max_capacity(1000)
                 .time_to_live(Duration::from_secs(600))
@@ -224,6 +233,16 @@ impl ExternalAuthService {
             plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
             identity_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
+        self.config_store = Some(config_store);
+        self
+    }
+
+    pub fn with_media_servers(mut self, media_servers: MediaServerService) -> Self {
+        self.media_servers = Some(media_servers);
+        self
     }
 
     pub fn with_identity_hook(mut self, hook: Arc<dyn IdentityLifecycleHook>) -> Self {
@@ -320,6 +339,9 @@ impl ExternalAuthService {
             })
             .await?;
 
+        if let Some(ref store) = self.config_store {
+            store.invalidate_all();
+        }
         self.instance_client_id_cache
             .insert((), stored.clone())
             .await;

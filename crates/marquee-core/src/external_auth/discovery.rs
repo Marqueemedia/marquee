@@ -11,12 +11,9 @@ use chrono::{DateTime, FixedOffset, Utc};
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use serde_json::Value;
 
-use marquee_db::entities::{
-    media_servers, roles, settings as settings_entity, user_identities, user_roles, users,
-};
-use marquee_domain::MediaServerId;
+use marquee_db::entities::{settings as settings_entity, user_identities};
+use marquee_domain::{MediaServerId, MediaServerType};
 use marquee_integrations::http::{
     DEFAULT_MAX_RESPONSE_BYTES, read_limited_json, redact_urls_in_text, reject_cloud_metadata_url,
 };
@@ -30,11 +27,13 @@ use marquee_integrations::media_servers::{
 
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
-use crate::media_servers::decrypt_media_server_token;
+use crate::iam::{IamService, UserRbacSummary};
+use crate::media_servers::MediaServerService;
 
 use super::{
     ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
-    MarqueeUserOptionView, non_empty_trimmed, normalize_provider_issuer, plex_identity_token_aad,
+    IdentityMetadata, MarqueeUserOptionView, non_empty_trimmed, normalize_provider_issuer,
+    plex_identity_token_aad,
 };
 
 const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
@@ -61,8 +60,7 @@ struct JellyfinRemoteUserPolicy {
 }
 
 struct ProviderIdentityContext {
-    user_map: HashMap<String, users::Model>,
-    user_roles_map: HashMap<String, Vec<String>>,
+    user_map: HashMap<String, UserRbacSummary>,
     ident_by_subject: HashMap<String, user_identities::Model>,
     linked_users: Vec<ExternalLinkedUserView>,
     marquee_users: Vec<MarqueeUserOptionView>,
@@ -75,11 +73,7 @@ impl ProviderIdentityContext {
             .get(external_id)
             .and_then(|ident| self.user_map.get(&ident.user_id));
         match linked {
-            Some(u) => (
-                Some(u.id.clone()),
-                Some(u.username.clone()),
-                self.user_roles_map.get(&u.id).cloned().unwrap_or_default(),
-            ),
+            Some(u) => (Some(u.id.to_string()), Some(u.username.clone()), u.roles.clone()),
             None => (None, None, Vec::new()),
         }
     }
@@ -120,15 +114,7 @@ impl ExternalAuthService {
         provider_issuer: Option<&str>,
     ) -> Result<ProviderIdentityContext, CoreError> {
         let conn = self.db.read().conn();
-        let all_users = users::Entity::find()
-            .order_by_asc(users::Column::Username)
-            .all(conn)
-            .await?;
-        let all_roles = roles::Entity::find()
-            .order_by_asc(roles::Column::Name)
-            .all(conn)
-            .await?;
-        let all_user_roles = user_roles::Entity::find().all(conn).await?;
+        let all_users = IamService::batch_user_rbac_summaries_conn(conn).await?;
         let mut idents_q = user_identities::Entity::find()
             .filter(user_identities::Column::Provider.eq(provider));
         if let Some(issuer) = provider_issuer {
@@ -139,51 +125,25 @@ impl ExternalAuthService {
             .all(conn)
             .await?;
 
-        let role_name_by_id: HashMap<i64, String> =
-            all_roles.into_iter().map(|r| (r.id, r.name)).collect();
-        let mut user_roles_map: HashMap<String, Vec<String>> = HashMap::new();
-        for ur in all_user_roles {
-            if let Some(rname) = role_name_by_id.get(&ur.role_id) {
-                let entry = user_roles_map.entry(ur.user_id).or_default();
-                if !entry.contains(rname) {
-                    entry.push(rname.clone());
-                }
-            }
-        }
-        for role_list in user_roles_map.values_mut() {
-            role_list.sort();
-        }
-
-        let user_map: HashMap<String, users::Model> =
-            all_users.iter().map(|u| (u.id.clone(), u.clone())).collect();
+        let user_map: HashMap<String, UserRbacSummary> = all_users
+            .iter()
+            .map(|u| (u.id.to_string(), u.clone()))
+            .collect();
 
         let mut ident_by_subject: HashMap<String, user_identities::Model> = HashMap::new();
         let mut linked_users = Vec::new();
         for id in idents {
             if let Some(u) = user_map.get(&id.user_id) {
-                let meta: Option<Value> = id
-                    .metadata_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str(raw).ok());
+                let meta = IdentityMetadata::from_json(id.metadata_json.as_deref());
                 linked_users.push(ExternalLinkedUserView {
                     provider: provider.to_string(),
                     external_id: id.provider_subject.clone(),
-                    external_username: meta
-                        .as_ref()
-                        .and_then(|v| v.get("username"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| non_empty_trimmed(Some(s)))
-                        .map(str::to_string),
-                    external_email: meta
-                        .as_ref()
-                        .and_then(|v| v.get("email"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| non_empty_trimmed(Some(s)))
-                        .map(str::to_string),
-                    user_id: u.id.clone(),
+                    external_username: meta.username,
+                    external_email: meta.email,
+                    user_id: u.id.to_string(),
                     username: u.username.clone(),
                     email: u.email.clone(),
-                    roles: user_roles_map.get(&u.id).cloned().unwrap_or_default(),
+                    roles: u.roles.clone(),
                     created_at: id.created_at.to_rfc3339(),
                 });
             }
@@ -193,20 +153,16 @@ impl ExternalAuthService {
         let marquee_users = all_users
             .into_iter()
             .filter(|u| !u.disabled)
-            .map(|u| {
-                let roles = user_roles_map.get(&u.id).cloned().unwrap_or_default();
-                MarqueeUserOptionView {
-                    id: u.id,
-                    username: u.username,
-                    email: u.email,
-                    roles,
-                }
+            .map(|u| MarqueeUserOptionView {
+                id: u.id.to_string(),
+                username: u.username,
+                email: u.email,
+                roles: u.roles,
             })
             .collect();
 
         Ok(ProviderIdentityContext {
             user_map,
-            user_roles_map,
             ident_by_subject,
             linked_users,
             marquee_users,
@@ -442,12 +398,7 @@ impl ExternalAuthService {
             .one(conn)
             .await
         {
-            let is_stale = ident
-                .metadata_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.get("token_stale").and_then(Value::as_bool))
-                .unwrap_or(false);
+            let is_stale = IdentityMetadata::from_json(ident.metadata_json.as_deref()).token_stale;
             if !is_stale
                 && let Some(enc) = ident
                     .access_token_enc
@@ -580,7 +531,7 @@ impl ExternalAuthService {
     pub async fn list_jellyfin_auth_users(
         &self,
         media_server_id: Option<MediaServerId>,
-        secret_key: &SecretKey,
+        _secret_key: &SecretKey,
     ) -> Result<ExternalAuthUsersView, CoreError> {
         let auth_cfg = self.settings.get_auth().await?.settings;
         let jf_issuer = normalize_provider_issuer(&auth_cfg.jellyfin.server_url);
@@ -590,27 +541,33 @@ impl ExternalAuthService {
 
         let mut server_users = Vec::new();
         if let Some(ms_id) = media_server_id {
-            let server = media_servers::Entity::find_by_id(ms_id.as_i64())
-                .one(self.db.read().conn())
-                .await?
-                .ok_or_else(|| {
-                    CoreError::NotFound(format!("Media server {} not found", ms_id.as_i64()))
+            let media_servers_svc = self.media_servers.clone().unwrap_or_else(|| {
+                MediaServerService::new(
+                    self.db.clone(),
+                    self.secret_key.clone(),
+                    self.http.clone(),
+                )
+            });
+            let server = media_servers_svc
+                .get_connection_info(ms_id)
+                .await
+                .map_err(|e| match e {
+                    CoreError::Validation { .. } => CoreError::validation(
+                        format!("Media server {} has no API token configured", ms_id.as_i64()),
+                        Some("media_server_id"),
+                    ),
+                    other => other,
                 })?;
-            if server.server_type != "jellyfin" && server.server_type != "emby" {
+            if !matches!(
+                server.server_type,
+                MediaServerType::Jellyfin | MediaServerType::Emby
+            ) {
                 return Err(CoreError::validation(
                     "Selected media server must be a Jellyfin or Emby server",
                     Some("media_server_id"),
                 ));
             }
-            let token =
-                decrypt_media_server_token(secret_key, server.id, server.api_token_enc.as_deref())
-                    .map_err(|e| match e {
-                        CoreError::Validation { .. } => CoreError::validation(
-                            format!("Media server '{}' has no API token configured", server.name),
-                            Some("media_server_id"),
-                        ),
-                        other => other,
-                    })?;
+            let token = server.api_token;
 
             let base = server.base_url.trim_end_matches('/');
             let users_url = format!("{base}/Users");

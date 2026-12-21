@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use marquee_domain::{
-    ImportExclusionId, ImportListAction, ImportListId, ImportListMediaFilter,
-    ImportListProviderType, LibraryId, MediaType, QualityProfileId, RootFolderId, TagId, UserId,
+    ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
+    QualityProfileId, RootFolderId, TagId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,22 +130,4 @@ pub struct ImportListSyncOutcome {
     pub skipped_excluded: usize,
     pub skipped_filtered: usize,
     pub errors: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportExclusionView {
-    pub id: ImportExclusionId,
-    pub media_type: MediaType,
-    pub tmdb_id: i32,
-    pub title: String,
-    pub year: Option<i32>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateImportExclusionInput {
-    pub media_type: MediaType,
-    pub tmdb_id: i32,
-    pub title: String,
-    pub year: Option<i32>,
 }

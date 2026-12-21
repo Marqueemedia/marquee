@@ -89,6 +89,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "MDBList account is already linked to another user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [

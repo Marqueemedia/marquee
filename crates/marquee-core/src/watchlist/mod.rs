@@ -1,12 +1,17 @@
 //! Personal watchlist sidecar (local bookmarks, Plex Discover & MDBList sync, identity cleanup hook).
 //!
-//! Owns `WatchlistService` and `WatchlistIdentityLifecycleHook` (registered on Core `IamService`
-//! and `ExternalAuthService` so Core never mutates `user_watchlist_items` directly).
+//! Owns `WatchlistService`, `user_watchlist_items`, `user_watchlist_links` (non-login MDBList
+//! credentials), `user_watchlist_preferences`, `watchlist.settings`, and
+//! `WatchlistIdentityLifecycleHook` (registered on Core `IamService` and `ExternalAuthService`).
+//! Does *not* query Core auth/RBAC/identity tables directly — delegates token access, active-user
+//! filtering, and schedule updates to Core services.
 
+mod auto_request;
 mod jobs;
 mod mdblist_sync;
 mod plex_sync;
 mod service;
+pub(crate) mod settings;
 mod types;
 
 use std::sync::Arc;
@@ -18,6 +23,9 @@ pub use jobs::PlexWatchlistSyncJobHandler;
 pub use mdblist_sync::{
     JOB_MDBLIST_WATCHLIST_SYNC, MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult,
     MdbListWatchlistSyncJobHandler, MdbListWatchlistSyncUserResult,
+};
+pub use settings::{
+    CONFIG_KEY_WATCHLIST_SETTINGS, UpdateWatchlistSettingsInput, WatchlistSettings,
 };
 pub use types::{
     AddWatchlistItemInput, PlexWatchlistSyncBatchResult, PlexWatchlistSyncUserResult,
@@ -31,9 +39,12 @@ use marquee_domain::{UserId, WatchlistSource};
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::resilience::HttpResilience;
 
+use crate::auth::AuthService;
+use crate::config_store::ConfigStore;
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
 use crate::events::{DomainEvent, EventBus};
+use crate::external_auth::ExternalAuthService;
 use crate::hooks::IdentityLifecycleHook;
 use crate::requests::RequestService;
 use crate::settings::SettingsService;
@@ -42,12 +53,15 @@ use crate::settings::SettingsService;
 pub struct WatchlistService {
     pub(super) db: DbPools,
     pub(super) secret_key: Arc<SecretKey>,
+    pub(super) config_store: Option<ConfigStore>,
+    pub(super) external_auth: Option<ExternalAuthService>,
     pub(super) settings: SettingsService,
     pub(super) requests: RequestService,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
     pub(super) events: EventBus,
     pub(super) plex_discover_base_url: Option<String>,
+    pub(super) plex_max_pages: Option<usize>,
 }
 
 impl WatchlistService {
@@ -63,19 +77,57 @@ impl WatchlistService {
         Self {
             db,
             secret_key,
+            config_store: None,
+            external_auth: None,
             settings,
             requests,
             http,
             http_resilience,
             events,
             plex_discover_base_url: None,
+            plex_max_pages: None,
         }
+    }
+
+    pub fn with_config_store(mut self, config_store: ConfigStore) -> Self {
+        self.config_store = Some(config_store);
+        self
+    }
+
+    pub fn with_external_auth(mut self, external_auth: ExternalAuthService) -> Self {
+        self.external_auth = Some(external_auth);
+        self
     }
 
     /// Override the Plex Discover API base URL (intended for tests with wiremock).
     pub fn with_plex_discover_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.plex_discover_base_url = Some(base_url.into().trim_end_matches('/').to_string());
         self
+    }
+
+    /// Override the maximum Plex Discover pagination depth (intended for truncation safety tests).
+    pub fn with_plex_max_pages(mut self, max_pages: usize) -> Self {
+        self.plex_max_pages = Some(max_pages.max(1));
+        self
+    }
+
+    pub(super) fn config_store(&self) -> ConfigStore {
+        self.config_store
+            .clone()
+            .unwrap_or_else(|| ConfigStore::new(self.db.clone(), self.secret_key.clone()))
+    }
+
+    pub(super) fn external_auth_service(&self) -> ExternalAuthService {
+        self.external_auth.clone().unwrap_or_else(|| {
+            ExternalAuthService::new(
+                self.db.clone(),
+                self.secret_key.clone(),
+                AuthService::new(self.db.clone()),
+                self.settings.clone(),
+                self.http.clone(),
+            )
+            .with_config_store(self.config_store())
+        })
     }
 }
 

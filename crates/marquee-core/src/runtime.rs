@@ -56,7 +56,7 @@ use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
 };
 use crate::read_models::ReadModelService;
-use crate::requests::RequestService;
+use crate::requests::{RequestService, RequestTargetLifecycleHook};
 use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
@@ -183,7 +183,9 @@ impl AppRuntime {
         let tags = TagService::new(db.clone()).with_quality(quality.clone());
         let libraries = LibraryService::new(db.clone()).with_data_dir(data_dir.clone());
         let routing = RoutingService::new(db.clone(), config_store.clone(), quality.clone());
-        let catalog = CatalogService::new(db.clone(), events.clone());
+        let request_target_hook = Arc::new(RequestTargetLifecycleHook);
+        let catalog = CatalogService::new(db.clone(), events.clone())
+            .with_target_hook(request_target_hook.clone());
         let target_locks = Arc::new(TargetLockRegistry::new());
         let targets = TargetService::new(
             db.clone(),
@@ -193,7 +195,8 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_jobs(jobs.clone())
-        .with_target_locks(target_locks.clone());
+        .with_target_locks(target_locks.clone())
+        .with_target_hook(request_target_hook.clone());
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let http_resilience = HttpResilience::new();
@@ -209,7 +212,8 @@ impl AppRuntime {
             events.clone(),
             ffprobe_semaphore.clone(),
         )
-        .with_target_locks(target_locks.clone());
+        .with_target_locks(target_locks.clone())
+        .with_target_hook(request_target_hook.clone());
         let importer = ImportService::new(
             db.clone(),
             config_store.clone(),
@@ -219,7 +223,8 @@ impl AppRuntime {
         )
         .with_routing(routing.clone())
         .with_data_dir(data_dir.clone())
-        .with_target_locks(target_locks);
+        .with_target_locks(target_locks)
+        .with_target_hook(request_target_hook);
         let acquisition = AcquisitionService::new(
             db.clone(),
             secret_key.clone(),
@@ -245,6 +250,25 @@ impl AppRuntime {
         );
         let read_models =
             ReadModelService::new(db.clone(), settings.clone(), http_factory.clone());
+
+        // Construct Core IAM & ExternalAuth before sidecars so sidecars delegate all
+        // auth/RBAC/identity operations strictly one-way onto Core contracts.
+        let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
+        let iam = IamService::new(db.clone(), auth.clone())
+            .with_config_store(config_store.clone())
+            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_identity_hook(watchlist_identity_hook.clone());
+        let external_auth = ExternalAuthService::new(
+            db.clone(),
+            secret_key.clone(),
+            auth.clone(),
+            settings.clone(),
+            http_factory.clone(),
+        )
+        .with_config_store(config_store.clone())
+        .with_media_servers(media_servers.clone())
+        .with_identity_hook(watchlist_identity_hook);
+
         let requests = RequestService::new(
             db.clone(),
             config_store.clone(),
@@ -263,7 +287,9 @@ impl AppRuntime {
             http_factory.clone(),
             http_resilience.clone(),
             events.clone(),
-        );
+        )
+        .with_config_store(config_store.clone())
+        .with_external_auth(external_auth.clone());
         let import_lists = ImportListService::new(
             db.clone(),
             secret_key.clone(),
@@ -277,19 +303,6 @@ impl AppRuntime {
             http_resilience.clone(),
             events.clone(),
         );
-        let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
-        let iam = IamService::new(db.clone(), auth.clone())
-            .with_config_store(config_store.clone())
-            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
-            .with_identity_hook(watchlist_identity_hook.clone());
-        let external_auth = ExternalAuthService::new(
-            db.clone(),
-            secret_key.clone(),
-            auth.clone(),
-            settings.clone(),
-            http_factory.clone(),
-        )
-        .with_identity_hook(watchlist_identity_hook);
         let invites = InviteService::new(
             db.clone(),
             secret_key.clone(),

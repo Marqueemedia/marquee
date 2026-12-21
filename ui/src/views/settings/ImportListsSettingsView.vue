@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+/**
+ * Import Lists Settings view (MDBList subscriptions for Discover shelves, direct library
+ * additions, and delegated media requests).
+ *
+ * Owns list CRUD, test/browse workflows, delete confirmation modal, and form state.
+ * Preserves advanced fields (`root_folder_id`, `request_user_id`, `tag_ids`) across edits so
+ * saving from the UI never silently wipes API-configured fields.
+ * RBAC: requires `system.settings` (route guard); conditionally loads `listUsers()` when the
+ * caller also holds `system.users`, falling back to self-delegation for `create_request`.
+ */
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
   Compass,
@@ -12,6 +22,8 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next';
+import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import { listUsers, type UserResponse } from '@/api/iam';
 import {
   browseMdbListLists,
   createImportList,
@@ -27,6 +39,9 @@ import {
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
 import { errorMessage } from '@/lib/api';
+import { useAuthStore } from '@/stores/auth';
+
+const auth = useAuthStore();
 
 const loading = ref(true);
 const saving = ref(false);
@@ -39,6 +54,7 @@ const feedback = ref('');
 const lists = ref<ImportListResponse[]>([]);
 const libraries = ref<LibraryResponse[]>([]);
 const profiles = ref<QualityProfileResponse[]>([]);
+const users = ref<UserResponse[]>([]);
 
 const modalOpen = ref(false);
 const editingId = ref<string | null>(null);
@@ -47,6 +63,10 @@ const browseLoading = ref(false);
 const browseError = ref('');
 const browseItems = ref<MdbListSummary[]>([]);
 const testPreview = ref<string[] | null>(null);
+
+const deleteTarget = ref<ImportListResponse | null>(null);
+const deleting = ref(false);
+const deleteError = ref('');
 
 const form = reactive({
   name: '',
@@ -61,6 +81,9 @@ const form = reactive({
   discover_sort_order: 100,
   target_library_id: '' as string,
   quality_profile_id: '' as string,
+  root_folder_id: null as string | null,
+  request_user_id: '' as string,
+  tag_ids: [] as string[],
   monitored: true,
   search_on_add: false,
   min_rating: '' as string,
@@ -73,18 +96,69 @@ const modalTitle = computed(() =>
   editingId.value ? 'Edit Import List' : 'Add MDBList Import List',
 );
 
+const canListUsers = computed(() => auth.hasPermission('system.users'));
+
+interface RequestUserOption {
+  id: string;
+  label: string;
+}
+
+const requestUserOptions = computed<RequestUserOption[]>(() => {
+  const options: RequestUserOption[] = [];
+  const seen = new Set<string>();
+
+  for (const u of users.value) {
+    if (u.disabled && u.id !== form.request_user_id) continue;
+    seen.add(u.id);
+    const suffix = u.disabled
+      ? ' (Disabled)'
+      : u.id === auth.principal?.user_id
+        ? ' (You)'
+        : '';
+    options.push({ id: u.id, label: `${u.username}${suffix}` });
+  }
+
+  if (auth.principal && !seen.has(auth.principal.user_id)) {
+    seen.add(auth.principal.user_id);
+    options.unshift({
+      id: auth.principal.user_id,
+      label: `${auth.principal.username} (You)`,
+    });
+  }
+
+  if (form.request_user_id && !seen.has(form.request_user_id)) {
+    options.push({
+      id: form.request_user_id,
+      label: `Current user (${form.request_user_id.slice(0, 8)}…)`,
+    });
+  }
+
+  return options;
+});
+
+watch(
+  () => form.action,
+  (nextAction) => {
+    if (nextAction === 'create_request' && !form.request_user_id) {
+      form.request_user_id = auth.principal?.user_id ?? requestUserOptions.value[0]?.id ?? '';
+    }
+  },
+);
+
 async function loadAll(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const [listData, libData, profData] = await Promise.all([
+    const [listData, libData, profData, userData] = await Promise.all([
       listImportLists(),
       listLibraries().catch(() => [] as LibraryResponse[]),
       listQualityProfiles().catch(() => [] as QualityProfileResponse[]),
+      canListUsers.value ? listUsers().catch(() => [] as UserResponse[]) : Promise.resolve([]),
     ]);
     lists.value = listData;
     libraries.value = libData;
     profiles.value = profData;
+    users.value = userData;
   } catch (err) {
     error.value = errorMessage(err, 'Failed to load import lists.');
   } finally {
@@ -106,6 +180,9 @@ function resetForm(): void {
   form.discover_sort_order = 100;
   form.target_library_id = '';
   form.quality_profile_id = '';
+  form.root_folder_id = null;
+  form.request_user_id = '';
+  form.tag_ids = [];
   form.monitored = true;
   form.search_on_add = false;
   form.min_rating = '';
@@ -130,9 +207,13 @@ function openEdit(item: ImportListResponse): void {
   form.media_filter = item.media_filter;
   const cfg = (item.config ?? {}) as Record<string, unknown>;
   form.mdblist_list_id = typeof cfg.list_id === 'number' ? cfg.list_id : null;
-  form.mdblist_url =
-    typeof cfg.url === 'string'
-      ? cfg.url
+  const cfgUrl = typeof cfg.url === 'string' ? cfg.url.trim() : '';
+  const cfgUser = typeof cfg.username === 'string' ? cfg.username.trim() : '';
+  const cfgSlug = typeof cfg.slug === 'string' ? cfg.slug.trim() : '';
+  form.mdblist_url = cfgUrl
+    ? cfgUrl
+    : cfgUser && cfgSlug
+      ? `https://mdblist.com/lists/${cfgUser}/${cfgSlug}`
       : form.mdblist_list_id
         ? String(form.mdblist_list_id)
         : '';
@@ -141,6 +222,9 @@ function openEdit(item: ImportListResponse): void {
   form.discover_sort_order = item.discover_sort_order;
   form.target_library_id = item.target_library_id ?? '';
   form.quality_profile_id = item.quality_profile_id ?? '';
+  form.root_folder_id = item.root_folder_id ?? null;
+  form.request_user_id = item.request_user_id ?? '';
+  form.tag_ids = Array.isArray(item.tag_ids) ? [...item.tag_ids] : [];
   form.monitored = item.monitored;
   form.search_on_add = item.search_on_add;
   form.min_rating = item.min_rating != null ? String(item.min_rating) : '';
@@ -229,15 +313,18 @@ async function handleSave(): Promise<void> {
       discover_sort_order: Number(form.discover_sort_order) || 100,
       target_library_id: form.target_library_id || null,
       quality_profile_id: form.quality_profile_id || null,
-      root_folder_id: null,
+      root_folder_id: form.root_folder_id || null,
       monitored: form.monitored,
       search_on_add: form.search_on_add,
       min_rating: form.min_rating.trim() ? Number(form.min_rating) : null,
       min_year: form.min_year.trim() ? Number(form.min_year) : null,
       max_items_per_sync: Number(form.max_items_per_sync) || 50,
       sync_interval_minutes: Number(form.sync_interval_minutes) || 720,
-      request_user_id: null,
-      tag_ids: [] as string[],
+      request_user_id:
+        form.action === 'create_request'
+          ? form.request_user_id || auth.principal?.user_id || null
+          : form.request_user_id || null,
+      tag_ids: [...form.tag_ids],
     };
     if (editingId.value) {
       await updateImportList(editingId.value, common);
@@ -255,14 +342,26 @@ async function handleSave(): Promise<void> {
   }
 }
 
-async function handleDelete(item: ImportListResponse): Promise<void> {
+function requestDelete(item: ImportListResponse): void {
+  deleteError.value = '';
+  deleteTarget.value = item;
+}
+
+async function confirmDelete(): Promise<void> {
+  const target = deleteTarget.value;
+  if (!target) return;
+  deleting.value = true;
+  deleteError.value = '';
   error.value = '';
   try {
-    await deleteImportList(item.id);
-    feedback.value = `Deleted import list "${item.name}".`;
+    await deleteImportList(target.id);
+    deleteTarget.value = null;
+    feedback.value = `Deleted import list "${target.name}".`;
     await loadAll();
   } catch (err) {
-    error.value = errorMessage(err, 'Failed to delete import list.');
+    deleteError.value = errorMessage(err, 'Failed to delete import list.');
+  } finally {
+    deleting.value = false;
   }
 }
 
@@ -372,10 +471,13 @@ onMounted(() => void loadAll());
               Disabled
             </span>
           </div>
-          <p class="text-xs text-muted font-mono">
+          <p class="text-xs text-muted font-mono break-words">
             {{ item.last_item_count }} cached items ·
             {{ item.last_synced_at ? `Last synced ${new Date(item.last_synced_at).toLocaleString()}` : 'Never synced' }}
             <span v-if="item.last_sync_status === 'error'" class="text-err"> · Error: {{ item.last_sync_error }}</span>
+            <span v-else-if="item.last_sync_status === 'partial'" class="text-warn">
+              · Partial: {{ item.last_sync_error || 'Some items failed during sync' }}
+            </span>
           </p>
         </div>
 
@@ -394,7 +496,13 @@ onMounted(() => void loadAll());
             <Pencil class="h-3.5 w-3.5" />
             <span>Edit</span>
           </button>
-          <button type="button" class="btn btn-sm text-err" @click="handleDelete(item)">
+          <button
+            type="button"
+            class="btn btn-sm text-err"
+            :aria-label="`Delete import list ${item.name}`"
+            title="Delete import list"
+            @click="requestDelete(item)"
+          >
             <Trash2 class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -411,7 +519,12 @@ onMounted(() => void loadAll());
       <div class="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-ui border border-border bg-card shadow-xl">
         <header class="flex items-center justify-between border-b border-border bg-obi px-4 py-3">
           <span class="text-sm font-semibold text-fg">{{ modalTitle }}</span>
-          <button type="button" class="btn btn-sm" @click="modalOpen = false">
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-label="Close modal"
+            @click="modalOpen = false"
+          >
             <X class="h-4 w-4" />
           </button>
         </header>
@@ -483,6 +596,7 @@ onMounted(() => void loadAll());
               <select v-model="form.action" class="field text-base sm:text-sm">
                 <option value="browse_only">Browse Only (Discover Shelf)</option>
                 <option value="add_to_library">Add to Library</option>
+                <option value="create_request">Create Request</option>
               </select>
             </label>
             <label class="block space-y-1">
@@ -506,7 +620,10 @@ onMounted(() => void loadAll());
             </label>
           </div>
 
-          <div v-if="form.action === 'add_to_library'" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div
+            v-if="form.action === 'add_to_library' || form.action === 'create_request'"
+            class="grid grid-cols-1 sm:grid-cols-2 gap-3"
+          >
             <label class="block space-y-1">
               <span class="micro-label">Target Library (blank = Routing Rules)</span>
               <select v-model="form.target_library_id" class="field text-base sm:text-sm">
@@ -519,8 +636,24 @@ onMounted(() => void loadAll());
             <label class="block space-y-1">
               <span class="micro-label">Quality Profile</span>
               <select v-model="form.quality_profile_id" class="field text-base sm:text-sm">
-                <option value="">Library Default</option>
+                <option value="">{{ form.action === 'create_request' ? 'Requester Default' : 'Library Default' }}</option>
                 <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+              </select>
+            </label>
+            <label
+              v-if="form.action === 'create_request'"
+              class="block space-y-1 sm:col-span-2"
+            >
+              <span class="micro-label">Request As User</span>
+              <select
+                v-model="form.request_user_id"
+                required
+                class="field text-base sm:text-sm"
+              >
+                <option value="" disabled>Select requester account…</option>
+                <option v-for="opt in requestUserOptions" :key="opt.id" :value="opt.id">
+                  {{ opt.label }}
+                </option>
               </select>
             </label>
           </div>
@@ -571,5 +704,21 @@ onMounted(() => void loadAll());
         </form>
       </div>
     </div>
+
+    <ConfirmModal
+      :open="deleteTarget !== null"
+      title="Delete Import List"
+      :message="
+        deleteTarget
+          ? `Delete import list '${deleteTarget.name}'? Cached Discover shelf items for this list will also be removed.`
+          : null
+      "
+      confirm-label="Delete"
+      danger
+      :busy="deleting"
+      :error="deleteError || null"
+      @close="deleteTarget = null"
+      @confirm="confirmDelete"
+    />
   </div>
 </template>

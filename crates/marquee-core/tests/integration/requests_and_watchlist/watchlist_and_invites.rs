@@ -353,7 +353,7 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         .unwrap();
 
     // Enable auto-request for movies for requester.
-    rt.requests
+    rt.watchlist
         .put_user_preferences(
             requester.user_id,
             UpdateUserRequestPreferencesInput {
@@ -365,11 +365,10 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         .unwrap();
 
     // Enable global plex_watchlist_sync_enabled and verify job_schedules updated too.
-    rt.requests
-        .update_settings(UpdateRequestSettingsInput {
+    rt.watchlist
+        .update_settings(marquee_core::UpdateWatchlistSettingsInput {
             plex_watchlist_sync_enabled: Some(true),
             plex_watchlist_sync_interval_secs: Some(900),
-            ..Default::default()
         })
         .await
         .unwrap();
@@ -436,6 +435,8 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         rt.http_resilience.clone(),
         rt.events.clone(),
     )
+    .with_config_store(rt.config_store.clone())
+    .with_external_auth(ext_auth.clone())
     .with_plex_discover_base_url(plex_discover.uri());
 
     let batch = watchlist_svc
@@ -514,6 +515,8 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         rt.http_resilience.clone(),
         rt.events.clone(),
     )
+    .with_config_store(rt.config_store.clone())
+    .with_external_auth(ext_auth.clone())
     .with_plex_discover_base_url(plex_discover_v2.uri());
 
     let res2 = watchlist_v2
@@ -555,6 +558,8 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         rt.http_resilience.clone(),
         rt.events.clone(),
     )
+    .with_config_store(rt.config_store.clone())
+    .with_external_auth(ext_auth.clone())
     .with_plex_discover_base_url(plex_401.uri());
 
     let batch_401 = watchlist_401
@@ -871,7 +876,12 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     assert_eq!(sam_policy.quota_usage.movie.limit, 3);
     assert_eq!(sam_policy.quota_usage.movie.window_days, 14);
     assert!(sam_policy.quota_usage.tv.unlimited);
-    assert!(sam_policy.plex_auto_request_movies);
+    let sam_wl_prefs = rt
+        .watchlist
+        .get_user_preferences(new_principal.user_id)
+        .await
+        .unwrap();
+    assert!(sam_wl_prefs.plex_auto_request_movies);
 
     // Second redemption of single-use invite fails with 409 Conflict.
     let second = rt
@@ -1052,7 +1062,12 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
     assert_eq!(plex_policy.auth_providers, vec!["plex".to_string()]);
     assert!(plex_policy.plex_watchlist_connected);
     assert!(!plex_policy.plex_token_stale);
-    assert!(plex_policy.plex_auto_request_tv);
+    let plex_wl_prefs = rt
+        .watchlist
+        .get_user_preferences(plex_principal.user_id)
+        .await
+        .unwrap();
+    assert!(plex_wl_prefs.plex_auto_request_tv);
 
     let ident = user_identities::Entity::find()
         .filter(user_identities::Column::UserId.eq(plex_principal.user_id.to_string()))
@@ -1600,4 +1615,749 @@ async fn stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_tok
         "reassigned identity must clear previous user's encrypted OAuth token"
     );
     assert!(reassigned.token_updated_at.is_none());
+}
+
+#[tokio::test]
+async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lockout() {
+    use marquee_core::{
+        UpdateAuthSettingsInput, UpdateMetadataSettingsInput, UpdateUserInput,
+    };
+    use marquee_db::entities::{user_identities, user_watchlist_links, users};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime_without_ffprobe("step2_mdblist_isolation.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let mdb_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(query_param("apikey", "mdb-key-shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": 4242,
+            "username": "mdb_alice"
+        })))
+        .mount(&mdb_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(query_param("apikey", "mdb-key-disabled"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": 5555,
+            "username": "mdb_disabled"
+        })))
+        .mount(&mdb_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(query_param("apikey", "mdb-key-admin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": 9999,
+            "username": "mdb_admin"
+        })))
+        .mount(&mdb_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/watchlist/items"))
+        .and(query_param("apikey", "mdb-key-shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "tmdb_id": 550,
+                "imdb_id": "tt0137523",
+                "title": "Fight Club",
+                "release_year": 1999,
+                "mediatype": "movie"
+            }
+        ])))
+        .mount(&mdb_srv)
+        .await;
+
+    let mut meta = rt.settings.get_metadata().await.unwrap().settings;
+    meta.mdblist_base_url = mdb_srv.uri();
+    rt.settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: meta,
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Linking MDBList stores credentials strictly in sidecar `user_watchlist_links`, NEVER Core `user_identities`.
+    let link_status = rt
+        .watchlist
+        .link_mdblist_account(requester.user_id, "mdb-key-shared", Some(false))
+        .await
+        .unwrap();
+    assert!(link_status.linked);
+    assert_eq!(link_status.username.as_deref(), Some("mdb_alice"));
+
+    let mdb_in_identities = user_identities::Entity::find()
+        .filter(user_identities::Column::Provider.eq("mdblist"))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(
+        mdb_in_identities.is_empty(),
+        "non-login MDBList credentials must never be stored in Core user_identities"
+    );
+    let mdb_link_row = user_watchlist_links::Entity::find()
+        .filter(user_watchlist_links::Column::UserId.eq(requester.user_id.to_string()))
+        .filter(user_watchlist_links::Column::Provider.eq("mdblist"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("MDBList row stored in user_watchlist_links");
+
+    // 2. Duplicate MDBList account link across users returns 409 Conflict.
+    let dup = rt
+        .watchlist
+        .link_mdblist_account(admin.user_id, "mdb-key-shared", Some(false))
+        .await;
+    assert!(
+        matches!(dup, Err(marquee_core::CoreError::Conflict(_))),
+        "linking same MDBList account to another user must return 409 Conflict, got {dup:?}"
+    );
+
+    // 3. Legacy pre-m0019 AAD ciphertext (`user_identity:{user_id}:mdblist`) decrypts seamlessly.
+    let legacy_aad = format!("user_identity:{}:mdblist", requester.user_id);
+    let legacy_enc = rt
+        .secret_key
+        .encrypt_with_aad("mdb-key-shared", legacy_aad.as_bytes())
+        .unwrap();
+    let row_id = mdb_link_row.id;
+    rt.db
+        .write_tx(|tx| {
+            let legacy_enc = legacy_enc.clone();
+            Box::pin(async move {
+                let row = user_watchlist_links::Entity::find_by_id(row_id)
+                    .one(tx)
+                    .await?
+                    .unwrap();
+                let mut am: user_watchlist_links::ActiveModel = row.into();
+                am.api_key_enc = Set(legacy_enc);
+                am.update(tx).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // 4. Disabled users with MDBList links are skipped via Core IamService::filter_active_user_ids_conn.
+    let disabled_user = rt
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "disabled_mdb".to_string(),
+                email: None,
+                password: Some("DisabledPass123!".to_string()),
+                role_ids: vec![req_role_id],
+                disabled: false,
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    rt.watchlist
+        .link_mdblist_account(disabled_user.id, "mdb-key-disabled", Some(false))
+        .await
+        .unwrap();
+    rt.iam
+        .update_user(
+            disabled_user.id,
+            UpdateUserInput {
+                username: None,
+                email: None,
+                password: None,
+                role_ids: None,
+                disabled: Some(true),
+            },
+            Some(admin.user_id),
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+
+    let batch = rt
+        .watchlist
+        .sync_all_mdblist_watchlists(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(batch.users_processed, 1, "disabled user must be skipped");
+    assert_eq!(batch.users_failed, 0);
+    assert_eq!(batch.total_upserted, 1);
+
+    let wl = rt
+        .watchlist
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(wl.total, 1);
+    assert_eq!(wl.items[0].tmdb_id, 550);
+    assert_eq!(wl.items[0].sources, vec![WatchlistSource::MdbList]);
+
+    // 5. Linking MDBList on a passwordless Plex-only Admin MUST NOT bypass last-Admin lockout protection!
+    let mut auth_cfg = rt.settings.get_auth().await.unwrap().settings;
+    auth_cfg.plex.enabled = true;
+    rt.settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    // Give the sole Admin a Plex login identity and remove their local password so Plex is their ONLY login method.
+    let admin_uid = admin.user_id.to_string();
+    let now = Utc::now().fixed_offset();
+    rt.db
+        .write_tx(|tx| {
+            let admin_uid = admin_uid.clone();
+            Box::pin(async move {
+                let u = users::Entity::find_by_id(&admin_uid).one(tx).await?.unwrap();
+                let mut uam: users::ActiveModel = u.into();
+                uam.password_hash = Set(None);
+                uam.update(tx).await?;
+                user_identities::ActiveModel {
+                    user_id: Set(admin_uid),
+                    provider: Set("plex".to_string()),
+                    provider_subject: Set("sole-admin-plex-1".to_string()),
+                    metadata_json: Set(Some("{\"username\":\"admin_plex\"}".to_string())),
+                    access_token_enc: Set(None),
+                    token_updated_at: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    rt.watchlist
+        .link_mdblist_account(admin.user_id, "mdb-key-admin", Some(false))
+        .await
+        .unwrap();
+
+    // Even with MDBList linked, Plex remains the sole usable login method -> can_remove_identity is false!
+    let admin_plex_status = rt
+        .external_auth
+        .get_user_plex_link_status(admin.user_id)
+        .await
+        .unwrap();
+    assert!(admin_plex_status.linked);
+    assert!(
+        !admin_plex_status.can_remove_identity,
+        "MDBList link must not satisfy login-method checks for Plex identity removal"
+    );
+
+    // unlink_plex_account must preserve the Plex login row (only clearing watchlist token) instead of deleting it.
+    rt.external_auth
+        .unlink_plex_account(admin.user_id, AuditContext::default())
+        .await
+        .unwrap();
+    let plex_ident = user_identities::Entity::find()
+        .filter(user_identities::Column::UserId.eq(admin.user_id.to_string()))
+        .filter(user_identities::Column::Provider.eq("plex"))
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .expect("sole passwordless Plex Admin must keep Plex login identity after unlink_plex_account");
+
+    // And IAM identity revocation must explicitly reject removing the sole Admin's last usable login identity!
+    let revoke_err = rt
+        .iam
+        .revoke_user_identity_with_actor_permissions(
+            admin.user_id,
+            marquee_domain::UserIdentityId::new(plex_ident.id),
+            Some(admin.user_id),
+            Some(&admin.permissions),
+            AuditContext::default(),
+        )
+        .await;
+    assert!(
+        revoke_err.is_err(),
+        "sole passwordless Plex Admin must not be allowed to revoke Plex identity just because MDBList is linked"
+    );
+}
+
+#[tokio::test]
+async fn step2_plex_watchlist_truncation_skips_pruning_and_preserves_existing_items() {
+    use marquee_core::{ExternalAuthService, UpdateWatchlistSettingsInput, WatchlistService};
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_dir, rt) = test_runtime_without_ffprobe("step2_plex_truncation.sqlite", false).await;
+    let (_admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let plex_auth_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/pins"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 93001,
+            "code": "TRUNCPIN"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/pins/93001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 93001,
+            "code": "TRUNCPIN",
+            "authToken": "plex-trunc-tok"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/user"))
+        .and(header("X-Plex-Token", "plex-trunc-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 445566,
+            "username": "trunc_alice"
+        })))
+        .mount(&plex_auth_srv)
+        .await;
+
+    let ext_auth = ExternalAuthService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.auth.clone(),
+        rt.settings.clone(),
+        rt.http_factory.clone(),
+    )
+    .with_config_store(rt.config_store.clone())
+    .with_plex_api_base(plex_auth_srv.uri());
+
+    let pin = ext_auth.plex_link_start(requester.user_id).await.unwrap();
+    let linked = ext_auth
+        .plex_link_poll(requester.user_id, pin.pin_id, AuditContext::default())
+        .await
+        .unwrap();
+    assert!(linked.authorized);
+
+    rt.watchlist
+        .update_settings(UpdateWatchlistSettingsInput {
+            plex_watchlist_sync_enabled: Some(true),
+            plex_watchlist_sync_interval_secs: Some(900),
+        })
+        .await
+        .unwrap();
+
+    // Seed an existing Plex watchlist item that lives on page 2 (tmdb_id = 999002).
+    let now = Utc::now().fixed_offset();
+    let uid = requester.user_id.to_string();
+    rt.db
+        .write_tx(|tx| {
+            let uid = uid.clone();
+            Box::pin(async move {
+                user_watchlist_items::ActiveModel {
+                    user_id: Set(uid),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(999_002),
+                    title: Set("Page Two Movie".to_string()),
+                    year: Set(Some(2024)),
+                    source: Set("plex".to_string()),
+                    added_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Mock Plex Discover returning page 1 of a 2-page watchlist (size=1, totalSize=2).
+    let plex_discover = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/library/sections/watchlist/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "MediaContainer": {
+                "size": 1,
+                "totalSize": 2,
+                "Metadata": [{
+                    "ratingKey": "rk_page1",
+                    "type": "movie",
+                    "title": "Page One Movie",
+                    "year": 2023,
+                    "watchlistedAt": 1_700_000_500,
+                    "Guid": [{ "id": "tmdb://999001" }]
+                }]
+            }
+        })))
+        .mount(&plex_discover)
+        .await;
+
+    let wl_svc = WatchlistService::new(
+        rt.db.clone(),
+        rt.secret_key.clone(),
+        rt.settings.clone(),
+        rt.requests.clone(),
+        rt.http_factory.clone(),
+        rt.http_resilience.clone(),
+        rt.events.clone(),
+    )
+    .with_config_store(rt.config_store.clone())
+    .with_external_auth(ext_auth)
+    .with_plex_discover_base_url(plex_discover.uri())
+    .with_plex_max_pages(1);
+
+    let res = wl_svc
+        .sync_plex_watchlist_for_user(requester.user_id)
+        .await
+        .unwrap();
+    assert_eq!(res.synced_items, 1);
+    assert_eq!(
+        res.pruned_items, 0,
+        "truncated Plex watchlist sync must NEVER prune existing Plex rows"
+    );
+
+    let items = wl_svc
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(items.total, 2);
+    assert!(items.items.iter().any(|i| i.tmdb_id == 999_001));
+    assert!(items.items.iter().any(|i| i.tmdb_id == 999_002));
+}
+
+#[tokio::test]
+async fn step2_backup_roundtrip_with_plex_targeted_invite_and_legacy_requests_settings() {
+    use marquee_core::{
+        CreateInviteInput, UpdateAuthSettingsInput, UpdateWatchlistSettingsInput,
+    };
+    use marquee_db::entities::{job_schedules, settings};
+    use serde_json::json;
+
+    let (rt, _dir) = crate::common::boot_runtime_with_data_dir("step2_backup_roundtrip.sqlite").await;
+    let rt = Arc::new(rt);
+    let (admin, _requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    let mut auth_cfg = rt.settings.get_auth().await.unwrap().settings;
+    auth_cfg.plex.enabled = true;
+    rt.settings
+        .update_auth(UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Create a Plex-targeted invite and verify ZERO dynamic `invite.target_plex.*` rows exist in `settings`.
+    let inv = rt
+        .invites
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Targeted Backup Check".to_string()),
+                role_id: Some(req_role_id),
+                allow_local: false,
+                allow_plex: true,
+                target_plex_id: Some("777888".to_string()),
+                target_plex_username: Some("backup_friend".to_string()),
+                target_plex_email: Some("backup@plex.test".to_string()),
+                max_uses: Some(1),
+                ..Default::default()
+            },
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inv.target_plex_id.as_deref(), Some("777888"));
+
+    let dynamic_keys: Vec<String> = settings::Entity::find()
+        .all(rt.db.read().conn())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.key)
+        .filter(|k| k.starts_with("invite.target_plex."))
+        .collect();
+    assert!(
+        dynamic_keys.is_empty(),
+        "Plex-targeted invites must live on user_invites columns, never global settings: {dynamic_keys:?}"
+    );
+
+    // 2. Update watchlist.settings, take backup, mutate, restore -> verify watchlist.settings & schedule restored.
+    rt.watchlist
+        .update_settings(UpdateWatchlistSettingsInput {
+            plex_watchlist_sync_enabled: Some(true),
+            plex_watchlist_sync_interval_secs: Some(900),
+        })
+        .await
+        .unwrap();
+
+    let backup = rt
+        .system
+        .create_backup(Some("step2-roundtrip"))
+        .await
+        .expect("create_backup must succeed with Plex-targeted invite and watchlist.settings");
+
+    rt.watchlist
+        .update_settings(UpdateWatchlistSettingsInput {
+            plex_watchlist_sync_enabled: Some(false),
+            plex_watchlist_sync_interval_secs: Some(1800),
+        })
+        .await
+        .unwrap();
+
+    rt.system
+        .restore_backup(&backup.filename)
+        .await
+        .expect("restore_backup must succeed cleanly without rejecting Plex-targeted invites");
+
+    let restored_wl = rt.watchlist.get_settings().await.unwrap();
+    assert!(restored_wl.plex_watchlist_sync_enabled);
+    assert_eq!(restored_wl.plex_watchlist_sync_interval_secs, 900);
+    let sched = job_schedules::Entity::find_by_id(marquee_core::JOB_PLEX_WATCHLIST_SYNC)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sched.enabled);
+    assert_eq!(sched.interval_secs, 900);
+
+    // 3. Legacy pre-m0019 backup carrying plex_watchlist_sync_* inside requests.settings migrates cleanly on restore.
+    let legacy_backup = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "created_at": Utc::now(),
+        "marquee_version": "2.0.0",
+        "settings": [{
+            "key": "requests.settings",
+            "schema_version": 1,
+            "value_text": "{\"enabled\":true,\"movie_limit\":6,\"plex_watchlist_sync_enabled\":true,\"plex_watchlist_sync_interval_secs\":600}",
+            "encrypted": false
+        }]
+    }))
+    .unwrap();
+    rt.system
+        .restore_backup_bytes("legacy-pre-m0019.json", &legacy_backup)
+        .await
+        .expect("legacy pre-m0019 requests.settings backup must restore cleanly");
+
+    let migrated_wl = rt.watchlist.get_settings().await.unwrap();
+    assert!(migrated_wl.plex_watchlist_sync_enabled);
+    assert_eq!(migrated_wl.plex_watchlist_sync_interval_secs, 600);
+    let sched_legacy = job_schedules::Entity::find_by_id(marquee_core::JOB_PLEX_WATCHLIST_SYNC)
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sched_legacy.enabled);
+    assert_eq!(sched_legacy.interval_secs, 600);
+}
+
+#[tokio::test]
+async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
+    use marquee_core::{CreateVersionTargetInput, MoveCollisionAction, MoveTargetRequest};
+    use marquee_db::entities::media_requests;
+    use marquee_domain::SourceKind;
+    use tokio_util::sync::CancellationToken;
+
+    let (dir, rt) = test_runtime_without_ffprobe("step2_target_hook.sqlite", false).await;
+    let (admin, requester, _req_role_id) = setup_admin_and_requester(&rt).await;
+    let p_movie = create_simple_profile(&rt, "Hook 1080p", VirtualMediaType::Movie).await;
+
+    let root_a = dir.path().join("movies_a");
+    let root_b = dir.path().join("movies_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let lib_a = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies A".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(p_movie),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::LibraryName,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: true,
+            root_folders: vec![root_a.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let lib_b = rt
+        .libraries
+        .create(CreateLibraryInput {
+            name: "Movies B".to_string(),
+            media_type: MediaType::Movie,
+            default_quality_profile_id: Some(p_movie),
+            scan_quality_profile_mode: ScanProfileMode::LibraryDefault,
+            scan_quality_profile_id: None,
+            scan_label_mode: ScanLabelMode::LibraryName,
+            scan_custom_label: None,
+            default_monitor_preset: MonitorPreset::All,
+            default_minimum_availability: MinimumAvailability::Released,
+            default_use_season_folders: false,
+            monitor_on_scan: true,
+            enabled: true,
+            is_default: false,
+            root_folders: vec![root_b.to_string_lossy().to_string()],
+            default_tag_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Grant requester profile so they can submit a movie request.
+    rt.requests
+        .put_user_policy(
+            requester.user_id,
+            UpdateUserRequestPolicyInput {
+                profile_overrides: vec![UserProfileGrantOverrideSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_movie,
+                    effect: PermissionEffect::Grant,
+                    auto_approve: Some(false),
+                }],
+                quota_override: QuotaOverrideSpec::default(),
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let req = rt
+        .requests
+        .create_request(
+            &requester,
+            CreateRequestInput {
+                media_type: MediaType::Movie,
+                tmdb_id: 27205,
+                tvdb_id: None,
+                imdb_id: Some("tt1375666".to_string()),
+                title: Some("Inception".to_string()),
+                year: Some(2010),
+                poster_url: None,
+                quality_profile_id: p_movie,
+                target_library_id: Some(lib_a.id),
+                seasons: Vec::new(),
+                all_seasons: false,
+                monitor_future_seasons: false,
+                note: None,
+                source: RequestSource::Manual,
+            },
+        )
+        .await
+        .unwrap();
+    let approved = rt
+        .requests
+        .approve_request(
+            &admin,
+            req.id,
+            ApproveRequestInput {
+                quality_profile_id: Some(p_movie),
+                target_library_id: Some(lib_a.id),
+                seasons: None,
+                monitor_future_seasons: None,
+            },
+        )
+        .await
+        .unwrap();
+    let target_a_id = approved
+        .version_target_id
+        .expect("approved request linked to target A");
+    let media_id = approved
+        .media_item_id
+        .expect("approved request linked to media item");
+
+    // 1. Create a second target in Library B and move it into Library A replacing target_a_id:
+    //    Core TargetService::move_target fires TargetLifecycleHook::on_target_replaced_tx to re-point media_requests!
+    let target_b = rt
+        .targets
+        .create_target(CreateVersionTargetInput {
+            media_item_id: media_id,
+            library_id: lib_b.id,
+            root_folder_id: lib_b.root_folders[0].id,
+            label: "Movies B".to_string(),
+            folder_path: "Inception (2010)".to_string(),
+            quality_profile_id: Some(p_movie),
+            monitored: true,
+            monitor_preset: MonitorPreset::All,
+            edition: None,
+            preferred_language: None,
+            minimum_availability: MinimumAvailability::Released,
+            use_season_folders: true,
+            source_kind: SourceKind::Manual,
+            tag_ids: vec![],
+            inherit_library_defaults: false,
+        })
+        .await
+        .unwrap();
+    let target_b_id = target_b.summary.id;
+
+    rt.targets
+        .move_target(
+            MoveTargetRequest {
+                version_target_id: target_b_id,
+                dest_library_id: lib_a.id,
+                dest_root_folder_id: lib_a.root_folders[0].id,
+                dest_folder_path: None,
+                new_label: None,
+                new_edition: None,
+                new_tag_ids: None,
+                move_files: false,
+                collision_action: MoveCollisionAction::ReplaceExisting {
+                    replace_target_id: target_a_id,
+                },
+                routing_mode: None,
+                routed_by_rule_id: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let after_replace = media_requests::Entity::find_by_id(req.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_replace.version_target_id,
+        Some(target_b_id.as_i64()),
+        "TargetLifecycleHook::on_target_replaced_tx must re-point media_requests to surviving target"
+    );
+    assert_ne!(after_replace.version_target_id, Some(target_a_id.as_i64()));
+
+    // 2. Deleting target_b fires TargetLifecycleHook::before_target_deleted_tx and publishes DomainEvent::RequestUpdated!
+    let mut rx = rt.events.subscribe();
+    rt.targets
+        .delete_target(target_b_id, false, false)
+        .await
+        .unwrap();
+
+    let mut saw_request_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, DomainEvent::RequestUpdated { request_id, .. } if request_id == req.id) {
+            saw_request_event = true;
+        }
+    }
+    assert!(
+        saw_request_event,
+        "TargetLifecycleHook::before_target_deleted_tx must emit DomainEvent::RequestUpdated"
+    );
+    let after_delete = media_requests::Entity::find_by_id(req.id.as_i64())
+        .one(rt.db.read().conn())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_delete.version_target_id.is_none());
 }

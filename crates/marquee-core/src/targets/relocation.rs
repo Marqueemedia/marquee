@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use marquee_domain::routing::{SiblingTargetInfo, assess_target_collision};
 use marquee_domain::{
-    CollisionLevel, LibraryId, MediaItemId, MediaRequestId, QualityProfileId, RequestStatus,
-    RootFolderId, RoutingRuleId, UserId, VersionFolderLayout, VersionTargetId,
+    CollisionLevel, LibraryId, MediaItemId, QualityProfileId, RootFolderId, RoutingRuleId,
+    VersionFolderLayout, VersionTargetId,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -203,12 +203,8 @@ impl TargetService {
             media_item_id: MediaItemId::new(plan.target.media_item_id),
             reason: "target.relocated".to_string(),
         });
-        for (request_id, user_id, status) in reconciled_requests {
-            self.events.publish(DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            });
+        for ev in reconciled_requests {
+            self.events.publish(ev);
         }
 
         let final_folder_path = transfer
@@ -416,7 +412,7 @@ impl TargetService {
         plan: &MovePreflight,
         transfer: &DiskTransferOutcome,
         replaced_id: Option<VersionTargetId>,
-    ) -> Result<Vec<(MediaRequestId, UserId, RequestStatus)>, CoreError> {
+    ) -> Result<Vec<DomainEvent>, CoreError> {
         let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
         let target_id = plan.target.id;
@@ -455,28 +451,26 @@ impl TargetService {
                 let new_abs_dir_str = new_abs_dir_str.clone();
                 let old_folder_path_c = old_folder_path.clone();
                 let ruleset = Arc::clone(&ruleset);
+                let target_hooks = self.target_hooks.clone();
 
                 Box::pin(async move {
                     if let Some(ref tids) = clean_tags {
                         verify_tags_exist(tx, tids).await?;
                     }
 
+                    let mut hook_events = Vec::new();
                     if let Some(rep_id) = replaced_id {
-                        marquee_db::entities::media_requests::Entity::update_many()
-                            .col_expr(
-                                marquee_db::entities::media_requests::Column::VersionTargetId,
-                                sea_orm::sea_query::Expr::value(Some(target_id)),
-                            )
-                            .col_expr(
-                                marquee_db::entities::media_requests::Column::TargetLibraryId,
-                                sea_orm::sea_query::Expr::value(Some(dest_lib_id)),
-                            )
-                            .filter(
-                                marquee_db::entities::media_requests::Column::VersionTargetId
-                                    .eq(rep_id.as_i64()),
-                            )
-                            .exec(tx)
-                            .await?;
+                        for hook in &target_hooks {
+                            hook_events.extend(
+                                hook.on_target_replaced_tx(
+                                    tx,
+                                    rep_id,
+                                    VersionTargetId::new(target_id),
+                                    LibraryId::new(dest_lib_id),
+                                )
+                                .await?,
+                            );
+                        }
                         version_targets::Entity::delete_by_id(rep_id.as_i64())
                             .exec(tx)
                             .await?;
@@ -545,15 +539,14 @@ impl TargetService {
                     )
                     .await?;
 
-                    let reconciled_requests = if replaced_id.is_some() {
-                        crate::requests::reconcile::reconcile_requests_for_target_tx(
-                            tx,
-                            VersionTargetId::new(target_id),
-                        )
-                        .await?
-                    } else {
-                        Vec::new()
-                    };
+                    if replaced_id.is_some() {
+                        for hook in &target_hooks {
+                            hook_events.extend(
+                                hook.on_target_changed_tx(tx, VersionTargetId::new(target_id))
+                                    .await?,
+                            );
+                        }
+                    }
 
                     let details = serde_json::json!({
                         "old_library_id": old_library_id.as_i64(),
@@ -614,7 +607,7 @@ impl TargetService {
                     )
                     .await?;
 
-                    Ok::<_, CoreError>(reconciled_requests)
+                    Ok::<_, CoreError>(hook_events)
                 })
             })
             .await

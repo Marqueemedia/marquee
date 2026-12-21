@@ -13,7 +13,6 @@
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
-use serde_json::{Map, Value};
 
 use marquee_db::entities::{sessions, user_identities, users};
 use marquee_domain::UserId;
@@ -29,8 +28,8 @@ use crate::error::{CoreError, is_unique_violation};
 
 use super::identity::{IdentityResolutionInput, ResolvedRoles, validate_subject};
 use super::{
-    ExternalAuthService, PlexAccountLinkPollResponse, PlexAccountLinkStatus, PlexLoginPinResponse,
-    PlexLoginPollResponse, non_empty_trimmed, plex_identity_token_aad,
+    ExternalAuthService, IdentityMetadata, PlexAccountLinkPollResponse, PlexAccountLinkStatus,
+    PlexLoginPinResponse, PlexLoginPollResponse, non_empty_trimmed, plex_identity_token_aad,
 };
 
 #[derive(Clone)]
@@ -54,49 +53,20 @@ fn build_plex_metadata_json(
     email: Option<&str>,
     token_stale: bool,
 ) -> Option<String> {
-    let mut map: Map<String, Value> = existing
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut meta = IdentityMetadata::from_json(existing);
     if let Some(u) = non_empty_trimmed(username) {
-        map.insert("username".to_string(), Value::String(u.to_string()));
+        meta.username = Some(u.to_string());
     }
     if let Some(em) = non_empty_trimmed(email) {
-        map.insert("email".to_string(), Value::String(em.to_string()));
+        meta.email = Some(em.to_string());
     }
-    if token_stale {
-        map.insert("token_stale".to_string(), Value::Bool(true));
-    } else {
-        map.remove("token_stale");
-    }
-    if map.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&Value::Object(map)).ok()
-    }
+    meta.token_stale = token_stale;
+    Some(meta.to_json_string())
 }
 
 fn parse_plex_metadata(raw: Option<&str>) -> (Option<String>, Option<String>, bool) {
-    let Some(val) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
-        return (None, None, false);
-    };
-    let username = val
-        .get("username")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let email = val
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let token_stale = val
-        .get("token_stale")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    (username, email, token_stale)
+    let meta = IdentityMetadata::from_json(raw);
+    (meta.username, meta.email, meta.token_stale)
 }
 
 #[derive(Deserialize)]

@@ -82,6 +82,17 @@ struct PlexGuidItem {
     id: String,
 }
 
+/// Paginated result returned by [`PlexWatchlistClient::fetch_watchlist`].
+///
+/// When `truncated` is `true`, the client hit its pagination safety cap before exhausting the
+/// upstream watchlist; callers MUST skip pruning absent items so entries beyond the cap are
+/// never deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlexWatchlistFetchResult {
+    pub entries: Vec<PlexWatchlistEntry>,
+    pub truncated: bool,
+}
+
 /// Client for Plex Discover's Watchlist API (`discover.provider.plex.tv`) backed by
 /// instance-owned `HttpClientFactory` and `HttpResilience`.
 #[derive(Clone)]
@@ -89,6 +100,7 @@ pub struct PlexWatchlistClient {
     http: HttpClientFactory,
     resilience: HttpResilience,
     base_url: String,
+    max_pages: usize,
 }
 
 impl PlexWatchlistClient {
@@ -97,6 +109,7 @@ impl PlexWatchlistClient {
             http,
             resilience,
             base_url: DEFAULT_PLEX_DISCOVER_BASE_URL.to_string(),
+            max_pages: MAX_WATCHLIST_PAGES,
         }
     }
 
@@ -106,12 +119,18 @@ impl PlexWatchlistClient {
         self
     }
 
-    /// Fetches all paginated movie/show entries from the user's Plex Discover Watchlist.
+    /// Overrides the maximum pagination depth (minimum 1). Useful for verifying truncation safety.
+    pub fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages.max(1);
+        self
+    }
+
+    /// Fetches paginated movie/show entries from the user's Plex Discover Watchlist.
     pub async fn fetch_watchlist(
         &self,
         plex_token: &SecretString,
         client_identifier: &str,
-    ) -> Result<Vec<PlexWatchlistEntry>, PlexWatchlistError> {
+    ) -> Result<PlexWatchlistFetchResult, PlexWatchlistError> {
         reject_cloud_metadata_url(&self.base_url)
             .map_err(|e| PlexWatchlistError::Http(redact_urls_in_text(&e.to_string())))?;
 
@@ -124,8 +143,9 @@ impl PlexWatchlistClient {
         let url = format!("{}/library/sections/watchlist/all", self.base_url);
         let mut entries = Vec::new();
         let mut start = 0usize;
+        let mut exhausted = false;
 
-        for _page in 0..MAX_WATCHLIST_PAGES {
+        for _page in 0..self.max_pages {
             self.resilience
                 .acquire_rate_limit("plex_discover", PLEX_RATE_LIMIT_RPS)
                 .await;
@@ -168,6 +188,7 @@ impl PlexWatchlistClient {
                     .map_err(|e| PlexWatchlistError::Parse(e.to_string()))?;
 
             let Some(container) = envelope.media_container else {
+                exhausted = true;
                 break;
             };
             let page_count = container.metadata.len();
@@ -180,18 +201,25 @@ impl PlexWatchlistClient {
             }
 
             if page_count == 0 {
+                exhausted = true;
                 break;
             }
             start = start.saturating_add(page_count);
-            if total_size > 0 && start >= total_size {
-                break;
-            }
-            if page_count < WATCHLIST_PAGE_SIZE {
+            if total_size > 0 {
+                if start >= total_size {
+                    exhausted = true;
+                    break;
+                }
+            } else if page_count < WATCHLIST_PAGE_SIZE {
+                exhausted = true;
                 break;
             }
         }
 
-        Ok(entries)
+        Ok(PlexWatchlistFetchResult {
+            entries,
+            truncated: !exhausted,
+        })
     }
 
     /// Resolves external GUIDs (`tmdb://`, `tvdb://`, `imdb://`) for a Plex Discover `ratingKey`
@@ -465,13 +493,25 @@ mod tests {
         .with_base_url(srv.uri());
 
         let token = SecretString::from("valid-token".to_string());
-        let entries = client
+        let fetched = client
             .fetch_watchlist(&token, "marquee-test")
             .await
             .expect("watchlist fetch should succeed");
+        assert!(!fetched.truncated);
+        let entries = fetched.entries;
         assert_eq!(entries.len(), WATCHLIST_PAGE_SIZE + 1);
         assert_eq!(entries[0].media_type, MediaType::Movie);
         assert_eq!(entries[0].guids.tmdb_id, Some(1000));
+
+        // Capping max_pages to 1 on a 2-page watchlist must report `truncated = true`.
+        let capped = client
+            .clone()
+            .with_max_pages(1)
+            .fetch_watchlist(&token, "marquee-test")
+            .await
+            .expect("capped watchlist fetch should succeed");
+        assert!(capped.truncated);
+        assert_eq!(capped.entries.len(), WATCHLIST_PAGE_SIZE);
 
         let last = entries.last().unwrap();
         assert_eq!(last.rating_key, "show_without_guids");

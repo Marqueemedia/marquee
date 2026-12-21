@@ -104,6 +104,8 @@ impl ImportListProvider for MdbListImportListProvider {
     }
 
     async fn fetch_items(&self, max_items: usize) -> Result<Vec<ExternalListItem>> {
+        const MAX_PAGES: usize = 10;
+
         let target = self
             .config
             .resolve_target()
@@ -112,17 +114,19 @@ impl ImportListProvider for MdbListImportListProvider {
         let mut collected = Vec::new();
         let mut offset: u32 = 0;
 
-        while collected.len() < effective_limit {
-            let remaining = (effective_limit - collected.len()).min(200) as u32;
-            let page = self
-                .client
-                .fetch_list_items(&target, remaining, offset)
-                .await?;
-            let page_len = page.len();
-            if page_len == 0 {
+        for _ in 0..MAX_PAGES {
+            if collected.len() >= effective_limit {
                 break;
             }
-            for item in page {
+            let page_size = (effective_limit - collected.len()).clamp(50, 200) as u32;
+            let page = self
+                .client
+                .fetch_list_items(&target, page_size, offset)
+                .await?;
+            if page.raw_count == 0 {
+                break;
+            }
+            for item in page.items {
                 collected.push(ExternalListItem {
                     rank: item.rank,
                     media_type: item.media_type,
@@ -139,10 +143,12 @@ impl ImportListProvider for MdbListImportListProvider {
                     break;
                 }
             }
-            if (page_len as u32) < remaining {
+            // Advance offset by upstream `raw_count` (not post-filter `page.items.len()`) so
+            // dropped entries never cause premature termination or backwards offset drift.
+            offset = offset.saturating_add(page.raw_count as u32);
+            if (page.raw_count as u32) < page_size {
                 break;
             }
-            offset = offset.saturating_add(page_len as u32);
         }
 
         Ok(collected)
@@ -152,5 +158,86 @@ impl ImportListProvider for MdbListImportListProvider {
         let target = self.config.resolve_target()?;
         let _ = self.client.fetch_list_items(&target, 5, 0).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::http::HttpClientFactory;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn mdblist_import_provider_advances_offset_by_raw_count_when_items_are_filtered() {
+        let srv = MockServer::start().await;
+
+        // Page 1 (offset=0, limit=50): 50 raw items where 49 lack IDs/valid types and only 1 is valid.
+        let mut page1: Vec<serde_json::Value> = (0..49)
+            .map(|i| {
+                serde_json::json!({
+                    "rank": i + 1,
+                    "title": format!("Unsupported {i}"),
+                    "mediatype": "podcast"
+                })
+            })
+            .collect();
+        page1.push(serde_json::json!({
+            "rank": 50,
+            "id": 603,
+            "imdb_id": "tt0133093",
+            "title": "The Matrix",
+            "release_year": 1999,
+            "mediatype": "movie"
+        }));
+        Mock::given(method("GET"))
+            .and(path("/lists/77/items"))
+            .and(query_param("unified", "1"))
+            .and(query_param("offset", "0"))
+            .and(query_param("limit", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page1))
+            .mount(&srv)
+            .await;
+
+        // Page 2 MUST be requested at offset=50 (raw_count), NOT offset=1!
+        Mock::given(method("GET"))
+            .and(path("/lists/77/items"))
+            .and(query_param("unified", "1"))
+            .and(query_param("offset", "50"))
+            .and(query_param("limit", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "rank": 51,
+                    "id": 550,
+                    "imdb_id": "tt0137523",
+                    "title": "Fight Club",
+                    "release_year": 1999,
+                    "mediatype": "movie"
+                }
+            ])))
+            .mount(&srv)
+            .await;
+
+        let client = MdbListClient::new(
+            HttpClientFactory::new_default(),
+            srv.uri(),
+            SecretString::from("test-key".to_string()),
+        )
+        .unwrap();
+        let provider = MdbListImportListProvider::new(
+            client,
+            MdbListImportConfig {
+                list_id: Some(77),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        let items = provider.fetch_items(10).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].tmdb_id, Some(603));
+        assert_eq!(items[1].tmdb_id, Some(550));
     }
 }

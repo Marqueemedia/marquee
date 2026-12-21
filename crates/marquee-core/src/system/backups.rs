@@ -20,7 +20,7 @@ use marquee_domain::quality::BadGroupsFeed;
 use marquee_integrations::http::validate_base_url;
 
 use crate::error::CoreError;
-use crate::jobs::{JobContext, JobHandler};
+use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::media_fs::{
     CONFIG_KEY_HYGIENE_POLICY, CONFIG_KEY_MEDIA_MANAGEMENT,
     ensure_recycle_bin_disjoint_from_root_async, is_read_only_env_locked, is_valid_safe_unix_mode,
@@ -35,6 +35,7 @@ use crate::settings::{
     CONFIG_KEY_CALENDAR_FEED_TOKEN, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
     CONFIG_KEY_METADATA_SECRETS, GeneralSettings, MetadataSecrets, MetadataSettings,
 };
+use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, JOB_PLEX_WATCHLIST_SYNC, WatchlistSettings};
 
 use super::{
     SystemService, read_confined_file_bounded, resolve_confined_regular_file,
@@ -73,6 +74,7 @@ const ALLOWED_SETTING_KEYS: &[&str] = &[
     CONFIG_KEY_HYGIENE_POLICY,
     CONFIG_KEY_VERSIONS_SETTINGS,
     CONFIG_KEY_REQUESTS_SETTINGS,
+    CONFIG_KEY_WATCHLIST_SETTINGS,
     CONFIG_KEY_QUALITY_GITHUB_TOKEN,
     KEY_PROWLARR_CONFIG,
     KEY_PROWLARR_API_KEY,
@@ -830,9 +832,29 @@ fn validate_known_setting_json(key: &str, json_text: &str) -> Result<(), CoreErr
                     Some("content"),
                 ));
             }
-            if !(300..=86_400).contains(&parsed.plex_watchlist_sync_interval_secs) {
+            // Validate legacy plex_watchlist_sync_interval_secs if present in a pre-m0019 backup.
+            if let Ok(raw_val) = serde_json::from_str::<Value>(json_text)
+                && let Some(interval) = raw_val
+                    .get("plex_watchlist_sync_interval_secs")
+                    .and_then(Value::as_i64)
+                && !(300..=86_400).contains(&interval)
+            {
                 return Err(CoreError::validation(
                     "requests.settings plex_watchlist_sync_interval_secs in backup must be between 300 and 86400",
+                    Some("content"),
+                ));
+            }
+        }
+        CONFIG_KEY_WATCHLIST_SETTINGS => {
+            let parsed: WatchlistSettings = serde_json::from_str(json_text).map_err(|e| {
+                CoreError::validation(
+                    format!("Invalid watchlist.settings payload in backup: {e}"),
+                    Some("content"),
+                )
+            })?;
+            if !(300..=86_400).contains(&parsed.plex_watchlist_sync_interval_secs) {
+                return Err(CoreError::validation(
+                    "watchlist.settings plex_watchlist_sync_interval_secs in backup must be between 300 and 86400",
                     Some("content"),
                 ));
             }
@@ -1283,17 +1305,46 @@ impl SystemService {
                 .sync_automation_schedules(&restored_automation)
                 .await?;
         }
-        if seen_keys.contains(CONFIG_KEY_REQUESTS_SETTINGS) {
-            let restored_requests: RequestSettings = self
+        if seen_keys.contains(CONFIG_KEY_WATCHLIST_SETTINGS) {
+            let restored_wl: WatchlistSettings = self
                 .config
-                .get_json(CONFIG_KEY_REQUESTS_SETTINGS)
+                .get_json(CONFIG_KEY_WATCHLIST_SETTINGS)
                 .await?
                 .map(|(_, v)| v)
                 .unwrap_or_default();
-            crate::requests::sync_plex_watchlist_schedule(
+            JobEngine::sync_schedule_db(
                 &self.db,
-                restored_requests.plex_watchlist_sync_enabled,
-                restored_requests.plex_watchlist_sync_interval_secs,
+                JOB_PLEX_WATCHLIST_SYNC,
+                restored_wl.plex_watchlist_sync_enabled,
+                restored_wl.plex_watchlist_sync_interval_secs,
+            )
+            .await?;
+        } else if seen_keys.contains(CONFIG_KEY_REQUESTS_SETTINGS)
+            && let Some(raw_req) = self.config.get_raw(CONFIG_KEY_REQUESTS_SETTINGS).await?
+            && let Ok(val) = serde_json::from_str::<Value>(&raw_req)
+            && (val.get("plex_watchlist_sync_enabled").is_some()
+                || val.get("plex_watchlist_sync_interval_secs").is_some())
+        {
+            // Backwards-compatible migration for pre-m0019 backup snapshots.
+            let migrated = WatchlistSettings {
+                plex_watchlist_sync_enabled: val
+                    .get("plex_watchlist_sync_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                plex_watchlist_sync_interval_secs: val
+                    .get("plex_watchlist_sync_interval_secs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1800)
+                    .clamp(300, 86_400) as i32,
+            };
+            self.config
+                .set_json(CONFIG_KEY_WATCHLIST_SETTINGS, &migrated, 1)
+                .await?;
+            JobEngine::sync_schedule_db(
+                &self.db,
+                JOB_PLEX_WATCHLIST_SYNC,
+                migrated.plex_watchlist_sync_enabled,
+                migrated.plex_watchlist_sync_interval_secs,
             )
             .await?;
         }

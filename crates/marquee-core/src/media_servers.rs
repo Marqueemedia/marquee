@@ -44,7 +44,7 @@ pub(crate) fn media_server_row_aad(id: i64) -> Vec<u8> {
 
 /// Decrypt a persisted `media_servers.api_token_enc` ciphertext using per-row AAD, falling back
 /// to the legacy static AAD for rows encrypted prior to per-row AAD hardening.
-pub(crate) fn decrypt_media_server_token(
+fn decrypt_media_server_token(
     secret_key: &crate::crypto::SecretKey,
     id: i64,
     enc: Option<&str>,
@@ -60,6 +60,32 @@ pub(crate) fn decrypt_media_server_token(
         return Ok(dec);
     }
     Ok(secret_key.decrypt_with_aad(cipher, MEDIA_SERVER_TOKEN_AAD)?)
+}
+
+/// Decrypted read-only connection details for an existing media server row, exposed to
+/// Core federation services (e.g. Jellyfin user directory discovery) so they never query
+/// `media_servers` or decrypt its API tokens directly.
+#[derive(Clone)]
+pub(crate) struct MediaServerConnectionInfo {
+    pub id: MediaServerId,
+    pub name: String,
+    pub server_type: MediaServerType,
+    pub base_url: String,
+    pub allow_insecure_tls: bool,
+    pub api_token: SecretString,
+}
+
+impl std::fmt::Debug for MediaServerConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaServerConnectionInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("server_type", &self.server_type)
+            .field("base_url", &self.base_url)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("api_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +202,33 @@ impl MediaServerService {
 
     pub fn plex_discovery(&self) -> &PlexDiscoveryStore {
         &self.plex_discovery
+    }
+
+    /// Loads decrypted read-only connection metadata for a configured media server.
+    pub(crate) async fn get_connection_info(
+        &self,
+        id: MediaServerId,
+    ) -> Result<MediaServerConnectionInfo, CoreError> {
+        let row = media_servers::Entity::find_by_id(id.as_i64())
+            .one(self.db.read().conn())
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("Media server {id} not found")))?;
+        let server_type = MediaServerType::from_str(&row.server_type).map_err(|_| {
+            CoreError::validation(
+                format!("Unsupported media server type '{}'", row.server_type),
+                Some("server_type"),
+            )
+        })?;
+        let api_token =
+            decrypt_media_server_token(&self.secret_key, row.id, row.api_token_enc.as_deref())?;
+        Ok(MediaServerConnectionInfo {
+            id: MediaServerId::new(row.id),
+            name: row.name,
+            server_type,
+            base_url: row.base_url,
+            allow_insecure_tls: row.allow_insecure_tls,
+            api_token,
+        })
     }
 
     fn model_to_view(row: media_servers::Model) -> MediaServerView {

@@ -84,9 +84,8 @@ pub use iam::{
     UserIdentityView, UserRoleAssignmentView, UserView,
 };
 pub use import_lists::{
-    CreateImportExclusionInput, CreateImportListInput, ImportListService, ImportListSyncOutcome,
-    ImportListTestOutcome, ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
-    UpdateImportListInput,
+    CreateImportListInput, ImportListService, ImportListSyncOutcome, ImportListTestOutcome,
+    ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
@@ -187,8 +186,36 @@ pub use targets::{
     UpsertMediaFileInput, VersionTargetDetail, VersionTargetSummary,
 };
 pub use watchlist::{
-    AddWatchlistItemInput, JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC,
-    MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult, MdbListWatchlistSyncJobHandler,
-    MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult, PlexWatchlistSyncJobHandler,
-    PlexWatchlistSyncUserResult, WatchlistItemView, WatchlistService,
+    AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,
+    JOB_PLEX_WATCHLIST_SYNC, MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult,
+    MdbListWatchlistSyncJobHandler, MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult,
+    PlexWatchlistSyncJobHandler, PlexWatchlistSyncUserResult, UpdateWatchlistSettingsInput,
+    WatchlistItemView, WatchlistService, WatchlistSettings,
 };
+
+const MAX_POSTER_URL_CHARS: usize = 1024;
+
+/// Trims an optional string and returns `None` if it is blank.
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Validates and sanitizes an optional poster URL (`http(s)://` only, no control chars,
+/// no embedded credentials, up to 1024 chars).
+pub(crate) fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}

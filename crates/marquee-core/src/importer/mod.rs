@@ -182,6 +182,8 @@ pub(super) struct TargetImportContext {
     pub(super) sibling_target_count: u64,
 }
 
+use crate::hooks::TargetLifecycleHook;
+
 #[derive(Clone)]
 pub struct ImportService {
     pub(super) db: DbPools,
@@ -192,6 +194,7 @@ pub struct ImportService {
     pub(super) routing: Option<RoutingService>,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) target_locks: Arc<crate::targets::TargetLockRegistry>,
+    pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
 impl ImportService {
@@ -211,6 +214,7 @@ impl ImportService {
             routing: None,
             data_dir: None,
             target_locks: Arc::new(crate::targets::TargetLockRegistry::new()),
+            target_hooks: Vec::new(),
         }
     }
 
@@ -229,6 +233,11 @@ impl ImportService {
         target_locks: Arc<crate::targets::TargetLockRegistry>,
     ) -> Self {
         self.target_locks = target_locks;
+        self
+    }
+
+    pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
+        self.target_hooks.push(hook);
         self
     }
 

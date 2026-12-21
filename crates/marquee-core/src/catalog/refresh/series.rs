@@ -238,6 +238,7 @@ impl CatalogService {
                 let xem_mappings = xem_mappings.clone();
                 let cour_contexts = cour_contexts.clone();
                 let preloaded_ruleset = preloaded_ruleset.clone();
+                let target_hooks = self.target_hooks.clone();
                 let year = details.year;
                 let tmdb_rating = details.vote_average;
                 let tmdb_votes = details.vote_count;
@@ -252,6 +253,7 @@ impl CatalogService {
                         merge_if_exists,
                         preloaded_ruleset.clone(),
                         now_utc,
+                        &target_hooks,
                     )
                     .await?
                     {

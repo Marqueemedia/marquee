@@ -93,6 +93,8 @@ impl TargetLockRegistry {
     }
 }
 
+use crate::hooks::TargetLifecycleHook;
+
 #[derive(Clone)]
 pub struct TargetService {
     pub(super) db: DbPools,
@@ -102,6 +104,7 @@ pub struct TargetService {
     pub(super) routing: Option<RoutingService>,
     pub(super) jobs: Option<JobEngine>,
     pub(super) target_locks: Arc<TargetLockRegistry>,
+    pub(super) target_hooks: Vec<Arc<dyn TargetLifecycleHook>>,
 }
 
 impl TargetService {
@@ -119,6 +122,7 @@ impl TargetService {
             routing: None,
             jobs: None,
             target_locks: Arc::new(TargetLockRegistry::new()),
+            target_hooks: Vec::new(),
         }
     }
 
@@ -134,6 +138,11 @@ impl TargetService {
 
     pub fn with_target_locks(mut self, target_locks: Arc<TargetLockRegistry>) -> Self {
         self.target_locks = target_locks;
+        self
+    }
+
+    pub fn with_target_hook(mut self, hook: Arc<dyn TargetLifecycleHook>) -> Self {
+        self.target_hooks.push(hook);
         self
     }
 

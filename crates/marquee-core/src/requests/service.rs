@@ -12,12 +12,12 @@ use std::str::FromStr;
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{
     episodes, libraries, media_external_ids, media_items, media_request_seasons, media_requests,
-    quality_profiles, seasons, users, version_target_episodes, version_targets,
+    quality_profiles, seasons, version_target_episodes, version_targets,
 };
 use marquee_db::{PageRequest, Paginated};
 use marquee_domain::{
-    LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
-    RequestSource, RequestStatus, TvQuotaMode, UserId, VersionTargetId,
+    ExternalIdProvider, LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType,
+    QualityProfileId, RequestSource, RequestStatus, TvQuotaMode, UserId, VersionTargetId,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
@@ -26,7 +26,6 @@ use sea_orm::{
 use serde_json::json;
 
 use super::RequestService;
-use super::fulfill::tmdb_provider_for;
 use super::policy::{
     compute_user_quota_conn, is_unrestricted_manager, profile_matches_media_type,
     resolve_principal_profile_grants_conn,
@@ -38,37 +37,20 @@ use super::types::{
 use crate::auth::AuthPrincipal;
 use crate::error::CoreError;
 use crate::events::DomainEvent;
+use crate::iam::IamService;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
+use crate::sanitize_poster_url;
 
 const MAX_NOTE_CHARS: usize = 500;
 const MAX_DECLINE_REASON_CHARS: usize = 500;
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_IMDB_CHARS: usize = 32;
-const MAX_POSTER_URL_CHARS: usize = 1024;
 
 fn clean_opt_chars(raw: Option<&str>, max_chars: usize) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(max_chars).collect())
-}
-
-fn sanitize_poster_url(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_POSTER_URL_CHARS
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return None;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn normalize_seasons(raw: &[i32]) -> Result<Vec<i32>, CoreError> {
@@ -460,7 +442,7 @@ impl RequestService {
                     }
 
                     // 2. Duplicate / already-available checks.
-                    let provider = tmdb_provider_for(media_type);
+                    let provider = ExternalIdProvider::tmdb_for(media_type);
                     let existing_media_item_id = media_external_ids::Entity::find()
                         .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
                         .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
@@ -1139,7 +1121,7 @@ impl RequestService {
                 && matches!(media_type, MediaType::Series | MediaType::Anime))
         {
             let conn = self.db.read().conn();
-            let provider = tmdb_provider_for(media_type);
+            let provider = ExternalIdProvider::tmdb_for(media_type);
             if let Some(ext) = media_external_ids::Entity::find()
                 .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
                 .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))
@@ -1205,17 +1187,7 @@ async fn hydrate_request_views<C: ConnectionTrait>(
         .into_iter()
         .collect();
 
-    let usernames: HashMap<String, String> = if user_ids.is_empty() {
-        HashMap::new()
-    } else {
-        users::Entity::find()
-            .filter(users::Column::Id.is_in(user_ids))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|u| (u.id, u.username))
-            .collect()
-    };
+    let usernames = IamService::batch_usernames_conn(conn, &user_ids).await?;
 
     let profile_names: HashMap<i64, String> = if profile_ids.is_empty() {
         HashMap::new()

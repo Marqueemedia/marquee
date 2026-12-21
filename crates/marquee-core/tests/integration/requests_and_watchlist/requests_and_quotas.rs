@@ -249,7 +249,7 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
     assert_eq!(q_role.movie.limit, 2);
     assert_eq!(q_role.tv.limit, 2);
 
-    // 3. Per-user override tightens movie_limit back to 1.
+    // 3. Per-user override tightens movie_limit back to 1; watchlist auto-request prefs live in WatchlistService.
     rt.requests
         .put_user_policy(
             requester.user_id,
@@ -261,23 +261,37 @@ async fn three_tier_quotas_rolling_window_and_declined_cancelled_restoration() {
                     tv_limit: None,
                     tv_window_days: None,
                 },
+                plex_auto_request_movies: None,
+                plex_auto_request_tv: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let default_prefs = rt
+        .watchlist
+        .get_user_preferences(requester.user_id)
+        .await
+        .unwrap();
+    assert!(!default_prefs.plex_auto_request_movies);
+    assert!(!default_prefs.plex_auto_request_tv);
+
+    let prefs = rt
+        .watchlist
+        .put_user_preferences(
+            requester.user_id,
+            UpdateUserRequestPreferencesInput {
                 plex_auto_request_movies: Some(true),
                 plex_auto_request_tv: Some(false),
             },
         )
         .await
         .unwrap();
-
-    let prefs = rt
-        .requests
-        .get_user_preferences(requester.user_id)
-        .await
-        .unwrap();
     assert!(prefs.plex_auto_request_movies);
     assert!(!prefs.plex_auto_request_tv);
 
     let updated_prefs = rt
-        .requests
+        .watchlist
         .put_user_preferences(
             requester.user_id,
             UpdateUserRequestPreferencesInput {

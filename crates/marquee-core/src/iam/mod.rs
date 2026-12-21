@@ -8,6 +8,7 @@
 //! and `IdentityLifecycleHook` traits; redacts passwords in `Debug`; filters non-login provider
 //! tokens out of `UserView.identities`.
 
+pub(crate) mod contracts;
 mod roles;
 mod sessions_audit;
 pub(crate) mod users;
@@ -29,6 +30,9 @@ use crate::auth::AuthService;
 use crate::config_store::ConfigStore;
 use crate::hooks::{IdentityLifecycleHook, RoleDeleteGuard};
 
+pub(crate) use self::contracts::{
+    ManageRoleOptions, ManageUserOptions, ProvisionUserSpec, RoleRbacSummary, UserRbacSummary,
+};
 pub use self::sessions_audit::{AuditLogPruningJobHandler, SessionCleanupJobHandler};
 pub(crate) use self::users::resolve_actor_context_tx;
 

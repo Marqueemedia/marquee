@@ -14,7 +14,7 @@ use marquee_core::{
     RequestOptionsView, RequestSeasonView, RequestSettings, RequestSummaryView,
     RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
     UserInviteView, UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
-    WatchlistItemView,
+    WatchlistItemView, WatchlistSettings,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
@@ -342,19 +342,19 @@ pub struct RequestSettingsResponse {
     pub plex_watchlist_sync_interval_secs: i64,
 }
 
-impl From<RequestSettings> for RequestSettingsResponse {
-    fn from(v: RequestSettings) -> Self {
+impl RequestSettingsResponse {
+    pub fn from_parts(req: RequestSettings, wl: WatchlistSettings) -> Self {
         Self {
-            enabled: v.enabled,
-            movie_limit: v.movie_limit,
-            movie_window_days: v.movie_window_days,
-            tv_limit: v.tv_limit,
-            tv_window_days: v.tv_window_days,
-            tv_quota_mode: v.tv_quota_mode,
-            allow_requester_note: v.allow_requester_note,
-            auto_search_on_approve: v.auto_search_on_approve,
-            plex_watchlist_sync_enabled: v.plex_watchlist_sync_enabled,
-            plex_watchlist_sync_interval_secs: v.plex_watchlist_sync_interval_secs,
+            enabled: req.enabled,
+            movie_limit: req.movie_limit,
+            movie_window_days: req.movie_window_days,
+            tv_limit: req.tv_limit,
+            tv_window_days: req.tv_window_days,
+            tv_quota_mode: req.tv_quota_mode,
+            allow_requester_note: req.allow_requester_note,
+            auto_search_on_approve: req.auto_search_on_approve,
+            plex_watchlist_sync_enabled: wl.plex_watchlist_sync_enabled,
+            plex_watchlist_sync_interval_secs: i64::from(wl.plex_watchlist_sync_interval_secs),
         }
     }
 }

@@ -14,7 +14,7 @@ use serde_json::json;
 
 use marquee_core::{
     UpdateRequestSettingsInput, UpdateRoleRequestPolicyInput, UpdateUserRequestPolicyInput,
-    UpdateUserRequestPreferencesInput,
+    UpdateUserRequestPreferencesInput, UpdateWatchlistSettingsInput,
 };
 use marquee_domain::{RoleId, UserId};
 
@@ -46,8 +46,9 @@ pub(super) async fn get_request_settings(
     AuthUser(principal): AuthUser,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
     require_request_settings_access(&principal)?;
-    let cfg = state.runtime.requests.get_settings().await?;
-    Ok(Json(cfg.into()))
+    let req_cfg = state.runtime.requests.get_settings().await?;
+    let wl_cfg = state.runtime.watchlist.get_settings().await?;
+    Ok(Json(RequestSettingsResponse::from_parts(req_cfg, wl_cfg)))
 }
 
 #[utoipa::path(
@@ -69,6 +70,18 @@ pub(super) async fn update_request_settings(
     Json(body): Json<UpdateRequestSettingsBody>,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    let interval_i32 = match body.plex_watchlist_sync_interval_secs {
+        Some(v) => {
+            if !(300..=86_400).contains(&v) {
+                return Err(ApiError::validation(
+                    "plex_watchlist_sync_interval_secs",
+                    "plex_watchlist_sync_interval_secs must be between 300 and 86400",
+                ));
+            }
+            Some(v as i32)
+        }
+        None => None,
+    };
     let updated = state
         .runtime
         .requests
@@ -81,10 +94,20 @@ pub(super) async fn update_request_settings(
             tv_quota_mode: body.tv_quota_mode,
             allow_requester_note: body.allow_requester_note,
             auto_search_on_approve: body.auto_search_on_approve,
-            plex_watchlist_sync_enabled: body.plex_watchlist_sync_enabled,
-            plex_watchlist_sync_interval_secs: body.plex_watchlist_sync_interval_secs,
         })
         .await?;
+    let updated_wl = if body.plex_watchlist_sync_enabled.is_some() || interval_i32.is_some() {
+        state
+            .runtime
+            .watchlist
+            .update_settings(UpdateWatchlistSettingsInput {
+                plex_watchlist_sync_enabled: body.plex_watchlist_sync_enabled,
+                plex_watchlist_sync_interval_secs: interval_i32,
+            })
+            .await?
+    } else {
+        state.runtime.watchlist.get_settings().await?
+    };
     state
         .record_audit(
             Some(principal.user_id),
@@ -99,7 +122,10 @@ pub(super) async fn update_request_settings(
             }),
         )
         .await;
-    Ok(Json(updated.into()))
+    Ok(Json(RequestSettingsResponse::from_parts(
+        updated,
+        updated_wl,
+    )))
 }
 
 #[utoipa::path(
@@ -220,12 +246,17 @@ pub(super) async fn list_user_request_policies(
     require_request_policy_access(&principal)?;
     let include_email = principal.has_permission("system.users");
     let policies = state.runtime.requests.list_user_policies().await?;
+    let wl_prefs = state.runtime.watchlist.batch_user_preferences().await?;
     Ok(Json(
         policies
             .into_iter()
             .map(|mut p| {
                 if !include_email {
                     p.email = None;
+                }
+                if let Some(&(movies, tv)) = wl_prefs.get(&p.user_id.to_string()) {
+                    p.plex_auto_request_movies = movies;
+                    p.plex_auto_request_tv = tv;
                 }
                 p.into()
             })
@@ -252,6 +283,9 @@ pub(super) async fn get_user_request_policy(
 ) -> Result<Json<UserRequestPolicyResponse>, ApiError> {
     require_request_policy_access(&principal)?;
     let mut policy = state.runtime.requests.get_user_policy(id).await?;
+    let wl_prefs = state.runtime.watchlist.get_user_preferences(id).await?;
+    policy.plex_auto_request_movies = wl_prefs.plex_auto_request_movies;
+    policy.plex_auto_request_tv = wl_prefs.plex_auto_request_tv;
     if !principal.has_permission("system.users") {
         policy.email = None;
     }
@@ -300,6 +334,26 @@ pub(super) async fn put_user_request_policy(
             },
         )
         .await?;
+    // Apply watchlist auto-request preferences ONLY after `put_user_policy_for_actor` has
+    // verified live-DB actor authorization and anti-escalation against `id`.
+    let wl_prefs =
+        if body.plex_auto_request_movies.is_some() || body.plex_auto_request_tv.is_some() {
+            state
+                .runtime
+                .watchlist
+                .put_user_preferences(
+                    id,
+                    UpdateUserRequestPreferencesInput {
+                        plex_auto_request_movies: body.plex_auto_request_movies,
+                        plex_auto_request_tv: body.plex_auto_request_tv,
+                    },
+                )
+                .await?
+        } else {
+            state.runtime.watchlist.get_user_preferences(id).await?
+        };
+    updated.plex_auto_request_movies = wl_prefs.plex_auto_request_movies;
+    updated.plex_auto_request_tv = wl_prefs.plex_auto_request_tv;
     if !principal.has_permission("system.users") {
         updated.email = None;
     }
@@ -336,7 +390,7 @@ pub(super) async fn get_account_request_preferences(
     require_request_access(&principal)?;
     let prefs = state
         .runtime
-        .requests
+        .watchlist
         .get_user_preferences(principal.user_id)
         .await?;
     Ok(Json(prefs.into()))
@@ -361,7 +415,7 @@ pub(super) async fn put_account_request_preferences(
     require_request_access(&principal)?;
     let prefs = state
         .runtime
-        .requests
+        .watchlist
         .put_user_preferences(
             principal.user_id,
             UpdateUserRequestPreferencesInput {

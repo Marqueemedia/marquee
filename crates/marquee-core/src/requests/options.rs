@@ -13,11 +13,12 @@ use marquee_db::entities::{
     episodes, media_external_ids, media_request_seasons, media_requests, seasons,
     version_target_episodes, version_targets,
 };
-use marquee_domain::{MediaItemId, MediaRequestId, MediaType, RequestStatus, VersionTargetId};
+use marquee_domain::{
+    ExternalIdProvider, MediaItemId, MediaRequestId, MediaType, RequestStatus, VersionTargetId,
+};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use super::RequestService;
-use super::fulfill::tmdb_provider_for;
 use super::policy::{compute_user_quota_conn, resolve_principal_profile_grants_conn};
 use super::types::{
     GrantedProfileOption, RequestOptionsView, SeasonProfileStatus, SeasonRequestOption,
@@ -63,7 +64,7 @@ impl RequestService {
         let quota = compute_user_quota_conn(conn, principal, &settings, Utc::now()).await?;
 
         // Check local catalog presence.
-        let provider = tmdb_provider_for(media_type);
+        let provider = ExternalIdProvider::tmdb_for(media_type);
         let media_item_id = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
             .filter(media_external_ids::Column::ExternalId.eq(tmdb_id.to_string()))

@@ -67,11 +67,7 @@ impl AppRuntime {
     ) -> Result<QuickAddMediaResult, CoreError> {
         let mut external_ids = Vec::new();
         if let Some(tid) = input.tmdb_id {
-            let provider = match input.media_type {
-                MediaType::Movie => ExternalIdProvider::TmdbMovie,
-                MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-            };
-            external_ids.push((provider, tid.to_string()));
+            external_ids.push((ExternalIdProvider::tmdb_for(input.media_type), tid.to_string()));
         }
         if let Some(tvdb) = input.tvdb_id {
             external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));

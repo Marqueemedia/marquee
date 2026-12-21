@@ -123,11 +123,9 @@ pub(super) async fn record_import_exclusion_in_tx(
     item: &media_items::Model,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
-    let provider = if item.media_type == MediaType::Movie.as_str() {
-        ExternalIdProvider::TmdbMovie
-    } else {
-        ExternalIdProvider::TmdbTv
-    };
+    let provider = ExternalIdProvider::tmdb_for(
+        item.media_type.parse::<MediaType>().unwrap_or(MediaType::Series),
+    );
     if let Some(ext) = media_external_ids::Entity::find()
         .filter(media_external_ids::Column::MediaItemId.eq(item.id))
         .filter(media_external_ids::Column::Provider.eq(provider.as_str()))

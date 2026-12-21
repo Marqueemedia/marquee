@@ -26,8 +26,8 @@ pub use imdb::{
 };
 pub use mdblist::{
     DEFAULT_MDBLIST_BASE_URL, MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem,
-    MdbListMediaInfo, MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome,
-    MdbListUserInfo, parse_mdblist_target,
+    MdbListItemsPage, MdbListMediaInfo, MdbListNormalizedRating, MdbListSummary, MdbListTarget,
+    MdbListTestOutcome, MdbListUserInfo, parse_mdblist_target,
 };
 pub use tmdb::{
     DEFAULT_TMDB_BASE_URL, DEFAULT_TMDB_LANGUAGE, DEFAULT_TMDB_REGION, TMDB_BACKDROP_BASE,

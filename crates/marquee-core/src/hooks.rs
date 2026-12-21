@@ -13,9 +13,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
-use marquee_domain::UserId;
+use marquee_domain::{LibraryId, MediaItemId, UserId, VersionTargetId};
 
 use crate::error::CoreError;
+use crate::events::DomainEvent;
 
 /// Hook invoked by `IamService::delete_role` inside the role-deletion write transaction.
 ///
@@ -72,34 +73,54 @@ pub trait IdentityLifecycleHook: Send + Sync {
 }
 
 /// Hook invoked by core media pipelines (`scanner`, `importer`, `targets`, `catalog`) when a
-/// version target changes state, is deleted, or media items merge.
+/// version target changes state, replaces a sibling target, is deleted, or media items merge.
 ///
 /// Sidecars (such as `requests`) implement this trait to reconcile request status/links inside
 /// the same write transaction without core media modules importing `media_requests`.
+/// Each method returns post-commit [`DomainEvent`]s for the caller to publish after `write_tx`
+/// succeeds.
 #[async_trait]
 pub trait TargetLifecycleHook: Send + Sync {
     async fn on_target_changed_tx(
         &self,
         _tx: &DatabaseTransaction,
-        _version_target_id: i64,
-    ) -> Result<(), CoreError> {
-        Ok(())
+        _version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
     }
 
-    async fn on_target_deleted_tx(
+    async fn on_target_replaced_tx(
         &self,
         _tx: &DatabaseTransaction,
-        _version_target_id: i64,
-    ) -> Result<(), CoreError> {
-        Ok(())
+        _replaced_target_id: VersionTargetId,
+        _new_target_id: VersionTargetId,
+        _new_library_id: LibraryId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn before_target_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn before_media_deleted_tx(
+        &self,
+        _tx: &DatabaseTransaction,
+        _media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
     }
 
     async fn on_media_merged_tx(
         &self,
         _tx: &DatabaseTransaction,
-        _from_media_item_id: i64,
-        _to_media_item_id: i64,
-    ) -> Result<(), CoreError> {
-        Ok(())
+        _from_media_item_id: MediaItemId,
+        _to_media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        Ok(Vec::new())
     }
 }

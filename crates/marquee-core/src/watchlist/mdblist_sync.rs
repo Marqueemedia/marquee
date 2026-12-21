@@ -1,42 +1,50 @@
-//! Per-user MDBList account linking and watchlist sync + auto-request job handler.
+//! Per-user MDBList account linking (`user_watchlist_links`) and watchlist sync + auto-request job handler.
 //!
-//! Owns encrypted MDBList API key storage on `user_identities`, paginated watchlist sync into
-//! `user_watchlist_items`, and batched auto-request creation. Does *not* own Plex watchlist sync
-//! (`watchlist::plex_sync`) or local bookmark CRUD (`watchlist::mod`).
-//! Invariants: MDBList HTTP calls run outside DB write transactions; auto-request pre-checks
-//! batch `media_external_ids` and `media_requests` lookups to avoid N+1 queries.
+//! Owns encrypted MDBList API key storage in sidecar-owned `user_watchlist_links` (never Core
+//! `user_identities`), paginated watchlist sync into `user_watchlist_items`, and delegation to
+//! the unified `watchlist::auto_request` engine.
+//! Does *not* own Plex watchlist sync (`watchlist::plex_sync`) or local bookmark CRUD
+//! (`watchlist::service`).
+//! Invariants: MDBList HTTP calls run outside DB write transactions; pagination advances by
+//! upstream `raw_count` and skips pruning when truncated or cancelled; duplicate MDBList account
+//! links across users return `409 Conflict`; disabled users are filtered out via Core
+//! `IamService::filter_active_user_ids_conn` before making any upstream calls.
 
 use std::collections::HashSet;
 use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use marquee_db::entities::{
-    media_external_ids, media_requests, user_identities, user_watchlist_items, users,
-};
-use marquee_domain::{
-    ExternalIdProvider, MediaType, RequestSource, UserId, WatchlistSource,
-};
+use marquee_db::entities::{user_watchlist_items, user_watchlist_links};
+use marquee_domain::{RequestSource, UserId, WatchlistSource};
 use marquee_integrations::MdbListApiError;
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
-use secrecy::ExposeSecret;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::WatchlistService;
-use crate::auth::load_principal_conn;
-use crate::error::CoreError;
+use super::auto_request::AutoRequestCandidate;
+use crate::error::{CoreError, is_unique_violation};
 use crate::events::DomainEvent;
+use crate::iam::IamService;
 use crate::jobs::{JobContext, JobHandler};
-use crate::requests::CreateRequestInput;
 
 pub const JOB_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
 const PROVIDER_MDBLIST: &str = "mdblist";
+const MDBLIST_WATCHLIST_PAGE_SIZE: u32 = 200;
+const MDBLIST_WATCHLIST_MAX_ITEMS: usize = 1_000;
+const MDBLIST_WATCHLIST_MAX_PAGES: usize = 10;
 
-fn mdblist_identity_token_aad(user_id: UserId) -> String {
+fn mdblist_link_token_aad(user_id: UserId) -> String {
+    format!("user_watchlist_links:{user_id}:{PROVIDER_MDBLIST}:api_key")
+}
+
+/// Legacy AAD used prior to migration 0019 when MDBList tokens lived in `user_identities`.
+fn legacy_mdblist_identity_token_aad(user_id: UserId) -> String {
     format!("user_identity:{user_id}:mdblist")
 }
 
@@ -57,6 +65,8 @@ pub struct MdbListWatchlistSyncUserResult {
     pub removed: usize,
     pub requests_created: usize,
     pub token_stale: bool,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -68,31 +78,36 @@ pub struct MdbListWatchlistSyncBatchResult {
     pub results: Vec<MdbListWatchlistSyncUserResult>,
 }
 
-fn parse_meta_map(raw: Option<&str>) -> Map<String, Value> {
-    raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn tmdb_provider_for(mt: MediaType) -> ExternalIdProvider {
-    match mt {
-        MediaType::Movie => ExternalIdProvider::TmdbMovie,
-        MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-    }
-}
-
 impl WatchlistService {
+    fn decrypt_mdblist_api_key(
+        &self,
+        user_id: UserId,
+        ciphertext: &str,
+    ) -> Result<SecretString, CoreError> {
+        let primary_aad = mdblist_link_token_aad(user_id);
+        if let Ok(plain) = self
+            .secret_key
+            .decrypt_with_aad(ciphertext, primary_aad.as_bytes())
+        {
+            return Ok(plain);
+        }
+        let legacy_aad = legacy_mdblist_identity_token_aad(user_id);
+        self.secret_key
+            .decrypt_with_aad(ciphertext, legacy_aad.as_bytes())
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Decrypt MDBList key failed: {e}")))
+    }
+
     pub async fn get_mdblist_link_status(
         &self,
         user_id: UserId,
     ) -> Result<MdbListAccountLinkStatus, CoreError> {
         let conn = self.db.read().conn();
-        let ident = user_identities::Entity::find()
-            .filter(user_identities::Column::UserId.eq(user_id.to_string()))
-            .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
+        let row = user_watchlist_links::Entity::find()
+            .filter(user_watchlist_links::Column::UserId.eq(user_id.to_string()))
+            .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
             .one(conn)
             .await?;
-        let Some(row) = ident else {
+        let Some(row) = row else {
             return Ok(MdbListAccountLinkStatus {
                 linked: false,
                 username: None,
@@ -101,30 +116,12 @@ impl WatchlistService {
                 last_synced_at: None,
             });
         };
-        let meta = parse_meta_map(row.metadata_json.as_deref());
-        let username = meta
-            .get("username")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let token_stale = meta
-            .get("token_stale")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let auto_request_enabled = meta
-            .get("auto_request_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let last_synced_at = meta
-            .get("last_synced_at")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc));
         Ok(MdbListAccountLinkStatus {
-            linked: row.access_token_enc.is_some(),
-            username,
-            token_stale,
-            auto_request_enabled,
-            last_synced_at,
+            linked: !row.api_key_enc.trim().is_empty(),
+            username: row.external_username,
+            token_stale: row.token_stale,
+            auto_request_enabled: row.auto_request_enabled,
+            last_synced_at: row.last_synced_at.map(|t| t.with_timezone(&Utc)),
         })
     }
 
@@ -157,67 +154,89 @@ impl WatchlistService {
             .map(|id| id.to_string())
             .or_else(|| info.username.clone())
             .unwrap_or_else(|| user_id.to_string());
-        let aad = mdblist_identity_token_aad(user_id);
+        let aad = mdblist_link_token_aad(user_id);
         let enc = self
             .secret_key
             .encrypt_with_aad(clean_key, aad.as_bytes())
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Encrypt MDBList key failed: {e}")))?;
         let now = Utc::now().fixed_offset();
-        let username = info.username.clone();
+        let username = info
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let uid_str = user_id.to_string();
 
         self.db
             .write_tx(|tx| {
+                let uid_str = uid_str.clone();
                 let subject = subject.clone();
                 let enc = enc.clone();
                 let username = username.clone();
                 Box::pin(async move {
-                    let existing = user_identities::Entity::find()
-                        .filter(user_identities::Column::UserId.eq(user_id.to_string()))
-                        .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
+                    let conflict = user_watchlist_links::Entity::find()
+                        .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
+                        .filter(user_watchlist_links::Column::ExternalSubject.eq(&subject))
+                        .filter(user_watchlist_links::Column::UserId.ne(&uid_str))
                         .one(tx)
                         .await?;
-                    match existing {
+                    if conflict.is_some() {
+                        return Err(CoreError::Conflict(
+                            "This MDBList account is already linked to another user".to_string(),
+                        ));
+                    }
+
+                    let existing = user_watchlist_links::Entity::find()
+                        .filter(user_watchlist_links::Column::UserId.eq(&uid_str))
+                        .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
+                        .one(tx)
+                        .await?;
+                    let res = match existing {
                         Some(row) => {
-                            let mut meta = parse_meta_map(row.metadata_json.as_deref());
-                            if let Some(u) = username {
-                                meta.insert("username".to_string(), Value::String(u));
+                            let mut am: user_watchlist_links::ActiveModel = row.into();
+                            am.external_subject = Set(subject);
+                            if username.is_some() {
+                                am.external_username = Set(username);
                             }
-                            meta.remove("token_stale");
+                            am.api_key_enc = Set(enc);
+                            am.token_stale = Set(false);
                             if let Some(ar) = auto_request_enabled {
-                                meta.insert("auto_request_enabled".to_string(), Value::Bool(ar));
+                                am.auto_request_enabled = Set(ar);
                             }
-                            let mut am: user_identities::ActiveModel = row.into();
-                            am.provider_subject = Set(subject);
-                            am.metadata_json = Set(serde_json::to_string(&Value::Object(meta)).ok());
-                            am.access_token_enc = Set(Some(enc));
                             am.token_updated_at = Set(Some(now));
                             am.updated_at = Set(now);
-                            am.update(tx).await?;
+                            am.update(tx).await.map(|_| ())
                         }
                         None => {
-                            let mut meta = Map::new();
-                            if let Some(u) = username {
-                                meta.insert("username".to_string(), Value::String(u));
-                            }
-                            meta.insert(
-                                "auto_request_enabled".to_string(),
-                                Value::Bool(auto_request_enabled.unwrap_or(false)),
-                            );
-                            let am = user_identities::ActiveModel {
-                                user_id: Set(user_id.to_string()),
+                            let am = user_watchlist_links::ActiveModel {
+                                user_id: Set(uid_str),
                                 provider: Set(PROVIDER_MDBLIST.to_string()),
-                                provider_subject: Set(subject),
-                                metadata_json: Set(serde_json::to_string(&Value::Object(meta)).ok()),
-                                access_token_enc: Set(Some(enc)),
+                                external_subject: Set(subject),
+                                external_username: Set(username),
+                                api_key_enc: Set(enc),
+                                auto_request_enabled: Set(auto_request_enabled.unwrap_or(false)),
+                                token_stale: Set(false),
+                                metadata_json: Set(None),
                                 token_updated_at: Set(Some(now)),
+                                last_synced_at: Set(None),
                                 created_at: Set(now),
                                 updated_at: Set(now),
                                 ..Default::default()
                             };
-                            am.insert(tx).await?;
+                            am.insert(tx).await.map(|_| ())
                         }
-                    }
-                    Ok::<(), CoreError>(())
+                    };
+                    res.map_err(|e| {
+                        if is_unique_violation(&e) {
+                            CoreError::Conflict(
+                                "This MDBList account is already linked to another user"
+                                    .to_string(),
+                            )
+                        } else {
+                            CoreError::from(e)
+                        }
+                    })
                 })
             })
             .await?;
@@ -235,21 +254,16 @@ impl WatchlistService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let Some(row) = user_identities::Entity::find()
-                        .filter(user_identities::Column::UserId.eq(user_id.to_string()))
-                        .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
+                    let Some(row) = user_watchlist_links::Entity::find()
+                        .filter(user_watchlist_links::Column::UserId.eq(user_id.to_string()))
+                        .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
                         .one(tx)
                         .await?
                     else {
                         return Ok::<bool, CoreError>(false);
                     };
-                    let mut meta = parse_meta_map(row.metadata_json.as_deref());
-                    meta.insert(
-                        "auto_request_enabled".to_string(),
-                        Value::Bool(auto_request_enabled),
-                    );
-                    let mut am: user_identities::ActiveModel = row.into();
-                    am.metadata_json = Set(serde_json::to_string(&Value::Object(meta)).ok());
+                    let mut am: user_watchlist_links::ActiveModel = row.into();
+                    am.auto_request_enabled = Set(auto_request_enabled);
                     am.updated_at = Set(now);
                     am.update(tx).await?;
                     Ok(true)
@@ -268,14 +282,17 @@ impl WatchlistService {
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    user_identities::Entity::delete_many()
-                        .filter(user_identities::Column::UserId.eq(user_id.to_string()))
-                        .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
+                    user_watchlist_links::Entity::delete_many()
+                        .filter(user_watchlist_links::Column::UserId.eq(user_id.to_string()))
+                        .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
                         .exec(tx)
                         .await?;
                     user_watchlist_items::Entity::delete_many()
                         .filter(user_watchlist_items::Column::UserId.eq(user_id.to_string()))
-                        .filter(user_watchlist_items::Column::Source.eq(WatchlistSource::MdbList.as_str()))
+                        .filter(
+                            user_watchlist_items::Column::Source
+                                .eq(WatchlistSource::MdbList.as_str()),
+                        )
                         .exec(tx)
                         .await?;
                     Ok::<(), CoreError>(())
@@ -290,16 +307,25 @@ impl WatchlistService {
         &self,
         cancel: CancellationToken,
     ) -> Result<MdbListWatchlistSyncBatchResult, CoreError> {
-        let rows = user_identities::Entity::find()
-            .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
-            .filter(user_identities::Column::AccessTokenEnc.is_not_null())
-            .all(self.db.read().conn())
+        let conn = self.db.read().conn();
+        let rows = user_watchlist_links::Entity::find()
+            .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
+            .all(conn)
             .await?;
+        if rows.is_empty() {
+            return Ok(MdbListWatchlistSyncBatchResult::default());
+        }
+
+        let user_ids: Vec<String> = rows.iter().map(|r| r.user_id.clone()).collect();
+        let active_user_ids = IamService::filter_active_user_ids_conn(conn, &user_ids).await?;
 
         let mut batch = MdbListWatchlistSyncBatchResult::default();
         for row in rows {
             if cancel.is_cancelled() {
                 break;
+            }
+            if !active_user_ids.contains(&row.user_id) {
+                continue;
             }
             let Ok(uid) = UserId::from_str(&row.user_id) else {
                 continue;
@@ -321,43 +347,42 @@ impl WatchlistService {
     }
 
     /// Syncs a user's linked MDBList watchlist into `user_watchlist_items` and optionally
-    /// creates auto-requests for unowned items (skipping items already in catalog or previously
-    /// requested). Marks `token_stale` on 401 and publishes `DomainEvent::WatchlistUpdated`.
+    /// creates auto-requests for unowned items via the unified auto-request engine.
+    /// Marks `token_stale` on 401 and skips pruning when truncated or cancelled.
     pub async fn sync_mdblist_watchlist_for_user(
         &self,
         user_id: UserId,
         cancel: CancellationToken,
     ) -> Result<MdbListWatchlistSyncUserResult, CoreError> {
-        let ident = user_identities::Entity::find()
-            .filter(user_identities::Column::UserId.eq(user_id.to_string()))
-            .filter(user_identities::Column::Provider.eq(PROVIDER_MDBLIST))
-            .one(self.db.read().conn())
+        let conn = self.db.read().conn();
+        if IamService::load_active_principal_conn(conn, user_id)
+            .await?
+            .is_none()
+        {
+            return Ok(MdbListWatchlistSyncUserResult {
+                user_id: user_id.to_string(),
+                ..Default::default()
+            });
+        }
+
+        let link = user_watchlist_links::Entity::find()
+            .filter(user_watchlist_links::Column::UserId.eq(user_id.to_string()))
+            .filter(user_watchlist_links::Column::Provider.eq(PROVIDER_MDBLIST))
+            .one(conn)
             .await?
             .ok_or_else(|| {
                 CoreError::NotFound(format!("MDBList account link not found for user {user_id}"))
             })?;
 
-        let enc = ident
-            .access_token_enc
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                CoreError::validation(
-                    "MDBList API key is not linked for this user",
-                    None::<&str>,
-                )
-            })?;
-        let aad = mdblist_identity_token_aad(user_id);
-        let api_key = self
-            .secret_key
-            .decrypt_with_aad(enc, aad.as_bytes())
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Decrypt MDBList key failed: {e}")))?;
-
-        let meta = parse_meta_map(ident.metadata_json.as_deref());
-        let auto_request_enabled = meta
-            .get("auto_request_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let enc = link.api_key_enc.trim();
+        if enc.is_empty() {
+            return Err(CoreError::validation(
+                "MDBList API key is not linked for this user",
+                None::<&str>,
+            ));
+        }
+        let api_key = self.decrypt_mdblist_api_key(user_id, enc)?;
+        let auto_request_enabled = link.auto_request_enabled;
 
         let client = self
             .settings
@@ -366,25 +391,37 @@ impl WatchlistService {
 
         let mut all_items = Vec::new();
         let mut offset = 0u32;
-        loop {
+        let mut exhausted = false;
+
+        for _ in 0..MDBLIST_WATCHLIST_MAX_PAGES {
             if cancel.is_cancelled() {
                 break;
             }
-            match client.get_watchlist_items(200, offset).await {
+            match client
+                .get_watchlist_items(MDBLIST_WATCHLIST_PAGE_SIZE, offset)
+                .await
+            {
                 Ok(page) => {
-                    let n = page.len();
-                    all_items.extend(page);
-                    if n < 200 || all_items.len() >= 1000 {
+                    if page.raw_count == 0 {
+                        exhausted = true;
                         break;
                     }
-                    offset = offset.saturating_add(n as u32);
+                    all_items.extend(page.items);
+                    offset = offset.saturating_add(page.raw_count as u32);
+                    if (page.raw_count as u32) < MDBLIST_WATCHLIST_PAGE_SIZE {
+                        exhausted = true;
+                        break;
+                    }
+                    if all_items.len() >= MDBLIST_WATCHLIST_MAX_ITEMS {
+                        break;
+                    }
                 }
                 Err(err) => {
                     if err
                         .downcast_ref::<MdbListApiError>()
                         .is_some_and(MdbListApiError::is_unauthorized)
                     {
-                        self.mark_mdblist_token_stale(ident.id, true).await;
+                        self.mark_mdblist_token_stale(link.id, true).await;
                         return Ok(MdbListWatchlistSyncUserResult {
                             user_id: user_id.to_string(),
                             token_stale: true,
@@ -396,6 +433,16 @@ impl WatchlistService {
             }
         }
 
+        let truncated = !exhausted || cancel.is_cancelled();
+        if truncated {
+            tracing::warn!(
+                user_id = %user_id,
+                fetched = all_items.len(),
+                cancelled = cancel.is_cancelled(),
+                "Skipping MDBList watchlist pruning because sync was truncated or cancelled"
+            );
+        }
+
         let now = Utc::now().fixed_offset();
         let mut resolved = Vec::new();
         let mut current_keys: HashSet<(String, i32)> = HashSet::new();
@@ -405,7 +452,8 @@ impl WatchlistService {
             };
             let mt_str = item.media_type.as_str().to_string();
             if current_keys.insert((mt_str.clone(), tmdb_id)) {
-                resolved.push((mt_str, item.media_type, tmdb_id, item));
+                let poster_url = crate::sanitize_poster_url(item.poster_url.as_deref());
+                resolved.push((mt_str, item.media_type, tmdb_id, item, poster_url));
             }
         }
 
@@ -413,7 +461,7 @@ impl WatchlistService {
         let current_keys_clone = current_keys.clone();
         let models: Vec<user_watchlist_items::ActiveModel> = resolved
             .iter()
-            .map(|(mt_str, _, tmdb_id, item)| user_watchlist_items::ActiveModel {
+            .map(|(mt_str, _, tmdb_id, item, poster_url)| user_watchlist_items::ActiveModel {
                 user_id: Set(user_id.to_string()),
                 media_type: Set(mt_str.clone()),
                 tmdb_id: Set(*tmdb_id),
@@ -421,7 +469,7 @@ impl WatchlistService {
                 imdb_id: Set(item.imdb_id.clone()),
                 title: Set(item.title.chars().take(500).collect()),
                 year: Set(item.year),
-                poster_url: Set(item.poster_url.clone()),
+                poster_url: Set(poster_url.clone()),
                 source: Set(WatchlistSource::MdbList.as_str().to_string()),
                 external_rating_key: Set(None),
                 added_at: Set(now),
@@ -434,21 +482,24 @@ impl WatchlistService {
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    let existing = user_watchlist_items::Entity::find()
-                        .filter(user_watchlist_items::Column::UserId.eq(user_id.to_string()))
-                        .filter(
-                            user_watchlist_items::Column::Source
-                                .eq(WatchlistSource::MdbList.as_str()),
-                        )
-                        .all(tx)
-                        .await?;
                     let mut rm_count = 0usize;
-                    for row in existing {
-                        if !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id)) {
-                            user_watchlist_items::Entity::delete_by_id(row.id)
-                                .exec(tx)
-                                .await?;
-                            rm_count += 1;
+                    if !truncated {
+                        let existing = user_watchlist_items::Entity::find()
+                            .filter(user_watchlist_items::Column::UserId.eq(user_id.to_string()))
+                            .filter(
+                                user_watchlist_items::Column::Source
+                                    .eq(WatchlistSource::MdbList.as_str()),
+                            )
+                            .all(tx)
+                            .await?;
+                        for row in existing {
+                            if !current_keys_clone.contains(&(row.media_type.clone(), row.tmdb_id))
+                            {
+                                user_watchlist_items::Entity::delete_by_id(row.id)
+                                    .exec(tx)
+                                    .await?;
+                                rm_count += 1;
+                            }
                         }
                     }
                     for am in models {
@@ -478,129 +529,31 @@ impl WatchlistService {
             })
             .await?;
 
-        self.mark_mdblist_synced(ident.id).await;
+        self.mark_mdblist_synced(link.id).await;
 
-        let mut requests_created = 0usize;
-        if auto_request_enabled && !resolved.is_empty() {
-            let conn = self.db.read().conn();
-            if let Ok(Some(user_model)) = users::Entity::find_by_id(user_id.to_string())
-                .one(conn)
-                .await
-                && !user_model.disabled
-                && let Ok(principal) = load_principal_conn(conn, &user_model).await
-                && (principal.has_permission("requests.create")
-                    || principal.has_permission("requests.manage"))
-            {
-                let movie_profile_id = self
-                    .default_granted_profile_id(&principal, MediaType::Movie)
-                    .await;
-                let tv_profile_id = self
-                    .default_granted_profile_id(&principal, MediaType::Series)
-                    .await;
-                if movie_profile_id.is_some() || tv_profile_id.is_some() {
-                    let uid_str = user_id.to_string();
-                    let tmdb_strings: Vec<String> = resolved
-                        .iter()
-                        .map(|(_, _, tmdb_id, _)| tmdb_id.to_string())
-                        .collect();
-                    let tmdb_ints: Vec<i32> =
-                        resolved.iter().map(|(_, _, tmdb_id, _)| *tmdb_id).collect();
-
-                    let mut catalog_keys: HashSet<(String, String)> = HashSet::new();
-                    for chunk in tmdb_strings.chunks(500) {
-                        let rows: Vec<(String, String)> = media_external_ids::Entity::find()
-                            .select_only()
-                            .column(media_external_ids::Column::Provider)
-                            .column(media_external_ids::Column::ExternalId)
-                            .filter(media_external_ids::Column::Provider.is_in([
-                                ExternalIdProvider::TmdbMovie.as_str(),
-                                ExternalIdProvider::TmdbTv.as_str(),
-                            ]))
-                            .filter(media_external_ids::Column::ExternalId.is_in(chunk.to_vec()))
-                            .into_tuple()
-                            .all(conn)
-                            .await
-                            .unwrap_or_default();
-                        catalog_keys.extend(rows);
-                    }
-
-                    let mut prior_user_reqs: HashSet<(MediaType, i32)> = HashSet::new();
-                    for chunk in tmdb_ints.chunks(500) {
-                        let rows: Vec<(String, i32)> = media_requests::Entity::find()
-                            .select_only()
-                            .column(media_requests::Column::MediaType)
-                            .column(media_requests::Column::TmdbId)
-                            .filter(media_requests::Column::UserId.eq(&uid_str))
-                            .filter(media_requests::Column::TmdbId.is_in(chunk.to_vec()))
-                            .into_tuple()
-                            .all(conn)
-                            .await
-                            .unwrap_or_default();
-                        for (mt_raw, tid) in rows {
-                            if let Ok(mt) = MediaType::from_str(&mt_raw) {
-                                prior_user_reqs.insert((mt, tid));
-                            }
-                        }
-                    }
-
-                    let mut movie_quota_exhausted = false;
-                    let mut tv_quota_exhausted = false;
-
-                    for (_, mt, tmdb_id, item) in &resolved {
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        let (profile_id, quota_exhausted) = match mt {
-                            MediaType::Movie => (movie_profile_id, &mut movie_quota_exhausted),
-                            MediaType::Series | MediaType::Anime => {
-                                (tv_profile_id, &mut tv_quota_exhausted)
-                            }
-                        };
-                        let Some(profile_id) = profile_id else {
-                            continue;
-                        };
-                        if *quota_exhausted {
-                            continue;
-                        }
-                        if catalog_keys
-                            .contains(&(tmdb_provider_for(*mt).as_str().to_string(), tmdb_id.to_string()))
-                        {
-                            continue;
-                        }
-                        if prior_user_reqs.contains(&(*mt, *tmdb_id)) {
-                            continue;
-                        }
-                        let is_tv = matches!(mt, MediaType::Series | MediaType::Anime);
-                        let req_input = CreateRequestInput {
-                            media_type: *mt,
-                            tmdb_id: *tmdb_id,
-                            tvdb_id: item.tvdb_id,
-                            imdb_id: item.imdb_id.clone(),
-                            title: Some(item.title.clone()),
-                            year: item.year,
-                            poster_url: item.poster_url.clone(),
-                            quality_profile_id: profile_id,
-                            target_library_id: None,
-                            seasons: Vec::new(),
-                            all_seasons: is_tv,
-                            monitor_future_seasons: is_tv,
-                            note: Some("Auto-requested from MDBList Watchlist".to_string()),
-                            source: RequestSource::MdbListWatchlist,
-                        };
-                        match self.requests.create_request(&principal, req_input).await {
-                            Ok(_) => {
-                                requests_created += 1;
-                                prior_user_reqs.insert((*mt, *tmdb_id));
-                            }
-                            Err(CoreError::TooManyRequests(_)) => {
-                                *quota_exhausted = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
-        }
+        let candidates: Vec<AutoRequestCandidate> = resolved
+            .into_iter()
+            .map(|(_, mt, tmdb_id, item, poster_url)| AutoRequestCandidate {
+                media_type: mt,
+                tmdb_id,
+                tvdb_id: item.tvdb_id,
+                imdb_id: item.imdb_id.clone(),
+                title: item.title.clone(),
+                year: item.year,
+                poster_url,
+            })
+            .collect();
+        let requests_created = self
+            .process_auto_requests(
+                user_id,
+                &candidates,
+                auto_request_enabled,
+                auto_request_enabled,
+                RequestSource::MdbListWatchlist,
+                Some("Auto-requested from MDBList Watchlist"),
+                &cancel,
+            )
+            .await;
 
         self.events.publish(DomainEvent::WatchlistUpdated { user_id });
         Ok(MdbListWatchlistSyncUserResult {
@@ -610,27 +563,22 @@ impl WatchlistService {
             removed,
             requests_created,
             token_stale: false,
+            truncated,
         })
     }
 
-    async fn mark_mdblist_token_stale(&self, identity_id: i64, stale: bool) {
+    async fn mark_mdblist_token_stale(&self, link_id: i64, stale: bool) {
         let now = Utc::now().fixed_offset();
         let _ = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    if let Some(row) = user_identities::Entity::find_by_id(identity_id)
+                    if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
                         .one(tx)
                         .await?
                     {
-                        let mut meta = parse_meta_map(row.metadata_json.as_deref());
-                        if stale {
-                            meta.insert("token_stale".to_string(), Value::Bool(true));
-                        } else {
-                            meta.remove("token_stale");
-                        }
-                        let mut am: user_identities::ActiveModel = row.into();
-                        am.metadata_json = Set(serde_json::to_string(&Value::Object(meta)).ok());
+                        let mut am: user_watchlist_links::ActiveModel = row.into();
+                        am.token_stale = Set(stale);
                         am.updated_at = Set(now);
                         am.update(tx).await?;
                     }
@@ -640,22 +588,19 @@ impl WatchlistService {
             .await;
     }
 
-    async fn mark_mdblist_synced(&self, identity_id: i64) {
-        let now = Utc::now();
-        let now_fixed = now.fixed_offset();
+    async fn mark_mdblist_synced(&self, link_id: i64) {
+        let now_fixed = Utc::now().fixed_offset();
         let _ = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
-                    if let Some(row) = user_identities::Entity::find_by_id(identity_id)
+                    if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
                         .one(tx)
                         .await?
                     {
-                        let mut meta = parse_meta_map(row.metadata_json.as_deref());
-                        meta.remove("token_stale");
-                        meta.insert("last_synced_at".to_string(), Value::String(now.to_rfc3339()));
-                        let mut am: user_identities::ActiveModel = row.into();
-                        am.metadata_json = Set(serde_json::to_string(&Value::Object(meta)).ok());
+                        let mut am: user_watchlist_links::ActiveModel = row.into();
+                        am.token_stale = Set(false);
+                        am.last_synced_at = Set(Some(now_fixed));
                         am.updated_at = Set(now_fixed);
                         am.update(tx).await?;
                     }

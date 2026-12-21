@@ -10,8 +10,7 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 use marquee_db::entities::{
-    quality_profiles, user_identities, user_invites, user_request_profile_grants,
-    user_request_quotas, user_roles, users,
+    quality_profiles, user_invites, user_request_profile_grants, user_request_quotas,
 };
 use marquee_domain::{
     PermissionEffect, QuotaOverrideSpec, UserId, UserProfileGrantOverrideSpec,
@@ -20,21 +19,20 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set};
 use serde_json::json;
 
-use super::service::{
-    MAX_USERNAME_CHARS, compute_invite_status, load_invite_plex_target, non_empty_trimmed,
-};
+use super::service::{MAX_USERNAME_CHARS, compute_invite_status};
 use super::types::{AcceptLocalInviteInput, InviteStatus};
 use super::{InviteService, PendingPlexInvitePin};
 use crate::auth::{AuditContext, AuthPrincipal, normalize_and_validate_email, record_audit_tx};
 use crate::crypto::sha256_hex;
-use crate::error::{CoreError, is_unique_violation};
+use crate::error::CoreError;
 use crate::external_auth::identity::{allocate_unique_username, build_identity_metadata_json};
 use crate::external_auth::plex::{
     create_plex_pin, fetch_plex_user, poll_plex_pin, verify_plex_server_access,
 };
-use crate::external_auth::{
-    PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
-};
+use crate::external_auth::{ExternalAuthService, PlexLoginPinResponse, PlexLoginPollResponse};
+use crate::iam::{IamService, ProvisionUserSpec};
+use crate::non_empty_trimmed;
+use crate::watchlist::WatchlistService;
 
 const MIN_USERNAME_CHARS: usize = 2;
 
@@ -78,10 +76,7 @@ impl InviteService {
             .await?
             .ok_or_else(|| CoreError::NotFound("Invite not found".into()))?;
         ensure_invite_usable(&pre, true, false)?;
-        if load_invite_plex_target(self.db.read().conn(), pre.id)
-            .await?
-            .is_some()
-        {
+        if pre.target_plex_id.is_some() {
             return Err(CoreError::Forbidden(
                 "Plex-targeted invites must be redeemed by signing in with Plex".into(),
             ));
@@ -101,7 +96,7 @@ impl InviteService {
                 Box::pin(async move {
                     let invite = consume_invite_slot_tx(tx, &hash, true, false).await?;
                     // Disallow local signup on Plex-targeted invites (F-14 / FED-07).
-                    if load_invite_plex_target(tx, invite.id).await?.is_some() {
+                    if invite.target_plex_id.is_some() {
                         return Err(CoreError::Forbidden(
                             "Plex-targeted invites must be redeemed by signing in with Plex".into(),
                         ));
@@ -111,27 +106,21 @@ impl InviteService {
                     let new_uid = UserId::new_v7();
                     let uid_str = new_uid.to_string();
 
-                    users::ActiveModel {
-                        id: Set(uid_str.clone()),
-                        username: Set(username.clone()),
-                        email: Set(email.clone()),
-                        password_hash: Set(Some(pw_hash)),
-                        disabled: Set(false),
-                        preferences_json: Set("{}".to_string()),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(tx)
-                    .await
-                    .map_err(|e| {
-                        if is_unique_violation(&e) {
-                            CoreError::Conflict("Username or email is already taken".into())
-                        } else {
-                            CoreError::from(e)
-                        }
-                    })?;
+                    IamService::provision_user_tx(
+                        tx,
+                        ProvisionUserSpec {
+                            id: new_uid,
+                            username: username.clone(),
+                            email: email.clone(),
+                            password_hash: Some(pw_hash),
+                            role_ids: vec![invite.role_id],
+                            role_source: "invite",
+                            disabled: false,
+                        },
+                    )
+                    .await?;
 
-                    apply_invite_role_and_policies_tx(tx, &uid_str, &invite, now).await?;
+                    apply_invite_policies_tx(tx, new_uid, &invite, now).await?;
 
                     record_audit_tx(
                         tx,
@@ -291,7 +280,7 @@ impl InviteService {
             .map(str::to_string)
             .unwrap_or_else(|| format!("plex_{}", plex_user.id));
         let email = normalize_and_validate_email(plex_user.email.as_deref(), "email")?;
-        let secret_key = self.secret_key.clone();
+        let external_auth = self.external_auth.clone();
 
         let new_uid = self
             .db
@@ -301,16 +290,10 @@ impl InviteService {
                 let username_hint = username_hint.clone();
                 let email = email.clone();
                 let auth_token = auth_token.clone();
-                let secret_key = secret_key.clone();
+                let external_auth = external_auth.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    if user_identities::Entity::find()
-                        .filter(user_identities::Column::Provider.eq("plex"))
-                        .filter(user_identities::Column::ProviderSubject.eq(&subject))
-                        .one(tx)
-                        .await?
-                        .is_some()
-                    {
+                    if ExternalAuthService::has_login_identity_tx(tx, "plex", &subject).await? {
                         return Err(CoreError::Conflict(
                             "This Plex account already has a Marquee account. Please sign in normally."
                                 .into(),
@@ -318,8 +301,8 @@ impl InviteService {
                     }
 
                     let invite = consume_invite_slot_tx(tx, &hash, false, true).await?;
-                    if let Some(target) = load_invite_plex_target(tx, invite.id).await?
-                        && target.plex_id != subject
+                    if let Some(ref target_plex_id) = invite.target_plex_id
+                        && target_plex_id != &subject
                     {
                         return Err(CoreError::Forbidden(
                             "This invite link is reserved for a different Plex account.".into(),
@@ -330,52 +313,34 @@ impl InviteService {
                     let uid_str = new_uid.to_string();
                     let now = Utc::now().fixed_offset();
 
-                    users::ActiveModel {
-                        id: Set(uid_str.clone()),
-                        username: Set(candidate.clone()),
-                        email: Set(email.clone()),
-                        password_hash: Set(None),
-                        disabled: Set(false),
-                        preferences_json: Set("{}".to_string()),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(tx)
-                    .await
-                    .map_err(|e| {
-                        if is_unique_violation(&e) {
-                            CoreError::Conflict("Username or email already exists".into())
-                        } else {
-                            CoreError::from(e)
-                        }
-                    })?;
-
-                    let meta_json = build_identity_metadata_json(&username_hint, email.as_deref());
-                    let ident = user_identities::ActiveModel {
-                        user_id: Set(uid_str.clone()),
-                        provider: Set("plex".to_string()),
-                        provider_issuer: Set(String::new()),
-                        provider_subject: Set(subject.clone()),
-                        metadata_json: Set(meta_json),
-                        access_token_enc: Set(None),
-                        token_updated_at: Set(None),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    }
-                    .insert(tx)
+                    IamService::provision_user_tx(
+                        tx,
+                        ProvisionUserSpec {
+                            id: new_uid,
+                            username: candidate.clone(),
+                            email: email.clone(),
+                            password_hash: None,
+                            role_ids: vec![invite.role_id],
+                            role_source: "invite",
+                            disabled: false,
+                        },
+                    )
                     .await?;
 
-                    let aad = plex_identity_token_aad(ident.id);
-                    let enc = secret_key
-                        .encrypt_with_aad(&auth_token, aad.as_bytes())
-                        .map_err(CoreError::Internal)?;
-                    let mut active_ident: user_identities::ActiveModel = ident.into();
-                    active_ident.access_token_enc = Set(Some(enc));
-                    active_ident.token_updated_at = Set(Some(now));
-                    active_ident.update(tx).await?;
+                    let meta_json = build_identity_metadata_json(&username_hint, email.as_deref());
+                    external_auth
+                        .link_identity_with_token_tx(
+                            tx,
+                            new_uid,
+                            "plex",
+                            "",
+                            &subject,
+                            meta_json,
+                            Some(&auth_token),
+                        )
+                        .await?;
 
-                    apply_invite_role_and_policies_tx(tx, &uid_str, &invite, now).await?;
+                    apply_invite_policies_tx(tx, new_uid, &invite, now).await?;
 
                     record_audit_tx(
                         tx,
@@ -500,19 +465,13 @@ async fn consume_invite_slot_tx(
     Ok(invite)
 }
 
-async fn apply_invite_role_and_policies_tx(
+async fn apply_invite_policies_tx(
     tx: &DatabaseTransaction,
-    uid_str: &str,
+    user_id: UserId,
     invite: &user_invites::Model,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), CoreError> {
-    user_roles::ActiveModel {
-        user_id: Set(uid_str.to_string()),
-        role_id: Set(invite.role_id),
-        source: Set("invite".to_string()),
-    }
-    .insert(tx)
-    .await?;
+    let uid_str = user_id.to_string();
 
     let overrides: Vec<UserProfileGrantOverrideSpec> =
         serde_json::from_str(&invite.profile_overrides_json).unwrap_or_default();
@@ -532,7 +491,7 @@ async fn apply_invite_role_and_policies_tx(
                 PermissionEffect::Deny => "deny",
             };
             user_request_profile_grants::ActiveModel {
-                user_id: Set(uid_str.to_string()),
+                user_id: Set(uid_str.clone()),
                 media_type: Set(ov.media_type.as_str().to_string()),
                 quality_profile_id: Set(ov.quality_profile_id.as_i64()),
                 effect: Set(effect.to_string()),
@@ -548,21 +507,26 @@ async fn apply_invite_role_and_policies_tx(
 
     let quota: QuotaOverrideSpec =
         serde_json::from_str(&invite.quota_override_json).unwrap_or_default();
-    if quota != QuotaOverrideSpec::default()
-        || invite.plex_auto_request_movies
-        || invite.plex_auto_request_tv
-    {
+    if quota != QuotaOverrideSpec::default() {
         user_request_quotas::ActiveModel {
-            user_id: Set(uid_str.to_string()),
+            user_id: Set(uid_str),
             movie_limit: Set(quota.movie_limit),
             movie_window_days: Set(quota.movie_window_days),
             tv_limit: Set(quota.tv_limit),
             tv_window_days: Set(quota.tv_window_days),
-            plex_auto_request_movies: Set(invite.plex_auto_request_movies),
-            plex_auto_request_tv: Set(invite.plex_auto_request_tv),
             updated_at: Set(now),
         }
         .insert(tx)
+        .await?;
+    }
+
+    if invite.plex_auto_request_movies || invite.plex_auto_request_tv {
+        WatchlistService::set_user_preferences_tx(
+            tx,
+            user_id,
+            invite.plex_auto_request_movies,
+            invite.plex_auto_request_tv,
+        )
         .await?;
     }
 

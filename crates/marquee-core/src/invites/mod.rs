@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use marquee_db::DbPools;
-use marquee_db::entities::{settings as settings_entity, user_invites};
+use marquee_db::entities::user_invites;
 use marquee_integrations::http::HttpClientFactory;
 use moka::future::Cache;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter};
@@ -117,14 +117,6 @@ impl RoleDeleteGuard for InviteRoleDeleteGuard {
             ));
         }
         if !role_invites.is_empty() {
-            let target_keys: Vec<String> = role_invites
-                .iter()
-                .map(|inv| service::invite_plex_target_key(inv.id))
-                .collect();
-            settings_entity::Entity::delete_many()
-                .filter(settings_entity::Column::Key.is_in(target_keys))
-                .exec(tx)
-                .await?;
             user_invites::Entity::delete_many()
                 .filter(user_invites::Column::RoleId.eq(role_id))
                 .exec(tx)

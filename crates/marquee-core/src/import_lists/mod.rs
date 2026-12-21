@@ -20,8 +20,8 @@ use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
 pub use types::{
-    CreateImportExclusionInput, CreateImportListInput, ImportExclusionView, ImportListSyncOutcome,
-    ImportListTestOutcome, ImportListView, UpdateImportListInput,
+    CreateImportListInput, ImportListSyncOutcome, ImportListTestOutcome, ImportListView,
+    UpdateImportListInput,
 };
 
 pub const JOB_IMPORT_LIST_SYNC: &str = "import_list_sync";

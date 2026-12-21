@@ -488,6 +488,42 @@ impl JobEngine {
         })
         .await
     }
+
+    /// Updates an existing scheduled task's `enabled` flag and `interval_secs` (clamping to at
+    /// least 60 seconds and pulling `next_run_at` forward if enabling or shortening the interval).
+    ///
+    /// Canonical Core entry point so sidecars (such as `watchlist`) and `system::backups` never
+    /// mutate `job_schedules` directly.
+    pub(crate) async fn sync_schedule_db(
+        db: &DbPools,
+        task_key: &str,
+        enabled: bool,
+        interval_secs: i32,
+    ) -> Result<(), CoreError> {
+        let clean = task_key.trim().to_string();
+        let interval = interval_secs.clamp(60, 86_400);
+        db.write_tx(|tx| {
+            let clean = clean.clone();
+            Box::pin(async move {
+                let Some(row) = job_schedules::Entity::find_by_id(&clean).one(tx).await? else {
+                    return Ok::<(), CoreError>(());
+                };
+                let now = Utc::now();
+                let mut am: job_schedules::ActiveModel = row.clone().into();
+                am.enabled = Set(enabled);
+                am.interval_secs = Set(interval);
+                if enabled {
+                    let desired_next = (now + Duration::seconds(i64::from(interval))).fixed_offset();
+                    if !row.enabled || row.next_run_at > desired_next {
+                        am.next_run_at = Set(desired_next);
+                    }
+                }
+                am.update(tx).await?;
+                Ok(())
+            })
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

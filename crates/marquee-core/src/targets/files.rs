@@ -61,13 +61,14 @@ impl TargetService {
         let ruleset = self.quality.compiled_ruleset().await?;
         let now = Utc::now().fixed_offset();
 
-        let (file_model, media_item_id, reconciled_requests) = self
+        let (file_model, media_item_id, hook_events) = self
             .db
             .write_tx(|tx| {
                 let input = input.clone();
                 let rel_path = rel_path.clone();
                 let ep_ids_raw = ep_ids_raw.clone();
                 let ruleset = Arc::clone(&ruleset);
+                let target_hooks = self.target_hooks.clone();
                 Box::pin(async move {
                     let Some(target) =
                         version_targets::Entity::find_by_id(input.version_target_id.as_i64())
@@ -191,17 +192,18 @@ impl TargetService {
                     )
                     .await?;
 
-                    let reconciled_requests =
-                        crate::requests::reconcile::reconcile_requests_for_target_tx(
-                            tx,
-                            VersionTargetId::new(target.id),
-                        )
-                        .await?;
+                    let mut hook_events = Vec::new();
+                    for hook in &target_hooks {
+                        hook_events.extend(
+                            hook.on_target_changed_tx(tx, VersionTargetId::new(target.id))
+                                .await?,
+                        );
+                    }
 
                     Ok::<_, CoreError>((
                         saved,
                         MediaItemId::new(target.media_item_id),
-                        reconciled_requests,
+                        hook_events,
                     ))
                 })
             })
@@ -211,12 +213,8 @@ impl TargetService {
             media_item_id,
             reason: "target.file_upserted".to_string(),
         });
-        for (request_id, user_id, status) in reconciled_requests {
-            self.events.publish(DomainEvent::RequestUpdated {
-                request_id,
-                user_id,
-                status,
-            });
+        for ev in hook_events {
+            self.events.publish(ev);
         }
 
         Ok(model_to_media_file_view(

@@ -156,7 +156,8 @@ pub(super) async fn get_account_mdblist_status(
     responses(
         (status = 200, description = "MDBList account linked or updated", body = MdbListAccountLinkStatusResponse),
         (status = 400, description = "Invalid API key or request", body = ErrorEnvelope),
-        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
+        (status = 409, description = "MDBList account is already linked to another user", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn put_account_mdblist(

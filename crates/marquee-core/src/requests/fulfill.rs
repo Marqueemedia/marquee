@@ -40,13 +40,6 @@ use crate::jobs::{EnqueueJobRequest, target_search_dedup_key};
 use crate::routing::EvaluateRoutingInput;
 use crate::targets::CreateVersionTargetInput;
 
-pub(super) fn tmdb_provider_for(media_type: MediaType) -> ExternalIdProvider {
-    match media_type {
-        MediaType::Movie => ExternalIdProvider::TmdbMovie,
-        MediaType::Series | MediaType::Anime => ExternalIdProvider::TmdbTv,
-    }
-}
-
 fn sanitize_folder_segment(title: &str, year: Option<i32>) -> String {
     let cleaned: String = title
         .chars()
@@ -492,7 +485,7 @@ impl RequestService {
         media_type: MediaType,
         requested_seasons: &[i32],
     ) -> Result<(MediaItemId, MediaType), CoreError> {
-        let provider = tmdb_provider_for(media_type);
+        let provider = ExternalIdProvider::tmdb_for(media_type);
         let existing_id = media_external_ids::Entity::find()
             .filter(media_external_ids::Column::Provider.eq(provider.as_str()))
             .filter(media_external_ids::Column::ExternalId.eq(req.tmdb_id.to_string()))

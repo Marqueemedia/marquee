@@ -1,17 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
+use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use marquee_db::entities::{
     episodes, media_request_seasons, media_requests, version_target_episodes, version_targets,
 };
-use marquee_domain::{MediaRequestId, MediaType, RequestStatus, UserId, VersionTargetId};
+use marquee_domain::{
+    LibraryId, MediaItemId, MediaRequestId, MediaType, RequestStatus, UserId, VersionTargetId,
+};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
 };
 use serde_json::json;
 
 use crate::error::CoreError;
+use crate::events::DomainEvent;
+use crate::hooks::TargetLifecycleHook;
 use crate::media_fs::OUTBOX_TOPIC_NOTIFICATION_DISPATCH;
 use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 
@@ -232,4 +238,124 @@ pub(crate) async fn reconcile_requests_for_target_tx(
     }
 
     Ok(changed)
+}
+
+fn rows_to_request_events(rows: Vec<(i64, String, String)>) -> Vec<DomainEvent> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (req_id, uid_raw, status_raw) in rows {
+        if !seen.insert(req_id) {
+            continue;
+        }
+        if let (Ok(user_id), Ok(status)) = (
+            UserId::from_str(&uid_raw),
+            RequestStatus::from_str(&status_raw),
+        ) {
+            out.push(DomainEvent::RequestUpdated {
+                request_id: MediaRequestId::new(req_id),
+                user_id,
+                status,
+            });
+        }
+    }
+    out
+}
+
+/// Stateless Core-to-Sidecar hook implementing [`TargetLifecycleHook`] for `media_requests`.
+///
+/// Registered onto Core media pipelines (`CatalogService`, `TargetService`, `ScannerService`,
+/// `ImportService`) during `AppRuntime` bootstrap so Core modules never import `media_requests`
+/// or `crate::requests`.
+pub struct RequestTargetLifecycleHook;
+
+#[async_trait]
+impl TargetLifecycleHook for RequestTargetLifecycleHook {
+    async fn on_target_changed_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let changed = reconcile_requests_for_target_tx(tx, version_target_id).await?;
+        Ok(changed
+            .into_iter()
+            .map(|(request_id, user_id, status)| DomainEvent::RequestUpdated {
+                request_id,
+                user_id,
+                status,
+            })
+            .collect())
+    }
+
+    async fn on_target_replaced_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        replaced_target_id: VersionTargetId,
+        new_target_id: VersionTargetId,
+        new_library_id: LibraryId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        media_requests::Entity::update_many()
+            .col_expr(
+                media_requests::Column::VersionTargetId,
+                Expr::value(Some(new_target_id.as_i64())),
+            )
+            .col_expr(
+                media_requests::Column::TargetLibraryId,
+                Expr::value(Some(new_library_id.as_i64())),
+            )
+            .filter(media_requests::Column::VersionTargetId.eq(replaced_target_id.as_i64()))
+            .exec(tx)
+            .await?;
+        Ok(Vec::new())
+    }
+
+    async fn before_target_deleted_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        version_target_id: VersionTargetId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let rows: Vec<(i64, String, String)> = media_requests::Entity::find()
+            .select_only()
+            .column(media_requests::Column::Id)
+            .column(media_requests::Column::UserId)
+            .column(media_requests::Column::Status)
+            .filter(media_requests::Column::VersionTargetId.eq(version_target_id.as_i64()))
+            .into_tuple()
+            .all(tx)
+            .await?;
+        Ok(rows_to_request_events(rows))
+    }
+
+    async fn before_media_deleted_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        let rows: Vec<(i64, String, String)> = media_requests::Entity::find()
+            .select_only()
+            .column(media_requests::Column::Id)
+            .column(media_requests::Column::UserId)
+            .column(media_requests::Column::Status)
+            .filter(media_requests::Column::MediaItemId.eq(media_item_id.as_i64()))
+            .into_tuple()
+            .all(tx)
+            .await?;
+        Ok(rows_to_request_events(rows))
+    }
+
+    async fn on_media_merged_tx(
+        &self,
+        tx: &DatabaseTransaction,
+        from_media_item_id: MediaItemId,
+        to_media_item_id: MediaItemId,
+    ) -> Result<Vec<DomainEvent>, CoreError> {
+        media_requests::Entity::update_many()
+            .col_expr(
+                media_requests::Column::MediaItemId,
+                Expr::value(Some(to_media_item_id.as_i64())),
+            )
+            .filter(media_requests::Column::MediaItemId.eq(from_media_item_id.as_i64()))
+            .exec(tx)
+            .await?;
+        Ok(Vec::new())
+    }
 }

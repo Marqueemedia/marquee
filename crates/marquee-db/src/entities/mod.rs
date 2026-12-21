@@ -73,6 +73,8 @@ pub mod user_request_profile_grants;
 pub mod user_request_quotas;
 pub mod user_roles;
 pub mod user_watchlist_items;
+pub mod user_watchlist_links;
+pub mod user_watchlist_preferences;
 pub mod users;
 pub mod version_target_episodes;
 pub mod version_target_tags;
