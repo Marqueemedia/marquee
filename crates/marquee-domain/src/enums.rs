@@ -335,6 +335,7 @@ define_str_enum!(RequestSource, "request_source" {
     Manual => "manual",
     PlexWatchlist => "plex_watchlist",
     MdbListWatchlist => "mdblist_watchlist",
+    TraktWatchlist => "trakt_watchlist",
     ImportList => "import_list",
 });
 
@@ -349,10 +350,12 @@ define_str_enum!(WatchlistSource, "watchlist_source" {
     Local => "local",
     Plex => "plex",
     MdbList => "mdblist",
+    Trakt => "trakt",
 });
 
 define_str_enum!(ImportListProviderType, "import_list_provider" {
     MdbList => "mdblist",
+    Trakt => "trakt",
 });
 
 define_str_enum!(ImportListAction, "import_list_action" {
@@ -590,14 +593,19 @@ mod tests {
             RequestSource::Manual,
             RequestSource::PlexWatchlist,
             RequestSource::MdbListWatchlist,
+            RequestSource::TraktWatchlist,
             RequestSource::ImportList,
         ]);
         assert_roundtrip(&[
             WatchlistSource::Local,
             WatchlistSource::Plex,
             WatchlistSource::MdbList,
+            WatchlistSource::Trakt,
         ]);
-        assert_roundtrip(&[ImportListProviderType::MdbList]);
+        assert_roundtrip(&[
+            ImportListProviderType::MdbList,
+            ImportListProviderType::Trakt,
+        ]);
         assert_roundtrip(&[
             ImportListAction::BrowseOnly,
             ImportListAction::AddToLibrary,

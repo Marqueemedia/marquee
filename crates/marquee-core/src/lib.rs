@@ -99,7 +99,8 @@ pub use iam::{
 };
 pub use import_lists::{
     CreateImportListInput, ImportListService, ImportListSyncOutcome, ImportListTestOutcome,
-    ImportListView, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
+    ImportListTraktOAuthPoll, ImportListTraktOAuthStart, ImportListView, JOB_IMPORT_LIST_SYNC,
+    JOB_IMPORT_LIST_SYNC_ALL, UpdateImportListInput,
 };
 pub use importer::{
     BulkOrganizeApplyReport, BulkOrganizeApplyRequest, BulkOrganizePreviewQuery,
@@ -203,10 +204,13 @@ pub use targets::{
 };
 pub use watchlist::{
     AddWatchlistItemInput, CONFIG_KEY_WATCHLIST_SETTINGS, JOB_MDBLIST_WATCHLIST_SYNC,
-    JOB_PLEX_WATCHLIST_SYNC, MdbListAccountLinkStatus, MdbListWatchlistSyncBatchResult,
-    MdbListWatchlistSyncJobHandler, MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult,
-    PlexWatchlistSyncJobHandler, PlexWatchlistSyncUserResult, UpdateWatchlistSettingsInput,
-    WatchlistItemView, WatchlistService, WatchlistSettings,
+    JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC, MdbListAccountLinkStatus,
+    MdbListWatchlistSyncBatchResult, MdbListWatchlistSyncJobHandler,
+    MdbListWatchlistSyncUserResult, PlexWatchlistSyncBatchResult, PlexWatchlistSyncJobHandler,
+    PlexWatchlistSyncUserResult, TraktAccountLinkStatus, TraktDeviceLinkPollOutcome,
+    TraktDeviceLinkStart, TraktWatchlistSyncBatchResult, TraktWatchlistSyncJobHandler,
+    TraktWatchlistSyncUserResult, UpdateWatchlistSettingsInput, WatchlistItemView,
+    WatchlistService, WatchlistSettings,
 };
 
 const MAX_POSTER_URL_CHARS: usize = 1024;

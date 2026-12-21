@@ -2,7 +2,7 @@
  * Composable for metadata provider settings state, validation, connectivity tests, and sync triggers.
  *
  * Shared by `MetadataSettingsView.vue` and the guided `SetupView.vue` wizard to load/save TMDB,
- * TVDB, TVmaze, and MDBList configuration without exposing stored secret keys.
+ * TVDB, TVmaze, MDBList, and Trakt configuration without exposing stored secret keys.
  */
 import { reactive, ref } from 'vue';
 import {
@@ -13,6 +13,7 @@ import {
   syncMdbListRatings,
   testMdbList,
   testTmdb,
+  testTrakt,
   testTvMaze,
   testTvdb,
 } from '@/api/settings';
@@ -33,8 +34,13 @@ export function useMetadataSettingsForm() {
   const hasTvdbKey = ref(false);
   const hasTvdbPin = ref(false);
   const hasMdbListKey = ref(false);
+  const hasTraktSecret = ref(false);
+  const relayAvailable = ref(false);
+  const tmdbMode = ref<string>('disabled');
+  const tvdbMode = ref<string>('disabled');
 
   const savedBaseline = ref({
+    use_marquee_relay: true,
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
@@ -49,13 +55,17 @@ export function useMetadataSettingsForm() {
     mdblist_ratings_sync_enabled: false,
     mdblist_daily_request_budget: 500,
     mdblist_ratings_ttl_days: 14,
+    trakt_base_url: '',
+    trakt_client_id: '',
   });
 
   const form = reactive({
+    use_marquee_relay: true,
     tmdb_api_key: '',
     tvdb_api_key: '',
     tvdb_pin: '',
     mdblist_api_key: '',
+    trakt_client_secret: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
@@ -70,6 +80,8 @@ export function useMetadataSettingsForm() {
     mdblist_ratings_sync_enabled: false,
     mdblist_daily_request_budget: 500,
     mdblist_ratings_ttl_days: 14,
+    trakt_base_url: '',
+    trakt_client_id: '',
   });
 
   async function load(): Promise<void> {
@@ -81,6 +93,11 @@ export function useMetadataSettingsForm() {
       hasTvdbKey.value = m.has_tvdb_api_key;
       hasTvdbPin.value = m.has_tvdb_pin;
       hasMdbListKey.value = m.has_mdblist_api_key;
+      hasTraktSecret.value = m.has_trakt_client_secret;
+      relayAvailable.value = m.relay_available ?? false;
+      tmdbMode.value = m.tmdb_mode ?? (m.has_tmdb_api_key ? 'api_key' : 'disabled');
+      tvdbMode.value = m.tvdb_mode ?? (m.has_tvdb_api_key ? 'api_key' : 'disabled');
+      form.use_marquee_relay = m.use_marquee_relay ?? true;
       form.language = m.language;
       form.region = m.region;
       form.prefer_english_titles = m.prefer_english_titles;
@@ -95,7 +112,10 @@ export function useMetadataSettingsForm() {
       form.mdblist_ratings_sync_enabled = m.mdblist_ratings_sync_enabled ?? false;
       form.mdblist_daily_request_budget = m.mdblist_daily_request_budget ?? 500;
       form.mdblist_ratings_ttl_days = m.mdblist_ratings_ttl_days ?? 14;
+      form.trakt_base_url = m.trakt_base_url ?? '';
+      form.trakt_client_id = m.trakt_client_id ?? '';
       savedBaseline.value = {
+        use_marquee_relay: m.use_marquee_relay ?? true,
         language: m.language,
         region: m.region,
         prefer_english_titles: m.prefer_english_titles,
@@ -110,11 +130,14 @@ export function useMetadataSettingsForm() {
         mdblist_ratings_sync_enabled: m.mdblist_ratings_sync_enabled ?? false,
         mdblist_daily_request_budget: m.mdblist_daily_request_budget ?? 500,
         mdblist_ratings_ttl_days: m.mdblist_ratings_ttl_days ?? 14,
+        trakt_base_url: m.trakt_base_url ?? '',
+        trakt_client_id: m.trakt_client_id ?? '',
       };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
       form.mdblist_api_key = '';
+      form.trakt_client_secret = '';
     } catch (err) {
       error.value = err instanceof ApiClientError ? err.message : 'Failed to load metadata settings.';
     } finally {
@@ -127,12 +150,14 @@ export function useMetadataSettingsForm() {
     clear_tvdb_key?: boolean;
     clear_tvdb_pin?: boolean;
     clear_mdblist_key?: boolean;
+    clear_trakt_secret?: boolean;
   }): Promise<boolean> {
     saving.value = true;
     error.value = '';
     feedback.value = '';
     try {
       const saved = await putMetadataSettings({
+        use_marquee_relay: form.use_marquee_relay,
         language: form.language.trim() || 'en-US',
         region: form.region.trim() || 'US',
         prefer_english_titles: form.prefer_english_titles,
@@ -147,18 +172,29 @@ export function useMetadataSettingsForm() {
         mdblist_ratings_sync_enabled: form.mdblist_ratings_sync_enabled,
         mdblist_daily_request_budget: Number(form.mdblist_daily_request_budget) || 500,
         mdblist_ratings_ttl_days: Number(form.mdblist_ratings_ttl_days) || 14,
+        trakt_base_url: form.trakt_base_url.trim(),
+        trakt_client_id: form.trakt_client_id.trim(),
         tmdb_api_key: overrides?.clear_tmdb_key ? '' : form.tmdb_api_key.trim() || undefined,
         tvdb_api_key: overrides?.clear_tvdb_key ? '' : form.tvdb_api_key.trim() || undefined,
         tvdb_pin: overrides?.clear_tvdb_pin ? '' : form.tvdb_pin.trim() || undefined,
         mdblist_api_key: overrides?.clear_mdblist_key
           ? ''
           : form.mdblist_api_key.trim() || undefined,
+        trakt_client_secret: overrides?.clear_trakt_secret
+          ? ''
+          : form.trakt_client_secret.trim() || undefined,
       });
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
       hasTvdbPin.value = saved.has_tvdb_pin;
       hasMdbListKey.value = saved.has_mdblist_api_key;
+      hasTraktSecret.value = saved.has_trakt_client_secret;
+      relayAvailable.value = saved.relay_available ?? false;
+      tmdbMode.value = saved.tmdb_mode ?? (saved.has_tmdb_api_key ? 'api_key' : 'disabled');
+      tvdbMode.value = saved.tvdb_mode ?? (saved.has_tvdb_api_key ? 'api_key' : 'disabled');
+      form.use_marquee_relay = saved.use_marquee_relay ?? true;
       savedBaseline.value = {
+        use_marquee_relay: saved.use_marquee_relay ?? true,
         language: saved.language,
         region: saved.region,
         prefer_english_titles: saved.prefer_english_titles,
@@ -173,11 +209,14 @@ export function useMetadataSettingsForm() {
         mdblist_ratings_sync_enabled: saved.mdblist_ratings_sync_enabled ?? false,
         mdblist_daily_request_budget: saved.mdblist_daily_request_budget ?? 500,
         mdblist_ratings_ttl_days: saved.mdblist_ratings_ttl_days ?? 14,
+        trakt_base_url: saved.trakt_base_url ?? '',
+        trakt_client_id: saved.trakt_client_id ?? '',
       };
       form.tmdb_api_key = '';
       form.tvdb_api_key = '';
       form.tvdb_pin = '';
       form.mdblist_api_key = '';
+      form.trakt_client_secret = '';
       feedback.value = 'Metadata provider settings saved.';
       return true;
     } catch (err) {
@@ -188,7 +227,9 @@ export function useMetadataSettingsForm() {
     }
   }
 
-  async function clearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist'): Promise<boolean> {
+  async function clearSecret(
+    kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret',
+  ): Promise<boolean> {
     saving.value = true;
     error.value = '';
     feedback.value = '';
@@ -200,15 +241,21 @@ export function useMetadataSettingsForm() {
         tvdb_api_key: kind === 'tvdb' ? '' : undefined,
         tvdb_pin: kind === 'tvdb_pin' ? '' : undefined,
         mdblist_api_key: kind === 'mdblist' ? '' : undefined,
+        trakt_client_secret: kind === 'trakt_secret' ? '' : undefined,
       });
       hasTmdbKey.value = saved.has_tmdb_api_key;
       hasTvdbKey.value = saved.has_tvdb_api_key;
       hasTvdbPin.value = saved.has_tvdb_pin;
       hasMdbListKey.value = saved.has_mdblist_api_key;
+      hasTraktSecret.value = saved.has_trakt_client_secret;
+      relayAvailable.value = saved.relay_available ?? false;
+      tmdbMode.value = saved.tmdb_mode ?? (saved.has_tmdb_api_key ? 'api_key' : 'disabled');
+      tvdbMode.value = saved.tvdb_mode ?? (saved.has_tvdb_api_key ? 'api_key' : 'disabled');
       if (kind === 'tmdb') form.tmdb_api_key = '';
       if (kind === 'tvdb') form.tvdb_api_key = '';
       if (kind === 'tvdb_pin') form.tvdb_pin = '';
       if (kind === 'mdblist') form.mdblist_api_key = '';
+      if (kind === 'trakt_secret') form.trakt_client_secret = '';
       feedback.value = 'Stored credential cleared.';
       return true;
     } catch (err) {
@@ -219,7 +266,9 @@ export function useMetadataSettingsForm() {
     }
   }
 
-  async function runTest(provider: 'tmdb' | 'tvdb' | 'tvmaze' | 'mdblist'): Promise<boolean> {
+  async function runTest(
+    provider: 'tmdb' | 'tvdb' | 'tvmaze' | 'mdblist' | 'trakt',
+  ): Promise<boolean> {
     testing.value = provider;
     error.value = '';
     feedback.value = '';
@@ -229,7 +278,7 @@ export function useMetadataSettingsForm() {
           api_key: form.tmdb_api_key.trim() || null,
           base_url: form.tmdb_base_url.trim() || null,
         });
-        feedback.value = `TMDB OK (${res.latency_ms}ms).`;
+        feedback.value = `TMDB OK (${res.token_type}, ${res.latency_ms}ms).`;
       } else if (provider === 'tvdb') {
         const res = await testTvdb({
           api_key: form.tvdb_api_key.trim() || null,
@@ -249,6 +298,16 @@ export function useMetadataSettingsForm() {
             ? `, ${res.api_requests_remaining}/${res.api_requests_limit} remaining today`
             : '';
         feedback.value = `MDBList OK (${userPart}, ${tierPart}${quotaPart}, ${res.latency_ms}ms).`;
+      } else if (provider === 'trakt') {
+        const res = await testTrakt({
+          client_id: form.trakt_client_id.trim() || null,
+          client_secret: form.trakt_client_secret.trim() || null,
+          base_url: form.trakt_base_url.trim() || null,
+        });
+        const oauthPart = res.has_client_secret
+          ? 'OAuth Device Flow ready'
+          : 'Public lists only (add Client Secret for OAuth)';
+        feedback.value = `Trakt OK (${oauthPart}, ${res.latency_ms}ms).`;
       } else {
         const res = await testTvMaze();
         feedback.value = `TVMaze OK (${res.latency_ms}ms).`;
@@ -314,6 +373,10 @@ export function useMetadataSettingsForm() {
     hasTvdbKey,
     hasTvdbPin,
     hasMdbListKey,
+    hasTraktSecret,
+    relayAvailable,
+    tmdbMode,
+    tvdbMode,
     form,
     load,
     save,

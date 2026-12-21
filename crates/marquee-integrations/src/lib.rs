@@ -47,8 +47,9 @@ pub use indexers::{
 };
 pub use lists::{
     ExternalListItem, ExternalListSummary, ImportListCapabilities, ImportListProvider,
-    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider,
-    build_import_list_provider, import_list_capabilities, validate_provider_config,
+    ImportListProviderClient, MdbListImportConfig, MdbListImportListProvider, TraktImportConfig,
+    TraktImportListKind, TraktImportListProvider, TraktMediaScope, build_import_list_provider,
+    import_list_capabilities, validate_provider_config,
 };
 pub use media_servers::{
     DEFAULT_PLEX_DISCOVER_BASE_URL, HttpMediaServerClient, JellyfinAuthClient, JellyfinAuthError,
@@ -74,8 +75,13 @@ pub use metadata::{
     TmdbEpisodeGroupSeason, TmdbEpisodeGroupSummary, TmdbEpisodeSummary, TmdbMovieDetails,
     TmdbMultiSearchResult, TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult,
     TmdbPreferences, TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails,
-    TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbSeriesExtended,
-    TvdbTestOutcome,
+    DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,
+    TraktChartType, TraktClient, TraktDeviceCode, TraktDevicePollResult, TraktItem, TraktItemsPage,
+    TraktLastActivities, TraktListSummary, TraktMediaKind, TraktOAuthToken, TraktPeriod,
+    TraktQueryFilters, TraktTestOutcome, TraktUserFeed, TraktUserProfile, parse_trakt_list_url,
+    TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta, TvdbClient, TvdbEpisode, TvdbPreferences,
+    TvdbSearchResult, TvdbSeasonSummary, TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord,
+    bcp47_to_tvdb_lang, iso2_to_tvdb_country,
     XemEpisodeMapping, collect_unique_aliases, correlate_anime_episodes, episode_group_type_label,
     normalize_episode_ordering,
 };

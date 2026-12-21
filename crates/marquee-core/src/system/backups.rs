@@ -754,6 +754,22 @@ fn validate_metadata_settings_backup(m: &MetadataSettings) -> Result<(), CoreErr
     if !m.tvdb_base_url.trim().is_empty() {
         validate_backup_clean_url(m.tvdb_base_url.trim(), "settings.metadata.tvdb_base_url")?;
     }
+    if !m.mdblist_base_url.trim().is_empty() {
+        validate_backup_clean_url(
+            m.mdblist_base_url.trim(),
+            "settings.metadata.mdblist_base_url",
+        )?;
+    }
+    if !m.trakt_base_url.trim().is_empty() {
+        validate_backup_clean_url(m.trakt_base_url.trim(), "settings.metadata.trakt_base_url")?;
+    }
+    let trakt_cid = m.trakt_client_id.trim();
+    if trakt_cid.len() > 256 || trakt_cid.chars().any(char::is_control) {
+        return Err(CoreError::validation(
+            "settings.metadata.trakt_client_id is invalid",
+            Some("content"),
+        ));
+    }
     Ok(())
 }
 
@@ -1929,13 +1945,19 @@ pub async fn rotate_database_secret_key(
             // 8. user_watchlist_links (api_key_enc)
             for row in user_watchlist_links::Entity::find().all(tx).await? {
                 if !row.api_key_enc.is_empty() {
-                    let aad = format!(
-                        "user_watchlist_links:{}:{}:api_key",
-                        row.user_id, row.provider
-                    )
-                    .into_bytes();
+                    let aad = if row.provider == "trakt" {
+                        format!("user_watchlist_links:{}:trakt:oauth_token", row.user_id)
+                            .into_bytes()
+                    } else {
+                        format!(
+                            "user_watchlist_links:{}:{}:api_key",
+                            row.user_id, row.provider
+                        )
+                        .into_bytes()
+                    };
                     let legacy = format!("user_identity:{}:{}", row.user_id, row.provider);
-                    let plain = decrypt_any_aad(&reader_key, &row.api_key_enc, &aad, &[legacy.as_bytes()])?;
+                    let plain =
+                        decrypt_any_aad(&reader_key, &row.api_key_enc, &aad, &[legacy.as_bytes()])?;
                     let reenc = new_key.encrypt_with_aad(plain.expose_secret(), &aad)?;
                     let mut am: user_watchlist_links::ActiveModel = row.into();
                     am.api_key_enc = Set(reenc);

@@ -664,6 +664,7 @@ async fn step2_mdblist_links_isolation_409_conflict_legacy_aad_and_last_admin_lo
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .unwrap();
@@ -1216,4 +1217,408 @@ async fn step2_target_lifecycle_hook_reconciles_delete_and_replace() {
         .unwrap()
         .unwrap();
     assert!(after_delete.version_target_id.is_none());
+}
+
+#[tokio::test]
+async fn trakt_end_to_end_oauth_watchlist_refresh_and_import_lists() {
+    use marquee_core::{
+        CoreError, CreateImportListInput, MetadataSettings, RequestFilter,
+        UpdateMetadataSettingsInput, UpdateRoleRequestPolicyInput,
+    };
+    use marquee_db::entities::{import_list_items, user_watchlist_links};
+    use marquee_domain::{
+        ImportListAction, ImportListMediaFilter, ImportListProviderType, QuotaOverrideSpec,
+        RoleProfileGrantSpec,
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (dir, rt) = test_runtime_without_ffprobe("trakt_e2e.sqlite", false).await;
+    let (admin, requester, req_role_id) = setup_admin_and_requester(&rt).await;
+
+    // Seed a Movie library + profile grant so auto-request from Trakt Watchlist creates a real request.
+    let p_movie = create_simple_profile(&rt, "Trakt HD Movie", VirtualMediaType::Movie).await;
+    let movie_root = dir.path().join("movies");
+    std::fs::create_dir_all(&movie_root).unwrap();
+    create_test_library(
+        &rt,
+        "Movies",
+        MediaType::Movie,
+        Some(p_movie),
+        vec![movie_root.to_string_lossy().to_string()],
+    )
+    .await;
+    rt.requests
+        .put_role_policy(
+            req_role_id,
+            UpdateRoleRequestPolicyInput {
+                profile_grants: vec![RoleProfileGrantSpec {
+                    media_type: MediaType::Movie,
+                    quality_profile_id: p_movie,
+                    auto_approve: Some(false),
+                }],
+                quota: QuotaOverrideSpec::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Stand up a wiremock Trakt v2 API server.
+    let trakt_srv = MockServer::start().await;
+
+    // 1. Configure Trakt Client ID + Client Secret in Metadata settings & test connection.
+    Mock::given(method("GET"))
+        .and(path("/movies/popular"))
+        .and(header("trakt-api-version", "2"))
+        .and(header("trakt-api-key", "trakt-cid-e2e"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "title": "Dune: Part Two",
+                "year": 2024,
+                "ids": { "trakt": 1, "tmdb": 693134, "imdb": "tt15239678" },
+                "rating": 8.5
+            }
+        ])))
+        .mount(&trakt_srv)
+        .await;
+
+    let meta = MetadataSettings {
+        trakt_base_url: trakt_srv.uri(),
+        trakt_client_id: "trakt-cid-e2e".to_string(),
+        ..Default::default()
+    };
+    let saved_meta = rt
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: meta,
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: Some("trakt-sec-e2e".to_string()),
+        })
+        .await
+        .expect("save trakt metadata settings");
+    assert!(saved_meta.has_trakt_client_secret);
+
+    let test_res = rt
+        .settings
+        .test_trakt_with_overrides(None, None, None)
+        .await
+        .expect("test trakt connection");
+    assert!(test_res.ok);
+    assert!(test_res.has_client_secret);
+
+    // 2. Personal Trakt Watchlist Device Code OAuth flow (with expired initial token to test 24h refresh rotation).
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-code-wl",
+            "user_code": "ABCD-9999",
+            "verification_url": "https://trakt.tv/activate",
+            "expires_in": 600,
+            "interval": 5
+        })))
+        .mount(&trakt_srv)
+        .await;
+
+    // Issue an already-near-expiry token so the first sync exercises automatic refresh + rotation!
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "wl-access-1",
+            "token_type": "bearer",
+            "expires_in": 60,
+            "refresh_token": "wl-refresh-1",
+            "scope": "public",
+            "created_at": chrono::Utc::now().timestamp()
+        })))
+        .mount(&trakt_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/settings"))
+        .and(header("authorization", "Bearer wl-access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "user": {
+                "username": "alice_trakt",
+                "name": "Alice",
+                "vip": true,
+                "private": false,
+                "ids": { "slug": "alice-trakt" }
+            }
+        })))
+        .mount(&trakt_srv)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "wl-access-2",
+            "token_type": "bearer",
+            "expires_in": 86400,
+            "refresh_token": "wl-refresh-2",
+            "scope": "public",
+            "created_at": chrono::Utc::now().timestamp()
+        })))
+        .mount(&trakt_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sync/last_activities"))
+        .and(header("authorization", "Bearer wl-access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "movies": { "watchlisted_at": "2026-12-21T10:00:00.000Z" },
+            "shows": { "watchlisted_at": "2026-12-21T10:00:00.000Z" }
+        })))
+        .mount(&trakt_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sync/watchlist"))
+        .and(header("authorization", "Bearer wl-access-2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-pagination-page-count", "1")
+                .set_body_json(serde_json::json!([
+                    {
+                        "rank": 1,
+                        "type": "movie",
+                        "movie": {
+                            "title": "The Matrix",
+                            "year": 1999,
+                            "ids": { "trakt": 481, "tmdb": 603, "imdb": "tt0133093" },
+                            "rating": 8.7
+                        }
+                    },
+                    {
+                        "rank": 2,
+                        "type": "season",
+                        "season": { "number": 1 },
+                        "show": {
+                            "title": "Andor",
+                            "year": 2022,
+                            "ids": { "trakt": 175658, "tmdb": 83867, "imdb": "tt9253284" }
+                        }
+                    }
+                ])),
+        )
+        .mount(&trakt_srv)
+        .await;
+
+    let started = rt
+        .watchlist
+        .start_trakt_device_link(requester.user_id)
+        .await
+        .expect("start device link");
+    assert_eq!(started.user_code, "ABCD-9999");
+
+    // Another user must NOT be able to poll requester's poll_id.
+    let wrong_user = rt
+        .watchlist
+        .poll_trakt_device_link(admin.user_id, &started.poll_id)
+        .await;
+    assert!(matches!(wrong_user, Err(CoreError::Forbidden(_))));
+
+    let polled = rt
+        .watchlist
+        .poll_trakt_device_link(requester.user_id, &started.poll_id)
+        .await
+        .expect("poll device link");
+    assert_eq!(polled.status, "linked");
+    assert_eq!(
+        polled.link.as_ref().and_then(|l| l.username.as_deref()),
+        Some("alice_trakt")
+    );
+
+    // Enable auto-request on the linked Trakt watchlist.
+    let updated_link = rt
+        .watchlist
+        .update_trakt_auto_request(requester.user_id, true)
+        .await
+        .expect("enable trakt auto request");
+    assert!(updated_link.auto_request_enabled);
+
+    // Duplicate Trakt account link by admin must return 409 Conflict!
+    let started_admin = rt
+        .watchlist
+        .start_trakt_device_link(admin.user_id)
+        .await
+        .expect("start admin device link");
+    let dup = rt
+        .watchlist
+        .poll_trakt_device_link(admin.user_id, &started_admin.poll_id)
+        .await;
+    assert!(
+        matches!(dup, Err(CoreError::Conflict(_))),
+        "same Trakt account linked to second user must return 409 Conflict"
+    );
+
+    // Sync refreshes expired token -> persists rotated wl-access-2 -> syncs watchlist -> auto-requests Matrix!
+    let sync_res = rt
+        .watchlist
+        .sync_trakt_watchlist_for_user(requester.user_id, false, CancellationToken::new())
+        .await
+        .expect("sync trakt watchlist");
+    assert_eq!(sync_res.upserted, 1);
+    assert_eq!(sync_res.requests_created, 1);
+    assert!(!sync_res.skipped_unchanged);
+
+    // Second scheduled sync with identical last_activities watermark short-circuits cleanly!
+    let sync_res2 = rt
+        .watchlist
+        .sync_trakt_watchlist_for_user(requester.user_id, false, CancellationToken::new())
+        .await
+        .expect("second sync skips unchanged");
+    assert!(sync_res2.skipped_unchanged);
+
+    // Verify watchlist item source == Trakt and request source == TraktWatchlist.
+    let wl = rt
+        .watchlist
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(wl.items.len(), 1);
+    assert_eq!(wl.items[0].sources, vec![WatchlistSource::Trakt]);
+
+    let reqs = rt
+        .requests
+        .list_requests(&requester, RequestFilter::default(), PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(reqs.items.len(), 1);
+    assert_eq!(reqs.items[0].source, RequestSource::TraktWatchlist);
+
+    // Unlink cleans up both user_watchlist_links and user_watchlist_items(source='trakt').
+    rt.watchlist
+        .unlink_trakt_account(requester.user_id)
+        .await
+        .expect("unlink trakt");
+    let wl_after = rt
+        .watchlist
+        .list_watchlist(requester.user_id, PageRequest::default())
+        .await
+        .unwrap();
+    assert!(wl_after.items.is_empty());
+    let link_rows = user_watchlist_links::Entity::find()
+        .filter(user_watchlist_links::Column::Provider.eq("trakt"))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert!(link_rows.is_empty());
+
+    // 3. Admin Trakt Import List: OAuth grant + Browse My Lists + Sync into Discover snapshot.
+    Mock::given(method("GET"))
+        .and(path("/users/me/lists"))
+        .and(header("authorization", "Bearer wl-access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "name": "Private Sci-Fi",
+                "privacy": "private",
+                "item_count": 2,
+                "ids": { "trakt": 77, "slug": "private-sci-fi" },
+                "user": { "username": "alice_trakt", "ids": { "slug": "alice-trakt" } }
+            }
+        ])))
+        .mount(&trakt_srv)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice-trakt/lists/private-sci-fi/items/movies,shows"))
+        .and(header("authorization", "Bearer wl-access-2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-pagination-page-count", "1")
+                .set_body_json(serde_json::json!([
+                    {
+                        "rank": 1,
+                        "type": "movie",
+                        "movie": {
+                            "title": "Arrival",
+                            "year": 2016,
+                            "ids": { "trakt": 100, "tmdb": 329865, "imdb": "tt2543164" },
+                            "rating": 8.0
+                        }
+                    }
+                ])),
+        )
+        .mount(&trakt_srv)
+        .await;
+
+    let il_start = rt
+        .import_lists
+        .start_trakt_oauth(admin.user_id)
+        .await
+        .expect("start import list trakt oauth");
+    let il_poll = rt
+        .import_lists
+        .poll_trakt_oauth(admin.user_id, &il_start.poll_id, None)
+        .await
+        .expect("poll import list trakt oauth");
+    assert_eq!(il_poll.status, "authorized");
+    let grant_id = il_poll.grant_id.expect("grant_id returned");
+
+    let my_lists = rt
+        .import_lists
+        .browse_trakt_lists("user", admin.user_id, Some(&grant_id), None)
+        .await
+        .expect("browse personal trakt lists");
+    assert_eq!(my_lists.len(), 1);
+    assert_eq!(my_lists[0].slug, "private-sci-fi");
+
+    let created_list = rt
+        .import_lists
+        .create_for_actor(
+            CreateImportListInput {
+                name: "Alice Private Sci-Fi".to_string(),
+                provider: ImportListProviderType::Trakt,
+                enabled: true,
+                action: ImportListAction::BrowseOnly,
+                media_filter: ImportListMediaFilter::All,
+                config: serde_json::json!({
+                    "list_kind": "custom_list",
+                    "username": "alice-trakt",
+                    "list_slug": "private-sci-fi",
+                    "media_scope": "all",
+                    "limit": 50
+                }),
+                secret_override: None,
+                trakt_oauth_grant_id: Some(grant_id),
+                show_on_discover: true,
+                discover_sort_order: 10,
+                target_library_id: None,
+                quality_profile_id: None,
+                root_folder_id: None,
+                monitored: true,
+                search_on_add: false,
+                min_rating: None,
+                min_year: None,
+                max_items_per_sync: 50,
+                sync_interval_minutes: 720,
+                request_user_id: None,
+                tag_ids: vec![],
+            },
+            Some(&admin),
+        )
+        .await
+        .expect("create trakt import list");
+    assert!(created_list.has_secret_override);
+
+    let list_sync = rt
+        .import_lists
+        .sync_list(created_list.id, CancellationToken::new())
+        .await
+        .expect("sync private trakt import list");
+    assert_eq!(list_sync.fetched, 1);
+    assert_eq!(list_sync.cached_items, 1);
+
+    let cached_rows = import_list_items::Entity::find()
+        .filter(import_list_items::Column::ImportListId.eq(created_list.id.as_i64()))
+        .all(rt.db.read().conn())
+        .await
+        .unwrap();
+    assert_eq!(cached_rows.len(), 1);
+    assert_eq!(cached_rows[0].tmdb_id, 329865);
 }

@@ -9,6 +9,7 @@ mod metadata;
 mod types;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use marquee_db::PgLockExt;
@@ -37,6 +38,53 @@ pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
+pub const DEFAULT_MARQUEE_METADATA_RELAY_URL: &str = "https://metadata.marqueemedia.org";
+
+/// Resolves and validates the runtime metadata relay base URL from `MARQUEE_METADATA_RELAY_URL`.
+/// Defaults to [`DEFAULT_MARQUEE_METADATA_RELAY_URL`] unless explicitly disabled
+/// (`"disabled"`, `"none"`, `"off"`, `"false"`, `"0"`). Invalid, credential-bearing,
+/// SSRF-blocked, or official upstream URLs are rejected with a redacted warning.
+pub fn resolve_metadata_relay_url_from_env() -> Option<String> {
+    match std::env::var("MARQUEE_METADATA_RELAY_URL") {
+        Ok(raw) => {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "disabled" | "none" | "off" | "false" | "0"
+                )
+            {
+                return None;
+            }
+            match validate_clean_url(trimmed, "MARQUEE_METADATA_RELAY_URL") {
+                Ok(clean) => {
+                    let is_official_upstream = Url::parse(&clean)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+                        .is_some_and(|h| h == "api.themoviedb.org" || h == "api4.thetvdb.com");
+                    if is_official_upstream {
+                        tracing::warn!(
+                            relay_url = %marquee_integrations::http::redact_url_secrets(&clean),
+                            "MARQUEE_METADATA_RELAY_URL cannot point directly at official TMDB/TVDB hosts; disabling metadata relay"
+                        );
+                        None
+                    } else {
+                        Some(clean.trim_end_matches('/').to_string())
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        relay_url = %marquee_integrations::http::redact_url_secrets(trimmed),
+                        error = %err,
+                        "Invalid MARQUEE_METADATA_RELAY_URL; disabling metadata relay"
+                    );
+                    None
+                }
+            }
+        }
+        Err(_) => Some(DEFAULT_MARQUEE_METADATA_RELAY_URL.to_string()),
+    }
+}
 
 pub(super) const SCHEMA_VERSION: i32 = 1;
 
@@ -197,6 +245,7 @@ pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
+    pub(super) metadata_relay_url: Arc<Option<String>>,
 }
 
 impl SettingsService {
@@ -205,12 +254,26 @@ impl SettingsService {
             config,
             http,
             http_resilience: HttpResilience::new(),
+            metadata_relay_url: Arc::new(None),
         }
     }
 
     pub fn with_http_resilience(mut self, resilience: HttpResilience) -> Self {
         self.http_resilience = resilience;
         self
+    }
+
+    pub fn with_metadata_relay_url(mut self, relay_url: Option<String>) -> Self {
+        self.metadata_relay_url = Arc::new(
+            relay_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty()),
+        );
+        self
+    }
+
+    pub fn metadata_relay_url(&self) -> Option<&str> {
+        self.metadata_relay_url.as_deref()
     }
 
     pub async fn get_general_saved(&self) -> Result<Option<GeneralSettings>, CoreError> {

@@ -21,8 +21,8 @@ use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::http::{
-    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, read_limited_json, redact_url_secrets,
-    validate_base_url,
+    DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
+    redact_url_secrets, same_url_origin, validate_base_url,
 };
 use crate::metadata::send_with_resilience;
 use crate::resilience::HttpResilience;
@@ -46,13 +46,21 @@ pub(super) const TMDB_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STORED_CAST: usize = 20;
 const MAX_STORED_CREW: usize = 12;
 
+#[derive(Clone)]
+enum TmdbAuth {
+    ApiKey(SecretString),
+    KeylessRelay,
+}
+
 /// Hardened TMDB v3/v4 client with SSRF validation, 429 Retry-After backoff, and bounded JSON parsing.
+///
+/// Supports direct upstream API-key/v4-Bearer auth as well as keyless caching-relay mode.
 #[derive(Clone)]
 pub struct TmdbClient {
     http: HttpClientFactory,
     resilience: HttpResilience,
     base_url: String,
-    api_key: SecretString,
+    auth: TmdbAuth,
     pub(super) preferences: TmdbPreferences,
 }
 
@@ -88,9 +96,47 @@ impl TmdbClient {
             http,
             resilience: HttpResilience::new(),
             base_url: clean_base,
-            api_key,
+            auth: TmdbAuth::ApiKey(api_key),
             preferences,
         })
+    }
+
+    /// Creates a keyless `TmdbClient` targeting a caching metadata relay (e.g. `marquee-tmdb-relay`).
+    ///
+    /// Refuses direct `api.themoviedb.org` URLs because upstream TMDB requires an API key.
+    pub fn new_relay(
+        http: HttpClientFactory,
+        relay_base_url: impl AsRef<str>,
+        preferences: TmdbPreferences,
+    ) -> Result<Self> {
+        let raw = relay_base_url.as_ref().trim();
+        if raw.is_empty() {
+            bail!("TMDB relay base URL is required for keyless relay mode");
+        }
+        let clean_base = validate_base_url(raw, raw)?;
+        let parsed_base = url::Url::parse(&clean_base).context("Invalid TMDB relay base URL")?;
+        if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+            bail!("TMDB relay base URL must not contain embedded credentials");
+        }
+        let host_is_official_tmdb = parsed_base
+            .host_str()
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("api.themoviedb.org"));
+        if host_is_official_tmdb || same_url_origin(&clean_base, DEFAULT_TMDB_BASE_URL) {
+            bail!("Keyless relay mode cannot target api.themoviedb.org directly; provide an API key");
+        }
+
+        Ok(Self {
+            http,
+            resilience: HttpResilience::new(),
+            base_url: clean_base,
+            auth: TmdbAuth::KeylessRelay,
+            preferences,
+        })
+    }
+
+    /// Returns `true` when this client runs in keyless relay mode.
+    pub fn is_relay(&self) -> bool {
+        matches!(self.auth, TmdbAuth::KeylessRelay)
     }
 
     /// Attaches a shared instance-owned `HttpResilience` coordinator (rate limiter + circuit breaker).
@@ -107,36 +153,45 @@ impl TmdbClient {
         &self.preferences
     }
 
-    fn normalized_token(&self) -> &str {
-        let trimmed = self.api_key.expose_secret().trim();
-        let bytes = trimmed.as_bytes();
-        if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
-            trimmed[7..].trim()
-        } else {
-            trimmed
+    fn normalized_token(&self) -> Option<&str> {
+        match &self.auth {
+            TmdbAuth::KeylessRelay => None,
+            TmdbAuth::ApiKey(secret) => {
+                let trimmed = secret.expose_secret().trim();
+                let bytes = trimmed.as_bytes();
+                if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+                    Some(trimmed[7..].trim())
+                } else {
+                    Some(trimmed)
+                }
+            }
         }
     }
 
     fn is_v4_bearer(&self) -> bool {
-        let token = self.normalized_token();
-        token.len() > 60 && token.contains('.')
+        self.normalized_token()
+            .is_some_and(|token| token.len() > 60 && token.contains('.'))
     }
 
     fn token_type_label(&self) -> &'static str {
-        if self.is_v4_bearer() {
-            "v4_bearer"
-        } else {
-            "v3_api_key"
+        match &self.auth {
+            TmdbAuth::KeylessRelay => "relay",
+            TmdbAuth::ApiKey(_) => {
+                if self.is_v4_bearer() {
+                    "v4_bearer"
+                } else {
+                    "v3_api_key"
+                }
+            }
         }
     }
 
     fn build_get(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-        let token = self.normalized_token();
         let req = client.get(url).timeout(TMDB_TIMEOUT);
-        if self.is_v4_bearer() {
-            req.bearer_auth(token)
-        } else {
-            req.query(&[("api_key", token)])
+        match self.normalized_token() {
+            None => req,
+            Some(token) if self.is_v4_bearer() => req.bearer_auth(token),
+            Some(token) => req.query(&[("api_key", token)]),
         }
     }
 
@@ -212,7 +267,7 @@ impl TmdbClient {
         self.get_json_opt(&path, &params, context_msg).await
     }
 
-    /// Verifies API-key validity and measures latency against `/configuration`.
+    /// Verifies connectivity / API-key validity and measures latency against `/configuration`.
     pub async fn test_connection(&self) -> Result<TmdbTestOutcome> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}/configuration", self.base_url);
@@ -221,8 +276,11 @@ impl TmdbClient {
             .await
             .context("Failed to connect to TMDB")?;
         if !res.status().is_success() {
-            bail!("TMDB rejected the API key (HTTP {})", res.status());
+            bail!("TMDB rejected the request (HTTP {})", res.status());
         }
+        let _: serde_json::Value = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
+            .await
+            .context("TMDB /configuration returned invalid JSON")?;
         Ok(TmdbTestOutcome {
             ok: true,
             token_type: self.token_type_label().to_string(),

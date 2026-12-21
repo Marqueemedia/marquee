@@ -337,12 +337,22 @@ async fn run_server() -> Result<()> {
         );
     }
     let db = marquee_core::connect_migrate_and_bootstrap(&database_url).await?;
-    let runtime = Arc::new(AppRuntime::with_options(
+    let metadata_relay_url = marquee_core::settings::resolve_metadata_relay_url_from_env();
+    let redacted_relay = metadata_relay_url
+        .as_deref()
+        .map(marquee_integrations::http::redact_url_secrets);
+    tracing::info!(
+        relay_enabled = metadata_relay_url.is_some(),
+        relay_url = redacted_relay.as_deref().unwrap_or("disabled"),
+        "initialized metadata relay configuration"
+    );
+    let runtime = Arc::new(AppRuntime::with_options_and_relay(
         db,
         secret_key.clone(),
         secret_key.source,
         HttpClientFactory::from_config_dir(&config_dir),
         config_dir.clone(),
+        metadata_relay_url,
     ));
 
     // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.

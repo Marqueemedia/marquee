@@ -505,6 +505,7 @@ async fn batch6_metadata_origin_guard_and_jellyfin_row_aad_decryption() {
             tvdb_api_key: Some("stored-tvdb-secret".to_string()),
             tvdb_pin: Some("1234-pin".to_string()),
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .expect("save metadata settings");

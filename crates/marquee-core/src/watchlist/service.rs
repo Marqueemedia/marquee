@@ -1,8 +1,8 @@
 //! Local user watchlist CRUD, multi-source deduplication, and library/request status hydration.
 //!
 //! Owns `WatchlistService` local bookmark operations (`list_watchlist`, `add_local`, `remove_local`,
-//! status lookup) over `user_watchlist_items`. Does *not* own Plex/MDBList sync adapters
-//! (`watchlist::{plex_sync,mdblist_sync}`) or auto-request fulfillment (`watchlist::auto_request`).
+//! status lookup) over `user_watchlist_items`. Does *not* own Plex/MDBList/Trakt sync adapters
+//! (`watchlist::{plex_sync,mdblist_sync,trakt_sync}`) or auto-request fulfillment (`watchlist::auto_request`).
 //! Invariants: reads use `ReadDb`; optional TMDB metadata enrichment runs outside `write_tx`;
 //! sidecar never queries Core IAM/identity tables directly.
 
@@ -423,12 +423,13 @@ fn merge_watchlist_rows(rows: Vec<user_watchlist_items::Model>) -> Vec<MergedWat
         }
     }
 
-    // Keep consistent source ordering (`local`, then `plex`, then `mdblist`).
+    // Keep consistent source ordering (`local`, then `plex`, then `mdblist`, then `trakt`).
     for entry in &mut merged {
         entry.sources.sort_by_key(|s| match s {
             WatchlistSource::Local => 0,
             WatchlistSource::Plex => 1,
             WatchlistSource::MdbList => 2,
+            WatchlistSource::Trakt => 3,
         });
     }
     merged

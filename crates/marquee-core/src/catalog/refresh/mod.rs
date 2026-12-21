@@ -294,19 +294,135 @@ pub(super) fn collect_tmdb_aliases(
 }
 
 impl CatalogService {
-    /// Refreshes a media item's metadata using the configured TMDB provider in `settings`.
+    /// Refreshes a media item's metadata using the configured metadata providers in `settings`.
+    ///
+    /// For `Series` and `Anime`, prefers TheTVDB v4 whenever available (via relay or personal key)
+    /// and a TVDB ID is present or resolvable, falling back cleanly to TMDB. Movies always use TMDB.
     pub async fn refresh_media_metadata(
         &self,
         id: MediaItemId,
         quality: Option<&QualityService>,
         settings: &SettingsService,
     ) -> Result<MediaItemDetail, CoreError> {
-        let tmdb = settings.tmdb_client().await?;
-        self.refresh_metadata_with_settings(id, &tmdb, None, quality, Some(settings))
-            .await
+        let existing = self.get_item(id).await?;
+        if existing.media_type == MediaType::Movie {
+            let tmdb = settings.tmdb_client().await?;
+            return self
+                .refresh_metadata_with_settings(id, &tmdb, None, quality, Some(settings))
+                .await;
+        }
+
+        let tvdb_opt = settings.tvdb_client().await.ok();
+        let tmdb_opt = settings.tmdb_client().await.ok();
+
+        if let Some(ref tvdb) = tvdb_opt {
+            let existing_tvdb_id = existing
+                .external_ids
+                .iter()
+                .find(|e| e.provider == ExternalIdProvider::Tvdb)
+                .and_then(|e| e.external_id.parse::<i32>().ok())
+                .filter(|&n| n > 0);
+            let existing_tmdb_id = existing
+                .external_ids
+                .iter()
+                .find(|e| e.provider == ExternalIdProvider::TmdbTv)
+                .and_then(|e| e.external_id.parse::<i32>().ok())
+                .filter(|&n| n > 0);
+            let existing_imdb_id = existing
+                .external_ids
+                .iter()
+                .find(|e| e.provider == ExternalIdProvider::Imdb)
+                .map(|e| e.external_id.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let mut resolved_tvdb = existing_tvdb_id;
+            if resolved_tvdb.is_none()
+                && let Some(ref imdb) = existing_imdb_id
+                && let Ok(Some(hit)) = tvdb.find_series_by_remote_id(imdb).await
+            {
+                resolved_tvdb = Some(hit.tvdb_id);
+            }
+            if resolved_tvdb.is_none()
+                && let Some(tid) = existing_tmdb_id
+            {
+                if let Some(ref tmdb) = tmdb_opt
+                    && let Ok(details) = tmdb.tv_details(tid).await
+                {
+                    resolved_tvdb = details.tvdb_id;
+                }
+                if resolved_tvdb.is_none()
+                    && let Ok(Some(hit)) = tvdb.find_series_by_remote_id(&tid.to_string()).await
+                    && let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
+                    && ext.tmdb_id == Some(tid)
+                {
+                    // Only trust numeric `/search/remoteid/{id}` matches when TVDB's own
+                    // `remoteIds` confirm the same TMDB ID (numeric IDs collide across providers).
+                    resolved_tvdb = Some(hit.tvdb_id);
+                }
+            }
+
+            if let Some(tvdb_id) = resolved_tvdb {
+                let now_utc = Utc::now();
+                let now = now_utc.fixed_offset();
+                match self
+                    .refresh_series_from_tvdb(
+                        id,
+                        &existing,
+                        existing_tmdb_id,
+                        existing_imdb_id,
+                        tvdb,
+                        tvdb_id,
+                        tmdb_opt.as_ref(),
+                        false,
+                        false,
+                        quality,
+                        Some(settings),
+                        now_utc,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(surviving_id) => {
+                        self.events.publish(DomainEvent::MediaUpdated {
+                            media_item_id: surviving_id,
+                            reason: "metadata_refreshed".to_string(),
+                        });
+                        return self.get_item(surviving_id).await;
+                    }
+                    Err(err @ (CoreError::External(_) | CoreError::NotFound(_)))
+                        if tmdb_opt.is_some() =>
+                    {
+                        tracing::warn!(
+                            media_item_id = %id,
+                            tvdb_id,
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "TVDB series refresh failed; falling back to TMDB"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        if let Some(ref tmdb) = tmdb_opt {
+            return self
+                .refresh_metadata_with_settings(id, tmdb, None, quality, Some(settings))
+                .await;
+        }
+
+        if tvdb_opt.is_some() {
+            return Err(CoreError::BadRequest(
+                "No TVDB or TMDB ID is linked to this series yet. Use Fix Match to identify it first."
+                    .to_string(),
+            ));
+        }
+        Err(CoreError::validation(
+            "Configure a TVDB or TMDB API key (or enable the Marquee Metadata Relay) to refresh TV metadata",
+            Some("tvdb_api_key"),
+        ))
     }
 
-    /// Re-matches a media item to `tmdb_id` using the configured TMDB provider in `settings`,
+    /// Re-matches a media item to `tmdb_id` using the configured provider in `settings`,
     /// scheduling a post-rematch rescan for episodic items.
     pub async fn rematch_media_item(
         &self,
@@ -317,11 +433,285 @@ impl CatalogService {
         settings: &SettingsService,
         created_by_user_id: Option<UserId>,
     ) -> Result<MediaItemDetail, CoreError> {
+        self.rematch_media_item_by_external_id(
+            id,
+            Some(tmdb_id),
+            None,
+            merge_if_exists,
+            quality,
+            settings,
+            created_by_user_id,
+        )
+        .await
+    }
+
+    /// Re-matches a media item by `tmdb_id` and/or `tvdb_id`, scheduling a post-rematch rescan.
+    ///
+    /// Movies require `tmdb_id`. Series and Anime prefer TVDB v4 when available and `tvdb_id` is
+    /// provided or resolvable, falling back cleanly to TMDB.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rematch_media_item_by_external_id(
+        &self,
+        id: MediaItemId,
+        tmdb_id: Option<i32>,
+        tvdb_id: Option<i32>,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: &SettingsService,
+        created_by_user_id: Option<UserId>,
+    ) -> Result<MediaItemDetail, CoreError> {
+        self.rematch_media_item_by_external_id_inner(
+            id,
+            tmdb_id,
+            tvdb_id,
+            merge_if_exists,
+            quality,
+            settings,
+            created_by_user_id,
+            true,
+        )
+        .await
+    }
+
+    /// Re-matches a media item by `tmdb_id` and/or `tvdb_id` without enqueueing a follow-up
+    /// `JOB_LIBRARY_RESCAN` (used by `ScannerService`, which immediately scans the target inline).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rematch_media_item_by_external_id_without_rescan(
+        &self,
+        id: MediaItemId,
+        tmdb_id: Option<i32>,
+        tvdb_id: Option<i32>,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: &SettingsService,
+    ) -> Result<MediaItemDetail, CoreError> {
+        self.rematch_media_item_by_external_id_inner(
+            id,
+            tmdb_id,
+            tvdb_id,
+            merge_if_exists,
+            quality,
+            settings,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rematch_media_item_by_external_id_inner(
+        &self,
+        id: MediaItemId,
+        tmdb_id: Option<i32>,
+        tvdb_id: Option<i32>,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: &SettingsService,
+        created_by_user_id: Option<UserId>,
+        schedule_rescan: bool,
+    ) -> Result<MediaItemDetail, CoreError> {
+        let existing = self.get_item(id).await?;
+        let clean_tmdb = tmdb_id.filter(|&v| v > 0);
+        let clean_tvdb = tvdb_id.filter(|&v| v > 0);
+        if clean_tmdb.is_none() && clean_tvdb.is_none() {
+            return Err(CoreError::validation(
+                "Either tmdb_id or tvdb_id must be a positive integer",
+                Some("tmdb_id"),
+            ));
+        }
+
+        if existing.media_type == MediaType::Movie {
+            let Some(tid) = clean_tmdb else {
+                return Err(CoreError::validation(
+                    "Movies must be re-matched with a positive tmdb_id",
+                    Some("tmdb_id"),
+                ));
+            };
+            let tmdb = settings.tmdb_client().await?;
+            return self
+                .rematch_media_item_and_schedule_rescan(
+                    id,
+                    &tmdb,
+                    tid,
+                    merge_if_exists,
+                    quality,
+                    Some(settings),
+                    created_by_user_id,
+                )
+                .await;
+        }
+
+        let tvdb_opt = settings.tvdb_client().await.ok();
+        let tmdb_opt = settings.tmdb_client().await.ok();
+
+        if let Some(ref tvdb) = tvdb_opt {
+            let mut target_tvdb = clean_tvdb;
+            if target_tvdb.is_none()
+                && let Some(tid) = clean_tmdb
+            {
+                if let Some(ref tmdb) = tmdb_opt
+                    && let Ok(details) = tmdb.tv_details(tid).await
+                {
+                    target_tvdb = details.tvdb_id;
+                }
+                if target_tvdb.is_none()
+                    && let Ok(Some(hit)) = tvdb.find_series_by_remote_id(&tid.to_string()).await
+                    && let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
+                    && ext.tmdb_id == Some(tid)
+                {
+                    target_tvdb = Some(hit.tvdb_id);
+                }
+            }
+
+            if let Some(target_tvdb_id) = target_tvdb {
+                let existing_tvdb_id = existing
+                    .external_ids
+                    .iter()
+                    .find(|e| e.provider == ExternalIdProvider::Tvdb)
+                    .and_then(|e| e.external_id.parse::<i32>().ok())
+                    .filter(|&n| n > 0);
+                let existing_tmdb_id = existing
+                    .external_ids
+                    .iter()
+                    .find(|e| e.provider == ExternalIdProvider::TmdbTv)
+                    .and_then(|e| e.external_id.parse::<i32>().ok())
+                    .filter(|&n| n > 0);
+                let is_rematch = existing_tvdb_id != Some(target_tvdb_id)
+                    || (clean_tmdb.is_some() && existing_tmdb_id != clean_tmdb);
+
+                if is_rematch
+                    && let Some(merged) = self
+                        .check_pre_fetch_rematch_conflict(
+                            id,
+                            ExternalIdProvider::Tvdb,
+                            target_tvdb_id,
+                            merge_if_exists,
+                            quality,
+                        )
+                        .await?
+                {
+                    // Merge clears `media_file_episodes` for moved targets, so enqueue a rescan unless
+                    // caller (e.g. inline library scanner) is scanning this target immediately.
+                    if schedule_rescan
+                        && let Some(ref jobs) = self.jobs
+                        && let Err(err) = jobs
+                            .enqueue(EnqueueJobRequest {
+                                kind: JOB_LIBRARY_RESCAN.to_string(),
+                                queue_class: QueueClass::DiskIo,
+                                dedup_key: Some(format!("rescan:media:{}", merged.id)),
+                                priority: 5,
+                                payload: serde_json::json!({ "media_item_id": merged.id }),
+                                max_attempts: 1,
+                                created_by_user_id,
+                            })
+                            .await
+                    {
+                        tracing::warn!(
+                            media_item_id = %merged.id,
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "failed enqueuing post-merge library rescan job"
+                        );
+                    }
+                    return Ok(merged);
+                }
+
+                let now_utc = Utc::now();
+                let now = now_utc.fixed_offset();
+                match self
+                    .refresh_series_from_tvdb(
+                        id,
+                        &existing,
+                        clean_tmdb,
+                        None,
+                        tvdb,
+                        target_tvdb_id,
+                        tmdb_opt.as_ref(),
+                        is_rematch,
+                        merge_if_exists,
+                        quality,
+                        Some(settings),
+                        now_utc,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(surviving_id) => {
+                        if surviving_id != id {
+                            self.events.publish(DomainEvent::MediaUpdated {
+                                media_item_id: id,
+                                reason: "merged".to_string(),
+                            });
+                            self.events.publish(DomainEvent::MediaUpdated {
+                                media_item_id: surviving_id,
+                                reason: "merged".to_string(),
+                            });
+                        } else {
+                            self.events.publish(DomainEvent::MediaUpdated {
+                                media_item_id: id,
+                                reason: "rematched".to_string(),
+                            });
+                        }
+
+                        if schedule_rescan
+                            && let Some(ref jobs) = self.jobs
+                            && let Err(err) = jobs
+                                .enqueue(EnqueueJobRequest {
+                                    kind: JOB_LIBRARY_RESCAN.to_string(),
+                                    queue_class: QueueClass::DiskIo,
+                                    dedup_key: Some(format!("rescan:media:{surviving_id}")),
+                                    priority: 5,
+                                    payload: serde_json::json!({ "media_item_id": surviving_id }),
+                                    max_attempts: 1,
+                                    created_by_user_id,
+                                })
+                                .await
+                        {
+                            tracing::warn!(
+                                media_item_id = %surviving_id,
+                                error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                                "failed enqueuing post-rematch library rescan job"
+                            );
+                        }
+
+                        return self.get_item(surviving_id).await;
+                    }
+                    Err(err @ (CoreError::External(_) | CoreError::NotFound(_)))
+                        if tmdb_opt.is_some() =>
+                    {
+                        tracing::warn!(
+                            media_item_id = %id,
+                            tvdb_id = target_tvdb_id,
+                            error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                            "TVDB rematch failed; falling back to TMDB"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        // Fall back to TMDB rematch (resolving TMDB ID from TVDB ID if needed).
         let tmdb = settings.tmdb_client().await?;
+        let target_tmdb = match clean_tmdb {
+            Some(tid) => tid,
+            None => {
+                let tvdb_val = clean_tvdb.expect("checked above");
+                tmdb.find_tv_by_tvdb_id(tvdb_val)
+                    .await
+                    .map_err(|e| CoreError::External(e.to_string()))?
+                    .map(|h| h.tmdb_id)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "Could not resolve TMDB ID for TVDB series #{tvdb_val}"
+                        ))
+                    })?
+            }
+        };
         self.rematch_media_item_and_schedule_rescan(
             id,
             &tmdb,
-            tmdb_id,
+            target_tmdb,
             merge_if_exists,
             quality,
             Some(settings),
@@ -330,21 +720,26 @@ impl CatalogService {
         .await
     }
 
-    /// Resolves a TVDB ID to a TMDB TV ID via the configured TMDB provider.
-    /// Returns `Ok(None)` when TMDB is not configured or has no match.
+    /// Resolves a TVDB ID to a TMDB TV ID via TMDB `/find` or TVDB `remoteIds`.
+    /// Returns `Ok(None)` when neither provider is configured or has a match.
     pub async fn resolve_tv_tmdb_by_tvdb(
         &self,
         tvdb_id: i32,
         settings: &SettingsService,
     ) -> Result<Option<i32>, CoreError> {
-        let Ok(tmdb) = settings.tmdb_client().await else {
-            return Ok(None);
-        };
-        let hit = tmdb
-            .find_tv_by_tvdb_id(tvdb_id)
-            .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
-        Ok(hit.map(|h| h.tmdb_id).filter(|id| *id > 0))
+        if let Ok(tmdb) = settings.tmdb_client().await
+            && let Ok(Some(hit)) = tmdb.find_tv_by_tvdb_id(tvdb_id).await
+            && hit.tmdb_id > 0
+        {
+            return Ok(Some(hit.tmdb_id));
+        }
+        if let Ok(tvdb) = settings.tvdb_client().await
+            && let Ok(Some(ext)) = tvdb.series_extended(tvdb_id).await
+            && let Some(tid) = ext.tmdb_id.filter(|&id| id > 0)
+        {
+            return Ok(Some(tid));
+        }
+        Ok(None)
     }
 
     /// Resolves an IMDb ID to a TMDB Movie ID via the configured TMDB provider.
@@ -537,6 +932,10 @@ impl CatalogService {
         }
 
         let dest_id = MediaItemId::new(owner.media_item_id);
+        let provider_label = match provider {
+            ExternalIdProvider::Tvdb => "TVDB ID",
+            _ => "TMDB ID",
+        };
         if !merge_if_exists {
             let owner_desc = match media_items::Entity::find_by_id(owner.media_item_id)
                 .one(self.db.read().conn())
@@ -549,7 +948,7 @@ impl CatalogService {
                 None => format!("#{}", owner.media_item_id),
             };
             return Err(CoreError::Conflict(format!(
-                "Another media item in your library ({owner_desc}) already uses this TMDB ID"
+                "Another media item in your library ({owner_desc}) already uses this {provider_label}"
             )));
         }
 
@@ -837,6 +1236,7 @@ mod tests {
                 tvdb_api_key: Some("tvdb-key".to_string()),
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await
             .unwrap();

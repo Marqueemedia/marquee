@@ -1178,6 +1178,6 @@ mod tests {
             .count(pools.read().conn())
             .await
             .unwrap();
-        assert_eq!(sched_count, 20);
+        assert_eq!(sched_count, 21);
     }
 }

@@ -1,8 +1,9 @@
 /**
  * Pure form normalization, lookup-query parsing, and public/local origin URL helpers.
  *
- * Provides clamped finite number/integer parsers for Vue `v-model.number` inputs, `tmdb:`/`imdb:`
- * search prefix parsing, and canonical external vs. local origin resolution respecting `PUBLIC_URL`.
+ * Provides clamped finite number/integer parsers for Vue `v-model.number` inputs,
+ * `tmdb:`/`tvdb:`/`imdb:` search prefix parsing, and canonical external vs. local origin
+ * resolution respecting `PUBLIC_URL`.
  */
 import { resolveBasePath } from '@/lib/api';
 
@@ -60,12 +61,13 @@ export function toFiniteNumber(value: unknown, fallback: number, bounds?: IntBou
 }
 
 /**
- * Parse a metadata lookup string supporting explicit `tmdb:12345`, `imdb:tt1234567`,
+ * Parse a metadata lookup string supporting explicit `tmdb:12345`, `tvdb:81189`, `imdb:tt1234567`,
  * or bare `tt1234567` prefixes while keeping numeric titles like "1917" as `term`.
  */
 export function parseLookupInput(raw: string): {
   term?: string;
   tmdb_id?: number;
+  tvdb_id?: number;
   imdb_id?: string;
 } {
   const trimmed = raw.trim();
@@ -74,6 +76,11 @@ export function parseLookupInput(raw: string): {
   if (tmdbMatch) {
     const id = Number(tmdbMatch[1]);
     if (Number.isSafeInteger(id) && id > 0) return { tmdb_id: id };
+  }
+  const tvdbMatch = /^tvdb:\s*(\d+)$/i.exec(trimmed);
+  if (tvdbMatch) {
+    const id = Number(tvdbMatch[1]);
+    if (Number.isSafeInteger(id) && id > 0) return { tvdb_id: id };
   }
   const imdbMatch = /^(?:imdb:\s*)?(tt\d{5,})$/i.exec(trimmed);
   if (imdbMatch) {

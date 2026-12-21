@@ -1,7 +1,7 @@
-//! Personal watchlist sidecar (local bookmarks, Plex Discover & MDBList sync, identity cleanup hook).
+//! Personal watchlist sidecar (local bookmarks, Plex Discover, MDBList & Trakt sync, identity cleanup hook).
 //!
 //! Owns `WatchlistService`, `user_watchlist_items`, `user_watchlist_links` (non-login MDBList
-//! credentials), `user_watchlist_preferences`, `watchlist.settings`, and
+//! and Trakt credentials), `user_watchlist_preferences`, `watchlist.settings`, and
 //! `WatchlistIdentityLifecycleHook` (registered on Core `IamService` and `ExternalAuthService`).
 //! Does *not* query Core auth/RBAC/identity tables directly — delegates token access, active-user
 //! filtering, and schedule updates to Core services.
@@ -12,11 +12,14 @@ mod mdblist_sync;
 mod plex_sync;
 mod service;
 pub(crate) mod settings;
+mod trakt_sync;
 mod types;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use moka::future::Cache;
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter};
 
 pub use jobs::PlexWatchlistSyncJobHandler;
@@ -26,6 +29,11 @@ pub use mdblist_sync::{
 };
 pub use settings::{
     CONFIG_KEY_WATCHLIST_SETTINGS, UpdateWatchlistSettingsInput, WatchlistSettings,
+};
+pub use trakt_sync::{
+    JOB_TRAKT_WATCHLIST_SYNC, TraktAccountLinkStatus, TraktDeviceLinkPollOutcome,
+    TraktDeviceLinkStart, TraktWatchlistSyncBatchResult, TraktWatchlistSyncJobHandler,
+    TraktWatchlistSyncUserResult,
 };
 pub use types::{
     AddWatchlistItemInput, PlexWatchlistSyncBatchResult, PlexWatchlistSyncUserResult,
@@ -62,6 +70,8 @@ pub struct WatchlistService {
     pub(super) events: EventBus,
     pub(super) plex_discover_base_url: Option<String>,
     pub(super) plex_max_pages: Option<usize>,
+    trakt_pending_codes: Cache<String, trakt_sync::PendingTraktDeviceLink>,
+    trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl WatchlistService {
@@ -74,6 +84,14 @@ impl WatchlistService {
         http_resilience: HttpResilience,
         events: EventBus,
     ) -> Self {
+        let trakt_pending_codes = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let trakt_refresh_locks = Cache::builder()
+            .max_capacity(256)
+            .time_to_idle(Duration::from_secs(600))
+            .build();
         Self {
             db,
             secret_key,
@@ -86,6 +104,8 @@ impl WatchlistService {
             events,
             plex_discover_base_url: None,
             plex_max_pages: None,
+            trakt_pending_codes,
+            trakt_refresh_locks,
         }
     }
 

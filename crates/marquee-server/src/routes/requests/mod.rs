@@ -140,6 +140,14 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             account_links::unlink_account_mdblist
         ))
         .routes(routes!(account_links::trigger_account_mdblist_sync))
+        .routes(routes!(
+            account_links::get_account_trakt_status,
+            account_links::put_account_trakt,
+            account_links::unlink_account_trakt
+        ))
+        .routes(routes!(account_links::start_account_trakt_link))
+        .routes(routes!(account_links::poll_account_trakt_link))
+        .routes(routes!(account_links::trigger_account_trakt_sync))
         .routes(routes!(invites::list_invites, invites::create_invite))
         .routes(routes!(invites::revoke_invite))
 }

@@ -6,6 +6,7 @@
 mod read_models;
 mod iam_and_auth;
 mod integrations_and_system;
+mod tvdb_and_relay;
 
 use std::collections::BTreeMap;
 
@@ -34,7 +35,8 @@ use marquee_domain::{
 };
 use marquee_integrations::{ChannelPublicConfig, ChannelSecretConfig, PathMapping};
 
-pub(super) async fn boot_runtime() -> (AppRuntime, TempDir) {
-    crate::common::boot_runtime_with_data_dir("phase4a.db").await
+pub(super) async fn boot_runtime() -> (Box<AppRuntime>, TempDir) {
+    let (rt, dir) = Box::pin(crate::common::boot_runtime_with_data_dir("phase4a.db")).await;
+    (Box::new(rt), dir)
 }
 

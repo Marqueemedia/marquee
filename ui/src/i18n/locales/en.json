@@ -108,11 +108,11 @@
       },
       "metadata": {
         "label": "Metadata",
-        "desc": "TMDB, TVMaze, MDBList, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
+        "desc": "TMDB, TVDB, TVMaze, MDBList, Trakt, Fribb Anime Mappings, IMDb Ratings, and catalog language & region preferences."
       },
       "importLists": {
         "label": "Import Lists",
-        "desc": "Subscribe to MDBList and external lists for automated library additions, requests, and custom Discover shelves."
+        "desc": "Subscribe to MDBList, Trakt, and external lists for automated library additions, requests, and custom Discover shelves."
       },
       "notifications": {
         "label": "Notifications",

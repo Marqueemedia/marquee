@@ -69,8 +69,9 @@ use crate::routing::{
     JOB_ROUTING_RECONCILE_APPLY, RoutingReconcileApplyJobHandler, RoutingService,
 };
 use crate::watchlist::{
-    JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, MdbListWatchlistSyncJobHandler,
-    PlexWatchlistSyncJobHandler, WatchlistIdentityLifecycleHook, WatchlistService,
+    JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC,
+    MdbListWatchlistSyncJobHandler, PlexWatchlistSyncJobHandler, TraktWatchlistSyncJobHandler,
+    WatchlistIdentityLifecycleHook, WatchlistService,
 };
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
@@ -152,6 +153,24 @@ impl AppRuntime {
         http_factory: HttpClientFactory,
         data_dir: PathBuf,
     ) -> Self {
+        Self::with_options_and_relay(
+            db,
+            secret_key,
+            secret_key_source,
+            http_factory,
+            data_dir,
+            None,
+        )
+    }
+
+    pub fn with_options_and_relay(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+        metadata_relay_url: Option<String>,
+    ) -> Self {
         let started_at = Utc::now();
         let tasks = TaskTracker::new();
         let events = EventBus::new();
@@ -186,7 +205,8 @@ impl AppRuntime {
         let outbox = OutboxDispatcher::new(db.clone());
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
-            .with_http_resilience(http_resilience.clone());
+            .with_http_resilience(http_resilience.clone())
+            .with_metadata_relay_url(metadata_relay_url);
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),
@@ -358,6 +378,10 @@ impl AppRuntime {
         jobs.register_handler_sync(
             JOB_MDBLIST_WATCHLIST_SYNC,
             Arc::new(MdbListWatchlistSyncJobHandler),
+        );
+        jobs.register_handler_sync(
+            JOB_TRAKT_WATCHLIST_SYNC,
+            Arc::new(TraktWatchlistSyncJobHandler),
         );
 
         Self {

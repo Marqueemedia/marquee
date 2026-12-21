@@ -18,7 +18,7 @@ use marquee_core::{
     TargetListFilter, UpdateVersionTargetInput, UpsertSeriesInput,
 };
 use marquee_domain::{
-    EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability,
+    ExternalIdProvider, MediaItemId, MediaType, MinimumAvailability,
     MonitorPreset, QualityProfileId, QueueClass, SeriesType, SourceKind, TagId, VersionTargetId,
 };
 
@@ -276,7 +276,7 @@ pub async fn add_series(
                 .get("network")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            episode_ordering: EpisodeOrdering::TmdbAired,
+            episode_ordering: runtime.settings.default_episode_ordering().await,
             tmdb_episode_group_id: None,
             external_ids,
             aliases: vec![],
@@ -285,10 +285,11 @@ pub async fn add_series(
         })
         .await?;
 
-    // Sync TMDB seasons/episodes BEFORE creating the target and applying `body.seasons` monitoring
-    // so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
+    // Sync TVDB/TMDB seasons & episodes BEFORE creating the target and applying `body.seasons`
+    // monitoring so `set_season_monitoring` sees real episodes and 201 Created returns populated seasons.
     if item.last_metadata_sync_at.is_none()
-        && ext_id_int(&item, ExternalIdProvider::TmdbTv).is_some()
+        && (ext_id_int(&item, ExternalIdProvider::Tvdb).is_some()
+            || ext_id_int(&item, ExternalIdProvider::TmdbTv).is_some())
     {
         match tokio::time::timeout(
             Duration::from_secs(METADATA_SYNC_TIMEOUT_SECS),

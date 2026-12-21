@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Setup wizard resources & summary step (`SetupView.vue`).
+ *
+ * Displays configured libraries, download clients, indexers, media servers, and active
+ * metadata provider status during initial onboarding.
+ */
 import { FlaskConical, Plus, Rocket } from 'lucide-vue-next';
 import type {
   DownloadClientResponse,
@@ -12,6 +18,8 @@ import type { MediaType } from '@/api/media';
 defineProps<{
   step: 'libraries' | 'downloads' | 'indexers' | 'media_servers' | 'finish';
   hasTmdbKey: boolean;
+  tmdbMode?: string;
+  tvdbMode?: string;
   libraries: LibraryResponse[];
   clients: DownloadClientResponse[];
   indexers: IndexerResponse[];
@@ -179,9 +187,31 @@ const emit = defineEmits<{
 
     <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 font-mono text-xs">
       <div class="border border-border bg-bg rounded-ui p-3">
-        <div class="text-muted text-[10px]">TMDB METADATA</div>
-        <div :class="hasTmdbKey ? 'text-ok' : 'text-muted'">
-          {{ hasTmdbKey ? 'Configured' : 'Skipped' }}
+        <div class="text-muted text-[10px]">TVDB (TV &amp; ANIME)</div>
+        <div :class="tvdbMode && tvdbMode !== 'disabled' ? 'text-ok' : 'text-muted'">
+          {{
+            tvdbMode === 'api_key'
+              ? 'Personal Key'
+              : tvdbMode === 'custom_relay'
+                ? 'Custom Relay'
+                : tvdbMode === 'relay'
+                  ? 'Marquee Relay'
+                  : 'Skipped'
+          }}
+        </div>
+      </div>
+      <div class="border border-border bg-bg rounded-ui p-3">
+        <div class="text-muted text-[10px]">TMDB (MOVIES)</div>
+        <div :class="(tmdbMode && tmdbMode !== 'disabled') || hasTmdbKey ? 'text-ok' : 'text-muted'">
+          {{
+            tmdbMode === 'api_key' || (!tmdbMode && hasTmdbKey)
+              ? 'Personal Key'
+              : tmdbMode === 'custom_relay'
+                ? 'Custom Relay'
+                : tmdbMode === 'relay'
+                  ? 'Marquee Relay'
+                  : 'Skipped'
+          }}
         </div>
       </div>
       <div class="border border-border bg-bg rounded-ui p-3">

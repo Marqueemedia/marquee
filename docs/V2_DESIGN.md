@@ -35,7 +35,7 @@ marquee-domain ──▶ marquee-db ──────────────�
 | Crate | Allowed Internal Deps | Owns | Forbidden |
 | :--- | :--- | :--- | :--- |
 | **`marquee-domain`** | None | Typed `i64`/UUID IDs (`ids.rs`), `define_str_enum!` enums (`enums.rs`), 13 canonical `Permission`s & `AuthPolicy` (`permissions.rs`), release `parser/`, `quality/` scorer, `naming/` templates, `hygiene.rs`, `routing.rs`, `download_state.rs`, `requests.rs` | `sea-orm`, `sqlx`, `tokio`, `axum`, `reqwest` |
-| **`marquee-db`** | `marquee-domain` | `DbPools` (SQLite R/W split + Postgres), `ReadDb`, `PgLockExt` & `acquire_tx_advisory_lock_key`, SeaORM `entities/` (82 tables), dual-engine `migration/` (20 migrations) + `sqlite_rebuild.rs`, atomic `rollups.rs`, `pagination.rs` | Business policy, JSON `settings` parsing, `marquee-core` |
+| **`marquee-db`** | `marquee-domain` | `DbPools` (SQLite R/W split + Postgres), `ReadDb`, `PgLockExt` & `acquire_tx_advisory_lock_key`, SeaORM `entities/` (82 tables), dual-engine `migration/` (21 migrations) + `sqlite_rebuild.rs`, atomic `rollups.rs`, `pagination.rs` | Business policy, JSON `settings` parsing, `marquee-core` |
 | **`marquee-integrations`** | `marquee-domain` | Pooled SSRF-safe `http.rs`, `resilience.rs` (RPS/retry/circuit breaker/ETag), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, pluggable targets (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core entities, `openssl-sys`, `native-tls` |
 | **`marquee-core`** | `marquee-domain`, `marquee-db`, `marquee-integrations` | Single source of truth for business rules, transactions, `AppRuntime` (`runtime.rs`, zero `OnceLock` globals), `bootstrap.rs`, `ConfigStore`, `JobEngine`, `OutboxDispatcher`, Core Kernel services, and 4 1-way Sidecars | Direct `reqwest`, raw SQL dialect branches, sidecar imports in Core Kernel |
 | **`marquee-arr-v3`** | `marquee-domain`, `marquee-core` | Pure Radarr/Sonarr v3 DTO bridge delegating exclusively to `marquee-core` | Direct SeaORM queries, weaker RBAC than `/api/v1/*` |
@@ -55,7 +55,7 @@ Enforced statically in CI by [`crates/marquee-core/tests/sidecar_boundaries.rs`]
 ### 1-Way Sidecars (`marquee-core/src/{requests,invites,watchlist,import_lists}/`)
 - **`requests/`:** Media requests, season granularity, user/role quotas, auto-approval, and fulfillment reconciliation.
 - **`invites/`:** Encrypted invite codes, role/quota grants, and redemption through Core IAM contracts.
-- **`watchlist/`:** Personal watchlists, Plex Discover / MDBList sync, and auto-request triggers.
+- **`watchlist/`:** Personal watchlists, Plex Discover / MDBList / Trakt sync, and auto-request triggers.
 - **`import_lists/`:** Pluggable list sync (`ImportListProvider`), exclusions, and scheduled sync jobs.
 
 **Boundary Rules:**
@@ -68,7 +68,7 @@ Enforced statically in CI by [`crates/marquee-core/tests/sidecar_boundaries.rs`]
 
 - **Closed Permission Model (`marquee-domain/src/permissions.rs`):** 13 canonical permissions (`library.{view,manage,delete}`, `calendar.view`, `queue.{view,manage}`, `requests.{create,auto_approve,unlimited,manage}`, `system.{settings,users,audit}`) across 5 built-in roles (`Admin`, `Moderator`, `User`, `Requester`, `Viewer`) plus custom roles and per-user `grant`/`deny` overrides. System `Admin` always expands to all 13 permissions and cannot be stripped by `deny`.
 - **Zero-Escape Route Policy:** Every `/api/v1/*` and `/api/v3/*` route explicitly declares an `AuthPolicy` (`Public`, `SelfServiceRead`, `SelfServiceSession`, or required permission(s)), verified by `rbac_zero_escape_matrix.rs` and `arr_v3_ecosystem/`. `/api/v3/*` permissions are always at least as strict as `/api/v1/*`.
-- **Interactive Session Control Plane:** `AuthMethod::ApiKey` is unconditionally rejected on `/iam/*`, `/invites*`, `/security/*`, `/settings/auth*`, `/settings/general` security fields (`trusted_proxies`, `public_url`, `frame_ancestors`), `/system/backups/*/restore*`, and `/account/{plex,mdblist}*`.
+- **Interactive Session Control Plane:** `AuthMethod::ApiKey` is unconditionally rejected on `/iam/*`, `/invites*`, `/security/*`, `/settings/auth*`, `/settings/general` security fields (`trusted_proxies`, `public_url`, `frame_ancestors`), `/system/backups/*/restore*`, `/account/{plex,mdblist,trakt}*`, and `/import-lists/providers/trakt/oauth/*`.
 - **Live-DB Anti-Escalation & Lockout Safety:** Every role/user/invite/session/policy mutation reloads live actor permissions inside `write_tx` (`resolve_actor_permissions_tx` + `expand_role_permissions`), enforces `ensure_perms_subset`, requires `is_effective_admin()` for system `Admin` mutations, preserves `user_roles.source` (never clobbering IdP-synced roles), scopes federated identities by issuer/origin, keeps `user_identities` strictly login-only (`LOGIN_IDENTITY_PROVIDERS = ["oidc", "plex", "jellyfin", "forward_auth", "silo"]`), and counts only *usable* login methods for last-Admin protection.
 - **Session Revocation, Proxy Trust & CSRF:** `SessionStore::epoch()` prevents stale cache writes across concurrent revocations; SSE `/api/v1/events` filters by live permissions/scopes and terminates on revocation; `X-Forwarded-*` and Forward-Auth headers are honored **only** when TCP peer IP matches `TRUSTED_PROXIES`; cookie-authenticated mutations require `csrf_guard_middleware` (`X-Requested-With: Marquee` + `Origin`).
 
@@ -83,7 +83,7 @@ Every multi-provider integration follows **"Framework at the Top (`mod.rs`), One
 | Download Clients | `downloads/` | `DownloadClient` + `DownloadClientCapabilities` | `qbittorrent`, `sabnzbd`, `nzbget`, `transmission`, `deluge`, `rtorrent` (+ blackhole) |
 | Media Servers | `media_servers/` | `MediaServerClient` + `MediaServerCapabilities` | `plex/{mod,cloud,watchlist}`, `jellyfin` (Jellyfin/Emby), `silo` (native `/api/v2/`) |
 | Notifications | `notifications/` | `NotificationChannel` + `NotificationChannelCapabilities` | `discord`, `ntfy`, `gotify`, `pushover`, `telegram`, `webhook` |
-| Import Lists | `lists/` | `ImportListProvider` + `ImportListCapabilities` | `mdblist` |
+| Import Lists | `lists/` | `ImportListProvider` + `ImportListCapabilities` | `mdblist`, `trakt` |
 | Auth Providers | `auth_providers/` | OIDC discovery/JWKS/token exchange | `oidc` (plus media-server auth in `media_servers/`) |
 
 All outbound HTTP in `marquee-integrations` shares `HttpClientFactory::get_or_build_no_redirects(...)`, `reject_cloud_metadata_url` + `MetadataSafeDnsResolver` SSRF protection, `HttpResilience` (rate limits, `Retry-After`, circuit breakers, persistent ETag `304`), response body size caps (`read_limited_json`/`read_limited_text`), and mandatory secret/URL redaction. Orchestrators in `marquee-core` branch only on `*Capabilities`, never on concrete provider quirks, and `marquee-core` has **zero** `reqwest` dependency (enforced by CI).
@@ -98,7 +98,7 @@ All outbound HTTP in `marquee-integrations` shares `HttpClientFactory::get_or_bu
 - **Dialect Encapsulation:** Row locks and transaction-scoped advisory locks are confined to `marquee-db` (`PgLockExt::lock_exclusive_if_pg`, `acquire_tx_advisory_lock_key`). SQLite `CHECK` widening uses `migration/sqlite_rebuild.rs` and must recreate every index, unique index, and FK.
 - **ID & Enum Conventions:** Monotonic `BIGINT` (`i64`) PKs everywhere in catalog/library/acquisition/job tables (serialized as strings in `/api/v1/*` and integers in `/api/v3/*`); opaque UUIDs for `users` (UUIDv7) and `sessions` (UUIDv4); `VARCHAR` + SQL `CHECK` constraints (zero Postgres-only `CREATE TYPE`); UTC `TIMESTAMPTZ`.
 
-### Schema Overview by Domain (82 Tables, Migrations `m0001`–`m0020`)
+### Schema Overview by Domain (82 Tables, Migrations `m0001`–`m0021`)
 - **Identity, RBAC & Config (11):** `users`, `roles`, `role_permissions`, `user_roles`, `user_permission_overrides`, `user_identities`, `sessions`, `api_keys`, `user_calendar_tokens`, `settings`, `audit_logs`.
 - **Canonical Media Catalog (15):** `collections`, `collection_parts`, `media_items`, `movie_details`, `series_details`, `media_external_ids`, `media_aliases`, `genres`, `media_item_genres`, `seasons`, `episodes`, `people`, `media_item_credits`, `media_ratings`, `anime_id_mappings`.
 - **Libraries, Targets, Routing & Files (12):** `libraries`, `root_folders`, `virtual_libraries`, `library_routing_rules`, `library_routing_rule_genres`, `library_routing_rule_profiles`, `library_routing_rule_tags`, `version_targets` (with atomic rollup columns), `version_target_episodes`, `media_files`, `media_file_episodes`, `import_exclusions`.
@@ -116,7 +116,7 @@ All outbound HTTP in `marquee-integrations` shares `HttpClientFactory::get_or_bu
 
 ## 7. Persistent Jobs, Transactional Outbox & Acquisition Flow
 
-- **Unified `JobSpec` Registry (`marquee-core/src/jobs/spec.rs`):** All **29** job kinds (20 scheduled + 9 on-demand) are defined in a single `ALL_JOB_SPECS` table (kind, queue class `disk_io | external_api | fast`, priority, dedup policy, default interval, RBAC visibility), driving `bootstrap.rs`, `JobEngine`, `/api/v1/jobs`, and Arr `/api/v3/command/{id}`.
+- **Unified `JobSpec` Registry (`marquee-core/src/jobs/spec.rs`):** All **30** job kinds (21 scheduled + 9 on-demand) are defined in a single `ALL_JOB_SPECS` table (kind, queue class `disk_io | external_api | fast`, priority, dedup policy, default interval, RBAC visibility), driving `bootstrap.rs`, `JobEngine`, `/api/v1/jobs`, and Arr `/api/v3/command/{id}`.
 - **Crash-Safe Execution & Graceful Drain:** Jobs use DB leases (`leased_until`), partial unique active-dedup indexes, cooperative `CancellationToken` drain (distinguishing shutdown requeue from user cancellation), and mandatory `redact_secrets_in_text()` on persisted error strings.
 - **Transactional Outbox (`outbox_events`):** Post-commit side effects (media server refreshes with folder debouncing, notification channels, Cross-Seed webhooks) are inserted inside the domain write transaction and delivered asynchronously by `OutboxDispatcher` with exponential backoff and dead-letter surfacing.
 - **Atomic Acquisition & Rollups:** Every grab (interactive, RSS, sweep, delayed, Arr v3) flows through `AcquisitionService::grab_release()`, claiming `active_download_claims` atomically before submission. File imports, deletions, and rematches update `version_targets` and `version_target_episodes` rollups atomically inside the same write transaction via `marquee_db::rollups::recompute_target_rollups`.

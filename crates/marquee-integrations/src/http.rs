@@ -568,11 +568,14 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         "x-emby-token:",
         "x-gotify-key:",
         "x-marquee-signature-256:",
+        "trakt-api-key:",
         "marquee_v2_session=",
         "apikey=",
         "api_key=",
         "passkey=",
         "client_secret=",
+        "refresh_token=",
+        "access_token=",
         "password=",
     ];
 
@@ -838,6 +841,8 @@ pub struct HttpClientFactory {
     cached_insecure_no_redirects: Option<Client>,
     proxy_clients: Cache<(bool, bool, String), Client>,
     session_cache: Cache<String, String>,
+    long_session_cache: Cache<String, String>,
+    long_session_locks: Cache<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl Default for HttpClientFactory {
@@ -886,6 +891,14 @@ impl HttpClientFactory {
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(20 * 60))
                 .build(),
+            long_session_cache: Cache::builder()
+                .max_capacity(64)
+                .time_to_live(Duration::from_secs(24 * 3600))
+                .build(),
+            long_session_locks: Cache::builder()
+                .max_capacity(64)
+                .time_to_idle(Duration::from_secs(3600))
+                .build(),
         };
         factory.cached_default_redirects = factory.build_fresh(false, None, true).ok();
         factory.cached_default_no_redirects = factory.build_fresh(false, None, false).ok();
@@ -919,6 +932,47 @@ impl HttpClientFactory {
     pub async fn cached_session_invalidate_if_matches(&self, key: &str, expected: &str) -> bool {
         let res = self
             .session_cache
+            .entry_by_ref(key)
+            .and_compute_with(|maybe_entry| {
+                ready(match maybe_entry {
+                    Some(entry) if entry.value() == expected => Op::Remove,
+                    _ => Op::Nop,
+                })
+            })
+            .await;
+        matches!(res, CompResult::Removed(_))
+    }
+
+    pub async fn cached_long_session_get(&self, key: &str) -> Option<String> {
+        self.long_session_cache.get(key).await
+    }
+
+    pub async fn cached_long_session_put(&self, key: String, value: String) {
+        self.long_session_cache.insert(key, value).await;
+    }
+
+    pub async fn cached_long_session_invalidate(&self, key: &str) {
+        self.long_session_cache.invalidate(key).await;
+    }
+
+    /// Returns a shared per-key single-flight mutex owned by this `HttpClientFactory` so
+    /// concurrent short-lived clients (e.g. `SettingsService::tvdb_client()`) coalesce logins.
+    pub async fn long_session_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.long_session_locks
+            .get_with(key.to_string(), async {
+                Arc::new(tokio::sync::Mutex::new(()))
+            })
+            .await
+    }
+
+    /// Atomically invalidate a long-TTL cached token (e.g. TVDB v4 JWT) only if it matches `expected`.
+    pub async fn cached_long_session_invalidate_if_matches(
+        &self,
+        key: &str,
+        expected: &str,
+    ) -> bool {
+        let res = self
+            .long_session_cache
             .entry_by_ref(key)
             .and_compute_with(|maybe_entry| {
                 ready(match maybe_entry {

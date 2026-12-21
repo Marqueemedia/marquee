@@ -385,6 +385,7 @@ async fn catalog_audit_rematch_collection_unlink_and_job_handlers() {
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .unwrap();
@@ -745,6 +746,7 @@ async fn rematch_merge_if_exists_moves_targets_files_and_populates_lookup_local_
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .unwrap();

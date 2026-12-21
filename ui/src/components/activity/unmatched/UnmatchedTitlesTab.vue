@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Activity tab for resolving unmatched scanned library titles via TVDB/TMDB lookup and rematch.
+ *
+ * Supports matching or merging Movies by TMDB ID and Series/Anime by TVDB ID or TMDB ID.
+ */
 import { ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Film, Link2, Loader2, Search, Tv } from 'lucide-vue-next';
@@ -37,6 +42,23 @@ function isOtherLibraryItem(item: UnmatchedItemResponse, hit: MediaLookupResult)
   );
 }
 
+function canMatchHit(item: UnmatchedItemResponse, hit: MediaLookupResult): boolean {
+  return item.media_type !== 'movie' ? Boolean(hit.tvdb_id || hit.tmdb_id) : Boolean(hit.tmdb_id);
+}
+
+function hitMatchKey(item: UnmatchedItemResponse, hit: MediaLookupResult): string {
+  if (item.media_type !== 'movie' && hit.tvdb_id) return `tvdb:${hit.tvdb_id}`;
+  if (hit.tmdb_id) return `tmdb:${hit.tmdb_id}`;
+  return `title:${hit.title}`;
+}
+
+function hitIdLabel(item: UnmatchedItemResponse, hit: MediaLookupResult): string {
+  const parts: string[] = [];
+  if (item.media_type !== 'movie' && hit.tvdb_id) parts.push(`TVDB #${hit.tvdb_id}`);
+  if (hit.tmdb_id) parts.push(`TMDB #${hit.tmdb_id}`);
+  return parts.join(' · ') || 'External Match';
+}
+
 function toggleExpandItem(item: UnmatchedItemResponse): void {
   const id = String(item.id);
   confirmMerge.value = null;
@@ -67,11 +89,11 @@ async function searchTmdbForItem(item: UnmatchedItemResponse): Promise<void> {
     if (seq !== searchSeq) return;
     searchResults.value = {
       ...searchResults.value,
-      [id]: hits.filter((h) => Boolean(h.tmdb_id)),
+      [id]: hits.filter((h) => canMatchHit(item, h)),
     };
   } catch (err) {
     if (seq !== searchSeq) return;
-    emit('error', err instanceof ApiClientError ? err.message : 'TMDB lookup failed.');
+    emit('error', err instanceof ApiClientError ? err.message : 'Metadata lookup failed.');
   } finally {
     if (seq === searchSeq) {
       searchingId.value = null;
@@ -80,7 +102,7 @@ async function searchTmdbForItem(item: UnmatchedItemResponse): Promise<void> {
 }
 
 function requestMatchOrMerge(item: UnmatchedItemResponse, hit: MediaLookupResult): void {
-  if (!hit.tmdb_id) return;
+  if (!canMatchHit(item, hit)) return;
   if (isOtherLibraryItem(item, hit)) {
     confirmMerge.value = { itemId: String(item.id), hit };
     return;
@@ -93,13 +115,16 @@ async function applyMatch(
   hit: MediaLookupResult,
   mergeIfExists: boolean,
 ): Promise<void> {
-  if (!hit.tmdb_id) return;
+  if (!canMatchHit(item, hit)) return;
   const id = String(item.id);
-  matchingId.value = `${id}:${hit.tmdb_id}`;
+  const key = hitMatchKey(item, hit);
+  const label = hitIdLabel(item, hit);
+  matchingId.value = `${id}:${key}`;
   emit('error', '');
   try {
     await rematchMediaItem(id, {
-      tmdb_id: hit.tmdb_id,
+      ...(hit.tmdb_id ? { tmdb_id: hit.tmdb_id } : {}),
+      ...(item.media_type !== 'movie' && hit.tvdb_id ? { tvdb_id: hit.tvdb_id } : {}),
       ...(mergeIfExists ? { merge_if_exists: true } : {}),
     });
     confirmMerge.value = null;
@@ -107,8 +132,8 @@ async function applyMatch(
     emit(
       'matched',
       mergeIfExists
-        ? `Merged "${item.title}" into "${hit.title}" (TMDB #${hit.tmdb_id}) as a new version.`
-        : `Matched "${item.title}" to "${hit.title}" (TMDB #${hit.tmdb_id}).`,
+        ? `Merged "${item.title}" into "${hit.title}" (${label}) as a new version.`
+        : `Matched "${item.title}" to "${hit.title}" (${label}).`,
     );
   } catch (err) {
     emit('error', err instanceof ApiClientError ? err.message : 'Failed to match title.');
@@ -124,7 +149,7 @@ async function applyMatch(
       v-if="!loading && items.length === 0"
       class="border border-dashed border-border rounded-ui py-12 text-center text-sm text-muted"
     >
-      All scanned titles are matched to TMDB.
+      All scanned titles are matched.
     </div>
     <div v-else class="divide-y divide-border border border-border rounded-ui bg-card">
       <div v-for="item in items" :key="String(item.id)" class="p-3.5 space-y-3">
@@ -151,7 +176,7 @@ async function applyMatch(
             @click="toggleExpandItem(item)"
           >
             <Link2 class="h-3.5 w-3.5" />
-            <span>{{ expandedItemId === String(item.id) ? 'Close Match' : 'Match TMDB' }}</span>
+            <span>{{ expandedItemId === String(item.id) ? 'Close Match' : 'Match Title' }}</span>
           </button>
         </div>
 
@@ -163,9 +188,13 @@ async function applyMatch(
             <input
               v-model="searchQueries[String(item.id)]"
               type="search"
-              aria-label="Search TMDB title or external ID"
+              aria-label="Search title or external ID"
               class="field text-base sm:text-sm flex-1"
-              placeholder="Search TMDB title or paste tmdb:12345 / tt1234567…"
+              :placeholder="
+                item.media_type !== 'movie'
+                  ? 'Search title or paste tvdb:81189 / tmdb:1396 / tt0903747…'
+                  : 'Search TMDB title or paste tmdb:12345 / tt1234567…'
+              "
             />
             <button type="submit" class="btn btn-sm" :disabled="searchingId === String(item.id)">
               <Loader2 v-if="searchingId === String(item.id)" class="h-3.5 w-3.5 animate-spin" />
@@ -184,10 +213,10 @@ async function applyMatch(
               <span v-if="confirmMerge.hit.year" class="font-mono text-muted">
                 ({{ confirmMerge.hit.year }})
               </span>
-              (TMDB #{{ confirmMerge.hit.tmdb_id }})?
+              ({{ hitIdLabel(item, confirmMerge.hit) }})?
             </div>
             <p class="text-muted">
-              Another media item in your library already uses this TMDB ID. Confirming will attach this
+              Another media item in your library already uses this ID. Confirming will attach this
               item's folder(s) and files as a version on the existing title and remove this unmatched entry.
             </p>
             <div class="flex flex-wrap items-center justify-end gap-2">
@@ -213,7 +242,7 @@ async function applyMatch(
                 @click="applyMatch(item, confirmMerge.hit, true)"
               >
                 <Loader2
-                  v-if="matchingId === `${item.id}:${confirmMerge.hit.tmdb_id}`"
+                  v-if="matchingId === `${item.id}:${hitMatchKey(item, confirmMerge.hit)}`"
                   class="h-3.5 w-3.5 animate-spin"
                 />
                 <span>Confirm Merge</span>
@@ -222,12 +251,12 @@ async function applyMatch(
           </div>
 
           <div v-if="(searchResults[String(item.id)] ?? []).length === 0 && searchingId !== String(item.id)" class="text-xs font-mono text-muted">
-            No TMDB results yet. Try refining the title.
+            No matching results yet. Try refining the title.
           </div>
           <div v-else class="divide-y divide-border border border-border rounded-ui bg-card max-h-64 overflow-y-auto">
             <div
               v-for="hit in searchResults[String(item.id)] ?? []"
-              :key="`${hit.tmdb_id}-${hit.title}`"
+              :key="`${hit.tvdb_id ?? ''}-${hit.tmdb_id ?? ''}-${hit.title}`"
               class="p-2.5 flex items-center justify-between gap-3 text-xs"
             >
               <div class="flex items-center gap-2.5 min-w-0">
@@ -244,7 +273,7 @@ async function applyMatch(
                   <div class="font-semibold text-fg truncate">
                     {{ hit.title }} <span v-if="hit.year" class="font-mono text-muted">({{ hit.year }})</span>
                   </div>
-                  <div v-if="hit.tmdb_id" class="font-mono text-[10px] text-muted">TMDB #{{ hit.tmdb_id }}</div>
+                  <div class="font-mono text-[10px] text-muted">{{ hitIdLabel(item, hit) }}</div>
                   <div v-if="hit.overview" class="text-[11px] text-muted line-clamp-2">{{ hit.overview }}</div>
                 </div>
               </div>
@@ -253,18 +282,18 @@ async function applyMatch(
                   v-if="hit.local_media_item_id"
                   :to="`/media/${hit.local_media_item_id}`"
                   class="px-2 py-1 font-mono text-[10px] uppercase border border-border bg-obi text-muted hover:text-fg rounded-chip shrink-0"
-                  title="View existing library item with this TMDB ID"
+                  title="View existing library item"
                 >
                   In Library
                 </RouterLink>
                 <button
                   type="button"
                   class="btn btn-sm btn-primary shrink-0"
-                  :disabled="!hit.tmdb_id || matchingId !== null"
+                  :disabled="!canMatchHit(item, hit) || matchingId !== null"
                   title="Merge this item's files as a version on the existing library item"
                   @click="requestMatchOrMerge(item, hit)"
                 >
-                  <Loader2 v-if="matchingId === `${item.id}:${hit.tmdb_id}`" class="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 v-if="matchingId === `${item.id}:${hitMatchKey(item, hit)}`" class="h-3.5 w-3.5 animate-spin" />
                   <span>Merge</span>
                 </button>
               </div>
@@ -272,10 +301,10 @@ async function applyMatch(
                 v-else
                 type="button"
                 class="btn btn-sm btn-primary shrink-0"
-                :disabled="!hit.tmdb_id || matchingId !== null"
+                :disabled="!canMatchHit(item, hit) || matchingId !== null"
                 @click="requestMatchOrMerge(item, hit)"
               >
-                <Loader2 v-if="matchingId === `${item.id}:${hit.tmdb_id}`" class="h-3.5 w-3.5 animate-spin" />
+                <Loader2 v-if="matchingId === `${item.id}:${hitMatchKey(item, hit)}`" class="h-3.5 w-3.5 animate-spin" />
                 <span>Select</span>
               </button>
             </div>

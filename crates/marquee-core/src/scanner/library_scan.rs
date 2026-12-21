@@ -20,7 +20,7 @@ use marquee_domain::{
     EpisodeOrdering, ExternalIdProvider, LibraryId, MediaItemId, MediaType, MinimumAvailability,
     MonitorPreset, QualityProfileId, RootFolderId, ScanLabelMode, ScanProfileMode, VersionTargetId,
 };
-use marquee_integrations::metadata::TmdbClient;
+use marquee_integrations::metadata::{TmdbClient, TvdbClient};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio_util::sync::CancellationToken;
 
@@ -29,10 +29,11 @@ use crate::jobs::JobContext;
 use crate::media_fs::{load_media_management_config, resolve_target_dir};
 
 use super::discovery::{
-    discover_unmatched_files, extract_embedded_tmdb_id, group_discovered_candidates,
+    discover_unmatched_files, extract_embedded_tmdb_id, extract_embedded_tvdb_id,
+    group_discovered_candidates,
 };
 use super::scan_indexing::{merge_target_scan_report, parse_candidate_hints};
-use super::tmdb_match::search_tmdb_id;
+use super::tmdb_match::{search_tmdb_id, search_tvdb_id};
 use super::types::{DiscoveredCandidate, LibraryScanReport, ScanOptions};
 use super::{MAX_UNMATCHED_FILES, SCAN_DB_BATCH_CHUNK, ScannerService};
 
@@ -61,6 +62,7 @@ pub(super) struct CandidateHints {
     pub(super) fallback_title: String,
     pub(super) fallback_year: Option<i32>,
     pub(super) embedded_tmdb_id: Option<i32>,
+    pub(super) embedded_tvdb_id: Option<i32>,
     pub(super) effective_edition: Option<String>,
     pub(super) effective_resolution: Option<String>,
 }
@@ -90,6 +92,11 @@ impl ScannerService {
         let ctx = self.load_library_scan_context(library_id).await?;
         let cfg = load_media_management_config(&self.config_store).await?;
         let tmdb_client = self.settings.tmdb_client().await.ok();
+        let tvdb_client = if ctx.media_type != MediaType::Movie {
+            self.settings.tvdb_client().await.ok()
+        } else {
+            None
+        };
 
         let mut report = LibraryScanReport {
             library_id: LibraryId::new(ctx.library.id),
@@ -148,6 +155,7 @@ impl ScannerService {
             existing_targets = ctx.targets.len(),
             new_candidates = discovered_candidates.len(),
             tmdb_configured = tmdb_client.is_some(),
+            tvdb_configured = tvdb_client.is_some(),
             "starting library scan"
         );
 
@@ -171,11 +179,13 @@ impl ScannerService {
         } else {
             HashSet::new()
         };
-        let tmdb_matched_items = if tmdb_client.is_some() && !ctx.targets.is_empty() {
-            self.load_tmdb_matched_item_ids(&ctx.targets).await
-        } else {
-            HashSet::new()
-        };
+        let matched_items =
+            if (tmdb_client.is_some() || tvdb_client.is_some()) && !ctx.targets.is_empty() {
+                self.load_matched_item_ids(&ctx.targets, ctx.media_type)
+                    .await
+            } else {
+                HashSet::new()
+            };
         let mut attempted_rematch_items: HashSet<i64> = HashSet::new();
 
         for target in &ctx.targets {
@@ -200,13 +210,14 @@ impl ScannerService {
                     )
                     .await;
             }
-            if let Some(ref client) = tmdb_client {
+            if tmdb_client.is_some() || tvdb_client.is_some() {
                 self.maybe_rematch_existing_target(
                     target,
                     ctx.media_type,
-                    client,
+                    tmdb_client.as_ref(),
+                    tvdb_client.as_ref(),
                     &ctx.excluded_tmdb_ids,
-                    &tmdb_matched_items,
+                    &matched_items,
                     &mut attempted_rematch_items,
                     &mut report,
                 )
@@ -279,6 +290,7 @@ impl ScannerService {
                 candidate,
                 hints,
                 tmdb_client.as_ref(),
+                tvdb_client.as_ref(),
                 opts,
                 &cancel,
                 &mut report,
@@ -526,13 +538,25 @@ impl ScannerService {
         Ok(prune_disabled_roots)
     }
 
-    async fn load_tmdb_matched_item_ids(&self, targets: &[version_targets::Model]) -> HashSet<i64> {
+    async fn load_matched_item_ids(
+        &self,
+        targets: &[version_targets::Model],
+        media_type: MediaType,
+    ) -> HashSet<i64> {
         let item_ids: Vec<i64> = targets
             .iter()
             .map(|t| t.media_item_id)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        let providers: Vec<&str> = if media_type == MediaType::Movie {
+            vec![ExternalIdProvider::TmdbMovie.as_str()]
+        } else {
+            vec![
+                ExternalIdProvider::TmdbTv.as_str(),
+                ExternalIdProvider::Tvdb.as_str(),
+            ]
+        };
         let conn = self.db.read().conn();
         let mut matched = HashSet::new();
         for chunk in item_ids.chunks(500) {
@@ -540,10 +564,7 @@ impl ScannerService {
                 .select_only()
                 .column(media_external_ids::Column::MediaItemId)
                 .filter(media_external_ids::Column::MediaItemId.is_in(chunk.to_vec()))
-                .filter(media_external_ids::Column::Provider.is_in([
-                    ExternalIdProvider::TmdbMovie.as_str(),
-                    ExternalIdProvider::TmdbTv.as_str(),
-                ]))
+                .filter(media_external_ids::Column::Provider.is_in(providers.clone()))
                 .into_tuple::<i64>()
                 .all(conn)
                 .await
@@ -559,13 +580,14 @@ impl ScannerService {
         &self,
         target: &version_targets::Model,
         media_type: MediaType,
-        client: &TmdbClient,
+        tmdb_client: Option<&TmdbClient>,
+        tvdb_client: Option<&TvdbClient>,
         excluded_tmdb_ids: &HashSet<i32>,
-        tmdb_matched_items: &HashSet<i64>,
+        matched_items: &HashSet<i64>,
         attempted_rematch_items: &mut HashSet<i64>,
         report: &mut LibraryScanReport,
     ) {
-        if tmdb_matched_items.contains(&target.media_item_id)
+        if matched_items.contains(&target.media_item_id)
             || !attempted_rematch_items.insert(target.media_item_id)
         {
             return;
@@ -595,10 +617,61 @@ impl ScannerService {
         let year_hint = parsed
             .year
             .or_else(|| parent_parsed.as_ref().and_then(|p| p.year));
-        let embedded_id = extract_embedded_tmdb_id(leaf_name)
+        let embedded_tvdb = extract_embedded_tvdb_id(leaf_name)
+            .or_else(|| parent_name.and_then(extract_embedded_tvdb_id));
+        let embedded_tmdb = extract_embedded_tmdb_id(leaf_name)
             .or_else(|| parent_name.and_then(extract_embedded_tmdb_id));
+
+        // Prefer TVDB for Series/Anime when configured (unless an explicit `{tmdb-...}` folder tag
+        // was provided without `{tvdb-...}`). Use the non-rescan rematch variant because this
+        // scanner is already scanning the target inline.
+        let skip_fuzzy_tvdb = embedded_tvdb.is_none() && embedded_tmdb.is_some();
+        if !skip_fuzzy_tvdb
+            && media_type != MediaType::Movie
+            && let Some(tvdb) = tvdb_client
+            && let Some(tvdb_id) =
+                search_tvdb_id(tvdb, title_hint, year_hint, embedded_tvdb).await
+        {
+            match self
+                .catalog
+                .rematch_media_item_by_external_id_without_rescan(
+                    MediaItemId::new(target.media_item_id),
+                    None,
+                    Some(tvdb_id),
+                    true,
+                    Some(&self.quality),
+                    &self.settings,
+                )
+                .await
+            {
+                Ok(updated) => {
+                    report.tmdb_matched += 1;
+                    tracing::info!(
+                        media_item_id = %updated.id,
+                        original_media_item_id = target.media_item_id,
+                        merged = updated.id.as_i64() != target.media_item_id,
+                        tvdb_id,
+                        folder = %target.folder_path,
+                        "auto-matched previously unmatched series via TVDB"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        media_item_id = target.media_item_id,
+                        tvdb_id,
+                        error = %marquee_integrations::http::redact_secrets_in_text(&err.to_string()),
+                        "skipping TVDB auto-rematch for existing item"
+                    );
+                }
+            }
+        }
+
+        let Some(client) = tmdb_client else {
+            return;
+        };
         let matched_tid =
-            search_tmdb_id(client, media_type, title_hint, year_hint, embedded_id).await;
+            search_tmdb_id(client, media_type, title_hint, year_hint, embedded_tmdb).await;
 
         if let Some(tid) = matched_tid
             && !excluded_tmdb_ids.contains(&tid)

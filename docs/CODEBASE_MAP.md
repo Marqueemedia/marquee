@@ -38,8 +38,8 @@ Enforced by [`crates/marquee-core/tests/sidecar_boundaries.rs`](../crates/marque
 ### Strictly 1-Way Sidecars (Never touch Core IAM/Auth/Settings tables directly)
 - `requests/` — User media requests, quotas, auto-approval, fulfillment orchestration.
 - `invites/` — Encrypted invite codes, role/quota grants, redemption via Core IAM contracts.
-- `watchlist/` — User watchlists, Plex Discover sync, auto-request triggers.
-- `import_lists/` — MDBList / pluggable list sync jobs & exclusions.
+- `watchlist/` — User watchlists, Plex Discover / MDBList / Trakt sync, auto-request triggers.
+- `import_lists/` — MDBList / Trakt / pluggable list sync jobs, OAuth grants & exclusions.
 
 ---
 
@@ -52,9 +52,9 @@ Each multi-provider directory keeps its trait, declarative `*Capabilities`, shar
 | Download Clients | `downloads/` | `qbittorrent.rs`, `sabnzbd.rs`, `nzbget.rs`, `transmission.rs`, `deluge.rs`, `rtorrent.rs` |
 | Media Servers | `media_servers/` | `plex/{mod,cloud,watchlist}.rs`, `jellyfin.rs`, `silo.rs` |
 | Notifications | `notifications/` | `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs` |
-| Import Lists | `lists/` | `mdblist.rs` |
+| Import Lists | `lists/` | `mdblist.rs`, `trakt.rs` |
 | Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
-| Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/`, `tvdb.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
+| Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/`, `tvdb/{mod,dto,lang}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `trakt.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
 
 Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) for official docs and **Never Use** rules.
 

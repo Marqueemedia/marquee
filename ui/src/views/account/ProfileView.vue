@@ -3,7 +3,7 @@
  * Signed-in user profile and self-service security view (`/account/profile`).
  *
  * Uses `useAuthStore` and `/api/v1/security/*` APIs to orchestrate password changes, active
- * session management, personal API keys, and Plex/MDBList watchlist account links.
+ * session management, personal API keys, and Plex/MDBList/Trakt watchlist account links.
  * Accessible to any authenticated user; session/API-key/watchlist mutations require a cookie session.
  */
 import { computed, onMounted, ref } from 'vue';
@@ -14,6 +14,7 @@ import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
 import PlexWatchlistAccountCard from '@/components/account/PlexWatchlistAccountCard.vue';
 import MdbListWatchlistAccountCard from '@/components/account/MdbListWatchlistAccountCard.vue';
+import TraktWatchlistAccountCard from '@/components/account/TraktWatchlistAccountCard.vue';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import {
   deleteApiKey,
@@ -231,6 +232,12 @@ onMounted(() => {
     />
 
     <MdbListWatchlistAccountCard
+      v-if="canManageWatchlistLinks"
+      @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
+      @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
+    />
+
+    <TraktWatchlistAccountCard
       v-if="canManageWatchlistLinks"
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"

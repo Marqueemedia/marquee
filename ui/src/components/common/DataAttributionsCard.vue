@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Data source & attribution card rendered in metadata settings and system info views.
+ *
+ * Displays required third-party attributions for TheTVDB, TMDB, TVmaze, IMDb, MDBList, and Trakt
+ * with optional open-source license notes when `showLicense` is enabled.
+ */
 import { ExternalLink } from 'lucide-vue-next';
 
 withDefaults(
@@ -68,6 +74,24 @@ withDefaults(
             class="text-fg underline decoration-border hover:decoration-fg"
           >TMDB</a>
           API but is not endorsed or certified by TMDB.
+        </p>
+      </div>
+
+      <!-- TheTVDB (Required Attribution) -->
+      <div class="pb-3 border-b border-border space-y-1">
+        <div class="font-mono text-[11px] font-semibold text-fg">TheTVDB</div>
+        <p class="leading-relaxed">
+          TV series and anime metadata, episode schedules, and artwork provided by
+          <a
+            href="https://thetvdb.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-fg underline decoration-border hover:decoration-fg inline-flex items-center gap-0.5"
+          >
+            <span>TheTVDB.com</span>
+            <ExternalLink class="h-2.5 w-2.5" />
+          </a>
+          (TheTVDB v4 API).
         </p>
       </div>
 

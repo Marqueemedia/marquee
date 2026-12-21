@@ -4,6 +4,7 @@ pub mod anime;
 pub mod imdb;
 pub mod mdblist;
 pub mod tmdb;
+pub mod trakt;
 pub mod tvmaze;
 pub mod tvdb;
 
@@ -35,8 +36,17 @@ pub use tmdb::{
     TmdbPersonCreditEntry, TmdbPersonDetails, TmdbPersonSearchResult, TmdbPreferences,
     TmdbSearchResult, TmdbSeasonSummary, TmdbTestOutcome, TmdbTvDetails, episode_group_type_label,
 };
+pub use trakt::{
+    DEFAULT_TRAKT_BASE_URL, ParsedTraktListTarget, TraktApiError, TraktApiErrorKind,
+    TraktChartType, TraktClient, TraktDeviceCode, TraktDevicePollResult, TraktItem, TraktItemsPage,
+    TraktLastActivities, TraktListSummary, TraktMediaKind, TraktOAuthToken, TraktPeriod,
+    TraktQueryFilters, TraktTestOutcome, TraktUserFeed, TraktUserProfile, parse_trakt_list_url,
+    validate_trakt_slug_segment,
+};
 pub use tvdb::{
-    DEFAULT_TVDB_BASE_URL, TvdbClient, TvdbEpisode, TvdbSeriesExtended, TvdbTestOutcome,
+    DEFAULT_TVDB_BASE_URL, TVDB_ARTWORK_BASE, TvdbClient, TvdbEpisode, TvdbPreferences,
+    TvdbSearchResult, TvdbSeasonSummary, TvdbSeriesExtended, TvdbTestOutcome, TvdbUpdateRecord,
+    bcp47_to_tvdb_lang, iso2_to_tvdb_country,
 };
 pub use tvmaze::{
     DEFAULT_TVMAZE_BASE_URL, TvMazeClient, TvMazeEpisodeAir, TvMazeShowMeta,
@@ -51,6 +61,7 @@ fn metadata_provider_rps(provider_label: &str) -> u32 {
         "thexem" => 5,
         "fribb" => 5,
         "mdblist" => 1,
+        "trakt" => 2,
         _ => 10,
     }
 }

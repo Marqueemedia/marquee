@@ -1,9 +1,10 @@
-//! Catalog metadata enrichment helpers (IMDb ratings, aliases, credits, and anime mapping sync).
+//! Series episode ordering, TVDB/TMDB season builders, TVMaze air-time, and Anime/XEM enrichment helpers.
 //!
-//! Owns `apply_imdb_ratings`, `list_imdb_rating_targets`, alias/credit sync helpers, and
-//! external-ID upsert utilities shared across movie and series refresh paths. Does *not* own
-//! full media item refresh orchestration (`refresh::mod`).
-//! Invariant: `apply_imdb_ratings` batches lookups via `select_only` + `is_in` and updates only changed rows.
+//! Owns `resolve_tvdb_lang`, `fetch_tvdb_seasons_from_extended`, `fetch_series_seasons_by_ordering`,
+//! TVMaze schedule/broadcast enrichment, and AniList/Fribb/TheXEM anime episode correlation helpers.
+//! Does *not* own full media item refresh orchestration (`refresh::mod`) or IMDb ratings (`sync_jobs`).
+//! Invariant: all external HTTP calls run outside DB write transactions; cross-provider fallbacks
+//! return `full_sync_succeeded = false` to prevent destructive episode pruning.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -11,8 +12,8 @@ use chrono::Utc;
 use futures::future::join_all;
 use marquee_domain::{EpisodeOrdering, MediaItemId};
 use marquee_integrations::metadata::{
-    AnimeCourContext, TmdbClient, TmdbSeasonSummary, TmdbTvDetails, XemEpisodeMapping,
-    collect_unique_aliases,
+    AnimeCourContext, TmdbClient, TmdbSeasonSummary, TmdbTvDetails, TvdbClient, TvdbSeriesExtended,
+    XemEpisodeMapping, bcp47_to_tvdb_lang, collect_unique_aliases,
 };
 
 use crate::catalog::types::{
@@ -79,6 +80,80 @@ pub(super) async fn fetch_tmdb_aired_seasons(
     Ok(seasons_input)
 }
 
+/// Resolves the TVDB 3-letter language code from `MetadataSettings`, honoring `prefer_english_titles`.
+pub(super) fn resolve_tvdb_lang(meta_settings: Option<&MetadataSettings>) -> Option<&'static str> {
+    let Some(m) = meta_settings else {
+        return Some("eng");
+    };
+    if let Some(code) = bcp47_to_tvdb_lang(&m.language) {
+        return Some(code);
+    }
+    m.prefer_english_titles.then_some("eng")
+}
+
+/// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`) and
+/// groups them into `UpsertSeasonInput` using TVDB's own season metadata (names & posters).
+pub(super) async fn fetch_tvdb_seasons_from_extended(
+    tvdb: &TvdbClient,
+    tvdb_id: i32,
+    ext: &TvdbSeriesExtended,
+    season_type: &str,
+    meta_settings: Option<&MetadataSettings>,
+) -> Result<Vec<UpsertSeasonInput>, CoreError> {
+    let lang = resolve_tvdb_lang(meta_settings);
+    let mut tvdb_eps = tvdb
+        .series_episodes_in_language(tvdb_id, season_type, lang)
+        .await
+        .map_err(|e| CoreError::External(format!("TVDB episodes fetch failed: {e}")))?;
+    if tvdb_eps.is_empty() && season_type != "default" {
+        tvdb_eps = tvdb
+            .series_episodes_in_language(tvdb_id, "default", lang)
+            .await
+            .map_err(|e| CoreError::External(format!("TVDB default episodes fetch failed: {e}")))?;
+    }
+
+    let season_meta_by_num: HashMap<i32, &_> = ext
+        .seasons
+        .iter()
+        .map(|s| (s.season_number, s))
+        .collect();
+    let mut grouped: BTreeMap<i32, Vec<UpsertEpisodeInput>> = BTreeMap::new();
+    for ep in tvdb_eps {
+        grouped
+            .entry(ep.season_number)
+            .or_default()
+            .push(UpsertEpisodeInput {
+                episode_number: ep.episode_number,
+                absolute_number: ep.absolute_number,
+                scene_season_number: None,
+                scene_episode_number: None,
+                scene_absolute_number: None,
+                title: ep.title,
+                overview: ep.overview,
+                air_date: ep.air_date,
+                air_timestamp: None,
+                runtime_mins: ep.runtime_mins,
+            });
+    }
+
+    let mapped = grouped
+        .into_iter()
+        .map(|(snum, eps)| {
+            let meta = season_meta_by_num.get(&snum);
+            let air_date = eps.iter().find_map(|e| e.air_date.clone());
+            UpsertSeasonInput {
+                season_number: snum,
+                name: meta.and_then(|m| m.name.clone()),
+                overview: None,
+                poster_url: meta.and_then(|m| m.poster_url.clone()),
+                air_date,
+                episodes: eps,
+            }
+        })
+        .collect();
+    Ok(mapped)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_series_seasons_by_ordering(
     id: MediaItemId,
@@ -137,17 +212,22 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                 ))
             }
         }
-        EpisodeOrdering::TvdbAired => {
+        EpisodeOrdering::TvdbAired | EpisodeOrdering::Absolute => {
             let tvdb_client = match settings {
                 Some(s) => s.tvdb_client().await.ok(),
                 None => None,
             };
+            let tvdb_season_type = if effective_ordering == EpisodeOrdering::Absolute {
+                "absolute"
+            } else {
+                "default"
+            };
             if let (Some(tvdb), Some(tid)) = (tvdb_client, effective_tvdb_id) {
-                let lang = meta_settings
-                    .map(|m| m.prefer_english_titles)
-                    .unwrap_or(true)
-                    .then_some("eng");
-                match tvdb.series_episodes_in_language(tid, "default", lang).await {
+                let lang = resolve_tvdb_lang(meta_settings);
+                match tvdb
+                    .series_episodes_in_language(tid, tvdb_season_type, lang)
+                    .await
+                {
                     Ok(tvdb_eps) if !tvdb_eps.is_empty() => {
                         let tmdb_seasons_by_num: HashMap<i32, &_> = details
                             .seasons
@@ -193,11 +273,14 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                         false,
                     )),
                     Err(err) => {
+                        let safe_err =
+                            marquee_integrations::http::redact_secrets_in_text(&err.to_string());
                         tracing::warn!(
                             media_item_id = %id,
                             tvdb_id = tid,
-                            error = %err,
-                            "TVDB episode fetch failed under tvdb_aired ordering; falling back to TMDB without pruning"
+                            ordering = %effective_ordering.as_str(),
+                            error = %safe_err,
+                            "TVDB episode fetch failed; falling back to TMDB without pruning"
                         );
                         Ok((
                             fetch_tmdb_aired_seasons(tmdb, tmdb_id, &details.seasons).await?,
@@ -212,7 +295,7 @@ pub(super) async fn fetch_series_seasons_by_ordering(
                 ))
             }
         }
-        EpisodeOrdering::TmdbAired | EpisodeOrdering::Absolute => Ok((
+        EpisodeOrdering::TmdbAired => Ok((
             fetch_tmdb_aired_seasons(tmdb, tmdb_id, &details.seasons).await?,
             true,
         )),

@@ -1,25 +1,30 @@
-//! Pluggable Import List Provider framework (MDBList first target; extensible to Trakt/Letterboxd).
+//! Pluggable Import List Provider framework (MDBList & Trakt targets; extensible to Letterboxd).
 //!
 //! Owns the [`ImportListProvider`] trait, declarative [`ImportListCapabilities`] +
 //! [`import_list_capabilities`], [`validate_provider_config`], [`build_import_list_provider`]
 //! factory, and provider-agnostic list item/summary DTOs.
-//! Concrete providers live in dedicated files (`mdblist.rs`).
+//! Concrete providers live in dedicated files (`mdblist.rs`, `trakt.rs`).
 //! Does *not* own DB persistence, list scheduling, or catalog/request mutations
 //! (`marquee-core::import_lists`).
 
 pub mod mdblist;
+pub mod trakt;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
 use marquee_domain::{ImportListProviderType, MediaType};
 
-use crate::metadata::MdbListClient;
+use crate::metadata::{MdbListClient, TraktClient};
 
 pub use mdblist::{MdbListImportConfig, MdbListImportListProvider};
+pub use trakt::{
+    TraktImportConfig, TraktImportListKind, TraktImportListProvider, TraktMediaScope,
+};
 
 /// Declarative per-provider capabilities mirroring `downloads::ClientCapabilities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -35,6 +40,11 @@ pub const fn import_list_capabilities(
 ) -> ImportListCapabilities {
     match provider {
         ImportListProviderType::MdbList => ImportListCapabilities {
+            supports_browse_picker: true,
+            supports_secret_override: true,
+            max_items_per_sync: 500,
+        },
+        ImportListProviderType::Trakt => ImportListCapabilities {
             supports_browse_picker: true,
             supports_secret_override: true,
             max_items_per_sync: 500,
@@ -79,6 +89,10 @@ pub trait ImportListProvider: Send + Sync {
 /// Provider-specific runtime client bundle passed into [`build_import_list_provider`].
 pub enum ImportListProviderClient {
     MdbList(MdbListClient),
+    Trakt {
+        client: TraktClient,
+        access_token: Option<SecretString>,
+    },
 }
 
 /// Validates a provider's raw `config_json` payload without performing any network calls.
@@ -93,6 +107,12 @@ pub fn validate_provider_config(
             parsed
                 .resolve_target()
                 .context("Invalid MDBList target")?;
+            Ok(())
+        }
+        ImportListProviderType::Trakt => {
+            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid Trakt config")?;
+            parsed.validate().context("Invalid Trakt import list config")?;
             Ok(())
         }
     }
@@ -111,5 +131,22 @@ pub fn build_import_list_provider(
             parsed.resolve_target()?;
             Ok(Box::new(MdbListImportListProvider::new(mdb_client, parsed)))
         }
+        (
+            ImportListProviderType::Trakt,
+            ImportListProviderClient::Trakt {
+                client: trakt_client,
+                access_token,
+            },
+        ) => {
+            let parsed: TraktImportConfig = serde_json::from_value(config.clone())
+                .context("Invalid Trakt config")?;
+            parsed.validate()?;
+            Ok(Box::new(TraktImportListProvider::new(
+                trakt_client,
+                parsed,
+                access_token,
+            )))
+        }
+        _ => bail!("Mismatched import list provider type and client bundle"),
     }
 }

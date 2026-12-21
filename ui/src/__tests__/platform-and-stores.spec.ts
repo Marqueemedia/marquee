@@ -211,6 +211,8 @@ describe('formUtils helpers', () => {
   it('parses tmdb:, imdb:, tt-IDs, and plain search terms', () => {
     expect(parseLookupInput('tmdb:438631')).toEqual({ tmdb_id: 438631 });
     expect(parseLookupInput('TMDB: 530915 ')).toEqual({ tmdb_id: 530915 });
+    expect(parseLookupInput('tvdb:81189')).toEqual({ tvdb_id: 81189 });
+    expect(parseLookupInput('TVDB: 273181 ')).toEqual({ tvdb_id: 273181 });
     expect(parseLookupInput('imdb:tt1160419')).toEqual({ imdb_id: 'tt1160419' });
     expect(parseLookupInput('tt1160419')).toEqual({ imdb_id: 'tt1160419' });
     expect(parseLookupInput('1917')).toEqual({ term: '1917' });

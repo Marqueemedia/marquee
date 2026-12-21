@@ -918,3 +918,232 @@ async fn routing_api_crud_simulation_reconcile_and_rbac_enforcement() {
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn tvdb_only_rematch_and_sonarr_v3_lookup_add() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tvdb_relay = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "id": 81189,
+                "name": "Breaking Bad",
+                "firstAired": "2008-01-20",
+                "year": "2008",
+                "averageRuntime": 47,
+                "status": { "name": "Ended" },
+                "originalNetwork": { "name": "AMC" },
+                "genres": [{ "name": "Drama" }],
+                "remoteIds": [
+                    { "id": "tt0903747", "sourceName": "IMDB" },
+                    { "id": "1396", "sourceName": "TheMovieDB.com" }
+                ],
+                "seasons": [
+                    { "number": 1, "name": "Season 1", "type": { "type": "official" } }
+                ]
+            }
+        })))
+        .mount(&tvdb_relay)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/episodes/default"))
+        .and(query_param("page", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "episodes": [{
+                    "id": 349232,
+                    "name": "Pilot",
+                    "aired": "2008-01-20",
+                    "runtime": 58,
+                    "seasonNumber": 1,
+                    "number": 1,
+                    "absoluteNumber": 1
+                }]
+            },
+            "links": { "next": null }
+        })))
+        .mount(&tvdb_relay)
+        .await;
+
+    let (dir, _rt, app) = boot_test_env("tvdb_only_http.sqlite").await;
+
+    let (st, admin_cookie, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/auth/setup",
+        &[("X-Requested-With", "Marquee")],
+        Some(json!({
+            "username": "admin",
+            "email": "admin@example.com",
+            "password": "AdminPassword123!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_cookie = admin_cookie.expect("admin session cookie");
+    let admin_hdrs = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Requested-With", "Marquee"),
+    ];
+
+    // Configure ONLY a custom keyless TVDB relay mirror (no TMDB key/relay).
+    let (st, _, _, meta_json) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/settings/metadata",
+        &admin_hdrs,
+        Some(json!({
+            "use_marquee_relay": false,
+            "language": "en-US",
+            "region": "US",
+            "include_adult": false,
+            "prefer_english_titles": true,
+            "default_episode_ordering": "tvdb_aired",
+            "anime_mapping_sync_enabled": false,
+            "imdb_ratings_sync_enabled": false,
+            "tvmaze_enabled": false,
+            "tmdb_base_url": "",
+            "tvdb_base_url": format!("{}/v4", tvdb_relay.uri()),
+            "mdblist_base_url": "",
+            "mdblist_ratings_sync_enabled": false,
+            "mdblist_daily_request_budget": 500,
+            "mdblist_ratings_ttl_days": 14
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta_json["tmdb_mode"], "disabled");
+    assert_eq!(meta_json["tvdb_mode"], "custom_relay");
+
+    // 1. Rematch a movie with tvdb_id-only must be rejected (422).
+    let (st, _, _, movie_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/movies",
+        &admin_hdrs,
+        Some(json!({
+            "title": "Unknown Film",
+            "external_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let movie_id = movie_json["id"].as_str().unwrap().to_string();
+
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{movie_id}/rematch"),
+        &admin_hdrs,
+        Some(json!({ "tvdb_id": 81189 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Rematch an unmatched series with tvdb_id-only succeeds and refreshes via TVDB.
+    let (st, _, _, series_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/media/series",
+        &admin_hdrs,
+        Some(json!({
+            "media_type": "series",
+            "title": "Unmatched Show",
+            "external_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let series_id = series_json["id"].as_str().unwrap().to_string();
+    assert_eq!(series_json["series_details"]["episode_ordering"], "tvdb_aired");
+
+    let (st, _, _, rematched_json) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/media/{series_id}/rematch"),
+        &admin_hdrs,
+        Some(json!({ "tvdb_id": 81189 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rematched_json["title"], "Breaking Bad");
+    assert_eq!(rematched_json["seasons"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rematched_json["seasons"][0]["episodes"].as_array().unwrap().len(),
+        1
+    );
+
+    // 3. Create API key + TV library and verify Sonarr v3 lookup + add works TVDB-only.
+    let (st, _, _, key_json) = send(
+        &app,
+        Method::POST,
+        "/api/v1/security/api-keys",
+        &admin_hdrs,
+        Some(json!({
+            "name": "sonarr-test",
+            "scope": "arr_v3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let api_key = key_json["raw_key"].as_str().unwrap().to_string();
+
+    let tv_root = dir.path().join("sonarr_tv");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    let (st, _, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &admin_hdrs,
+        Some(json!({
+            "name": "TV",
+            "media_type": "series",
+            "is_default": true,
+            "root_folders": [tv_root.to_string_lossy()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let arr_hdrs = [("X-Api-Key", api_key.as_str())];
+    let (st, _, _, lookup_json) = send(
+        &app,
+        Method::GET,
+        "/sonarr/api/v3/series/lookup?term=tvdb:81189",
+        &arr_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits = lookup_json.as_array().expect("sonarr lookup array");
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0]["tvdbId"], 81189);
+    assert_eq!(hits[0]["title"], "Breaking Bad");
+
+    let (st, _, _, added_json) = send(
+        &app,
+        Method::POST,
+        "/sonarr/api/v3/series",
+        &arr_hdrs,
+        Some(json!({
+            "title": "Breaking Bad",
+            "tvdbId": 81189,
+            "year": 2008,
+            "monitored": true,
+            "seasonFolder": true,
+            "rootFolderPath": tv_root.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(added_json["tvdbId"], 81189);
+    assert_eq!(added_json["title"], "Breaking Bad");
+}

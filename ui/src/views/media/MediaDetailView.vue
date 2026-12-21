@@ -241,17 +241,17 @@ function requestRemoveTarget(targetId?: string): void {
   removeTargetId.value = id;
 }
 
-function handleMatched(updated: MediaItemDetailResponse, tmdbId: number): void {
+function handleMatched(updated: MediaItemDetailResponse, matchLabel: string): void {
   if (String(updated.id) !== String(props.id)) {
     banner.value = {
       tone: 'ok',
-      text: `Merged into "${updated.title}" (TMDB #${tmdbId}) as a new version.`,
+      text: `Merged into "${updated.title}" (${matchLabel}) as a new version.`,
     };
     void router.replace(`/media/${updated.id}`);
     return;
   }
   media.value = updated;
-  banner.value = { tone: 'ok', text: `Re-matched to "${updated.title}" (TMDB #${tmdbId}).` };
+  banner.value = { tone: 'ok', text: `Re-matched to "${updated.title}" (${matchLabel}).` };
   void loadAll();
 }
 

@@ -231,6 +231,7 @@ async fn settings_and_system_backups_and_logs() {
             tvdb_api_key: Some("tvdb-secret-key".to_string()),
             tvdb_pin: None,
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .expect("update metadata");
@@ -421,6 +422,7 @@ async fn system_and_settings_stage1c_hardening() {
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await,
         Err(marquee_core::CoreError::Validation { .. })
@@ -1155,6 +1157,19 @@ async fn silo_media_server_lifecycle_and_shared_persistent_plex_client_id() {
 #[tokio::test]
 async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     let (runtime, _dir) = boot_runtime().await;
+    let (admin, _) = runtime
+        .auth
+        .initial_setup(
+            marquee_core::SetupRequest {
+                username: "rotadmin".to_string(),
+                email: Some("rot@example.test".to_string()),
+                password: "RotationPass123!".to_string(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("seed admin for rotation test");
 
     // 1. Seed settings across all major subsystems + encrypted secrets across multiple tables.
     runtime
@@ -1181,14 +1196,93 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     runtime
         .settings
         .update_metadata(UpdateMetadataSettingsInput {
-            settings: Default::default(),
+            settings: marquee_core::MetadataSettings {
+                trakt_client_id: "trakt-backup-cid-1".to_string(),
+                ..Default::default()
+            },
             tmdb_api_key: Some("tmdb-backup-key-1".to_string()),
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: Some("mdblist-backup-key-1".to_string()),
+            trakt_client_secret: Some("trakt-backup-secret-1".to_string()),
         })
         .await
         .expect("metadata");
+    // Seed an encrypted Trakt user_watchlist_links row (uses `:oauth_token` AAD) and a Trakt
+    // import list secret so rotate_database_secret_key verifies both Trakt encryption paths.
+    {
+        use marquee_db::entities::user_watchlist_links;
+        use sea_orm::{ActiveModelTrait, Set};
+        let now = chrono::Utc::now().fixed_offset();
+        let aad = format!("user_watchlist_links:{}:trakt:oauth_token", admin.user_id);
+        let enc = runtime
+            .secret_key
+            .encrypt_with_aad(
+                r#"{"access_token":"trakt-at-rot","refresh_token":"trakt-rt-rot","expires_in":86400,"created_at":1900000000}"#,
+                aad.as_bytes(),
+            )
+            .expect("encrypt trakt link token");
+        runtime
+            .db
+            .write_tx(|tx| {
+                let uid = admin.user_id.to_string();
+                let enc = enc.clone();
+                Box::pin(async move {
+                    user_watchlist_links::ActiveModel {
+                        user_id: Set(uid),
+                        provider: Set("trakt".to_string()),
+                        external_subject: Set("trakt-rot-user".to_string()),
+                        external_username: Set(Some("trakt_rot".to_string())),
+                        api_key_enc: Set(enc),
+                        auto_request_enabled: Set(false),
+                        token_stale: Set(false),
+                        metadata_json: Set(None),
+                        token_updated_at: Set(Some(now)),
+                        last_synced_at: Set(None),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .insert(tx)
+                    .await?;
+                    Ok::<(), marquee_core::CoreError>(())
+                })
+            })
+            .await
+            .expect("seed trakt watchlist link");
+    }
+    let trakt_list = runtime
+        .import_lists
+        .create(marquee_core::CreateImportListInput {
+            name: "Rotation Trakt List".to_string(),
+            provider: marquee_domain::ImportListProviderType::Trakt,
+            enabled: true,
+            action: marquee_domain::ImportListAction::BrowseOnly,
+            media_filter: marquee_domain::ImportListMediaFilter::All,
+            config: serde_json::json!({
+                "list_kind": "chart",
+                "chart": "trending",
+                "media_scope": "all",
+                "limit": 25
+            }),
+            secret_override: Some("trakt-list-secret-rot".to_string()),
+            trakt_oauth_grant_id: None,
+            show_on_discover: false,
+            discover_sort_order: 0,
+            target_library_id: None,
+            quality_profile_id: None,
+            root_folder_id: None,
+            monitored: true,
+            search_on_add: false,
+            min_rating: None,
+            min_year: None,
+            max_items_per_sync: 25,
+            sync_interval_minutes: 360,
+            request_user_id: None,
+            tag_ids: vec![],
+        })
+        .await
+        .expect("create trakt import list");
     let _plex_cid = runtime
         .config_store
         .get_or_create_instance_client_id()
@@ -1295,6 +1389,8 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
     assert!(rot.settings >= 2);
     assert_eq!(rot.media_servers, 1);
     assert_eq!(rot.notification_channels, 1);
+    assert_eq!(rot.user_watchlist_links, 1);
+    assert_eq!(rot.import_lists, 1);
 
     let rotated_runtime = AppRuntime::new(runtime.db.clone(), new_key);
     let meta = rotated_runtime
@@ -1304,6 +1400,19 @@ async fn full_multi_subsystem_backup_restore_and_secret_key_rotation() {
         .expect("decrypt metadata secrets with new key");
     assert!(meta.has_tmdb_api_key);
     assert!(meta.has_mdblist_api_key);
+    assert!(meta.has_trakt_client_secret);
+    let rotated_trakt_status = rotated_runtime
+        .watchlist
+        .get_trakt_link_status(admin.user_id)
+        .await
+        .expect("read rotated trakt link status");
+    assert!(rotated_trakt_status.linked);
+    let rotated_list = rotated_runtime
+        .import_lists
+        .get(trakt_list.id)
+        .await
+        .expect("read rotated trakt import list");
+    assert!(rotated_list.has_secret_override);
     assert!(rotated_runtime.quality.has_quality_github_token().await.unwrap());
     let ms_view = rotated_runtime.media_servers.get(ms.id).await.unwrap();
     assert!(ms_view.has_api_token);

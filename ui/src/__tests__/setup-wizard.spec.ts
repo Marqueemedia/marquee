@@ -8,31 +8,45 @@ import { useAuthStore } from '@/stores/auth';
 
 vi.mock('@/api/settings', () => ({
   getMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'relay',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: false,
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
   putMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'api_key',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: true,
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tmdb_base_url: '',
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
-  testTmdb: vi.fn().mockResolvedValue({ ok: true, latency_ms: 42 }),
-  testTvdb: vi.fn(),
+  testTmdb: vi.fn().mockResolvedValue({ ok: true, token_type: 'relay', latency_ms: 42 }),
+  testTvdb: vi.fn().mockResolvedValue({ ok: true, mode: 'relay', latency_ms: 35 }),
   testTvMaze: vi.fn(),
   syncAnimeMappings: vi.fn(),
   syncImdbRatings: vi.fn(),
@@ -140,7 +154,10 @@ describe('SetupView guided wizard', () => {
     const wrapper = mount(SetupView, { global: { plugins: [i18n, router] } });
     await flushPromises();
 
-    expect(wrapper.text()).toContain('Metadata Provider (TMDB)');
+    expect(wrapper.text()).toContain('Metadata Providers (TheTVDB & TMDB)');
+    expect(wrapper.text()).toContain('Built-in Marquee Metadata Relay: Active');
+    expect(wrapper.text()).toContain('Test TVDB');
+    expect(wrapper.text()).toContain('Test TMDB');
 
     const skipBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Skip');
     await skipBtn!.trigger('click');

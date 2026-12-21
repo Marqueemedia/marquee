@@ -130,6 +130,18 @@ const TASK_META: Record<string, { label: string; description: string }> = {
     label: 'Plex Watchlist Sync',
     description: 'Sync Plex Discover Watchlists for linked users and process auto-requests.',
   },
+  mdblist_watchlist_sync: {
+    label: 'MDBList Watchlist Sync',
+    description: 'Sync linked MDBList Watchlists and process user auto-requests.',
+  },
+  trakt_watchlist_sync: {
+    label: 'Trakt Watchlist Sync',
+    description: 'Sync linked Trakt Watchlists (with OAuth token refresh) and process auto-requests.',
+  },
+  import_list_sync_all: {
+    label: 'Import Lists Sweep',
+    description: 'Sync due MDBList and Trakt import lists into Discover shelves, libraries, or requests.',
+  },
 };
 
 function taskLabel(taskKey: string): string {

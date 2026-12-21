@@ -708,6 +708,7 @@ async fn read_models_audit_discover_and_lookup_respect_custom_tmdb_base_url_and_
             tvdb_api_key: None,
             tvdb_pin: None,
             mdblist_api_key: None,
+            trakt_client_secret: None,
         })
         .await
         .unwrap();

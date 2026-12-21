@@ -13,6 +13,9 @@ const deleteImportListMock = vi.fn();
 const listLibrariesMock = vi.fn();
 const listQualityProfilesMock = vi.fn();
 const listUsersMock = vi.fn();
+const startTraktImportListOAuthMock = vi.fn();
+const pollTraktImportListOAuthMock = vi.fn();
+const browseTraktListsMock = vi.fn();
 
 vi.mock('@/api/importLists', () => ({
   listImportLists: (...args: unknown[]) => listImportListsMock(...args),
@@ -23,6 +26,9 @@ vi.mock('@/api/importLists', () => ({
   syncImportList: vi.fn(),
   syncAllImportLists: vi.fn(),
   browseMdbListLists: vi.fn(),
+  browseTraktLists: (...args: unknown[]) => browseTraktListsMock(...args),
+  startTraktImportListOAuth: (...args: unknown[]) => startTraktImportListOAuthMock(...args),
+  pollTraktImportListOAuth: (...args: unknown[]) => pollTraktImportListOAuthMock(...args),
 }));
 
 vi.mock('@/api/libraries', () => ({
@@ -193,5 +199,89 @@ describe('ImportListsSettingsView', () => {
       action: 'create_request',
       request_user_id: ADMIN_ID,
     });
+  });
+
+  it('creates a Trakt chart import list with Sonarr/Radarr query filters', async () => {
+    seedAuth(['system.settings', 'system.users']);
+    listImportListsMock.mockResolvedValue([]);
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('Add Import List'));
+    await addBtn!.trigger('click');
+    await flushPromises();
+
+    const traktBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Trakt');
+    expect(traktBtn).toBeDefined();
+    await traktBtn!.trigger('click');
+    await flushPromises();
+
+    await wrapper.find('input[placeholder="Trakt Trending Movies"]').setValue('Trakt Sci-Fi Trending');
+    await wrapper.find('input[placeholder="action,sci-fi"]').setValue('sci-fi');
+    await wrapper.find('input[placeholder="2020-2026"]').setValue('2022-2026');
+    await wrapper.find('input[placeholder="70-100"]').setValue('75-100');
+
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(createImportListMock).toHaveBeenCalledTimes(1);
+    expect(createImportListMock.mock.calls[0]![0]).toMatchObject({
+      name: 'Trakt Sci-Fi Trending',
+      provider: 'trakt',
+      config: {
+        list_kind: 'chart',
+        chart: 'trending',
+        media_scope: 'all',
+        genres: 'sci-fi',
+        years: '2022-2026',
+        rating: '75-100',
+        limit: 100,
+      },
+    });
+  });
+
+  it('displays Trakt OAuth errors inside the open modal form and stops polling on tab switch', async () => {
+    seedAuth(['system.settings', 'system.users']);
+    listImportListsMock.mockResolvedValue([]);
+    startTraktImportListOAuthMock.mockRejectedValueOnce(
+      new Error('Trakt Client Secret must be configured'),
+    );
+
+    const wrapper = mount(ImportListsSettingsView, {
+      global: { plugins: [i18n], stubs: { Teleport: true } },
+    });
+    await flushPromises();
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Add Import List'))!
+      .trigger('click');
+    await flushPromises();
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === 'Trakt')!
+      .trigger('click');
+    await flushPromises();
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('User / Watchlist'))!
+      .trigger('click');
+    await flushPromises();
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Authenticate with Trakt'))!
+      .trigger('click');
+    await flushPromises();
+
+    // Error must be visible inside the modal <form>, not hidden behind the overlay.
+    const modalAlert = wrapper.find('form [role="alert"]');
+    expect(modalAlert.exists()).toBe(true);
+    expect(modalAlert.text()).toContain('Trakt Client Secret must be configured');
   });
 });

@@ -31,6 +31,7 @@ Use this runbook whenever touching `marquee-db`, migrations, `settings`/`ConfigS
    - **Never** write dynamic per-entity rows (e.g. `invite.target_plex.{id}`) into the global `settings` KV table — add proper typed columns or a dedicated table with proper foreign keys instead.
    - Always go through `ConfigStore` (consistent `"setting:{key}"` AAD, cache/epoch invalidation) rather than raw `settings_entity` upserts.
    - Any new persistent `settings` key must be registered with its validator and backup policy (or explicitly excluded if ephemeral/operational) so `create_backup` → `restore_backup` never breaks!
+   - Any new encrypted column or per-provider ChaCha20-Poly1305 AAD pattern **must** be wired into `rotate_database_secret_key` (`crates/marquee-core/src/system/backups.rs`) and covered by `full_multi_subsystem_backup_restore_and_secret_key_rotation` so `marquee rotate-key` never fails with AEAD mismatch.
 
 3. **`ReadDb` / `WriteDb` & Transaction Discipline:**
    - HTTP `GET` handlers must **only** use `DbPools::read()` — zero DB writes on `GET`.

@@ -2,7 +2,7 @@ use marquee_domain::EpisodeOrdering;
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::metadata::{
     AniListNextAiring, AnimeClient, AnimeCourAiring, FribbSyncResult,
-    ShowEpisodeKey, TmdbClient, TmdbPreferences, TvMazeClient, TvdbClient,
+    ShowEpisodeKey, TmdbClient, TmdbPreferences, TvMazeClient, TvdbClient, TvdbPreferences,
     collect_unique_aliases, correlate_anime_episodes, normalize_episode_ordering,
 };
 use secrecy::SecretString;
@@ -892,4 +892,316 @@ async fn tmdb_search_movie_uses_primary_release_year_and_parses_original_title()
     assert_eq!(hits[0].tmdb_id, 760926);
     assert_eq!(hits[0].year, Some(2022));
     assert_eq!(hits[0].original_title.as_deref(), Some("Gold"));
+}
+
+#[tokio::test]
+async fn tmdb_keyless_relay_omits_credentials_validates_json_and_blocks_official_host() {
+    let server = MockServer::start().await;
+
+    // Must refuse the official TMDB API origin in keyless relay mode.
+    assert!(
+        TmdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            "https://api.themoviedb.org/3",
+            TmdbPreferences::default(),
+        )
+        .is_err()
+    );
+
+    // Reject HTML/non-JSON 200 responses from misconfigured reverse proxies.
+    Mock::given(method("GET"))
+        .and(path("/bad-proxy/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>"))
+        .mount(&server)
+        .await;
+
+    let bad_relay = TmdbClient::new_relay(
+        HttpClientFactory::new_default(),
+        format!("{}/bad-proxy", server.uri()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+    assert!(bad_relay.is_relay());
+    assert!(bad_relay.test_connection().await.is_err());
+
+    // Valid keyless relay: succeeds with zero Authorization header and zero api_key param.
+    Mock::given(method("GET"))
+        .and(path("/3/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": { "base_url": "http://image.tmdb.org/t/p/" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/search/movie"))
+        .and(query_param("query", "Dune"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{
+                "id": 438631,
+                "title": "Dune",
+                "release_date": "2021-09-15"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let relay = TmdbClient::new_relay(
+        HttpClientFactory::new_default(),
+        format!("{}/3", server.uri()),
+        TmdbPreferences::default(),
+    )
+    .unwrap();
+
+    let test = relay.test_connection().await.unwrap();
+    assert_eq!(test.token_type, "relay");
+
+    let hits = relay.search_movie("Dune", None).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].tmdb_id, 438631);
+
+    let received = server.received_requests().await.unwrap();
+    for req in received
+        .iter()
+        .filter(|r| r.url.path().starts_with("/3/"))
+    {
+        assert!(
+            req.headers.get("authorization").is_none(),
+            "keyless TMDB relay must not send Authorization header"
+        );
+        assert!(
+            !req.url.query_pairs().any(|(k, _)| k == "api_key"),
+            "keyless TMDB relay must not send api_key query param"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tvdb_keyless_relay_supports_search_extended_remote_updates_and_absolute_episodes() {
+    let server = MockServer::start().await;
+
+    // Must refuse the official TVDB API origin in keyless relay mode.
+    assert!(
+        TvdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            "https://api4.thetvdb.com/v4",
+            TvdbPreferences::default(),
+        )
+        .is_err()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/v4/languages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": [{ "id": "eng", "name": "English" }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/search"))
+        .and(query_param("query", "Breaking Bad"))
+        .and(query_param("type", "series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": [{
+                "tvdb_id": "81189",
+                "name": "Breaking Bad",
+                "year": "2008",
+                "overview": "A chemistry teacher diagnosed with cancer.",
+                "image_url": "/banners/posters/81189.jpg",
+                "remote_ids": [
+                    { "id": "tt0903747", "sourceName": "IMDB" },
+                    { "id": "1396", "sourceName": "TheMovieDB.com" }
+                ]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/search/remoteid/tt0903747"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": [{
+                "series": {
+                    "id": 81189,
+                    "name": "Breaking Bad",
+                    "year": "2008",
+                    "image": "https://artworks.thetvdb.com/banners/posters/81189.jpg"
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": {
+                "id": 81189,
+                "name": "Breaking Bad",
+                "firstAired": "2008-01-20",
+                "year": "2008",
+                "averageRuntime": 47,
+                "status": { "name": "Ended" },
+                "originalNetwork": { "name": "AMC" },
+                "genres": [{ "name": "Drama" }, { "name": "Crime" }],
+                "contentRatings": [{ "name": "TV-MA", "country": "usa" }],
+                "artworks": [
+                    { "type": 2, "image": "/banners/posters/81189-en.jpg", "language": "eng", "score": 9000 },
+                    { "type": 3, "image": "/banners/fanart/81189-bg.jpg", "language": null, "score": 8000 }
+                ],
+                "remoteIds": [
+                    { "id": "tt0903747", "type": 2 },
+                    { "id": "1396", "type": 12 }
+                ],
+                "seasons": [
+                    { "number": 1, "name": "Season 1", "type": { "type": "official" }, "image": "/banners/s1.jpg" }
+                ],
+                "translations": {
+                    "nameTranslations": [{ "language": "eng", "name": "Breaking Bad" }],
+                    "overviewTranslations": [{ "language": "eng", "overview": "Localized overview." }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/episodes/absolute"))
+        .and(query_param("page", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": {
+                "episodes": [{
+                    "id": 1001,
+                    "name": "Pilot",
+                    "aired": "2008-01-20",
+                    "runtime": 58,
+                    "seasonNumber": 1,
+                    "number": 1,
+                    "absoluteNumber": 1
+                }]
+            },
+            "links": { "next": null }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/updates"))
+        .and(query_param("since", "1700000000"))
+        .and(query_param("type", "series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "success",
+            "data": [
+                { "entityType": "series", "method": "update", "recordId": 81189, "timeStamp": 1700000500 }
+            ],
+            "links": { "next": null }
+        })))
+        .mount(&server)
+        .await;
+
+    let tvdb = TvdbClient::new_relay(
+        HttpClientFactory::new_default(),
+        format!("{}/v4", server.uri()),
+        TvdbPreferences::default(),
+    )
+    .unwrap();
+    assert!(tvdb.is_relay());
+
+    let outcome = tvdb.test_connection().await.unwrap();
+    assert_eq!(outcome.mode, "relay");
+
+    let search_hits = tvdb.search_series("Breaking Bad", Some(2008)).await.unwrap();
+    assert_eq!(search_hits.len(), 1);
+    assert_eq!(search_hits[0].tvdb_id, 81189);
+    assert_eq!(search_hits[0].tmdb_id, Some(1396));
+    assert_eq!(search_hits[0].imdb_id.as_deref(), Some("tt0903747"));
+    assert_eq!(
+        search_hits[0].poster_url.as_deref(),
+        Some("https://artworks.thetvdb.com/banners/posters/81189.jpg")
+    );
+
+    let remote_hit = tvdb
+        .find_series_by_remote_id("tt0903747")
+        .await
+        .unwrap()
+        .expect("remote match");
+    assert_eq!(remote_hit.tvdb_id, 81189);
+
+    let ext = tvdb.series_extended(81189).await.unwrap().unwrap();
+    assert_eq!(ext.overview.as_deref(), Some("Localized overview."));
+    assert_eq!(ext.network_name.as_deref(), Some("AMC"));
+    assert_eq!(ext.content_rating.as_deref(), Some("TV-MA"));
+    assert_eq!(ext.runtime_mins, Some(47));
+    assert_eq!(ext.genres, vec!["Drama", "Crime"]);
+    assert_eq!(
+        ext.poster_url.as_deref(),
+        Some("https://artworks.thetvdb.com/banners/posters/81189-en.jpg")
+    );
+    assert_eq!(
+        ext.backdrop_url.as_deref(),
+        Some("https://artworks.thetvdb.com/banners/fanart/81189-bg.jpg")
+    );
+    assert_eq!(ext.seasons.len(), 1);
+    assert_eq!(ext.seasons[0].season_number, 1);
+
+    let abs_eps = tvdb.series_episodes(81189, "absolute").await.unwrap();
+    assert_eq!(abs_eps.len(), 1);
+    assert_eq!(abs_eps[0].absolute_number, Some(1));
+
+    let updates = tvdb.series_updates(1_700_000_000, 5).await.unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].record_id, 81189);
+
+    // Keyless relay must never POST /login or attach Authorization headers.
+    let received = server.received_requests().await.unwrap();
+    for req in &received {
+        assert_ne!(req.url.path(), "/v4/login", "relay must never call /login");
+        assert!(
+            req.headers.get("authorization").is_none(),
+            "keyless TVDB relay must not send Authorization header"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires live TVDB_API_KEY (and optional TVDB_PIN) environment variable"]
+async fn live_tvdb_direct_smoke() {
+    let api_key = std::env::var("TVDB_API_KEY").expect("TVDB_API_KEY env var required");
+    let pin = std::env::var("TVDB_PIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::from);
+    let tvdb = TvdbClient::new(
+        HttpClientFactory::new_default(),
+        marquee_integrations::metadata::DEFAULT_TVDB_BASE_URL,
+        SecretString::from(api_key),
+        pin,
+    )
+    .expect("build TvdbClient");
+
+    let test = tvdb.test_connection().await.expect("TVDB test_connection");
+    assert!(test.latency_ms < 15_000);
+
+    let ext = tvdb
+        .series_extended(81189)
+        .await
+        .expect("series_extended")
+        .expect("Breaking Bad found");
+    assert_eq!(ext.tvdb_id, 81189);
+    assert_eq!(ext.imdb_id.as_deref(), Some("tt0903747"));
+    assert_eq!(ext.tmdb_id, Some(1396));
+    assert!(!ext.seasons.is_empty());
+
+    let eps = tvdb
+        .series_episodes(81189, "default")
+        .await
+        .expect("series_episodes");
+    assert!(eps.len() >= 60);
 }

@@ -36,9 +36,9 @@ pub use spec::{
     DEDUP_MDBLIST_RATINGS_SYNC, DEDUP_MDBLIST_WATCHLIST_SYNC, DEDUP_METADATA_REFRESH,
     DEDUP_MISSING_UPGRADE_SWEEP, DEDUP_PLEX_WATCHLIST_SYNC, DEDUP_PROCESS_DELAYED_GRABS,
     DEDUP_PROFILE_SYNC, DEDUP_PROWLARR_SYNC, DEDUP_RECYCLE_BIN_CLEANUP, DEDUP_RSS_SYNC,
-    DEDUP_SESSION_CLEANUP, JOB_HOUSEKEEPING_PRUNING, JobSpec, JobVisibility,
-    canonical_schedule_dedup_key, find_job_spec, is_library_job_kind, is_queue_job_kind,
-    job_visibility, schedule_priority, schedule_queue_class,
+    DEDUP_SESSION_CLEANUP, DEDUP_TRAKT_WATCHLIST_SYNC, JOB_HOUSEKEEPING_PRUNING, JobSpec,
+    JobVisibility, canonical_schedule_dedup_key, find_job_spec, is_library_job_kind,
+    is_queue_job_kind, job_visibility, schedule_priority, schedule_queue_class,
 };
 pub use types::{
     EnqueueJobRequest, EnqueueJobResult, JobContext, JobHandler, JobScheduleView, JobView,

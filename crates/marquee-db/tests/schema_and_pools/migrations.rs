@@ -675,10 +675,10 @@ async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    // 2. Roll back migrations 0020 and 0019 so legacy pre-0019 schema is active.
-    Migrator::down(&conn, Some(2))
+    // 2. Roll back migrations 0021, 0020, and 0019 so legacy pre-0019 schema is active.
+    Migrator::down(&conn, Some(3))
         .await
-        .expect("m0020+m0019::down must succeed cleanly");
+        .expect("m0021+m0020+m0019::down must succeed cleanly");
 
     let now = Utc::now().fixed_offset();
     let now_str = Utc::now().to_rfc3339();
@@ -1042,9 +1042,9 @@ async fn m0020_media_server_silo_check_and_machine_id_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    Migrator::down(&conn, Some(2))
         .await
-        .expect("m0020::down must succeed cleanly");
+        .expect("m0020::down (after m0021::down) must succeed cleanly");
     let remaining: i64 = conn
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -1059,7 +1059,172 @@ async fn m0020_media_server_silo_check_and_machine_id_roundtrip() {
 
     Migrator::up(&conn, None)
         .await
-        .expect("m0020::up re-apply must succeed cleanly");
+        .expect("m0020+m0021::up re-apply must succeed cleanly");
+}
+
+#[tokio::test]
+async fn m0021_trakt_support_check_and_rollback_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::{
+        import_lists, media_requests, quality_profiles, user_watchlist_items, user_watchlist_links,
+        users,
+    };
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0021_trakt.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+    let uid = uuid::Uuid::new_v4().to_string();
+
+    let profile_id = pools
+        .write_tx(|tx| {
+            let uid = uid.clone();
+            Box::pin(async move {
+                users::ActiveModel {
+                    id: Set(uid),
+                    username: Set("trakt_test_user".to_string()),
+                    password_hash: Set(Some("hash".to_string())),
+                    disabled: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let qp = quality_profiles::ActiveModel {
+                    name: Set("Trakt Test Profile".to_string()),
+                    media_type: Set("movie".to_string()),
+                    mode: Set("simple".to_string()),
+                    cutoff_quality: Set("webdl_1080p".to_string()),
+                    upgrade_allowed: Set(true),
+                    min_format_score: Set(0),
+                    min_upgrade_increment: Set(1),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<i64, sea_orm::DbErr>(qp.id)
+            })
+        })
+        .await
+        .expect("seed user and quality profile");
+
+    // 1. Inserting Trakt import list, Trakt watchlist item, and Trakt watchlist request succeeds.
+    pools
+        .write_tx(|tx| {
+            let uid = uid.clone();
+            Box::pin(async move {
+                import_lists::ActiveModel {
+                    name: Set("Trakt Trending".to_string()),
+                    provider: Set("trakt".to_string()),
+                    enabled: Set(true),
+                    action: Set("browse_only".to_string()),
+                    media_filter: Set("all".to_string()),
+                    config_json: Set(r#"{"list_kind":"chart","chart":"trending"}"#.to_string()),
+                    show_on_discover: Set(true),
+                    discover_sort_order: Set(100),
+                    monitored: Set(true),
+                    search_on_add: Set(false),
+                    max_items_per_sync: Set(50),
+                    sync_interval_minutes: Set(720),
+                    last_item_count: Set(0),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_watchlist_items::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(603),
+                    title: Set("The Matrix".to_string()),
+                    source: Set("trakt".to_string()),
+                    added_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                user_watchlist_links::ActiveModel {
+                    user_id: Set(uid.clone()),
+                    provider: Set("trakt".to_string()),
+                    external_subject: Set("trakt-user-slug".to_string()),
+                    external_username: Set(Some("trakt_user".to_string())),
+                    api_key_enc: Set("v2:enc-trakt".to_string()),
+                    auto_request_enabled: Set(false),
+                    token_stale: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                media_requests::ActiveModel {
+                    user_id: Set(uid),
+                    media_type: Set("movie".to_string()),
+                    tmdb_id: Set(603),
+                    title: Set("The Matrix".to_string()),
+                    quality_profile_id: Set(profile_id),
+                    status: Set("pending".to_string()),
+                    source: Set("trakt_watchlist".to_string()),
+                    monitor_future_seasons: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .expect("insert Trakt rows");
+
+    // 2. Verify idx_media_requests_target exists after SQLite rebuild.
+    let idx_count: i64 = pools
+        .read()
+        .conn()
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_media_requests_target'".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(idx_count, 1, "idx_media_requests_target must exist after m0021");
+
+    pools.close_gracefully().await;
+
+    // 3. Rollback m0021::down cleans up Trakt rows and narrows constraints cleanly; re-up succeeds.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0021::down must succeed cleanly");
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0021::up re-apply must succeed cleanly");
 }
 
 

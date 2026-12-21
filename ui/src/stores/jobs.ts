@@ -48,6 +48,10 @@ const JOB_KIND_LABELS: Record<string, string> = {
   backup_create: 'Database Backup',
   watchlist_sync: 'Watchlist Sync',
   plex_watchlist_sync: 'Plex Watchlist Sync',
+  mdblist_watchlist_sync: 'MDBList Watchlist Sync',
+  trakt_watchlist_sync: 'Trakt Watchlist Sync',
+  import_list_sync: 'Import List Sync',
+  import_list_sync_all: 'Import Lists Sweep',
 };
 
 export function formatJobKind(kind: string): string {

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use marquee_domain::MediaType;
-use marquee_integrations::metadata::{TmdbClient, TmdbSearchResult};
+use marquee_integrations::metadata::{TmdbClient, TmdbSearchResult, TvdbClient};
 
 fn restore_time_colon_variant(norm: &str) -> Option<String> {
     let tokens: Vec<&str> = norm.split_whitespace().collect();
@@ -129,6 +129,78 @@ pub(super) async fn search_tmdb_id(
             } else {
                 client.search_tv(q, None).await.unwrap_or_default()
             };
+            if let Some(tid) = select_best_tmdb_hit(&fallback_hits, title, year) {
+                return Some(tid);
+            }
+        }
+    }
+
+    None
+}
+
+/// Searches TVDB v4 for the best matching series ID using the same title-normalization
+/// and year-gating heuristics as TMDB matching.
+pub(super) async fn search_tvdb_id(
+    client: &TvdbClient,
+    title: &str,
+    year: Option<i32>,
+    embedded_id: Option<i32>,
+) -> Option<i32> {
+    if let Some(tid) = embedded_id {
+        return Some(tid);
+    }
+    let query_variants = build_tmdb_search_queries(title);
+
+    let to_scored_hits =
+        |raw: Vec<marquee_integrations::metadata::TvdbSearchResult>| -> Vec<TmdbSearchResult> {
+            let mut out = Vec::with_capacity(raw.len());
+            for h in raw {
+                let tvdb_id = h.tvdb_id;
+                let year = h.year;
+                let primary_name = h.name.clone();
+                let aliases = h.aliases;
+                out.push(TmdbSearchResult {
+                    tmdb_id: tvdb_id,
+                    title: h.name,
+                    original_title: h.original_name,
+                    year,
+                    overview: h.overview,
+                    poster_url: h.poster_url,
+                    backdrop_url: None,
+                    vote_average: None,
+                });
+                // Expand TVDB aliases (romaji anime titles, regional names) as scored candidates
+                // pointing to the same `tvdb_id` so folder titles match reliably.
+                for alias in aliases.into_iter().take(6) {
+                    if alias.trim().is_empty() || alias.eq_ignore_ascii_case(&primary_name) {
+                        continue;
+                    }
+                    out.push(TmdbSearchResult {
+                        tmdb_id: tvdb_id,
+                        title: alias,
+                        original_title: Some(primary_name.clone()),
+                        year,
+                        overview: None,
+                        poster_url: None,
+                        backdrop_url: None,
+                        vote_average: None,
+                    });
+                }
+            }
+            out
+        };
+
+    for q in &query_variants {
+        let hits = to_scored_hits(client.search_series(q, year).await.unwrap_or_default());
+        if let Some(tid) = select_best_tmdb_hit(&hits, title, year) {
+            return Some(tid);
+        }
+    }
+
+    if year.is_some() {
+        for q in &query_variants {
+            let fallback_hits =
+                to_scored_hits(client.search_series(q, None).await.unwrap_or_default());
             if let Some(tid) = select_best_tmdb_hit(&fallback_hits, title, year) {
                 return Some(tid);
             }

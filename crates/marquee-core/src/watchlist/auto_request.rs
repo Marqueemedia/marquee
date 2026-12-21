@@ -1,10 +1,10 @@
-//! Unified watchlist auto-request engine shared by Plex and MDBList watchlist syncs.
+//! Unified watchlist auto-request engine shared by Plex, MDBList, and Trakt watchlist syncs.
 //!
 //! Owns checking request-system enablement, resolving active (non-disabled) principals via Core
 //! `IamService::load_active_principal_conn`, batching `media_external_ids` / `media_requests`
 //! existence lookups in 500-item chunks, honoring cancellation and per-media-type quotas, and
 //! invoking `RequestService::create_request`.
-//! Does *not* fetch external watchlists (`watchlist::plex_sync`, `watchlist::mdblist_sync`) or
+//! Does *not* fetch external watchlists (`watchlist::{plex_sync,mdblist_sync,trakt_sync}`) or
 //! query Core auth tables directly.
 
 use std::collections::HashSet;

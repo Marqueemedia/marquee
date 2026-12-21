@@ -543,8 +543,40 @@ pub(super) fn clean_opt_len_str(raw: Option<String>, max_len: usize) -> Option<S
 /// Extracts an embedded TMDB numeric ID from folder or file names such as
 /// `{tmdb-438631}`, `[tmdbid-438631]`, or `{tmdb=438631}`.
 pub(super) fn extract_embedded_tmdb_id(text: &str) -> Option<i32> {
+    extract_embedded_numeric_id(
+        text,
+        &[
+            "{tmdb-",
+            "[tmdb-",
+            "{tmdbid-",
+            "[tmdbid-",
+            "{tmdb=",
+            "[tmdb=",
+            "tmdbid-",
+        ],
+    )
+}
+
+/// Extracts an embedded TVDB numeric ID from folder or file names such as
+/// `{tvdb-81189}`, `[tvdbid-81189]`, or `{tvdb=81189}`.
+pub(super) fn extract_embedded_tvdb_id(text: &str) -> Option<i32> {
+    extract_embedded_numeric_id(
+        text,
+        &[
+            "{tvdb-",
+            "[tvdb-",
+            "{tvdbid-",
+            "[tvdbid-",
+            "{tvdb=",
+            "[tvdb=",
+            "tvdbid-",
+        ],
+    )
+}
+
+fn extract_embedded_numeric_id(text: &str, markers: &[&str]) -> Option<i32> {
     let lower = text.to_ascii_lowercase();
-    for marker in ["{tmdb-", "[tmdb-", "{tmdbid-", "[tmdbid-", "{tmdb=", "[tmdb=", "tmdbid-"] {
+    for marker in markers {
         if let Some(pos) = lower.find(marker) {
             let rest = &lower[pos + marker.len()..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();

@@ -7,6 +7,7 @@ import MediaServersSettingsView from '@/views/settings/MediaServersSettingsView.
 import NotificationsSettingsView from '@/views/settings/NotificationsSettingsView.vue';
 import IntegrationsSettingsView from '@/views/settings/IntegrationsSettingsView.vue';
 import MetadataSettingsView from '@/views/settings/MetadataSettingsView.vue';
+import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import GeneralSettingsView from '@/views/settings/GeneralSettingsView.vue';
 import AuthSettingsView from '@/views/settings/AuthSettingsView.vue';
 import IamSettingsView from '@/views/settings/IamSettingsView.vue';
@@ -129,17 +130,23 @@ vi.mock('@/api/settings', () => ({
   }),
   putAutomationSettings: vi.fn().mockImplementation((b) => Promise.resolve(b)),
   getMetadataSettings: vi.fn().mockResolvedValue({
+    use_marquee_relay: true,
+    relay_available: true,
+    tmdb_mode: 'api_key',
+    tvdb_mode: 'relay',
     has_tmdb_api_key: true,
     tmdb_base_url: '',
     has_tvdb_api_key: false,
     has_tvdb_pin: false,
+    tvdb_base_url: '',
     language: 'en-US',
     region: 'US',
     prefer_english_titles: true,
     include_adult: false,
-    default_episode_ordering: 'tmdb_aired',
+    default_episode_ordering: 'tvdb_aired',
     anime_mapping_sync_enabled: true,
     imdb_ratings_sync_enabled: false,
+    tvmaze_enabled: true,
   }),
   putMetadataSettings: vi.fn(),
   testTmdb: vi.fn(),
@@ -378,17 +385,34 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('https://marquee.lab/sonarr');
   });
 
-  it('renders MetadataSettingsView provider cards, hides TVDB, and opens TMDB config modal', async () => {
+  it('renders MetadataSettingsView relay, TheTVDB and TMDB provider cards, and opens config modals', async () => {
     const wrapper = mount(MetadataSettingsView, {
       global: { plugins: [i18n], stubs: { Teleport: true } },
     });
     await flushPromises();
+    expect(wrapper.text()).toContain('Marquee Metadata Relay');
+    expect(wrapper.text()).toContain('TheTVDB');
+    expect(wrapper.text()).toContain('Primary · TV & Anime');
+    expect(wrapper.text()).toContain('Marquee Relay');
     expect(wrapper.text()).toContain('TMDB');
-    expect(wrapper.text()).toContain('Configured');
+    expect(wrapper.text()).toContain('Personal Key');
     expect(wrapper.text()).toContain('TVMaze');
     expect(wrapper.text()).toContain('Anime Mappings');
     expect(wrapper.text()).toContain('IMDb Ratings');
-    expect(wrapper.text()).not.toContain('TVDB');
+    expect(wrapper.text()).toContain('TVDB Aired');
+
+    // Open TheTVDB config modal
+    const setTvdbBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Set API Key');
+    expect(setTvdbBtn).toBeTruthy();
+    await setTvdbBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Configure TheTVDB');
+    expect(wrapper.text()).toContain('TheTVDB v4 API Key');
+
+    // Close and open TMDB config modal
+    const cancelBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Cancel');
+    await cancelBtn!.trigger('click');
+    await flushPromises();
 
     const configureBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Configure');
     expect(configureBtn).toBeTruthy();
@@ -775,5 +799,37 @@ describe('Settings — Integrations, Access & System', () => {
     await flushPromises();
     expect(wrapper.text()).toContain('2.0.0-alpha.1');
     expect(wrapper.text()).toContain('No health issues detected.');
+  });
+
+  it('TvdbConfigModal renders saveError and never emits hidden setDefaultTvdbOrdering=true', async () => {
+    const wrapper = mount(TvdbConfigModal, {
+      props: {
+        open: true,
+        hasTvdbKey: false,
+        hasTvdbPin: false,
+        initialBaseUrl: '',
+        currentDefaultOrdering: 'tmdb_aired',
+        relayActive: true,
+        saving: false,
+        saveError: 'Invalid TVDB base URL',
+      },
+      global: {
+        plugins: [i18n],
+        stubs: { Teleport: true },
+      },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Invalid TVDB base URL');
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
+
+    await wrapper.find('form').trigger('submit');
+    const emitted = wrapper.emitted('save');
+    expect(emitted).toBeTruthy();
+    expect(emitted![0][0]).toEqual({
+      apiKey: '',
+      pin: '',
+      baseUrl: '',
+      setDefaultTvdbOrdering: false,
+    });
   });
 });

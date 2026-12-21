@@ -7,13 +7,16 @@
 mod jobs;
 mod service;
 mod sync;
+mod trakt_oauth;
 mod types;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use marquee_db::DbPools;
 use marquee_integrations::http::HttpClientFactory;
 use marquee_integrations::resilience::HttpResilience;
+use moka::future::Cache;
 
 use crate::catalog::CatalogService;
 use crate::crypto::SecretKey;
@@ -25,6 +28,7 @@ use crate::settings::SettingsService;
 use crate::targets::TargetService;
 
 pub use jobs::ImportListSyncJobHandler;
+pub use trakt_oauth::{ImportListTraktOAuthPoll, ImportListTraktOAuthStart};
 pub use types::{
     CreateImportListInput, ImportListSyncOutcome, ImportListTestOutcome, ImportListView,
     UpdateImportListInput,
@@ -48,6 +52,9 @@ pub struct ImportListService {
     #[allow(dead_code)]
     pub(super) http_resilience: HttpResilience,
     pub(super) events: EventBus,
+    trakt_pending_codes: Cache<String, trakt_oauth::PendingImportListTraktCode>,
+    trakt_oauth_grants: Cache<String, trakt_oauth::AuthorizedImportListTraktGrant>,
+    trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl ImportListService {
@@ -65,6 +72,18 @@ impl ImportListService {
         http_resilience: HttpResilience,
         events: EventBus,
     ) -> Self {
+        let trakt_pending_codes = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let trakt_oauth_grants = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(900))
+            .build();
+        let trakt_refresh_locks = Cache::builder()
+            .max_capacity(256)
+            .time_to_idle(Duration::from_secs(600))
+            .build();
         Self {
             db,
             secret_key,
@@ -77,6 +96,9 @@ impl ImportListService {
             http,
             http_resilience,
             events,
+            trakt_pending_codes,
+            trakt_oauth_grants,
+            trakt_refresh_locks,
         }
     }
 }

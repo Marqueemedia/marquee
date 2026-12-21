@@ -305,6 +305,8 @@ onMounted(() => {
             v-else
             :step="currentStep"
             :has-tmdb-key="metadata.hasTmdbKey.value"
+            :tmdb-mode="metadata.tmdbMode.value"
+            :tvdb-mode="metadata.tvdbMode.value"
             :libraries="libraries"
             :clients="clients"
             :indexers="indexers"

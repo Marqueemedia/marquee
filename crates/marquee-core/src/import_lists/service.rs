@@ -17,16 +17,17 @@ use marquee_domain::{
     ImportListAction, ImportListId, ImportListMediaFilter, ImportListProviderType, LibraryId,
     QualityProfileId, RootFolderId, TagId, UserId,
 };
-use marquee_integrations::http::redact_urls_in_text;
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::lists::{
     ImportListProviderClient, build_import_list_provider,
     validate_provider_config as validate_integration_provider_config,
 };
-use marquee_integrations::{ImportListProvider, MdbListSummary};
+use marquee_integrations::{ImportListProvider, MdbListSummary, TraktApiError};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
     sea_query::OnConflict,
 };
+use secrecy::zeroize::Zeroizing;
 use secrecy::ExposeSecret;
 use serde_json::Value;
 
@@ -196,13 +197,31 @@ impl ImportListService {
             .map_err(|e| CoreError::validation(format!("Invalid config JSON: {e}"), Some("config")))?;
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
-        let secret_plain = input
-            .secret_override
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let tag_ids = input.tag_ids.clone();
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
+        let grant_id_to_consume = input
+            .trakt_oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = grant_id_to_consume
+        {
+            if input.provider != ImportListProviderType::Trakt {
+                return Err(CoreError::validation(
+                    "trakt_oauth_grant_id is only valid for Trakt import lists",
+                    Some("trakt_oauth_grant_id"),
+                ));
+            }
+            Some(self.resolve_trakt_grant_secret(grant_id, actor_id).await?)
+        } else {
+            input
+                .secret_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new)
+        };
+        let tag_ids = input.tag_ids.clone();
 
         let created_id = self
             .db
@@ -263,6 +282,10 @@ impl ImportListService {
             })
             .await?;
 
+        if let Some(ref grant_id) = grant_id_to_consume {
+            self.consume_trakt_grant(grant_id).await;
+        }
+
         self.get(ImportListId::new(created_id)).await
     }
 
@@ -294,10 +317,27 @@ impl ImportListService {
             .map_err(|e| CoreError::validation(format!("Invalid config JSON: {e}"), Some("config")))?;
         let now = Utc::now().fixed_offset();
         let secret_key = self.secret_key.clone();
-        let secret_override = input.secret_override;
-        let tag_ids = input.tag_ids.clone();
         let actor_id = actor.map(|a| a.user_id);
         let actor_perms = actor.map(|a| a.permissions.clone());
+        let grant_id_to_consume = input
+            .trakt_oauth_grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let secret_override: Option<Zeroizing<String>> =
+            if let Some(ref grant_id) = grant_id_to_consume {
+                if existing.provider != ImportListProviderType::Trakt {
+                    return Err(CoreError::validation(
+                        "trakt_oauth_grant_id is only valid for Trakt import lists",
+                        Some("trakt_oauth_grant_id"),
+                    ));
+                }
+                Some(self.resolve_trakt_grant_secret(grant_id, actor_id).await?)
+            } else {
+                input.secret_override.map(Zeroizing::new)
+            };
+        let tag_ids = input.tag_ids.clone();
 
         self.db
             .write_tx(|tx| {
@@ -357,6 +397,10 @@ impl ImportListService {
             })
             .await?;
 
+        if let Some(ref grant_id) = grant_id_to_consume {
+            self.consume_trakt_grant(grant_id).await;
+        }
+
         self.get(id).await
     }
 
@@ -388,17 +432,100 @@ impl ImportListService {
         override_secret: Option<&str>,
         saved_list_id: Option<ImportListId>,
     ) -> Result<ImportListTestOutcome, CoreError> {
-        validate_provider_config(provider, config)?;
-        let effective_key = self
-            .resolve_list_secret(override_secret, saved_list_id)
-            .await?;
-        let provider_impl = self
-            .build_provider(provider, config, effective_key.as_deref())
-            .await?;
-        let items = provider_impl
-            .fetch_items(5)
+        self.test_list_for_actor(provider, config, override_secret, None, saved_list_id, None)
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))?;
+    }
+
+    pub async fn test_list_for_actor(
+        &self,
+        provider: ImportListProviderType,
+        config: &Value,
+        override_secret: Option<&str>,
+        trakt_oauth_grant_id: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        actor_user_id: Option<UserId>,
+    ) -> Result<ImportListTestOutcome, CoreError> {
+        validate_provider_config(provider, config)?;
+        let clean_gid = trakt_oauth_grant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_explicit_override = override_secret
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if clean_gid.is_some() && provider != ImportListProviderType::Trakt {
+            return Err(CoreError::validation(
+                "trakt_oauth_grant_id is only valid for Trakt import lists",
+                Some("trakt_oauth_grant_id"),
+            ));
+        }
+        // Only persist refreshed tokens back to `saved_list_id` when the secret actually came from
+        // `saved_list_id` (never when testing an unsaved `grant_id` or manual override).
+        let (effective_key, persist_list_id) = if let Some(gid) = clean_gid {
+            (
+                Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?),
+                None,
+            )
+        } else if has_explicit_override {
+            (
+                self.resolve_list_secret(override_secret, None)
+                    .await?
+                    .map(Zeroizing::new),
+                None,
+            )
+        } else {
+            (
+                self.resolve_list_secret(None, saved_list_id)
+                    .await?
+                    .map(Zeroizing::new),
+                saved_list_id,
+            )
+        };
+        let provider_impl = self
+            .build_provider(
+                provider,
+                config,
+                effective_key.as_deref().map(String::as_str),
+                persist_list_id,
+                clean_gid,
+                false,
+            )
+            .await?;
+        let items = match provider_impl.fetch_items(5).await {
+            Ok(items) => items,
+            Err(e)
+                if provider == ImportListProviderType::Trakt
+                    && effective_key.is_some()
+                    && e.downcast_ref::<TraktApiError>()
+                        .is_some_and(TraktApiError::is_unauthorized) =>
+            {
+                let retry_key = if let Some(gid) = clean_gid {
+                    Some(self.resolve_trakt_grant_secret(gid, actor_user_id).await?)
+                } else {
+                    self.resolve_list_secret(override_secret, persist_list_id)
+                        .await?
+                        .map(Zeroizing::new)
+                };
+                let refreshed = self
+                    .build_provider(
+                        provider,
+                        config,
+                        retry_key.as_deref().map(String::as_str),
+                        persist_list_id,
+                        clean_gid,
+                        true,
+                    )
+                    .await?;
+                refreshed
+                    .fetch_items(5)
+                    .await
+                    .map_err(|retry_err| {
+                        CoreError::External(redact_secrets_in_text(&retry_err.to_string()))
+                    })?
+            }
+            Err(e) => {
+                return Err(CoreError::External(redact_secrets_in_text(&e.to_string())));
+            }
+        };
         let sample_titles = items
             .iter()
             .take(5)
@@ -429,7 +556,7 @@ impl ImportListService {
                 ));
             }
         };
-        res.map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+        res.map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub(super) async fn resolve_list_secret(
@@ -463,11 +590,30 @@ impl ImportListService {
         provider: ImportListProviderType,
         config: &Value,
         override_secret: Option<&str>,
+        saved_list_id: Option<ImportListId>,
+        grant_id: Option<&str>,
+        force_oauth_refresh: bool,
     ) -> Result<Box<dyn ImportListProvider>, CoreError> {
         let client = match provider {
             ImportListProviderType::MdbList => ImportListProviderClient::MdbList(
                 self.settings.mdblist_client_with_key(override_secret).await?,
             ),
+            ImportListProviderType::Trakt => {
+                let trakt_client = self.settings.trakt_client().await?;
+                let access_token = self
+                    .resolve_trakt_access_token(
+                        &trakt_client,
+                        override_secret,
+                        saved_list_id,
+                        grant_id,
+                        force_oauth_refresh,
+                    )
+                    .await?;
+                ImportListProviderClient::Trakt {
+                    client: trakt_client,
+                    access_token,
+                }
+            }
         };
         build_import_list_provider(provider, config, client)
             .map_err(|e| CoreError::validation(e.to_string(), Some("config")))

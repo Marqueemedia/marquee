@@ -1164,7 +1164,7 @@ async fn assert_requests_and_watchlist_constraints_parity(pools: &DbPools) {
             "invalid user_watchlist_items.source",
             format!(
                 "INSERT INTO user_watchlist_items (user_id, media_type, tmdb_id, title, source, added_at) \
-                 VALUES ('{test_uid}', 'movie', 603, 'Matrix', 'trakt', '{now_str}')"
+                 VALUES ('{test_uid}', 'movie', 603, 'Matrix', 'invalid_wl_src', '{now_str}')"
             ),
         ),
         (

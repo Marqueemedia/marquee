@@ -2,7 +2,7 @@
 
 > **Purpose:** Single local reference for every external HTTP/RPC API Marquee v2 calls. For each API, this catalog records official documentation links, **Current Usage** (exact endpoints, auth, caching/resilience, and known gaps), **Possible Future Usage**, and **Never Use** (deprecated, retired, unsafe, or invariant-violating endpoints/patterns).
 >
-> **Last audited:** 2026-12-21 (Step 4 backbone, CI & external API hardening: IMDb SSRF redirects, Anime split + TTL caches, GitHub 403 short-circuit + bad_groups ETag, Prowlarr decoupling, qBittorrent/Deluge/SABnzbd/Transmission fixes)
+> **Last audited:** 2026-12-21 (TheTVDB v4 & Marquee Metadata Relay primary TV/Anime metadata integration + Trakt API v2 support & hardening + Step 4 external API hardening)
 
 ---
 
@@ -14,11 +14,12 @@
 | **Media Server / Auth** | Jellyfin / Emby | https://github.com/jellyfin/jellyfin-sdk-typescript · https://dev.emby.media/reference/rest-api/index.html | `marquee-integrations/src/media_servers/jellyfin.rs`, `marquee-core/src/external_auth/{jellyfin,discovery}.rs` | Outbox retries on refresh; pooled no-redirect client on auth | Migrated to `Authorization: MediaBrowser ...` (Jellyfin 10.11/12+ & Emby) (**done in Step 3**) |
 | **Media Server** | Silo Media Server | https://github.com/Silo-Server/silo-server · `{base}/api/v2/docs` · `contracts/api/v2/openapi.json` | `marquee-integrations/src/media_servers/silo.rs`, `marquee-core/src/media_servers.rs` | `MediaServerSectionCache` (60s) + Outbox retries + `Retry-After` | Native `/api/v2/` adapter (`X-API-Key: sa_...`, `/api/v1/health`, `/api/v2/libraries/{capabilities,roots}`, `POST /api/v2/libraries/{id}/refresh-metadata` `mode: "quick"` + `202 Accepted`) (**done in Step 3**) |
 | **External Auth** | OpenID Connect (OIDC) | https://openid.net/specs/openid-connect-core-1_0.html · https://openid.net/specs/openid-connect-discovery-1_0.html | `marquee-integrations/src/auth_providers/oidc.rs`, `marquee-core/src/external_auth/oidc.rs` | `discovery_cache` (15m), `jwks_cache` (15m), `oidc_states` (10m) | `client_secret_basic` + `client_secret_post`, discovery TTL cache, safe `id_token` fallback on transient `userinfo` errors (**done in Step 3**) |
-| **Metadata** | TMDB v3 / v4 | https://developer.themoviedb.org/docs/getting-started | `marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs` | `HttpResilience` (25 RPS) | Validate JSON body in `test_connection` |
-| **Metadata** | TheTVDB v4 | https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4 | `marquee-integrations/src/metadata/tvdb.rs` | `HttpResilience` (15 RPS), JWT session cache | Optionally pass `?meta=translations` on `/extended` |
+| **Metadata** | TMDB v3 / v4 | https://developer.themoviedb.org/docs/getting-started | `marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs` | `HttpResilience` (25 RPS), keyless relay mode | JSON body validation in `test_connection` + Marquee Relay keyless mode (`new_relay`) |
+| **Metadata** | TheTVDB v4 | https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4 | `marquee-integrations/src/metadata/tvdb/{mod,dto,lang}.rs` | `HttpResilience` (15 RPS), 24h JWT session cache, keyless relay mode | Primary TV & Anime provider (`?meta=translations`, `/search`, `/search/remoteid`, `/updates`, `/episodes/absolute`, keyless relay via `/languages`) |
 | **Metadata** | TVMaze | https://www.tvmaze.com/api | `marquee-integrations/src/metadata/tvmaze.rs` | `HttpResilience` (5 RPS), manual SSRF redirects | Add `?specials=1` if specials needed; parse JSON in `test_connection` |
 | **Metadata** | IMDb Non-Commercial Datasets | https://developer.imdb.com/non-commercial-datasets/ | `marquee-integrations/src/metadata/imdb.rs` | Optional `HttpResilience`, ETag `304`, manual SSRF redirects | Pooled `get_or_build_no_redirects` + manual SSRF-safe redirects (**done in Step 4**) |
 | **Metadata / Lists** | MDBList | https://mdblist.docs.apiary.io/ | `marquee-integrations/src/metadata/mdblist.rs`, `marquee-integrations/src/lists/{mod,mdblist}.rs` | `HttpResilience` (1 RPS), pooled no-redirect client | Post-filter pagination offset, pluggable `ImportListProvider`, pooled no-redirect client & `unified=1` (**done in Steps 3–4**) |
+| **Lists / Watchlist** | Trakt API v2 | https://trakt.docs.apiary.io/ | `marquee-integrations/src/metadata/trakt.rs`, `marquee-integrations/src/lists/trakt.rs`, `marquee-core/src/watchlist/trakt_sync.rs`, `marquee-core/src/import_lists/trakt_oauth.rs` | `HttpResilience` (2 RPS), pooled no-redirect client, `/sync/last_activities` watermark | Device Code OAuth + 24h rotating token refresh, Charts/Custom/User import lists, personal watchlist sync + local/TMDB poster resolution |
 | **Metadata (Anime)** | AniList GraphQL | https://anilist.gitbook.io/anilist-apiv2-docs/ | `marquee-integrations/src/metadata/anime/anilist.rs` | `HttpResilience` (3 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
 | **Metadata (Anime)** | Fribb `anime-lists` | https://github.com/Fribb/anime-lists | `marquee-integrations/src/metadata/anime/fribb.rs` | `HttpResilience` (5 RPS), ETag `304`, in-memory `FribbIndex` | Split out of `sources.rs` + preserved `If-None-Match` across safe redirects (**done in Step 4**) |
 | **Metadata (Anime)** | TheXEM | https://thexem.info/home/api | `marquee-integrations/src/metadata/anime/xem.rs` | `HttpResilience` (5 RPS), 15m Moka TTL cache | Split out of `sources.rs` + instance-owned short-TTL Moka cache (**done in Step 4**) |
@@ -194,11 +195,11 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 - **Code Location:** `crates/marquee-integrations/src/metadata/tmdb/{mod,movies,tv,discover}.rs`
 
 #### Current Usage
-- Base URL: `https://api.themoviedb.org/3`; Image CDN: `https://image.tmdb.org/t/p/{w500,w1280,w185}`.
-- Auth: Auto-detects v4 Bearer JWT (`Authorization: Bearer`) vs v3 query param (`?api_key=`).
-- Endpoints: `/configuration`, `/find/{external_id}`, `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}`, `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week`, `/discover/movie`, `/movie/upcoming`, `/{movie,tv}/{id}/recommendations`.
+- Base URL: `https://api.themoviedb.org/3` (or built-in Marquee Metadata Relay `{relay}/3` / self-hosted mirror); Image CDN: `https://image.tmdb.org/t/p/{w500,w1280,w185}`.
+- Auth: Auto-detects v4 Bearer JWT (`Authorization: Bearer`) vs v3 query param (`?api_key=`), or keyless relay mode (`TmdbClient::new_relay`, which refuses `api.themoviedb.org` and sends no credentials).
+- Endpoints: `/configuration` (validated JSON body in `test_connection`), `/find/{external_id}`, `/search/{movie,tv,multi,person}`, `/movie/{id}`, `/tv/{id}`, `/tv/{id}/season/{n}`, `/tv/{id}/episode_groups`, `/tv/episode_group/{group_id}`, `/collection/{id}`, `/person/{id}`, `/trending/{all,tv}/week`, `/discover/movie`, `/movie/upcoming`, `/{movie,tv}/{id}/recommendations`.
 - Resilience: `HttpResilience` at 25 RPS, 15s timeout, no redirects.
-- **Known Gaps:** `test_connection` (`/configuration`) doesn't validate the JSON body; `/trending/*/week` receives unused `region`/`include_adult` params.
+- **Role:** Primary metadata provider for Movies, Discover, Collections, and unified People/Credits (non-fatal TMDB credits/ratings backfill for TVDB-primary TV & Anime).
 
 #### Possible Future Usage
 - `GET /discover/tv` — Richer TV discovery shelves (by network, genre, status, air dates).
@@ -215,23 +216,28 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ### 4.2 TheTVDB API v4
 - **Official Docs:** https://github.com/thetvdb/v4-api · https://api4.thetvdb.com/v4
-- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb.rs`
+- **Code Location:** `crates/marquee-integrations/src/metadata/tvdb/{mod,dto,lang}.rs`
 
 #### Current Usage
-- `POST /login` (`{ "apikey", "pin"? }`) → cached JWT Bearer token with single-flight `login_lock` + 1× 401 refresh.
-- `GET /series/{id}/extended` — Series metadata.
-- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings (falls back to non-lang path on 404).
+- **Role:** First-class primary metadata and episode authority for TV Series & Anime whenever configured via built-in Marquee Metadata Relay (`{relay}/v4`), custom mirror, or personal TVDB v4 API key.
+- Auth:
+  - Direct mode: `POST /login` (`{ "apikey", "pin"? }`) → 24h `HttpClientFactory::long_session_cache` JWT Bearer token with shared instance-owned `HttpClientFactory::long_session_lock` + compare-and-invalidate 401 refresh.
+  - Keyless relay mode (`TvdbClient::new_relay`, refuses normalized `api4.thetvdb.com` host): sends zero credentials and never calls `POST /login`; verifies connectivity via `GET /languages` (`mode: "relay"`).
+- `GET /series/{id}/extended?meta=translations` — Localized series title/overview (`bcp47_to_tvdb_lang`, respecting `prefer_english_titles`), artwork selection (poster, backdrop, season posters), genres, network, runtime, content rating (`iso2_to_tvdb_country`), air schedule, seasons, and cross-provider `remoteIds` (IMDb + slug-tolerant TMDB parsing).
+- `GET /series/{id}/episodes/{season_type}[/{lang}]?page={0..49}` — Episode listings supporting `"default"` (`tvdb_aired`) and `"absolute"` (`EpisodeOrdering::Absolute`), falling back to the unlocalized `/episodes/{season_type}` path on both `404` and empty page-0 `200` responses.
+- `GET /search?query=...&type=series` & `GET /search/remoteid/{id}` — Primary TV/Anime search (including alias expansion in scanner scoring) and IMDb/TMDB cross-ID lookup. Because TVDB's `/search/remoteid/{numeric}` matches across multiple numeric providers (TMDB, TVMaze, Zap2it, etc.), numeric TMDB cross-lookups are verified against `series_extended(hit.tvdb_id).tmdb_id == Some(tmdb_id)` before acceptance.
+- `GET /updates?since={unix_ts}&type=series&action=update&page={0..}` — Incremental change detection cursor in `MetadataRefreshJobHandler` (`http_cache` key `tvdb:last_updates_sync_unix`, advanced only after an uncancelled, untruncated sweep completes).
 - Resilience: `HttpResilience` at 15 RPS, 15s timeout, no redirects.
-- **Known Gaps:** `/extended` omits `?meta=translations`, returning default-language title/overview only.
 
 #### Possible Future Usage
-- `GET /search?query=...&type=series` & `GET /search/remoteid/{imdb_id}` — Direct TVDB fallback search when TMDB lacks a TVDB mapping.
-- `GET /updates?since={unix_ts}` — Incremental series/episode change detection.
-- `GET /series/{id}/extended?meta=translations&short=true` — Localized metadata with smaller payloads.
+- `GET /series/{id}/episodes/dvd[/{lang}]` / `official` — Support DVD and Official episode ordering variants when user-configurable TVDB ordering modes expand beyond `tvdb_aired` and `absolute`.
+- `GET /series/{id}/artworks` — Dedicated fanart/clearlogo artwork selection for richer UI headers.
 
 #### Never Use
 - **TVDB v1 / v2 / v3 endpoints (`api.thetvdb.com/v1..v3`)** — Permanently shut down.
-- **Calling `POST /login` per request** — JWTs are valid for ~30 days; always reuse the cached token.
+- **Calling `POST /login` per request or holding per-client login locks** — JWTs are valid for ~30 days; always reuse the cached token via `HttpClientFactory::long_session_cache` + `long_session_lock` (or rely on the relay's server-side JWT).
+- **Trusting numeric `/search/remoteid/{tmdb_id}` without verifying `remoteIds`** — TVDB searches numeric IDs across unrelated providers; always confirm `series_extended.tmdb_id == Some(tmdb_id)` before binding a TMDB ID.
+- **Exposing `POST /v4/login` or forwarding user credentials through a public relay** — Relays authenticate upstream with their own server-side key only.
 
 ---
 
@@ -296,7 +302,36 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ---
 
-### 4.6 Anime Sources (AniList GraphQL, Fribb `anime-lists`, TheXEM)
+### 4.6 Trakt API v2
+- **Official Docs:** https://trakt.docs.apiary.io/
+- **Code Locations:**
+  - `crates/marquee-integrations/src/metadata/trakt.rs` (`TraktClient`)
+  - `crates/marquee-integrations/src/lists/trakt.rs` (`TraktImportConfig`, `TraktImportListProvider`)
+  - `crates/marquee-core/src/import_lists/trakt_oauth.rs` (Import List Device Code OAuth, server-side grant cache, 24h refresh/rotation, list browsing)
+  - `crates/marquee-core/src/watchlist/trakt_sync.rs` (Per-user Watchlist Device Code OAuth, `user_watchlist_links`, `/sync/last_activities`, auto-request)
+
+#### Current Usage
+- Base URL: `https://api.trakt.tv`; required headers on every call: `trakt-api-version: 2`, `trakt-api-key: <client_id>`, `User-Agent: Marquee/<ver>`, plus `Authorization: Bearer <access_token>` for OAuth endpoints.
+- **OAuth Device Code Flow & 24h Refresh:** `POST /oauth/device/code`, `POST /oauth/device/token`, `POST /oauth/token` (`grant_type=refresh_token`, serialized per link/list with single-flight mutexes and persisted via `write_tx_retry` outside HTTP calls), `POST /oauth/revoke` (best-effort on unlink, preferring `refresh_token`).
+- **Account & Change Detection:** `GET /users/settings`, `GET /sync/last_activities` (watermark short-circuit before full watchlist pagination), `GET /sync/watchlist` (or `/sync/watchlist/{movies|shows}`).
+- **Import Lists & Discovery:** `GET /{movies|shows}/{trending|popular|anticipated|watched|collected|favorited}` (`?extended=full` + optional `genres`, `years`, `ratings`, `languages`, `certifications` filters; pagination uses constant `limit` and honors `X-Pagination-Page-Count`), `GET /movies/boxoffice` (`?extended=full`, unpaginated), `GET /users/{user}/lists/{slug}/items/{type}` (`?extended=full`, paginated), `GET /users/me/lists` & `GET /lists/{trending|popular}`, `GET /{sync|users/{u}}/watchlist/{type}` (`?extended=full`, paginated), `GET /{sync|users/{u}}/watched/{movies|shows}` (`extended=full` for movies, `extended=noseasons` for shows, unpaginated), `GET /{sync|users/{u}}/collection/{type}` (`?extended=full`, unpaginated), `GET /recommendations/{movies|shows}` (`?extended=full&limit=...`).
+- **Resilience:** `HttpResilience` at 2 RPS (`poll_device_token` and `revoke_token` intentionally bypass auto-retry so polling `400`/`429` states return immediately), pooled `get_or_build_no_redirects`, 20s timeout, bounded response reads.
+
+#### Possible Future Usage
+- `GET /{movies|shows}/{id}/ratings` — Direct Trakt ratings enrichment when MDBList is not configured.
+- `POST /sync/watchlist` / `POST /sync/watchlist/remove` — Opt-in two-way watchlist sync (must stay <=1 POST/sec).
+
+#### Never Use
+- **Hotlinking Trakt CDN images (`images.poster`)** — Explicitly prohibited by Trakt policy; resolve posters from local catalog DB or TMDB using Trakt's returned `ids.tmdb`.
+- **`GET /sync/watchlist/movies,shows`** — Unlike custom list items, Trakt `/sync/watchlist/{type}` does NOT accept comma-separated types; use `GET /sync/watchlist` (skipping `season`/`episode` entries) or separate `/movies` & `/shows` calls.
+- **`GET /{sync|users/{u}}/watched/shows?extended=full` without `noseasons`** — Returns full per-episode watch trees that can easily exceed 16 MiB for active users; pass `extended=noseasons`.
+- **Shrinking `limit` across paginated Trakt requests** — Trakt offsets by `(page - 1) * limit`; keep `limit` constant across all pages of a pagination loop.
+- **Hardcoding 90-day OAuth access token lifetimes or discarding rotated `refresh_token`s** — Since March 2025 Trakt access tokens expire in 24 hours (`expires_in = 86399`) and refresh rotates the refresh token; always serialize concurrent refreshes per link/list.
+- **Sending `client_secret`, `device_code`, or OAuth tokens to browsers or in query strings** — Keep OAuth token bundles encrypted at rest in `user_watchlist_links.api_key_enc` / `import_lists.secret_enc`, exchange only opaque server-side `poll_id` / `grant_id` handles in `POST` JSON bodies, and keep `browse_trakt_lists` on `POST` (never `GET`).
+
+---
+
+### 4.7 Anime Sources (AniList GraphQL, Fribb `anime-lists`, TheXEM)
 - **Official Docs:**
   - AniList GraphQL: https://anilist.gitbook.io/anilist-apiv2-docs/ (`https://graphql.anilist.co`)
   - Fribb `anime-lists`: https://github.com/Fribb/anime-lists

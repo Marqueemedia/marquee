@@ -214,6 +214,10 @@ pub(super) async fn upsert_series(
         body.backdrop_url.as_deref(),
         body.runtime_mins,
     )?;
+    let episode_ordering = match body.episode_ordering {
+        Some(eo) => eo,
+        None => state.runtime.settings.default_episode_ordering().await,
+    };
     let item = state
         .runtime
         .catalog
@@ -231,7 +235,7 @@ pub(super) async fn upsert_series(
             series_type: body.series_type,
             broadcast_type: body.broadcast_type,
             network_name: body.network_name,
-            episode_ordering: body.episode_ordering,
+            episode_ordering,
             tmdb_episode_group_id: body.tmdb_episode_group_id,
             external_ids: body
                 .external_ids

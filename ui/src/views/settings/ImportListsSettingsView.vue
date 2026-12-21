@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * Import Lists Settings view (MDBList subscriptions for Discover shelves, direct library
+ * Import Lists Settings view (MDBList and Trakt subscriptions for Discover shelves, direct library
  * additions, and delegated media requests).
  *
  * Owns list CRUD, test/browse workflows, delete confirmation modal, and form state.
@@ -23,6 +23,9 @@ import {
   X,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import TraktImportListFields, {
+  type TraktFormState,
+} from '@/components/settings/TraktImportListFields.vue';
 import { listUsers, type UserResponse } from '@/api/iam';
 import {
   browseMdbListLists,
@@ -35,6 +38,7 @@ import {
   updateImportList,
   type ImportListResponse,
   type MdbListSummary,
+  type TraktListSummary,
 } from '@/api/importLists';
 import { listLibraries, type LibraryResponse } from '@/api/libraries';
 import { listQualityProfiles, type QualityProfileResponse } from '@/api/quality';
@@ -58,6 +62,9 @@ const users = ref<UserResponse[]>([]);
 
 const modalOpen = ref(false);
 const editingId = ref<string | null>(null);
+const editingHasSavedSecret = ref(false);
+const traktOAuthGrantId = ref<string | null>(null);
+const traktOAuthUsername = ref<string | null>(null);
 const browseScope = ref<'user' | 'top'>('user');
 const browseLoading = ref(false);
 const browseError = ref('');
@@ -69,6 +76,7 @@ const deleting = ref(false);
 const deleteError = ref('');
 
 const form = reactive({
+  provider: 'mdblist' as 'mdblist' | 'trakt',
   name: '',
   enabled: true,
   action: 'browse_only' as 'browse_only' | 'add_to_library' | 'create_request',
@@ -76,6 +84,22 @@ const form = reactive({
   mdblist_url: '',
   mdblist_list_id: null as number | null,
   mdblist_limit: 200,
+  trakt: {
+    list_kind: 'chart',
+    chart: 'trending',
+    period: 'weekly',
+    user_feed: 'watchlist',
+    media_scope: 'all',
+    username: '',
+    list_slug: '',
+    url: '',
+    genres: '',
+    years: '',
+    rating: '',
+    languages: '',
+    certifications: '',
+    limit: 100,
+  } as TraktFormState,
   secret_override: '',
   show_on_discover: true,
   discover_sort_order: 100,
@@ -93,7 +117,11 @@ const form = reactive({
 });
 
 const modalTitle = computed(() =>
-  editingId.value ? 'Edit Import List' : 'Add MDBList Import List',
+  editingId.value
+    ? `Edit ${form.provider === 'trakt' ? 'Trakt' : 'MDBList'} Import List`
+    : form.provider === 'trakt'
+      ? 'Add Trakt Import List'
+      : 'Add MDBList Import List',
 );
 
 const canListUsers = computed(() => auth.hasPermission('system.users'));
@@ -168,6 +196,10 @@ async function loadAll(): Promise<void> {
 
 function resetForm(): void {
   editingId.value = null;
+  editingHasSavedSecret.value = false;
+  traktOAuthGrantId.value = null;
+  traktOAuthUsername.value = null;
+  form.provider = 'mdblist';
   form.name = '';
   form.enabled = true;
   form.action = 'browse_only';
@@ -175,6 +207,20 @@ function resetForm(): void {
   form.mdblist_url = '';
   form.mdblist_list_id = null;
   form.mdblist_limit = 200;
+  form.trakt.list_kind = 'chart';
+  form.trakt.chart = 'trending';
+  form.trakt.period = 'weekly';
+  form.trakt.user_feed = 'watchlist';
+  form.trakt.media_scope = 'all';
+  form.trakt.username = '';
+  form.trakt.list_slug = '';
+  form.trakt.url = '';
+  form.trakt.genres = '';
+  form.trakt.years = '';
+  form.trakt.rating = '';
+  form.trakt.languages = '';
+  form.trakt.certifications = '';
+  form.trakt.limit = 100;
   form.secret_override = '';
   form.show_on_discover = true;
   form.discover_sort_order = 100;
@@ -191,6 +237,7 @@ function resetForm(): void {
   form.sync_interval_minutes = 720;
   testPreview.value = null;
   browseError.value = '';
+  browseItems.value = [];
 }
 
 function openCreate(): void {
@@ -201,23 +248,54 @@ function openCreate(): void {
 function openEdit(item: ImportListResponse): void {
   resetForm();
   editingId.value = item.id;
+  editingHasSavedSecret.value = item.has_secret_override;
+  form.provider = item.provider;
   form.name = item.name;
   form.enabled = item.enabled;
   form.action = item.action;
   form.media_filter = item.media_filter;
   const cfg = (item.config ?? {}) as Record<string, unknown>;
-  form.mdblist_list_id = typeof cfg.list_id === 'number' ? cfg.list_id : null;
-  const cfgUrl = typeof cfg.url === 'string' ? cfg.url.trim() : '';
-  const cfgUser = typeof cfg.username === 'string' ? cfg.username.trim() : '';
-  const cfgSlug = typeof cfg.slug === 'string' ? cfg.slug.trim() : '';
-  form.mdblist_url = cfgUrl
-    ? cfgUrl
-    : cfgUser && cfgSlug
-      ? `https://mdblist.com/lists/${cfgUser}/${cfgSlug}`
-      : form.mdblist_list_id
-        ? String(form.mdblist_list_id)
+  if (item.provider === 'trakt') {
+    const lk = typeof cfg.list_kind === 'string' ? cfg.list_kind : 'chart';
+    form.trakt.list_kind = lk === 'custom_list' || lk === 'user' ? lk : 'chart';
+    if (typeof cfg.chart === 'string') form.trakt.chart = cfg.chart as TraktFormState['chart'];
+    if (typeof cfg.period === 'string') form.trakt.period = cfg.period as TraktFormState['period'];
+    if (typeof cfg.user_feed === 'string') {
+      form.trakt.user_feed = cfg.user_feed as TraktFormState['user_feed'];
+    }
+    if (typeof cfg.media_scope === 'string') {
+      form.trakt.media_scope = cfg.media_scope as TraktFormState['media_scope'];
+    }
+    const cfgUrl = typeof cfg.url === 'string' ? cfg.url.trim() : '';
+    const cfgUser = typeof cfg.username === 'string' ? cfg.username.trim() : '';
+    const cfgSlug = typeof cfg.list_slug === 'string' ? cfg.list_slug.trim() : '';
+    form.trakt.username = cfgUser;
+    form.trakt.list_slug = cfgSlug;
+    form.trakt.url = cfgUrl
+      ? cfgUrl
+      : cfgUser && cfgSlug
+        ? `https://trakt.tv/users/${cfgUser}/lists/${cfgSlug}`
         : '';
-  form.mdblist_limit = typeof cfg.limit === 'number' ? cfg.limit : 200;
+    form.trakt.genres = typeof cfg.genres === 'string' ? cfg.genres : '';
+    form.trakt.years = typeof cfg.years === 'string' ? cfg.years : '';
+    form.trakt.rating = typeof cfg.rating === 'string' ? cfg.rating : '';
+    form.trakt.languages = typeof cfg.languages === 'string' ? cfg.languages : '';
+    form.trakt.certifications = typeof cfg.certifications === 'string' ? cfg.certifications : '';
+    form.trakt.limit = typeof cfg.limit === 'number' ? cfg.limit : 100;
+  } else {
+    form.mdblist_list_id = typeof cfg.list_id === 'number' ? cfg.list_id : null;
+    const cfgUrl = typeof cfg.url === 'string' ? cfg.url.trim() : '';
+    const cfgUser = typeof cfg.username === 'string' ? cfg.username.trim() : '';
+    const cfgSlug = typeof cfg.slug === 'string' ? cfg.slug.trim() : '';
+    form.mdblist_url = cfgUrl
+      ? cfgUrl
+      : cfgUser && cfgSlug
+        ? `https://mdblist.com/lists/${cfgUser}/${cfgSlug}`
+        : form.mdblist_list_id
+          ? String(form.mdblist_list_id)
+          : '';
+    form.mdblist_limit = typeof cfg.limit === 'number' ? cfg.limit : 200;
+  }
   form.show_on_discover = item.show_on_discover;
   form.discover_sort_order = item.discover_sort_order;
   form.target_library_id = item.target_library_id ?? '';
@@ -259,7 +337,49 @@ function pickMdbList(summary: MdbListSummary): void {
   form.mdblist_url = summary.url ?? String(summary.id);
 }
 
+function pickTraktList(summary: TraktListSummary): void {
+  if (!form.name.trim()) {
+    form.name = summary.name;
+  }
+  form.trakt.username = summary.username;
+  form.trakt.list_slug = summary.slug;
+  form.trakt.url = summary.url;
+}
+
 function buildConfigJson(): Record<string, unknown> {
+  if (form.provider === 'trakt') {
+    const t = form.trakt;
+    const cfg: Record<string, unknown> = {
+      list_kind: t.list_kind,
+      media_scope: t.media_scope,
+      limit: Number(t.limit) || 100,
+    };
+    if (t.list_kind === 'chart') {
+      cfg.chart = t.chart;
+      if (t.chart === 'watched' || t.chart === 'collected' || t.chart === 'favorited') {
+        cfg.period = t.period;
+      }
+      if (t.genres.trim()) cfg.genres = t.genres.trim();
+      if (t.years.trim()) cfg.years = t.years.trim();
+      if (t.rating.trim()) cfg.rating = t.rating.trim();
+      if (t.languages.trim()) cfg.languages = t.languages.trim();
+      if (t.certifications.trim()) cfg.certifications = t.certifications.trim();
+    } else if (t.list_kind === 'custom_list') {
+      if (t.url.trim()) {
+        cfg.url = t.url.trim();
+      } else {
+        if (t.username.trim()) cfg.username = t.username.trim();
+        if (t.list_slug.trim()) cfg.list_slug = t.list_slug.trim();
+      }
+    } else {
+      cfg.user_feed = t.user_feed;
+      if (t.user_feed !== 'recommendations' && t.username.trim()) {
+        cfg.username = t.username.trim();
+      }
+    }
+    return cfg;
+  }
+
   const cfg: Record<string, unknown> = {
     limit: Number(form.mdblist_limit) || 200,
   };
@@ -283,9 +403,10 @@ async function handleTest(): Promise<void> {
   testPreview.value = null;
   try {
     const res = await testImportList({
-      provider: 'mdblist',
+      provider: form.provider,
       config: buildConfigJson(),
       secret_override: form.secret_override.trim() || undefined,
+      trakt_oauth_grant_id: form.provider === 'trakt' ? traktOAuthGrantId.value || undefined : undefined,
       saved_list_id: editingId.value ?? undefined,
     });
     testPreview.value = res.sample_titles;
@@ -309,6 +430,7 @@ async function handleSave(): Promise<void> {
       media_filter: form.media_filter,
       config: buildConfigJson(),
       secret_override: form.secret_override.trim() || undefined,
+      trakt_oauth_grant_id: form.provider === 'trakt' ? traktOAuthGrantId.value || undefined : undefined,
       show_on_discover: form.show_on_discover,
       discover_sort_order: Number(form.discover_sort_order) || 100,
       target_library_id: form.target_library_id || null,
@@ -330,7 +452,7 @@ async function handleSave(): Promise<void> {
       await updateImportList(editingId.value, common);
       feedback.value = 'Import list updated.';
     } else {
-      await createImportList({ ...common, provider: 'mdblist' });
+      await createImportList({ ...common, provider: form.provider });
       feedback.value = 'Import list created.';
     }
     modalOpen.value = false;
@@ -404,7 +526,7 @@ onMounted(() => void loadAll());
   <div class="space-y-4 max-w-4xl min-w-0">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p class="text-sm text-muted">
-        Subscribe to MDBList lists for automated library additions or custom browseable shelves on Discover.
+        Subscribe to MDBList and Trakt lists for automated library additions, delegated requests, or custom browseable shelves on Discover.
       </p>
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="btn btn-sm" :disabled="syncingAll" @click="handleSyncAll">
@@ -438,7 +560,7 @@ onMounted(() => void loadAll());
       <ListPlus class="h-7 w-7 mx-auto text-muted" />
       <p class="text-sm font-medium text-fg">No import lists configured yet</p>
       <p class="text-xs text-muted max-w-md mx-auto">
-        Configure your MDBList API key in Settings → Metadata, then add dynamic or static lists here to sync or pin them as Discover shelves.
+        Configure your MDBList API key or Trakt Client ID in Settings → Metadata, then add dynamic or static lists here to sync or pin them as Discover shelves.
       </p>
     </div>
 
@@ -530,65 +652,112 @@ onMounted(() => void loadAll());
         </header>
 
         <form class="p-4 space-y-4" @submit.prevent="handleSave">
-          <!-- MDBList Picker -->
-          <div class="rounded-ui border border-border bg-bg p-3 space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="micro-label">PICK FROM MDBLIST (OPTIONAL)</span>
-              <div class="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="browseLoading"
-                  @click="loadBrowse('user')"
-                >
-                  My Lists
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="browseLoading"
-                  @click="loadBrowse('top')"
-                >
-                  Top Public Lists
-                </button>
-              </div>
-            </div>
-            <p v-if="browseError" class="text-xs text-err">{{ browseError }}</p>
-            <div v-if="browseLoading" class="text-xs font-mono text-muted py-2">Loading MDBList lists…</div>
-            <div
-              v-else-if="browseItems.length > 0"
-              class="max-h-36 overflow-y-auto divide-y divide-border/50 border border-border/60 rounded-ui"
-            >
+          <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
+
+          <!-- Provider Selector (when creating) -->
+          <div v-if="!editingId" class="space-y-1">
+            <span class="micro-label">Provider</span>
+            <div class="grid grid-cols-2 gap-2">
               <button
-                v-for="m in browseItems"
-                :key="m.id"
                 type="button"
-                class="w-full text-left px-3 py-1.5 hover:bg-obi/70 flex items-center justify-between gap-2 text-xs"
-                @click="pickMdbList(m)"
+                class="btn btn-sm justify-center"
+                :class="form.provider === 'mdblist' ? 'btn-primary' : ''"
+                @click="form.provider = 'mdblist'"
               >
-                <span class="truncate font-medium text-fg">{{ m.name }}</span>
-                <span class="font-mono text-[11px] text-muted shrink-0">
-                  {{ m.item_count ?? '?' }} items
-                </span>
+                MDBList
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm justify-center"
+                :class="form.provider === 'trakt' ? 'btn-primary' : ''"
+                @click="form.provider = 'trakt'"
+              >
+                Trakt
               </button>
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <!-- MDBList Picker & Target -->
+          <template v-if="form.provider === 'mdblist'">
+            <div class="rounded-ui border border-border bg-bg p-3 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="micro-label">PICK FROM MDBLIST (OPTIONAL)</span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="browseLoading"
+                    @click="loadBrowse('user')"
+                  >
+                    My Lists
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="browseLoading"
+                    @click="loadBrowse('top')"
+                  >
+                    Top Public Lists
+                  </button>
+                </div>
+              </div>
+              <p v-if="browseError" class="text-xs text-err">{{ browseError }}</p>
+              <div v-if="browseLoading" class="text-xs font-mono text-muted py-2">Loading MDBList lists…</div>
+              <div
+                v-else-if="browseItems.length > 0"
+                class="max-h-36 overflow-y-auto divide-y divide-border/50 border border-border/60 rounded-ui"
+              >
+                <button
+                  v-for="m in browseItems"
+                  :key="m.id"
+                  type="button"
+                  class="w-full text-left px-3 py-1.5 hover:bg-obi/70 flex items-center justify-between gap-2 text-xs"
+                  @click="pickMdbList(m)"
+                >
+                  <span class="truncate font-medium text-fg">{{ m.name }}</span>
+                  <span class="font-mono text-[11px] text-muted shrink-0">
+                    {{ m.item_count ?? '?' }} items
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label class="block space-y-1">
+                <span class="micro-label">Name</span>
+                <input v-model="form.name" required class="field text-base sm:text-sm" placeholder="Top Sci-Fi Movies" />
+              </label>
+              <label class="block space-y-1">
+                <span class="micro-label">MDBList URL, Slug, or ID</span>
+                <input
+                  v-model="form.mdblist_url"
+                  required
+                  class="field text-base sm:text-sm font-mono"
+                  placeholder="https://mdblist.com/lists/user/slug or 12345"
+                />
+              </label>
+            </div>
+          </template>
+
+          <!-- Trakt Configuration -->
+          <template v-else>
             <label class="block space-y-1">
               <span class="micro-label">Name</span>
-              <input v-model="form.name" required class="field text-base sm:text-sm" placeholder="Top Sci-Fi Movies" />
+              <input v-model="form.name" required class="field text-base sm:text-sm" placeholder="Trakt Trending Movies" />
             </label>
-            <label class="block space-y-1">
-              <span class="micro-label">MDBList URL, Slug, or ID</span>
-              <input
-                v-model="form.mdblist_url"
-                required
-                class="field text-base sm:text-sm font-mono"
-                placeholder="https://mdblist.com/lists/user/slug or 12345"
-              />
-            </label>
-          </div>
+            <TraktImportListFields
+              :trakt="form.trakt"
+              :saved-list-id="editingId"
+              :has-saved-oauth="editingHasSavedSecret"
+              :oauth-grant-id="traktOAuthGrantId"
+              :oauth-username="traktOAuthUsername"
+              @update:oauth-grant-id="traktOAuthGrantId = $event"
+              @update:oauth-username="traktOAuthUsername = $event"
+              @oauth-persisted="editingHasSavedSecret = true; traktOAuthGrantId = null"
+              @pick-list="pickTraktList"
+              @error="error = $event"
+            />
+          </template>
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <label class="block space-y-1">

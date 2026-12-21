@@ -25,10 +25,6 @@ fn default_series_type() -> SeriesType {
     SeriesType::Standard
 }
 
-fn default_episode_ordering() -> EpisodeOrdering {
-    EpisodeOrdering::TmdbAired
-}
-
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ExternalIdDto {
     pub provider: ExternalIdProvider,
@@ -380,8 +376,8 @@ pub struct UpsertSeriesBody {
     pub series_type: SeriesType,
     pub broadcast_type: Option<String>,
     pub network_name: Option<String>,
-    #[serde(default = "default_episode_ordering")]
-    pub episode_ordering: EpisodeOrdering,
+    #[serde(default)]
+    pub episode_ordering: Option<EpisodeOrdering>,
     pub tmdb_episode_group_id: Option<String>,
     #[serde(default)]
     pub external_ids: Vec<ExternalIdDto>,

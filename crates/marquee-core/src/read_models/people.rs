@@ -771,6 +771,7 @@ mod tests {
                 tvdb_api_key: None,
                 tvdb_pin: None,
                 mdblist_api_key: None,
+                trakt_client_secret: None,
             })
             .await
             .unwrap();

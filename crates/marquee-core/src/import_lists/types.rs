@@ -53,6 +53,8 @@ pub struct CreateImportListInput {
     pub media_filter: ImportListMediaFilter,
     pub config: Value,
     pub secret_override: Option<String>,
+    #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,
@@ -91,6 +93,8 @@ pub struct UpdateImportListInput {
     pub config: Value,
     /// `None` preserves existing secret; `Some("")` clears it.
     pub secret_override: Option<String>,
+    #[serde(default)]
+    pub trakt_oauth_grant_id: Option<String>,
     pub show_on_discover: bool,
     pub discover_sort_order: i32,
     pub target_library_id: Option<LibraryId>,

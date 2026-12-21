@@ -9,9 +9,9 @@
 use serde_json::json;
 
 use marquee_domain::{
-    EpisodeOrdering, ExternalIdProvider, JobId, LibraryId, MediaType, MinimumAvailability,
-    MonitorPreset, QualityProfileId, QueueClass, RootFolderId, RoutingMode, RoutingStage,
-    SeriesType, SourceKind, TagId, UserId,
+    ExternalIdProvider, JobId, LibraryId, MediaType, MinimumAvailability, MonitorPreset,
+    QualityProfileId, QueueClass, RootFolderId, RoutingMode, RoutingStage, SeriesType, SourceKind,
+    TagId, UserId,
 };
 
 use crate::acquisition::JOB_TARGET_SEARCH;
@@ -66,10 +66,12 @@ impl AppRuntime {
         input: QuickAddMediaInput,
     ) -> Result<QuickAddMediaResult, CoreError> {
         let mut external_ids = Vec::new();
-        if let Some(tid) = input.tmdb_id {
+        if let Some(tid) = input.tmdb_id.filter(|&v| v > 0) {
             external_ids.push((ExternalIdProvider::tmdb_for(input.media_type), tid.to_string()));
         }
-        if let Some(tvdb) = input.tvdb_id {
+        if input.media_type != MediaType::Movie
+            && let Some(tvdb) = input.tvdb_id.filter(|&v| v > 0)
+        {
             external_ids.push((ExternalIdProvider::Tvdb, tvdb.to_string()));
         }
         if let Some(ref imdb) = input.imdb_id
@@ -103,6 +105,7 @@ impl AppRuntime {
                     .await?
             }
             MediaType::Series | MediaType::Anime => {
+                let default_ordering = self.settings.default_episode_ordering().await;
                 self.catalog
                     .upsert_series(UpsertSeriesInput {
                         media_type: input.media_type,
@@ -122,7 +125,7 @@ impl AppRuntime {
                         },
                         broadcast_type: None,
                         network_name: None,
-                        episode_ordering: EpisodeOrdering::TmdbAired,
+                        episode_ordering: default_ordering,
                         tmdb_episode_group_id: None,
                         external_ids,
                         aliases: Vec::new(),

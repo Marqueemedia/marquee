@@ -339,10 +339,13 @@ pub async fn lookup_series(
                 })
                 .collect();
         } else if enrich_tmdb_details
-            && tmdb_id > 0
+            && (tmdb_id > 0 || tvdb_id > 0)
             && let Ok(Ok(Some(details))) = tokio::time::timeout(
                 Duration::from_secs(LOOKUP_TMDB_DETAIL_TIMEOUT_SECS),
-                runtime.read_models.fetch_tv_lookup_enrichment(tmdb_id),
+                runtime.read_models.fetch_tv_lookup_enrichment_by_ids(
+                    (tmdb_id > 0).then_some(tmdb_id),
+                    (tvdb_id > 0).then_some(tvdb_id),
+                ),
             )
             .await
         {

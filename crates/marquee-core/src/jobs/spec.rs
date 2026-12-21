@@ -29,6 +29,7 @@ pub const DEDUP_PLEX_WATCHLIST_SYNC: &str = "plex_watchlist_sync";
 pub const DEDUP_IMPORT_LIST_SYNC_ALL: &str = "import_list_sync_all";
 pub const DEDUP_MDBLIST_RATINGS_SYNC: &str = "mdblist_ratings_sync";
 pub const DEDUP_MDBLIST_WATCHLIST_SYNC: &str = "mdblist_watchlist_sync";
+pub const DEDUP_TRAKT_WATCHLIST_SYNC: &str = "trakt_watchlist_sync";
 
 /// Minimum RBAC visibility tier required to inspect a job kind via `/api/v1/jobs` or `/api/v3/command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +218,14 @@ pub const ALL_JOB_SPECS: &[JobSpec] = &[
         default_interval_secs: Some(1800),
         visibility: JobVisibility::System,
     },
+    JobSpec {
+        kind: "trakt_watchlist_sync",
+        queue_class: QueueClass::ExternalApi,
+        default_priority: 0,
+        schedule_dedup_key: Some(DEDUP_TRAKT_WATCHLIST_SYNC),
+        default_interval_secs: Some(1800),
+        visibility: JobVisibility::System,
+    },
     // --- On-demand jobs ---
     JobSpec {
         kind: "library_scan",
@@ -367,7 +376,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scheduled_count, 20);
+        assert_eq!(scheduled_count, 21);
         assert!(is_library_job_kind("library_scan"));
         assert!(is_library_job_kind("library.custom"));
         assert!(is_queue_job_kind("rss_sync"));

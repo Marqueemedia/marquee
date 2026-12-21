@@ -1,4 +1,10 @@
 <script setup lang="ts">
+/**
+ * Modal for configuring personal TMDB credentials and custom API mirror URL.
+ *
+ * Allows administrators to save or clear an encrypted TMDB v3 API key or v4 Bearer token,
+ * configure a self-hosted keyless mirror URL, and verify connectivity before saving.
+ */
 import { ref, watch } from 'vue';
 import {
   CheckCircle2,
@@ -18,7 +24,9 @@ const props = defineProps<{
   open: boolean;
   hasTmdbKey: boolean;
   initialBaseUrl: string;
+  relayActive?: boolean;
   saving: boolean;
+  saveError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -59,7 +67,7 @@ async function handleTest(): Promise<void> {
       api_key: apiKeyDraft.value.trim() || null,
       base_url: baseUrlDraft.value.trim() || null,
     });
-    testFeedback.value = `TMDB connection verified (${res.latency_ms}ms).`;
+    testFeedback.value = `TMDB connection verified (${res.token_type}, ${res.latency_ms}ms).`;
   } catch (err) {
     testError.value = err instanceof ApiClientError ? err.message : 'TMDB test failed.';
   } finally {
@@ -85,6 +93,12 @@ function handleSubmit(): void {
     @close="emit('close')"
   >
     <form id="tmdb-config-form" class="space-y-4" @submit.prevent="handleSubmit">
+      <div
+        v-if="relayActive && !hasTmdbKey && !baseUrlDraft.trim()"
+        class="rounded-ui border border-ok/35 bg-ok-soft px-3 py-2 text-xs text-ok"
+      >
+        Built-in <strong>Marquee Metadata Relay</strong> is already active for TMDB. Adding a personal API key is optional and overrides the relay for this instance.
+      </div>
       <div class="space-y-1">
         <div class="flex items-center justify-between gap-2">
           <label for="modal-tmdb-key" class="micro-label">
@@ -113,8 +127,9 @@ function handleSubmit(): void {
           />
           <button
             type="button"
-            class="absolute right-2 text-muted hover:text-fg cursor-pointer"
+            class="absolute right-1.5 flex h-8 w-8 items-center justify-center text-muted hover:text-fg cursor-pointer"
             :aria-label="showKey ? 'Hide key' : 'Show key'"
+            :aria-pressed="showKey"
             @click="showKey = !showKey"
           >
             <EyeOff v-if="showKey" class="h-4 w-4" />
@@ -130,7 +145,8 @@ function handleSubmit(): void {
       <div class="border border-border rounded-ui bg-bg">
         <button
           type="button"
-          class="w-full px-3 py-2 flex items-center justify-between text-xs font-mono text-muted hover:text-fg cursor-pointer"
+          class="w-full px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-muted hover:text-fg cursor-pointer"
+          :aria-expanded="showMirror"
           @click="showMirror = !showMirror"
         >
           <span class="inline-flex items-center gap-1.5">
@@ -163,6 +179,7 @@ function handleSubmit(): void {
         <span>{{ testFeedback }}</span>
       </div>
       <p v-if="testError" class="alert alert-err" role="alert">{{ testError }}</p>
+      <p v-if="saveError" class="alert alert-err" role="alert">{{ saveError }}</p>
     </form>
 
     <template #footer>

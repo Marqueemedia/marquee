@@ -11,17 +11,17 @@ use std::str::FromStr;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    import_exclusions, import_list_items, import_lists, libraries, media_external_ids,
+    import_exclusions, import_list_items, import_lists, libraries, media_external_ids, media_items,
     root_folders,
 };
 use marquee_domain::{
-    EpisodeOrdering, ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter,
-    LibraryId, MediaType, MinimumAvailability, MonitorPreset, QueueClass, RequestSource,
-    RootFolderId, RoutingStage, SeriesType, SourceKind,
+    ExternalIdProvider, ImportListAction, ImportListId, ImportListMediaFilter,
+    ImportListProviderType, LibraryId, MediaType, MinimumAvailability, MonitorPreset, QueueClass,
+    RequestSource, RootFolderId, RoutingStage, SeriesType, SourceKind,
 };
-use marquee_integrations::http::redact_urls_in_text;
-use marquee_integrations::ExternalListItem;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use marquee_integrations::http::redact_secrets_in_text;
+use marquee_integrations::{ExternalListItem, TraktApiError};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,7 @@ use crate::routing::EvaluateRoutingInput;
 use crate::targets::CreateVersionTargetInput;
 
 const MAX_EXTERNAL_ID_LOOKUPS_PER_SYNC: usize = 25;
+const MAX_POSTER_ENRICHMENTS_PER_SYNC: usize = 25;
 
 fn sanitize_folder_name(title: &str, year: Option<i32>) -> String {
     let cleaned: String = title
@@ -118,7 +119,7 @@ impl ImportListService {
                 Err(err) => {
                     tracing::warn!(
                         import_list_id = list.id.as_i64(),
-                        error = %err,
+                        error = %redact_secrets_in_text(&err.to_string()),
                         "Scheduled import list sync failed"
                     );
                 }
@@ -140,23 +141,66 @@ impl ImportListService {
 
         let secret = self.resolve_list_secret(None, Some(id)).await?;
         let provider = match self
-            .build_provider(list.provider, &list.config, secret.as_deref())
+            .build_provider(
+                list.provider,
+                &list.config,
+                secret.as_deref(),
+                Some(id),
+                None,
+                false,
+            )
             .await
         {
             Ok(p) => p,
             Err(e) => {
-                let redacted = redact_urls_in_text(&e.to_string());
+                let redacted = redact_secrets_in_text(&e.to_string());
                 self.record_sync_status(id, "error", Some(redacted), 0)
                     .await;
                 return Err(e);
             }
         };
 
-        // 1. Fetch remote items outside any DB write transaction.
+        // 1. Fetch remote items outside any DB write transaction (with 1x OAuth refresh retry for Trakt).
         let raw_items: Vec<ExternalListItem> = match provider.fetch_items(500).await {
             Ok(items) => items,
+            Err(e)
+                if list.provider == ImportListProviderType::Trakt
+                    && secret.is_some()
+                    && e.downcast_ref::<TraktApiError>()
+                        .is_some_and(TraktApiError::is_unauthorized) =>
+            {
+                // Re-read the stored secret in case proactive refresh rotated it prior to this 401.
+                let latest_secret = self.resolve_list_secret(None, Some(id)).await?;
+                let refreshed_provider = match self
+                    .build_provider(
+                        list.provider,
+                        &list.config,
+                        latest_secret.as_deref(),
+                        Some(id),
+                        None,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(refresh_err) => {
+                        let msg = redact_secrets_in_text(&refresh_err.to_string());
+                        self.record_sync_status(id, "error", Some(msg), 0).await;
+                        return Err(refresh_err);
+                    }
+                };
+                match refreshed_provider.fetch_items(500).await {
+                    Ok(items) => items,
+                    Err(retry_err) => {
+                        let msg = redact_secrets_in_text(&retry_err.to_string());
+                        self.record_sync_status(id, "error", Some(msg.clone()), 0)
+                            .await;
+                        return Err(CoreError::External(msg));
+                    }
+                }
+            }
             Err(e) => {
-                let msg = redact_urls_in_text(&e.to_string());
+                let msg = redact_secrets_in_text(&e.to_string());
                 self.record_sync_status(id, "error", Some(msg.clone()), 0)
                     .await;
                 return Err(CoreError::External(msg));
@@ -164,17 +208,27 @@ impl ImportListService {
         };
         outcome.fetched = raw_items.len();
 
-        // 2. Resolve TMDB IDs (preferring item.tmdb_id, then local DB, then optional TMDB find).
+        // 2. Resolve TMDB IDs & missing poster URLs (local DB cache first, then bounded TMDB lookup).
+        let fetched_tmdb_ids: Vec<i32> = raw_items
+            .iter()
+            .filter_map(|i| i.tmdb_id.filter(|&v| v > 0))
+            .collect();
+        let known_posters = self
+            .load_known_posters_for_list(id, &fetched_tmdb_ids)
+            .await?;
         let tmdb_client = self.settings.tmdb_client().await.ok();
         let mut external_lookups = 0usize;
+        let mut poster_lookups = 0usize;
         let mut resolved: Vec<ResolvedListItem> = Vec::with_capacity(raw_items.len());
         let mut seen_keys: HashSet<(MediaType, i32)> = HashSet::new();
 
         for item in raw_items {
             if cancel.is_cancelled() {
-                break;
+                // Abort cleanly without wiping existing cached `import_list_items` with a prefix.
+                return Ok(outcome);
             }
             let mut tmdb_id = item.tmdb_id.filter(|&v| v > 0);
+            let mut poster_url = crate::sanitize_poster_url(item.poster_url.as_deref());
             if tmdb_id.is_none()
                 && let Some(ref imdb) = item.imdb_id
                 && external_lookups < MAX_EXTERNAL_ID_LOOKUPS_PER_SYNC
@@ -189,6 +243,9 @@ impl ImportListService {
                 };
                 if let Some(first) = found {
                     tmdb_id = Some(first.tmdb_id);
+                    if poster_url.is_none() {
+                        poster_url = crate::sanitize_poster_url(first.poster_url.as_deref());
+                    }
                 }
             }
             let Some(tid) = tmdb_id else {
@@ -196,6 +253,28 @@ impl ImportListService {
             };
             if !seen_keys.insert((item.media_type, tid)) {
                 continue;
+            }
+            if poster_url.is_none() {
+                poster_url = known_posters.get(&(item.media_type, tid)).cloned();
+            }
+            if poster_url.is_none()
+                && poster_lookups < MAX_POSTER_ENRICHMENTS_PER_SYNC
+                && let Some(ref tmdb) = tmdb_client
+            {
+                poster_lookups += 1;
+                let fetched = match item.media_type {
+                    MediaType::Movie => tmdb
+                        .movie_details(tid)
+                        .await
+                        .ok()
+                        .and_then(|d| d.poster_url),
+                    MediaType::Series | MediaType::Anime => tmdb
+                        .tv_details(tid)
+                        .await
+                        .ok()
+                        .and_then(|d| d.poster_url),
+                };
+                poster_url = crate::sanitize_poster_url(fetched.as_deref());
             }
             let vote_average = item.score.map(|s| (s / 10.0).clamp(0.0, 10.0));
             resolved.push(ResolvedListItem {
@@ -206,7 +285,7 @@ impl ImportListService {
                 tvdb_id: item.tvdb_id,
                 title: item.title,
                 year: item.year,
-                poster_url: crate::sanitize_poster_url(item.poster_url.as_deref()),
+                poster_url,
                 overview: item.overview,
                 vote_average,
                 score: item.score,
@@ -513,6 +592,7 @@ impl ImportListService {
                     .await?
             }
             MediaType::Series | MediaType::Anime => {
+                let default_ordering = self.settings.default_episode_ordering().await;
                 self.catalog
                     .upsert_series(UpsertSeriesInput {
                         media_type: item.media_type,
@@ -532,7 +612,7 @@ impl ImportListService {
                         },
                         broadcast_type: None,
                         network_name: None,
-                        episode_ordering: EpisodeOrdering::TmdbAired,
+                        episode_ordering: default_ordering,
                         tmdb_episode_group_id: None,
                         external_ids: ext_ids,
                         aliases: Vec::new(),
@@ -684,6 +764,89 @@ impl ImportListService {
             lib.default_use_season_folders,
             quality_profile_id,
         ))
+    }
+
+    async fn load_known_posters_for_list(
+        &self,
+        list_id: ImportListId,
+        tmdb_ids: &[i32],
+    ) -> Result<HashMap<(MediaType, i32), String>, CoreError> {
+        let conn = self.db.read().conn();
+        let mut map = HashMap::new();
+
+        // 1. Existing cached snapshot rows for this import list.
+        let prev_rows = import_list_items::Entity::find()
+            .filter(import_list_items::Column::ImportListId.eq(list_id.as_i64()))
+            .filter(import_list_items::Column::PosterUrl.is_not_null())
+            .all(conn)
+            .await?;
+        for row in prev_rows {
+            if let (Ok(mt), Some(url)) = (MediaType::from_str(&row.media_type), row.poster_url)
+                && let Some(clean) = crate::sanitize_poster_url(Some(&url))
+            {
+                map.insert((mt, row.tmdb_id), clean);
+            }
+        }
+
+        // 2. Local catalog posters keyed strictly by the fetched TMDB IDs (chunked IN queries).
+        let unique_ext_ids: Vec<String> = tmdb_ids
+            .iter()
+            .copied()
+            .collect::<HashSet<i32>>()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        let mut ext_rows = Vec::new();
+        for chunk in unique_ext_ids.chunks(500) {
+            let rows = media_external_ids::Entity::find()
+                .filter(media_external_ids::Column::Provider.is_in(["tmdb_movie", "tmdb_tv"]))
+                .filter(media_external_ids::Column::ExternalId.is_in(chunk.iter().cloned()))
+                .all(conn)
+                .await?;
+            ext_rows.extend(rows);
+        }
+        if !ext_rows.is_empty() {
+            let media_ids: Vec<i64> = ext_rows
+                .iter()
+                .map(|e| e.media_item_id)
+                .collect::<HashSet<i64>>()
+                .into_iter()
+                .collect();
+            let mut item_posters: HashMap<i64, String> = HashMap::new();
+            for chunk in media_ids.chunks(500) {
+                let rows: Vec<(i64, Option<String>)> = media_items::Entity::find()
+                    .select_only()
+                    .column(media_items::Column::Id)
+                    .column(media_items::Column::PosterUrl)
+                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+                    .filter(media_items::Column::PosterUrl.is_not_null())
+                    .into_tuple()
+                    .all(conn)
+                    .await?;
+                for (id, poster_opt) in rows {
+                    if let Some(clean) = crate::sanitize_poster_url(poster_opt.as_deref()) {
+                        item_posters.insert(id, clean);
+                    }
+                }
+            }
+            for ext in ext_rows {
+                if let (Ok(tid), Some(poster)) = (
+                    ext.external_id.trim().parse::<i32>(),
+                    item_posters.get(&ext.media_item_id),
+                ) {
+                    if ext.provider == "tmdb_movie" {
+                        map.entry((MediaType::Movie, tid))
+                            .or_insert_with(|| poster.clone());
+                    } else {
+                        map.entry((MediaType::Series, tid))
+                            .or_insert_with(|| poster.clone());
+                        map.entry((MediaType::Anime, tid))
+                            .or_insert_with(|| poster.clone());
+                    }
+                }
+            }
+        }
+        Ok(map)
     }
 
     async fn record_sync_status(

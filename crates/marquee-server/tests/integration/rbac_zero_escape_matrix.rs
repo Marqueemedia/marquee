@@ -86,6 +86,14 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/v1/account/mdblist"),
     ("DELETE", "/api/v1/account/mdblist"),
     ("POST", "/api/v1/account/mdblist/sync"),
+    ("GET", "/api/v1/account/trakt"),
+    ("POST", "/api/v1/account/trakt/start"),
+    ("POST", "/api/v1/account/trakt/poll"),
+    ("PUT", "/api/v1/account/trakt"),
+    ("DELETE", "/api/v1/account/trakt"),
+    ("POST", "/api/v1/account/trakt/sync"),
+    ("POST", "/api/v1/import-lists/providers/trakt/oauth/start"),
+    ("POST", "/api/v1/import-lists/providers/trakt/oauth/poll"),
     ("GET", "/api/v1/calendar/feed-token"),
     ("POST", "/api/v1/calendar/feed-token/rotate"),
     ("POST", "/api/v1/iam/roles"),
@@ -435,6 +443,42 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
             "/radarr/api/v3/rootfolder",
             Some(json!({ "path": "/tmp/nope" })),
         ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/browse",
+            Some(json!({ "scope": "trending" })),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/settings/metadata/trakt/test",
+            Some(json!({})),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::POST,
+            "/api/v1/settings/metadata/tvdb/test",
+            Some(json!({})),
+        ),
+        (
+            "library.view",
+            &lib_view_key,
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            Some(json!({
+                "use_marquee_relay": false,
+                "language": "en-US",
+                "region": "US",
+                "include_adult": false,
+                "prefer_english_titles": true,
+                "default_episode_ordering": "tvdb_aired",
+                "anime_mapping_sync_enabled": true
+            })),
+        ),
     ] {
         let (st, resp) = send_json(&app, method.clone(), uri, Some(key), body).await;
         assert_eq!(
@@ -488,8 +532,56 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
         ),
         (Method::DELETE, "/api/v1/account/mdblist", None),
         (Method::POST, "/api/v1/account/mdblist/sync", None),
+        (Method::GET, "/api/v1/account/trakt", None),
+        (Method::POST, "/api/v1/account/trakt/start", None),
+        (
+            Method::POST,
+            "/api/v1/account/trakt/poll",
+            Some(json!({ "poll_id": "nonexistent" })),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/account/trakt",
+            Some(json!({ "auto_request_enabled": true })),
+        ),
+        (Method::DELETE, "/api/v1/account/trakt", None),
+        (Method::POST, "/api/v1/account/trakt/sync", None),
         (Method::GET, "/api/v1/import-lists", None),
         (Method::GET, "/api/v1/import-lists/providers/mdblist/browse", None),
+        (
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/browse",
+            Some(json!({ "scope": "trending" })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/settings/metadata/trakt/test",
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/settings/metadata/tvdb/test",
+            Some(json!({})),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/settings/metadata",
+            Some(json!({
+                "use_marquee_relay": false,
+                "language": "en-US",
+                "region": "US",
+                "include_adult": false,
+                "prefer_english_titles": true,
+                "default_episode_ordering": "tvdb_aired",
+                "anime_mapping_sync_enabled": true
+            })),
+        ),
+        (Method::POST, "/api/v1/import-lists/providers/trakt/oauth/start", None),
+        (
+            Method::POST,
+            "/api/v1/import-lists/providers/trakt/oauth/poll",
+            Some(json!({ "poll_id": "nonexistent" })),
+        ),
         (Method::POST, "/api/v1/import-lists/sync-all", None),
     ] {
         let (st, _, resp) = send(&app, method.clone(), uri, &viewer_headers, body).await;

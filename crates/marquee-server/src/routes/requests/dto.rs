@@ -13,8 +13,9 @@ use marquee_core::{
     PlexAccountLinkPollResponse, PlexAccountLinkStatus, PlexLoginPinResponse, QuotaBucketUsage,
     RequestOptionsView, RequestSeasonView, RequestSettings, RequestSummaryView,
     RoleRequestPolicyView, SeasonProfileStatus, SeasonRequestOption, SeasonRequestOptionStatus,
-    UserInviteView, UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView,
-    WatchlistItemView, WatchlistSettings,
+    TraktAccountLinkStatus, TraktDeviceLinkPollOutcome, TraktDeviceLinkStart, UserInviteView,
+    UserQuotaStatus, UserRequestPolicyView, UserRequestPreferencesView, WatchlistItemView,
+    WatchlistSettings,
 };
 use marquee_domain::{
     LibraryId, MediaItemId, MediaRequestId, MediaRequestSeasonId, MediaType, QualityProfileId,
@@ -732,4 +733,75 @@ pub struct UpdateAccountMdbListBody {
     #[schema(value_type = Option<String>)]
     pub api_key: Option<secrecy::SecretString>,
     pub auto_request_enabled: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TraktAccountLinkStatusResponse {
+    pub linked: bool,
+    pub username: Option<String>,
+    pub token_stale: bool,
+    pub auto_request_enabled: bool,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub app_configured: bool,
+    pub oauth_configured: bool,
+}
+
+impl From<TraktAccountLinkStatus> for TraktAccountLinkStatusResponse {
+    fn from(v: TraktAccountLinkStatus) -> Self {
+        Self {
+            linked: v.linked,
+            username: v.username,
+            token_stale: v.token_stale,
+            auto_request_enabled: v.auto_request_enabled,
+            last_synced_at: v.last_synced_at,
+            app_configured: v.app_configured,
+            oauth_configured: v.oauth_configured,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TraktDeviceLinkStartResponse {
+    pub poll_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+impl From<TraktDeviceLinkStart> for TraktDeviceLinkStartResponse {
+    fn from(v: TraktDeviceLinkStart) -> Self {
+        Self {
+            poll_id: v.poll_id,
+            user_code: v.user_code,
+            verification_url: v.verification_url,
+            expires_in: v.expires_in,
+            interval: v.interval,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TraktDeviceLinkPollBody {
+    pub poll_id: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TraktDeviceLinkPollResponse {
+    pub status: String,
+    pub link: Option<TraktAccountLinkStatusResponse>,
+}
+
+impl From<TraktDeviceLinkPollOutcome> for TraktDeviceLinkPollResponse {
+    fn from(v: TraktDeviceLinkPollOutcome) -> Self {
+        Self {
+            status: v.status,
+            link: v.link.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateAccountTraktBody {
+    pub auto_request_enabled: bool,
 }

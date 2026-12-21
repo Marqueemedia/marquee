@@ -121,8 +121,9 @@ impl From<UnmatchedSummaryView> for UnmatchedSummaryResponse {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RematchMediaBody {
-    pub tmdb_id: i32,
-    /// When true and another library item already owns this TMDB ID, move this item's
+    pub tmdb_id: Option<i32>,
+    pub tvdb_id: Option<i32>,
+    /// When true and another library item already owns this external ID, move this item's
     /// version targets and files onto that existing item and remove the duplicate entry.
     #[serde(default)]
     pub merge_if_exists: bool,
@@ -236,19 +237,36 @@ async fn rematch_media_item(
     Json(body): Json<RematchMediaBody>,
 ) -> Result<Json<MediaItemDetailResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    if body.tmdb_id <= 0 {
+    if let Some(tid) = body.tmdb_id
+        && tid <= 0
+    {
         return Err(ApiError::validation(
             "tmdb_id",
             "tmdb_id must be a positive integer",
+        ));
+    }
+    if let Some(tvdb) = body.tvdb_id
+        && tvdb <= 0
+    {
+        return Err(ApiError::validation(
+            "tvdb_id",
+            "tvdb_id must be a positive integer",
+        ));
+    }
+    if body.tmdb_id.is_none() && body.tvdb_id.is_none() {
+        return Err(ApiError::validation(
+            "tmdb_id",
+            "Either tmdb_id or tvdb_id must be provided",
         ));
     }
     let mid = MediaItemId::new(id);
     let updated = state
         .runtime
         .catalog
-        .rematch_media_item(
+        .rematch_media_item_by_external_id(
             mid,
             body.tmdb_id,
+            body.tvdb_id,
             body.merge_if_exists,
             Some(&state.runtime.quality),
             &state.runtime.settings,

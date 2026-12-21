@@ -33,7 +33,7 @@ Use this runbook before designing or editing any code that touches authenticatio
      - `/settings/auth*`, `/settings/auth/providers/*/users/*`
      - `/settings/general` security fields (`trusted_proxies`, `public_url`, `frame_ancestors`)
      - `/system/backups/*/restore*`
-     - `/account/plex*` and `/account/mdblist*` (and keep all cookie-only paths registered in `is_cookie_only_auth_endpoint`)
+     - `/account/{plex,mdblist,trakt}*` and `/import-lists/providers/trakt/oauth/*` (and keep all cookie-only paths registered in `is_cookie_only_auth_endpoint`)
 
 3. **Zero Privilege Amplification via Scoped Keys, Impersonation, or Background Workers:**
    - Background workers (`import_lists`, `watchlist`, `jobs`) must **re-verify `!user.disabled`** and required permissions at execution time.

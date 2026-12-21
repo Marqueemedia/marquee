@@ -1,6 +1,6 @@
 //! Metadata settings persistence and provider client builders/testers on [`SettingsService`].
 //!
-//! Owns TMDB/TVDB/TVMaze/MDBList/Anime settings validation, encrypted API-key handling,
+//! Owns TMDB/TVDB/TVMaze/MDBList/Trakt/Anime settings validation, encrypted API-key handling,
 //! and live connection tests. Does *not* own HTTP ETag caching (`crate::http_cache`) or
 //! catalog sync job handlers (`crate::catalog::sync_jobs`).
 
@@ -9,11 +9,12 @@ use std::str::FromStr;
 use secrecy::SecretString;
 
 use marquee_domain::EpisodeOrdering;
-use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
+use marquee_integrations::http::{redact_secrets_in_text, redact_urls_in_text, same_url_origin};
 use marquee_integrations::metadata::{
-    AnimeClient, DEFAULT_MDBLIST_BASE_URL, DEFAULT_TMDB_BASE_URL, DEFAULT_TVDB_BASE_URL,
-    MdbListClient, MdbListTestOutcome, TmdbClient, TmdbPreferences, TmdbTestOutcome, TvMazeClient,
-    TvdbClient, TvdbTestOutcome,
+    AnimeClient, DEFAULT_MDBLIST_BASE_URL, DEFAULT_TMDB_BASE_URL, DEFAULT_TRAKT_BASE_URL,
+    DEFAULT_TVDB_BASE_URL, MdbListClient, MdbListTestOutcome, TmdbClient, TmdbPreferences,
+    TmdbTestOutcome, TraktClient, TraktTestOutcome, TvMazeClient, TvdbClient, TvdbPreferences,
+    TvdbTestOutcome,
 };
 
 use crate::error::CoreError;
@@ -25,6 +26,74 @@ use super::{
 };
 
 impl SettingsService {
+    fn build_metadata_view(
+        &self,
+        settings: MetadataSettings,
+        secrets: &MetadataSecrets,
+    ) -> MetadataSettingsView {
+        let has_tmdb_api_key = secrets
+            .tmdb_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_tvdb_api_key = secrets
+            .tvdb_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_tvdb_pin = secrets
+            .tvdb_pin
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_mdblist_api_key = secrets
+            .mdblist_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_trakt_client_secret = secrets
+            .trakt_client_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let relay_available = self
+            .metadata_relay_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let tmdb_mode = if has_tmdb_api_key {
+            "api_key"
+        } else if !settings.tmdb_base_url.trim().is_empty()
+            && !same_url_origin(settings.tmdb_base_url.trim(), DEFAULT_TMDB_BASE_URL)
+        {
+            "custom_relay"
+        } else if settings.use_marquee_relay && relay_available {
+            "relay"
+        } else {
+            "disabled"
+        };
+
+        let tvdb_mode = if has_tvdb_api_key {
+            "api_key"
+        } else if !settings.tvdb_base_url.trim().is_empty()
+            && !same_url_origin(settings.tvdb_base_url.trim(), DEFAULT_TVDB_BASE_URL)
+        {
+            "custom_relay"
+        } else if settings.use_marquee_relay && relay_available {
+            "relay"
+        } else {
+            "disabled"
+        };
+
+        MetadataSettingsView {
+            settings,
+            has_tmdb_api_key,
+            has_tvdb_api_key,
+            has_tvdb_pin,
+            has_mdblist_api_key,
+            has_trakt_client_secret,
+            relay_available,
+            tmdb_mode: tmdb_mode.to_string(),
+            tvdb_mode: tvdb_mode.to_string(),
+        }
+    }
+
     pub async fn get_metadata_secrets(&self) -> Result<MetadataSecrets, CoreError> {
         Ok(self
             .config
@@ -35,32 +104,35 @@ impl SettingsService {
     }
 
     pub async fn get_metadata(&self) -> Result<MetadataSettingsView, CoreError> {
-        let settings = self
+        let saved = self
             .config
             .get_json::<MetadataSettings>(CONFIG_KEY_METADATA)
             .await?
-            .map(|(_, v)| v)
-            .unwrap_or_default();
+            .map(|(_, v)| v);
         let secrets = self.get_metadata_secrets().await?;
-        Ok(MetadataSettingsView {
-            settings,
-            has_tmdb_api_key: secrets
-                .tmdb_api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_tvdb_api_key: secrets
+        let mut settings = saved.clone().unwrap_or_default();
+        // On a fresh install (no saved metadata settings yet) when the built-in relay is active,
+        // default new TV series to `tvdb_aired` automatically.
+        if saved.is_none()
+            && settings.use_marquee_relay
+            && self.metadata_relay_url.is_some()
+            && secrets
                 .tvdb_api_key
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_tvdb_pin: secrets
-                .tvdb_pin
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_mdblist_api_key: secrets
-                .mdblist_api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        })
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            settings.default_episode_ordering = EpisodeOrdering::TvdbAired.as_str().to_string();
+        }
+        Ok(self.build_metadata_view(settings, &secrets))
+    }
+
+    /// Resolves the instance's configured default episode ordering for newly added TV/Anime items.
+    pub async fn default_episode_ordering(&self) -> EpisodeOrdering {
+        let Ok(meta) = self.get_metadata().await else {
+            return EpisodeOrdering::TmdbAired;
+        };
+        EpisodeOrdering::from_str(meta.settings.default_episode_ordering.trim())
+            .unwrap_or(EpisodeOrdering::TmdbAired)
     }
 
     pub async fn update_metadata(
@@ -123,6 +195,20 @@ impl SettingsService {
             input.settings.mdblist_daily_request_budget.clamp(50, 50_000);
         input.settings.mdblist_ratings_ttl_days =
             input.settings.mdblist_ratings_ttl_days.clamp(1, 90);
+        input.settings.trakt_base_url = input.settings.trakt_base_url.trim().to_string();
+        if !input.settings.trakt_base_url.is_empty() {
+            input.settings.trakt_base_url =
+                validate_clean_url(&input.settings.trakt_base_url, "trakt_base_url")?;
+        }
+        input.settings.trakt_client_id = input.settings.trakt_client_id.trim().to_string();
+        if input.settings.trakt_client_id.len() > 256
+            || input.settings.trakt_client_id.chars().any(char::is_control)
+        {
+            return Err(CoreError::validation(
+                "Invalid trakt_client_id",
+                Some("trakt_client_id"),
+            ));
+        }
 
         let prev = self.get_metadata().await?;
         let mut secrets = self.get_metadata_secrets().await?;
@@ -201,6 +287,29 @@ impl SettingsService {
             ));
         }
 
+        let prev_trakt_effective = if prev.settings.trakt_base_url.trim().is_empty() {
+            DEFAULT_TRAKT_BASE_URL
+        } else {
+            prev.settings.trakt_base_url.trim()
+        };
+        let next_trakt_effective = if input.settings.trakt_base_url.is_empty() {
+            DEFAULT_TRAKT_BASE_URL
+        } else {
+            input.settings.trakt_base_url.as_str()
+        };
+        if input.trakt_client_secret.is_none()
+            && secrets
+                .trakt_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && !same_url_origin(prev_trakt_effective, next_trakt_effective)
+        {
+            return Err(CoreError::validation(
+                "Changing trakt_base_url origin requires providing a new trakt_client_secret or clearing it explicitly",
+                Some("trakt_client_secret"),
+            ));
+        }
+
         let mut secrets_changed = false;
         if let Some(raw) = input.tmdb_api_key {
             let trimmed = raw.trim().to_string();
@@ -209,7 +318,12 @@ impl SettingsService {
         }
         if let Some(raw) = input.tvdb_api_key {
             let trimmed = raw.trim().to_string();
-            secrets.tvdb_api_key = (!trimmed.is_empty()).then_some(trimmed);
+            let clearing_key = trimmed.is_empty();
+            secrets.tvdb_api_key = (!clearing_key).then_some(trimmed);
+            // Clearing TVDB API key also clears any orphaned Subscriber PIN unless a new PIN was supplied.
+            if clearing_key && input.tvdb_pin.is_none() {
+                secrets.tvdb_pin = None;
+            }
             secrets_changed = true;
         }
         if let Some(raw) = input.tvdb_pin {
@@ -220,6 +334,11 @@ impl SettingsService {
         if let Some(raw) = input.mdblist_api_key {
             let trimmed = raw.trim().to_string();
             secrets.mdblist_api_key = (!trimmed.is_empty()).then_some(trimmed);
+            secrets_changed = true;
+        }
+        if let Some(raw) = input.trakt_client_secret {
+            let trimmed = raw.trim().to_string();
+            secrets.trakt_client_secret = (!trimmed.is_empty()).then_some(trimmed);
             secrets_changed = true;
         }
         if secrets_changed {
@@ -238,25 +357,86 @@ impl SettingsService {
                 .await?;
         }
 
-        Ok(MetadataSettingsView {
-            settings: input.settings,
-            has_tmdb_api_key: secrets
-                .tmdb_api_key
+        Ok(self.build_metadata_view(input.settings, &secrets))
+    }
+
+    pub async fn trakt_client(&self) -> Result<TraktClient, CoreError> {
+        let meta = self.get_metadata().await?;
+        let secrets = self.get_metadata_secrets().await?;
+        let client_id = meta.settings.trakt_client_id.trim();
+        if client_id.is_empty() {
+            return Err(CoreError::validation(
+                "Trakt Client ID is not configured in Settings → Metadata",
+                Some("trakt_client_id"),
+            ));
+        }
+        TraktClient::new(
+            self.http.clone(),
+            meta.settings.trakt_base_url.trim(),
+            SecretString::from(client_id.to_string()),
+            secrets.trakt_client_secret.clone().map(SecretString::from),
+        )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
+        .map_err(|e| CoreError::validation(e.to_string(), Some("trakt_client_id")))
+    }
+
+    pub async fn test_trakt_with_overrides(
+        &self,
+        override_client_id: Option<&str>,
+        override_client_secret: Option<&str>,
+        override_base_url: Option<&str>,
+    ) -> Result<TraktTestOutcome, CoreError> {
+        let meta = self.get_metadata().await?;
+        let secrets = self.get_metadata_secrets().await?;
+        let explicit_id = override_client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_secret = override_client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let using_saved_secret = explicit_secret.is_none()
+            && secrets
+                .trakt_client_secret
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_tvdb_api_key: secrets
-                .tvdb_api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_tvdb_pin: secrets
-                .tvdb_pin
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            has_mdblist_api_key: secrets
-                .mdblist_api_key
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        })
+                .is_some_and(|s| !s.trim().is_empty());
+        let client_id = explicit_id
+            .or_else(|| {
+                let s = meta.settings.trakt_client_id.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+            .ok_or_else(|| {
+                CoreError::validation("Trakt Client ID is not configured", Some("trakt_client_id"))
+            })?;
+        let client_secret = explicit_secret.or(secrets.trakt_client_secret.clone());
+        let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
+        if using_saved_secret && let Some(candidate_url) = override_url {
+            let saved_effective = if meta.settings.trakt_base_url.trim().is_empty() {
+                DEFAULT_TRAKT_BASE_URL
+            } else {
+                meta.settings.trakt_base_url.trim()
+            };
+            if !same_url_origin(candidate_url, saved_effective) {
+                return Err(CoreError::validation(
+                    "Refusing to send stored Trakt Client Secret to a different base URL origin; provide client_secret explicitly",
+                    Some("trakt_base_url"),
+                ));
+            }
+        }
+        let base_url = override_url.unwrap_or(meta.settings.trakt_base_url.trim());
+        let client = TraktClient::new(
+            self.http.clone(),
+            base_url,
+            SecretString::from(client_id),
+            client_secret.map(SecretString::from),
+        )
+        .map(|c| c.with_resilience(self.http_resilience.clone()))
+        .map_err(|e| CoreError::validation(e.to_string(), Some("trakt_client_id")))?;
+        client
+            .test_connection(None)
+            .await
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub async fn mdblist_client(&self) -> Result<MdbListClient, CoreError> {
@@ -333,38 +513,88 @@ impl SettingsService {
     pub(crate) async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
-        let key = secrets.tmdb_api_key.clone().ok_or_else(|| {
-            CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
-        })?;
         let prefs = TmdbPreferences {
-            language: meta.settings.language,
-            region: meta.settings.region,
+            language: meta.settings.language.clone(),
+            region: meta.settings.region.clone(),
             include_adult: meta.settings.include_adult,
         };
-        TmdbClient::new(
-            self.http.clone(),
-            meta.settings.tmdb_base_url.trim(),
-            SecretString::from(key),
-            prefs,
-        )
-        .map(|c| c.with_resilience(self.http_resilience.clone()))
-        .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))
+        if let Some(key) = secrets
+            .tmdb_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return TmdbClient::new(
+                self.http.clone(),
+                meta.settings.tmdb_base_url.trim(),
+                SecretString::from(key),
+                prefs,
+            )
+            .map(|c| c.with_resilience(self.http_resilience.clone()))
+            .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")));
+        }
+        let custom_url = meta.settings.tmdb_base_url.trim();
+        if !custom_url.is_empty() && !same_url_origin(custom_url, DEFAULT_TMDB_BASE_URL) {
+            return TmdbClient::new_relay(self.http.clone(), custom_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")));
+        }
+        if meta.settings.use_marquee_relay
+            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+        {
+            let relay_url = format!("{}/3", relay_root.trim_end_matches('/'));
+            return TmdbClient::new_relay(self.http.clone(), relay_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")));
+        }
+        Err(CoreError::validation(
+            "TMDB API key is not configured",
+            Some("tmdb_api_key"),
+        ))
     }
 
     pub(crate) async fn tvdb_client(&self) -> Result<TvdbClient, CoreError> {
         let meta = self.get_metadata().await?;
         let secrets = self.get_metadata_secrets().await?;
-        let key = secrets.tvdb_api_key.clone().ok_or_else(|| {
-            CoreError::validation("TVDB API key is not configured", Some("tvdb_api_key"))
-        })?;
-        TvdbClient::new(
-            self.http.clone(),
-            meta.settings.tvdb_base_url.trim(),
-            SecretString::from(key),
-            secrets.tvdb_pin.clone().map(SecretString::from),
-        )
-        .map(|c| c.with_resilience(self.http_resilience.clone()))
-        .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))
+        let prefs = TvdbPreferences {
+            language: meta.settings.language.clone(),
+            region: meta.settings.region.clone(),
+            prefer_english_titles: meta.settings.prefer_english_titles,
+        };
+        if let Some(key) = secrets
+            .tvdb_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return TvdbClient::new(
+                self.http.clone(),
+                meta.settings.tvdb_base_url.trim(),
+                SecretString::from(key),
+                secrets.tvdb_pin.clone().map(SecretString::from),
+            )
+            .map(|c| {
+                c.with_preferences(prefs)
+                    .with_resilience(self.http_resilience.clone())
+            })
+            .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")));
+        }
+        let custom_url = meta.settings.tvdb_base_url.trim();
+        if !custom_url.is_empty() && !same_url_origin(custom_url, DEFAULT_TVDB_BASE_URL) {
+            return TvdbClient::new_relay(self.http.clone(), custom_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")));
+        }
+        if meta.settings.use_marquee_relay
+            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+        {
+            let relay_url = format!("{}/v4", relay_root.trim_end_matches('/'));
+            return TvdbClient::new_relay(self.http.clone(), relay_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")));
+        }
+        Err(CoreError::validation(
+            "TVDB API key is not configured",
+            Some("tvdb_api_key"),
+        ))
     }
 
     pub fn tvmaze_client(&self) -> Result<TvMazeClient, CoreError> {
@@ -397,12 +627,11 @@ impl SettingsService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let using_saved_secret = explicit_key.is_none();
-        let key = explicit_key
-            .or(secrets.tmdb_api_key.clone())
-            .ok_or_else(|| {
-                CoreError::validation("TMDB API key is not configured", Some("tmdb_api_key"))
-            })?;
+        let stored_key = secrets
+            .tmdb_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let using_saved_secret = explicit_key.is_none() && stored_key.is_some();
         let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
         if using_saved_secret && let Some(candidate_url) = override_url {
             let saved_effective = if meta.settings.tmdb_base_url.trim().is_empty() {
@@ -417,19 +646,40 @@ impl SettingsService {
                 ));
             }
         }
-        let base_url = override_url.unwrap_or(meta.settings.tmdb_base_url.trim());
         let prefs = TmdbPreferences {
-            language: meta.settings.language,
-            region: meta.settings.region,
+            language: meta.settings.language.clone(),
+            region: meta.settings.region.clone(),
             include_adult: meta.settings.include_adult,
         };
-        let client = TmdbClient::new(self.http.clone(), base_url, SecretString::from(key), prefs)
-            .map(|c| c.with_resilience(self.http_resilience.clone()))
-            .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?;
+        let client = if let Some(key) = explicit_key.or(stored_key) {
+            let base_url = override_url.unwrap_or(meta.settings.tmdb_base_url.trim());
+            TmdbClient::new(self.http.clone(), base_url, SecretString::from(key), prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?
+        } else if let Some(custom) = override_url.or_else(|| {
+            let saved = meta.settings.tmdb_base_url.trim();
+            (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TMDB_BASE_URL)).then_some(saved)
+        }) {
+            TmdbClient::new_relay(self.http.clone(), custom, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")))?
+        } else if meta.settings.use_marquee_relay
+            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+        {
+            let relay_url = format!("{}/3", relay_root.trim_end_matches('/'));
+            TmdbClient::new_relay(self.http.clone(), relay_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")))?
+        } else {
+            return Err(CoreError::validation(
+                "TMDB API key is not configured",
+                Some("tmdb_api_key"),
+            ));
+        };
         client
             .test_connection()
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub async fn test_tvdb(
@@ -457,18 +707,13 @@ impl SettingsService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let using_saved_secret = explicit_key.is_none()
-            || (explicit_pin.is_none()
-                && secrets
-                    .tvdb_pin
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()));
-        let key = explicit_key
-            .or(secrets.tvdb_api_key.clone())
-            .ok_or_else(|| {
-                CoreError::validation("TVDB API key is not configured", Some("tvdb_api_key"))
-            })?;
-        let pin = explicit_pin.or(secrets.tvdb_pin.clone());
+        let stored_key = secrets
+            .tvdb_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let stored_pin = secrets.tvdb_pin.clone().filter(|s| !s.trim().is_empty());
+        let using_saved_secret = (explicit_key.is_none() && stored_key.is_some())
+            || (explicit_pin.is_none() && stored_pin.is_some());
         let override_url = override_base_url.map(str::trim).filter(|s| !s.is_empty());
         if using_saved_secret && let Some(candidate_url) = override_url {
             let saved_effective = if meta.settings.tvdb_base_url.trim().is_empty() {
@@ -483,19 +728,49 @@ impl SettingsService {
                 ));
             }
         }
-        let base_url = override_url.unwrap_or(meta.settings.tvdb_base_url.trim());
-        let client = TvdbClient::new(
-            self.http.clone(),
-            base_url,
-            SecretString::from(key),
-            pin.map(SecretString::from),
-        )
-        .map(|c| c.with_resilience(self.http_resilience.clone()))
-        .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))?;
+        let prefs = TvdbPreferences {
+            language: meta.settings.language.clone(),
+            region: meta.settings.region.clone(),
+            prefer_english_titles: meta.settings.prefer_english_titles,
+        };
+        let client = if let Some(key) = explicit_key.or(stored_key) {
+            let pin = explicit_pin.or(stored_pin);
+            let base_url = override_url.unwrap_or(meta.settings.tvdb_base_url.trim());
+            TvdbClient::new(
+                self.http.clone(),
+                base_url,
+                SecretString::from(key),
+                pin.map(SecretString::from),
+            )
+            .map(|c| {
+                c.with_preferences(prefs)
+                    .with_resilience(self.http_resilience.clone())
+            })
+            .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))?
+        } else if let Some(custom) = override_url.or_else(|| {
+            let saved = meta.settings.tvdb_base_url.trim();
+            (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TVDB_BASE_URL)).then_some(saved)
+        }) {
+            TvdbClient::new_relay(self.http.clone(), custom, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")))?
+        } else if meta.settings.use_marquee_relay
+            && let Some(relay_root) = self.metadata_relay_url.as_deref()
+        {
+            let relay_url = format!("{}/v4", relay_root.trim_end_matches('/'));
+            TvdbClient::new_relay(self.http.clone(), relay_url, prefs)
+                .map(|c| c.with_resilience(self.http_resilience.clone()))
+                .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")))?
+        } else {
+            return Err(CoreError::validation(
+                "TVDB API key is not configured",
+                Some("tvdb_api_key"),
+            ));
+        };
         client
             .test_connection()
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub async fn test_tvmaze(&self) -> Result<TvMazeTestOutcome, CoreError> {

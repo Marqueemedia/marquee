@@ -1,8 +1,10 @@
-//! HTTP handlers for self-service Plex and MDBList account linking (`/api/v1/account/*`).
+//! HTTP handlers for self-service Plex, MDBList, and Trakt account linking (`/api/v1/account/*`).
 //!
-//! Owns Plex OAuth link PIN start/poll/unlink and MDBList API-key link/toggle/sync/unlink routes
-//! delegating to `ExternalAuthService` and `WatchlistService`. Does *not* own login auth flows.
-//! Invariant: strictly scoped to the authenticated user; never echoes decrypted tokens or API keys.
+//! Owns Plex OAuth link PIN start/poll/unlink, MDBList API-key link/toggle/sync/unlink, and Trakt
+//! OAuth Device Flow link/toggle/sync/unlink routes delegating to `ExternalAuthService` and
+//! `WatchlistService`. Does *not* own login auth flows.
+//! Invariant: strictly scoped to the authenticated interactive `SessionUser`; never echoes
+//! decrypted tokens or API keys; records audit entries on Trakt link/preference/unlink mutations.
 
 use std::sync::Arc;
 
@@ -10,13 +12,14 @@ use axum::{Extension, Json, extract::State, http::StatusCode};
 use secrecy::ExposeSecret;
 use serde_json::json;
 
-use marquee_core::{EnqueueJobRequest, JOB_MDBLIST_WATCHLIST_SYNC};
+use marquee_core::{EnqueueJobRequest, JOB_MDBLIST_WATCHLIST_SYNC, JOB_TRAKT_WATCHLIST_SYNC};
 use marquee_domain::QueueClass;
 
 use super::dto::{
     MdbListAccountLinkStatusResponse, PlexAccountLinkPollResponseDto,
     PlexAccountLinkStatusResponse, PlexLinkPinResponse, PlexLinkPollBody,
-    UpdateAccountMdbListBody,
+    TraktAccountLinkStatusResponse, TraktDeviceLinkPollBody, TraktDeviceLinkPollResponse,
+    TraktDeviceLinkStartResponse, UpdateAccountMdbListBody, UpdateAccountTraktBody,
 };
 use super::require_watchlist_write_access;
 use crate::error::{ApiError, ErrorEnvelope};
@@ -250,6 +253,204 @@ pub(super) async fn trigger_account_mdblist_sync(
             dedup_key: Some(format!("mdblist_watchlist_sync:{}", principal.user_id)),
             priority: 5,
             payload: json!({ "user_id": principal.user_id.to_string() }),
+            max_attempts: 2,
+            created_by_user_id: Some(principal.user_id),
+        })
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/account/trakt",
+    tag = "Account",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Current user Trakt watchlist link status", body = TraktAccountLinkStatusResponse),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn get_account_trakt_status(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<Json<TraktAccountLinkStatusResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
+    let status = state
+        .runtime
+        .watchlist
+        .get_trakt_link_status(principal.user_id)
+        .await?;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/trakt/start",
+    tag = "Account",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt OAuth Device Code created for account linking", body = TraktDeviceLinkStartResponse),
+        (status = 400, description = "Trakt app credentials not configured", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn start_account_trakt_link(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<Json<TraktDeviceLinkStartResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
+    let started = state
+        .runtime
+        .watchlist
+        .start_trakt_device_link(principal.user_id)
+        .await?;
+    Ok(Json(started.into()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/trakt/poll",
+    tag = "Account",
+    request_body = TraktDeviceLinkPollBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt Device Code poll outcome", body = TraktDeviceLinkPollResponse),
+        (status = 403, description = "Requires interactive session or poll_id belongs to another user", body = ErrorEnvelope),
+        (status = 409, description = "Trakt account already linked to another user", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn poll_account_trakt_link(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionUser(principal): SessionUser,
+    Json(body): Json<TraktDeviceLinkPollBody>,
+) -> Result<Json<TraktDeviceLinkPollResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
+    let res = state
+        .runtime
+        .watchlist
+        .poll_trakt_device_link(principal.user_id, &body.poll_id)
+        .await?;
+    if res.status == "linked" {
+        state
+            .record_audit(
+                Some(principal.user_id),
+                "account.trakt_linked",
+                Some("trakt"),
+                &ctx,
+                json!({
+                    "username": res.link.as_ref().and_then(|l| l.username.clone()),
+                }),
+            )
+            .await;
+    }
+    Ok(Json(res.into()))
+}
+
+#[utoipa::path(
+    put,
+    path = "/account/trakt",
+    tag = "Account",
+    request_body = UpdateAccountTraktBody,
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Trakt watchlist auto-request preference updated", body = TraktAccountLinkStatusResponse),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope),
+        (status = 404, description = "Trakt account not linked", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn put_account_trakt(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionUser(principal): SessionUser,
+    Json(body): Json<UpdateAccountTraktBody>,
+) -> Result<Json<TraktAccountLinkStatusResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
+    let status = state
+        .runtime
+        .watchlist
+        .update_trakt_auto_request(principal.user_id, body.auto_request_enabled)
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "account.trakt_updated",
+            Some("trakt"),
+            &ctx,
+            json!({ "auto_request_enabled": body.auto_request_enabled }),
+        )
+        .await;
+    Ok(Json(status.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/account/trakt",
+    tag = "Account",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Trakt account unlinked and synced watchlist cleared"),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn unlink_account_trakt(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    SessionUser(principal): SessionUser,
+) -> Result<StatusCode, ApiError> {
+    require_watchlist_write_access(&principal)?;
+    state
+        .runtime
+        .watchlist
+        .unlink_trakt_account(principal.user_id)
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "account.trakt_unlinked",
+            Some("trakt"),
+            &ctx,
+            json!({}),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/account/trakt/sync",
+    tag = "Account",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 202, description = "Personal Trakt watchlist sync job queued", body = AsyncJobAcceptedResponse),
+        (status = 400, description = "Trakt account not linked", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn trigger_account_trakt_sync(
+    State(state): State<Arc<ServerState>>,
+    SessionUser(principal): SessionUser,
+) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    require_watchlist_write_access(&principal)?;
+    let link = state
+        .runtime
+        .watchlist
+        .get_trakt_link_status(principal.user_id)
+        .await?;
+    if !link.linked {
+        return Err(ApiError::BadRequest(
+            "Link your Trakt account in Profile before syncing your Trakt Watchlist.".to_string(),
+        ));
+    }
+    let enqueued = state
+        .runtime
+        .jobs
+        .enqueue(EnqueueJobRequest {
+            kind: JOB_TRAKT_WATCHLIST_SYNC.to_string(),
+            queue_class: QueueClass::ExternalApi,
+            dedup_key: Some(format!("trakt_watchlist_sync:{}", principal.user_id)),
+            priority: 5,
+            payload: json!({ "user_id": principal.user_id.to_string(), "force": true }),
             max_attempts: 2,
             created_by_user_id: Some(principal.user_id),
         })
