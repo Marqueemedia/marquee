@@ -1,3 +1,4 @@
+mod cross_seed;
 mod import_flow;
 mod jobs;
 mod naming;
@@ -42,6 +43,7 @@ use crate::quality::QualityService;
 use crate::routing::RoutingService;
 use crate::targets::MediaFileView;
 
+pub use self::cross_seed::CrossSeedOutboxHandler;
 pub use self::jobs::{
     OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };

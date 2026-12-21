@@ -1,3 +1,4 @@
+use marquee_db::PgLockExt;
 use std::collections::HashMap;
 
 use chrono::Utc;
@@ -11,8 +12,8 @@ use marquee_integrations::downloads::{
 };
 use marquee_integrations::http::{redact_urls_in_text, same_url_origin};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use secrecy::ExposeSecret;
 
@@ -298,11 +299,12 @@ impl AcquisitionService {
                 Box::pin(async move {
                     // Serialize against concurrent grabs on PostgreSQL so a grab cannot sneak in
                     // and commit with client_id = NULL after the active_count check.
-                    let mut client_query = download_clients::Entity::find_by_id(id.as_i64());
-                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-                        client_query = client_query.lock_exclusive();
-                    }
-                    if client_query.one(tx).await?.is_none() {
+                    if download_clients::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
                         return Err(CoreError::NotFound(format!(
                             "Download client {} not found",
                             id.as_i64()

@@ -7,12 +7,13 @@
 //! `settings.auth` role references on custom role rename; blocks deleting roles referenced by
 //! active users, `settings.auth`, or registered sidecar `RoleDeleteGuard`s.
 
+use marquee_db::PgLockExt;
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     sea_query::{Expr, ExprTrait, Func},
 };
 use serde_json::{Value, json};
@@ -374,11 +375,8 @@ impl IamService {
                 let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut role_q = roles::Entity::find_by_id(id.as_i64());
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        role_q = role_q.lock_exclusive();
-                    }
-                    let existing = role_q
+                    let existing = roles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;
@@ -536,11 +534,8 @@ impl IamService {
                 let guards = guards.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut role_q = roles::Entity::find_by_id(id.as_i64());
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        role_q = role_q.lock_exclusive();
-                    }
-                    let existing = role_q
+                    let existing = roles::Entity::find_by_id(id.as_i64())
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("Role {id} not found")))?;

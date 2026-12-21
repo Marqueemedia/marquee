@@ -10,6 +10,7 @@
 //! concurrently (`buffer_unordered(4)`) while rows sharing `(topic, dedup_key)` stay FIFO;
 //! startup recovery runs once in `marquee-server` before spawning `spawn_loop`.
 
+use marquee_db::PgLockExt;
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -20,9 +21,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::{FutureExt, StreamExt};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    ActiveModelTrait, ColumnTrait, Condition,
     DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    sea_query::{Expr, LockBehavior, LockType},
+    sea_query::{Expr},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -508,10 +509,7 @@ impl OutboxDispatcher {
                     q = q
                         .order_by_asc(outbox_events::Column::Id)
                         .limit(OUTBOX_RECOVERY_BATCH_SIZE);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let expired = q.all(tx).await?;
+                    let expired = q.lock_update_skip_locked_pg(tx).all(tx).await?;
 
                     let mut count = 0u64;
                     for row in expired {
@@ -598,15 +596,12 @@ impl OutboxDispatcher {
             .db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    let mut q = outbox_events::Entity::find()
+                    let q = outbox_events::Entity::find()
                         .filter(outbox_events::Column::State.eq(OutboxState::Pending.as_str()))
                         .filter(outbox_events::Column::NextAttemptAt.lte(now_fixed))
                         .order_by_asc(outbox_events::Column::Id)
                         .limit(OUTBOX_BATCH_SIZE);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let mut due = q.all(tx).await?;
+                    let mut due = q.lock_update_skip_locked_pg(tx).all(tx).await?;
 
                     // In background loop mode, hold fresh deduped media-server refresh events for
                     // MEDIA_SERVER_REFRESH_DEBOUNCE_SECS so rapid multi-episode season imports

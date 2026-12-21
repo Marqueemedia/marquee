@@ -183,7 +183,7 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
             if !trimmed.is_empty()
                 && state
                     .runtime
-                    .settings
+                    .auth
                     .verify_user_calendar_feed_token(trimmed)
                     .await?
                     .is_some()
@@ -343,7 +343,7 @@ pub(super) async fn get_calendar_feed_token(
     principal.require_permission("calendar.view")?;
     let token = state
         .runtime
-        .settings
+        .auth
         .get_user_calendar_feed_token(principal.user_id)
         .await?;
     Ok(Json(CalendarFeedTokenStatusResponse { token }))
@@ -368,7 +368,7 @@ pub(super) async fn rotate_calendar_feed_token(
     principal.require_permission("calendar.view")?;
     let token = state
         .runtime
-        .settings
+        .auth
         .rotate_user_calendar_feed_token(principal.user_id)
         .await?;
     state

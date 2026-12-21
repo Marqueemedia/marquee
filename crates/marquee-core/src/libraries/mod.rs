@@ -6,6 +6,7 @@
 
 mod virtual_libraries;
 
+use marquee_db::PgLockExt;
 pub(crate) use virtual_libraries::vl_to_view;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
@@ -705,11 +706,12 @@ impl LibraryService {
             .write_tx(|tx| {
                 let clean = clean.clone();
                 Box::pin(async move {
-                    let mut lib_query = libraries::Entity::find_by_id(library_id.as_i64());
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        lib_query = lib_query.lock_exclusive();
-                    }
-                    if lib_query.one(tx).await?.is_none() {
+                    if libraries::Entity::find_by_id(library_id.as_i64())
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .is_none()
+                    {
                         return Err(CoreError::NotFound(format!(
                             "Library {} not found",
                             library_id.as_i64()

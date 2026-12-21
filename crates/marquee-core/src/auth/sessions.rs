@@ -8,10 +8,11 @@
 //! can never race into the cache; records `auth_provider` + `auth_subject` for continuous
 //! Forward-Auth verification; re-enables `local_auth_enabled` and revokes API keys on CLI recovery.
 
+use marquee_db::PgLockExt;
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter, Set,
     sea_query::{Expr, ExprTrait, Func},
 };
 
@@ -156,12 +157,12 @@ impl AuthService {
                 let ip = ip.clone();
                 let ua = ua.clone();
                 Box::pin(async move {
-                    let mut admin_query =
-                        roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        admin_query = admin_query.lock_exclusive();
-                    }
-                    let admin_role = admin_query.one(tx).await?.ok_or_else(|| {
+                    let admin_role = roles::Entity::find()
+                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
                         CoreError::Internal(anyhow::anyhow!("Built-in Admin role not seeded"))
                     })?;
 
@@ -343,11 +344,11 @@ impl AuthService {
                 let ip = ip.clone();
                 let ua = ua.clone();
                 Box::pin(async move {
-                    let mut user_query = users::Entity::find_by_id(&user_id);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        user_query = user_query.lock_exclusive();
-                    }
-                    let Some(fresh_user) = user_query.one(tx).await? else {
+                    let Some(fresh_user) = users::Entity::find_by_id(&user_id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
                         return Err(CoreError::Unauthorized(
                             "Invalid username or password".to_string(),
                         ));
@@ -604,11 +605,8 @@ impl AuthService {
                 let rotated_hash = rotated_hash.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut user_query = users::Entity::find_by_id(&uid_str);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        user_query = user_query.lock_exclusive();
-                    }
-                    let row = user_query
+                    let row = users::Entity::find_by_id(&uid_str)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound("User not found".to_string()))?;
@@ -912,11 +910,8 @@ impl AuthService {
                 let subject = subject_owned.clone();
                 let uid_str = uid_str.clone();
                 Box::pin(async move {
-                    let mut user_query = users::Entity::find_by_id(&uid_str);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        user_query = user_query.lock_exclusive();
-                    }
-                    let user = user_query
+                    let user = users::Entity::find_by_id(&uid_str)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {user_id} not found")))?;

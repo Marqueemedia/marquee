@@ -32,6 +32,7 @@ use marquee_domain::naming::MediaManagementConfig;
 use marquee_domain::quality::BadGroupsFeed;
 use marquee_integrations::http::validate_base_url;
 
+use crate::auth::CONFIG_KEY_CALENDAR_FEED_TOKEN;
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::media_fs::{
@@ -45,8 +46,8 @@ use crate::routing::{CONFIG_KEY_VERSIONS_SETTINGS, VersionsSettings};
 use crate::settings::{
     AuthSecrets, AuthSettings, AutomationSecrets, AutomationSettings, CONFIG_KEY_AUTH,
     CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS,
-    CONFIG_KEY_CALENDAR_FEED_TOKEN, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
-    CONFIG_KEY_METADATA_SECRETS, GeneralSettings, MetadataSecrets, MetadataSettings,
+    CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS, GeneralSettings,
+    MetadataSecrets, MetadataSettings,
 };
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, JOB_PLEX_WATCHLIST_SYNC, WatchlistSettings};
 

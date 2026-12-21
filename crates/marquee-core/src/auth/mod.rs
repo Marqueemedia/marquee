@@ -11,8 +11,12 @@
 
 mod api_keys;
 mod audit;
+mod calendar_tokens;
 mod sessions;
 
+pub use calendar_tokens::CONFIG_KEY_CALENDAR_FEED_TOKEN;
+
+use marquee_db::PgLockExt;
 pub(crate) use sessions::find_user_by_username_ci;
 
 use std::collections::{BTreeSet, HashMap};
@@ -24,8 +28,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use moka::future::Cache;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast};
@@ -343,6 +347,7 @@ pub struct AuthService {
     password_semaphore: Arc<Semaphore>,
     task_tracker: Option<TaskTracker>,
     config_store: Option<ConfigStore>,
+    calendar_token_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AuthService {
@@ -357,6 +362,7 @@ impl AuthService {
             password_semaphore: Arc::new(Semaphore::new(MAX_PASSWORD_CONCURRENCY)),
             task_tracker: None,
             config_store: None,
+            calendar_token_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -641,19 +647,20 @@ pub async fn ensure_not_last_admin(
     tx: &DatabaseTransaction,
     target_user_id: UserId,
 ) -> Result<(), CoreError> {
-    let mut admin_query = roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
-    if tx.get_database_backend() == DatabaseBackend::Postgres {
-        admin_query = admin_query.lock_exclusive();
-    }
-    let Some(admin_role) = admin_query.one(tx).await? else {
+    let Some(admin_role) = roles::Entity::find()
+        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+        .lock_exclusive_pg(tx)
+        .one(tx)
+        .await?
+    else {
         return Ok(());
     };
 
-    let mut user_query = users::Entity::find_by_id(target_user_id.to_string());
-    if tx.get_database_backend() == DatabaseBackend::Postgres {
-        user_query = user_query.lock_exclusive();
-    }
-    let Some(target_user) = user_query.one(tx).await? else {
+    let Some(target_user) = users::Entity::find_by_id(target_user_id.to_string())
+        .lock_exclusive_pg(tx)
+        .one(tx)
+        .await?
+    else {
         return Ok(());
     };
     if target_user.disabled {

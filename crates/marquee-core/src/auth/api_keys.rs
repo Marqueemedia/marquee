@@ -7,12 +7,13 @@
 //! write transaction (preventing latent privilege escalation); expired keys do not count toward
 //! the per-user key cap; update/delete broadcast `AuthInvalidation::ApiKey` for live SSE cleanup.
 
+use marquee_db::PgLockExt;
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 
 use marquee_db::entities::{api_keys, users};
@@ -129,11 +130,11 @@ impl AuthService {
                 let scopes_json = scopes_json.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut user_query = users::Entity::find_by_id(&uid);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        user_query = user_query.lock_exclusive();
-                    }
-                    let Some(user) = user_query.one(tx).await? else {
+                    let Some(user) = users::Entity::find_by_id(&uid)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
                         return Err(CoreError::NotFound("User not found".to_string()));
                     };
                     if user.disabled {
@@ -300,11 +301,11 @@ impl AuthService {
                 let clean_scopes_update = clean_scopes_update.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut user_query = users::Entity::find_by_id(&uid);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        user_query = user_query.lock_exclusive();
-                    }
-                    let Some(user) = user_query.one(tx).await? else {
+                    let Some(user) = users::Entity::find_by_id(&uid)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?
+                    else {
                         return Err(CoreError::NotFound("User not found".to_string()));
                     };
                     if user.disabled {

@@ -1,35 +1,27 @@
+//! Persistent application settings service (`general`, `auth`, `automation`, `metadata`).
+//!
+//! Owns validation, secret separation, and `ConfigStore` persistence for core settings domains.
+//! Does *not* own calendar feed tokens (`crate::auth::calendar_tokens`), Cross-Seed outbox
+//! delivery (`crate::importer::cross_seed`), HTTP ETag caching (`crate::http_cache`), or
+//! catalog sync jobs (`crate::catalog::sync_jobs`).
+
 mod metadata;
 mod types;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 
-use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
-    QuerySelect, Set,
-};
-use secrecy::{ExposeSecret, SecretString};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
-use url::Url;
-
-use marquee_db::entities::{
-    job_schedules, roles, user_calendar_tokens, user_roles, users,
-};
+use marquee_db::PgLockExt;
+use marquee_db::entities::{job_schedules, roles, user_roles, users};
 use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 use marquee_integrations::http::{HttpClientFactory, same_url_origin, validate_base_url};
 use marquee_integrations::resilience::HttpResilience;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use url::Url;
 
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
-use crate::media_fs::OUTBOX_TOPIC_CROSS_SEED_WEBHOOK;
-use crate::outbox::{OutboxDispatchError, OutboxHandler};
 
-pub use self::metadata::{AnimeMappingSyncJobHandler, ImdbRatingsSyncJobHandler};
 pub use self::types::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
     AutomationSettingsView, ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig,
@@ -41,14 +33,10 @@ pub use self::types::{
 pub const CONFIG_KEY_GENERAL: &str = "settings.general";
 pub const CONFIG_KEY_AUTH: &str = "settings.auth";
 pub const CONFIG_KEY_AUTH_SECRETS: &str = "settings.auth.secrets";
-pub const CONFIG_KEY_CALENDAR_FEED_TOKEN: &str = "auth.calendar_feed_token";
 pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
-
-pub const JOB_ANIME_MAPPING_SYNC: &str = "anime_mapping_sync";
-pub const JOB_IMDB_RATINGS_SYNC: &str = "imdb_ratings_sync";
 
 pub(super) const SCHEMA_VERSION: i32 = 1;
 
@@ -209,7 +197,6 @@ pub struct SettingsService {
     pub(super) config: ConfigStore,
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
-    calendar_token_lock: Arc<Mutex<()>>,
 }
 
 impl SettingsService {
@@ -218,7 +205,6 @@ impl SettingsService {
             config,
             http,
             http_resilience: HttpResilience::new(),
-            calendar_token_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -547,12 +533,11 @@ impl SettingsService {
                 Box::pin(async move {
                     // Serialize concurrent Admin lockout mutations with `ensure_not_last_admin`
                     // by taking an exclusive row lock on `roles(Admin)` on PostgreSQL first.
-                    let mut admin_role_query =
-                        roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        admin_role_query = admin_role_query.lock_exclusive();
-                    }
-                    let admin_role = admin_role_query.one(tx).await?;
+                    let admin_role = roles::Entity::find()
+                        .filter(roles::Column::Name.eq(ROLE_ADMIN))
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
 
                     let live_actor = crate::iam::resolve_actor_context_tx(
                         tx,
@@ -913,191 +898,6 @@ impl SettingsService {
                 .is_some_and(|s| !s.trim().is_empty()),
         })
     }
-
-    /// Reads the encrypted dedicated calendar iCal feed token without writing to the database.
-    pub async fn get_calendar_feed_token(&self) -> Result<Option<String>, CoreError> {
-        let token = self
-            .config
-            .get_secret(CONFIG_KEY_CALENDAR_FEED_TOKEN)
-            .await?
-            .map(|s| s.expose_secret().trim().to_string())
-            .filter(|s| !s.is_empty());
-        Ok(token)
-    }
-
-    /// Returns the encrypted dedicated calendar iCal feed token, generating and persisting one
-    /// on first fetch under an instance-owned lock so concurrent callers agree on the same token.
-    pub async fn get_or_create_calendar_feed_token(&self) -> Result<String, CoreError> {
-        if let Some(existing) = self.get_calendar_feed_token().await? {
-            return Ok(existing);
-        }
-        let _guard = self.calendar_token_lock.lock().await;
-        if let Some(existing) = self.get_calendar_feed_token().await? {
-            return Ok(existing);
-        }
-        let token = format!("mqc_{}", crate::crypto::generate_opaque_token());
-        self.config
-            .set_secret(
-                CONFIG_KEY_CALENDAR_FEED_TOKEN,
-                &SecretString::from(token.clone()),
-                SCHEMA_VERSION,
-            )
-            .await?;
-        Ok(token)
-    }
-
-    /// Generates and persists a fresh encrypted calendar iCal feed token, immediately invalidating
-    /// any previously issued token.
-    pub async fn rotate_calendar_feed_token(&self) -> Result<String, CoreError> {
-        let _guard = self.calendar_token_lock.lock().await;
-        let token = format!("mqc_{}", crate::crypto::generate_opaque_token());
-        self.config
-            .set_secret(
-                CONFIG_KEY_CALENDAR_FEED_TOKEN,
-                &SecretString::from(token.clone()),
-                SCHEMA_VERSION,
-            )
-            .await?;
-        Ok(token)
-    }
-
-    fn user_calendar_token_aad(user_id: UserId) -> Vec<u8> {
-        format!("user_calendar_tokens:{user_id}").into_bytes()
-    }
-
-    /// Reads the authenticated user's personal calendar iCal feed token without writing (`ReadDb`).
-    pub async fn get_user_calendar_feed_token(
-        &self,
-        user_id: UserId,
-    ) -> Result<Option<String>, CoreError> {
-        let conn = self.config.db().read().conn();
-        let Some(row) = user_calendar_tokens::Entity::find_by_id(user_id.to_string())
-            .one(conn)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let aad = Self::user_calendar_token_aad(user_id);
-        let plain = self
-            .config
-            .secret_key()
-            .decrypt_with_aad(&row.token_enc, &aad)
-            .map_err(CoreError::from)?;
-        let trimmed = plain.expose_secret().trim().to_string();
-        Ok((!trimmed.is_empty()).then_some(trimmed))
-    }
-
-    /// Mints or rotates the authenticated user's personal revocable calendar iCal feed token (`F-09`).
-    pub async fn rotate_user_calendar_feed_token(
-        &self,
-        user_id: UserId,
-    ) -> Result<String, CoreError> {
-        let raw_token = format!("mqc_{}", crate::crypto::generate_opaque_token());
-        let token_hash = crate::crypto::sha256_hex(&raw_token);
-        let aad = Self::user_calendar_token_aad(user_id);
-        let token_enc = self
-            .config
-            .secret_key()
-            .encrypt_with_aad(&raw_token, &aad)
-            .map_err(CoreError::Internal)?;
-        let now = Utc::now().fixed_offset();
-        let uid_str = user_id.to_string();
-
-        self.config
-            .db()
-            .write_tx(|tx| {
-                let uid_str = uid_str.clone();
-                let token_hash = token_hash.clone();
-                let token_enc = token_enc.clone();
-                Box::pin(async move {
-                    let Some(user) = users::Entity::find_by_id(&uid_str).one(tx).await? else {
-                        return Err(CoreError::NotFound("User not found".to_string()));
-                    };
-                    if user.disabled {
-                        return Err(CoreError::Forbidden("Account is disabled".to_string()));
-                    }
-                    let model = user_calendar_tokens::ActiveModel {
-                        user_id: Set(uid_str),
-                        token_hash: Set(token_hash),
-                        token_enc: Set(token_enc),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    };
-                    user_calendar_tokens::Entity::insert(model)
-                        .on_conflict(
-                            sea_orm::sea_query::OnConflict::column(
-                                user_calendar_tokens::Column::UserId,
-                            )
-                            .update_columns([
-                                user_calendar_tokens::Column::TokenHash,
-                                user_calendar_tokens::Column::TokenEnc,
-                                user_calendar_tokens::Column::UpdatedAt,
-                            ])
-                            .to_owned(),
-                        )
-                        .exec_without_returning(tx)
-                        .await?;
-                    Ok::<(), CoreError>(())
-                })
-            })
-            .await?;
-
-        Ok(raw_token)
-    }
-
-    /// Verifies a per-user calendar iCal feed token on `ReadDb`, rejecting tokens belonging to
-    /// disabled users or users who no longer hold `calendar.view` (`F-09`).
-    pub async fn verify_user_calendar_feed_token(
-        &self,
-        candidate: &str,
-    ) -> Result<Option<UserId>, CoreError> {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let token_hash = crate::crypto::sha256_hex(trimmed);
-        let conn = self.config.db().read().conn();
-        let Some(row) = user_calendar_tokens::Entity::find()
-            .filter(user_calendar_tokens::Column::TokenHash.eq(&token_hash))
-            .one(conn)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(user) = users::Entity::find_by_id(&row.user_id).one(conn).await? else {
-            return Ok(None);
-        };
-        if user.disabled {
-            return Ok(None);
-        }
-        let principal = crate::auth::load_principal_conn(conn, &user).await?;
-        if !principal.has_permission("calendar.view") {
-            return Ok(None);
-        }
-        Ok(Some(principal.user_id))
-    }
-
-    /// Strictly read-only constant-time verification of a candidate calendar iCal feed token.
-    pub async fn verify_calendar_feed_token(&self, candidate: &str) -> Result<bool, CoreError> {
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            return Ok(false);
-        }
-        let Some(stored) = self.get_calendar_feed_token().await? else {
-            return Ok(false);
-        };
-        Ok(constant_time_eq_secret(&stored, trimmed))
-    }
-}
-
-fn constant_time_eq_secret(a: &str, b: &str) -> bool {
-    let ha = Sha256::digest(a.as_bytes());
-    let hb = Sha256::digest(b.as_bytes());
-    let mut diff: u8 = 0;
-    for (x, y) in ha.iter().zip(hb.iter()) {
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Result<(), CoreError> {
@@ -1139,105 +939,6 @@ fn validate_forward_auth_header_name(name: &str, field: &'static str) -> Result<
         ));
     }
     Ok(())
-}
-
-/// Outbox consumer for `OUTBOX_TOPIC_CROSS_SEED_WEBHOOK`.
-///
-/// Reads the configured `cross_seed_webhook_url` and encrypted `cross_seed_api_key`
-/// from `SettingsService`, validates SSRF rules, and POSTs `{ "path": ... }` to Cross-Seed.
-pub struct CrossSeedOutboxHandler {
-    settings: SettingsService,
-    http: HttpClientFactory,
-}
-
-impl CrossSeedOutboxHandler {
-    pub fn new(settings: SettingsService, http: HttpClientFactory) -> Self {
-        Self { settings, http }
-    }
-}
-
-fn build_cross_seed_payload(payload: &Value) -> Value {
-    let path = payload
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mut body = serde_json::Map::new();
-    body.insert("path".to_string(), json!(path));
-    if let Some(info_hash) = payload
-        .get("info_hash")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        body.insert("infoHash".to_string(), json!(info_hash));
-    }
-    Value::Object(body)
-}
-
-#[async_trait]
-impl OutboxHandler for CrossSeedOutboxHandler {
-    async fn dispatch(&self, topic: &str, payload: &Value) -> Result<(), anyhow::Error> {
-        let cancel = CancellationToken::new();
-        self.dispatch_with_cancel(topic, payload, &cancel).await
-    }
-
-    async fn dispatch_with_cancel(
-        &self,
-        topic: &str,
-        payload: &Value,
-        cancel: &CancellationToken,
-    ) -> Result<(), anyhow::Error> {
-        if topic != OUTBOX_TOPIC_CROSS_SEED_WEBHOOK {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Err(OutboxDispatchError::transient("Cross-Seed dispatch cancelled", None).into());
-        }
-        let automation = self.settings.get_automation().await?;
-        let Some(webhook_url) = automation
-            .cross_seed_webhook_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(());
-        };
-        let validated_url = validate_base_url(webhook_url, "").map_err(|e| {
-            anyhow::Error::new(OutboxDispatchError::permanent(format!(
-                "Cross-Seed webhook URL blocked by SSRF policy: {e}"
-            )))
-        })?;
-        let secrets = self.settings.get_automation_secrets().await?;
-        let path = payload
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let body = build_cross_seed_payload(payload);
-        let api_key = secrets
-            .cross_seed_api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        marquee_integrations::send_cross_seed_webhook(
-            &self.http,
-            &validated_url,
-            api_key,
-            false,
-            &body,
-            cancel,
-        )
-        .await
-        .map_err(|err| {
-            if err.permanent {
-                anyhow::Error::new(OutboxDispatchError::permanent(err.message))
-            } else {
-                anyhow::Error::new(OutboxDispatchError::transient(err.message, err.retry_after))
-            }
-        })?;
-        tracing::info!(path, "dispatched Cross-Seed webhook");
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1290,37 +991,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cross_seed_payload_omits_empty_info_hash() {
-        let without_hash = build_cross_seed_payload(&json!({
-            "path": "/media/Movies/Dune (2024)/Dune.mkv",
-            "info_hash": "",
-        }));
-        assert_eq!(
-            without_hash,
-            json!({ "path": "/media/Movies/Dune (2024)/Dune.mkv" })
-        );
-        assert!(without_hash.get("infoHash").is_none());
-
-        let with_whitespace_hash = build_cross_seed_payload(&json!({
-            "path": "/media/Movies/Dune (2024)/Dune.mkv",
-            "info_hash": "   ",
-        }));
-        assert!(with_whitespace_hash.get("infoHash").is_none());
-
-        let with_hash = build_cross_seed_payload(&json!({
-            "path": "/media/Movies/Dune (2024)/Dune.mkv",
-            "info_hash": "abcdef123456",
-        }));
-        assert_eq!(
-            with_hash,
-            json!({
-                "path": "/media/Movies/Dune (2024)/Dune.mkv",
-                "infoHash": "abcdef123456",
-            })
-        );
-    }
-
     #[tokio::test]
     async fn update_automation_syncs_job_schedule_intervals() {
         use std::sync::Arc;
@@ -1362,44 +1032,5 @@ mod tests {
         assert_eq!(rss.interval_secs, 1200);
         assert_eq!(sweep.interval_secs, 5400);
         assert_eq!(cdh.interval_secs, 45);
-    }
-
-    #[tokio::test]
-    async fn calendar_feed_token_is_encrypted_idempotent_verifiable_and_rotatable() {
-        use marquee_db::entities::settings as settings_entity;
-        use tempfile::TempDir;
-        use crate::crypto::SecretKey;
-
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("calendar_token.sqlite");
-        let url = format!("sqlite://{}?mode=rwc", db_path.display());
-        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
-        let key = Arc::new(SecretKey::ephemeral_for_tests());
-        let cfg = ConfigStore::new(pools.clone(), key);
-        let svc = SettingsService::new(cfg, HttpClientFactory::new_default());
-
-        assert!(svc.get_calendar_feed_token().await.unwrap().is_none());
-        assert!(!svc.verify_calendar_feed_token("anything").await.unwrap());
-
-        let tok1 = svc.get_or_create_calendar_feed_token().await.unwrap();
-        assert!(tok1.starts_with("mqc_"));
-        assert_eq!(svc.get_or_create_calendar_feed_token().await.unwrap(), tok1);
-
-        // Verify stored encrypted in settings table (never plaintext)
-        let row = settings_entity::Entity::find_by_id(CONFIG_KEY_CALENDAR_FEED_TOKEN)
-            .one(pools.read().conn())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(row.encrypted);
-        assert_ne!(row.value_text, tok1);
-
-        assert!(svc.verify_calendar_feed_token(&tok1).await.unwrap());
-        assert!(!svc.verify_calendar_feed_token("mqc_wrong").await.unwrap());
-
-        let tok2 = svc.rotate_calendar_feed_token().await.unwrap();
-        assert_ne!(tok1, tok2);
-        assert!(!svc.verify_calendar_feed_token(&tok1).await.unwrap());
-        assert!(svc.verify_calendar_feed_token(&tok2).await.unwrap());
     }
 }

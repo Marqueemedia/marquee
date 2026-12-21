@@ -462,6 +462,26 @@ fn advisory_lock_key_hash(key: &str) -> i64 {
     hash as i64
 }
 
+/// Acquires a single fixed 64-bit transaction-scoped advisory lock on PostgreSQL.
+///
+/// On SQLite this is a no-op because write transactions already serialize through a
+/// single-connection `BEGIN IMMEDIATE` pool.
+pub async fn acquire_tx_advisory_lock_key(
+    tx: &DatabaseTransaction,
+    key: i64,
+) -> std::result::Result<(), DbErr> {
+    if tx.get_database_backend() != DatabaseBackend::Postgres {
+        return Ok(());
+    }
+    tx.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT pg_advisory_xact_lock($1)",
+        [key.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Acquires transaction-scoped advisory locks in deterministic sorted order on PostgreSQL.
 ///
 /// On SQLite this is a no-op because write transactions already serialize through a
@@ -477,14 +497,53 @@ pub async fn acquire_tx_advisory_locks(
     hashes.sort_unstable();
     hashes.dedup();
     for h in hashes {
-        tx.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [h.into()],
-        ))
-        .await?;
+        acquire_tx_advisory_lock_key(tx, h).await?;
     }
     Ok(())
+}
+
+/// Dialect-safe PostgreSQL row-locking helpers for SeaORM `Select<E>` queries.
+///
+/// Confines `DatabaseBackend::Postgres` row-locking checks inside `marquee-db`:
+/// on PostgreSQL these emit `FOR UPDATE`, `FOR SHARE`, or `FOR UPDATE SKIP LOCKED`;
+/// on SQLite (already serialized by the single-writer `BEGIN IMMEDIATE` pool) they are no-ops.
+pub trait PgLockExt: Sized {
+    /// Emits `SELECT ... FOR UPDATE` on PostgreSQL; no-op on SQLite.
+    fn lock_exclusive_pg(self, tx: &DatabaseTransaction) -> Self;
+    /// Emits `SELECT ... FOR SHARE` on PostgreSQL; no-op on SQLite.
+    fn lock_shared_pg(self, tx: &DatabaseTransaction) -> Self;
+    /// Emits `SELECT ... FOR UPDATE SKIP LOCKED` on PostgreSQL; no-op on SQLite.
+    fn lock_update_skip_locked_pg(self, tx: &DatabaseTransaction) -> Self;
+}
+
+impl<E: sea_orm::EntityTrait> PgLockExt for sea_orm::Select<E> {
+    fn lock_exclusive_pg(self, tx: &DatabaseTransaction) -> Self {
+        use sea_orm::QuerySelect;
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            self.lock_exclusive()
+        } else {
+            self
+        }
+    }
+
+    fn lock_shared_pg(self, tx: &DatabaseTransaction) -> Self {
+        use sea_orm::QuerySelect;
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            self.lock_shared()
+        } else {
+            self
+        }
+    }
+
+    fn lock_update_skip_locked_pg(self, tx: &DatabaseTransaction) -> Self {
+        use sea_orm::QuerySelect;
+        use sea_orm::sea_query::{LockBehavior, LockType};
+        if tx.get_database_backend() == DatabaseBackend::Postgres {
+            self.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        } else {
+            self
+        }
+    }
 }
 
 impl DbPools {

@@ -1,3 +1,4 @@
+use marquee_db::PgLockExt;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
@@ -15,7 +16,7 @@ use marquee_domain::{
 };
 use marquee_integrations::http::redact_urls_in_text;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use secrecy::ExposeSecret;
@@ -192,12 +193,10 @@ impl AcquisitionService {
                 let info_hash_opt = info_hash_opt.clone();
                 let secret_key = secret_key.clone();
                 Box::pin(async move {
-                    if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-                        let _ = version_targets::Entity::find_by_id(target.id)
-                            .lock_exclusive()
-                            .one(tx)
-                            .await?;
-                    }
+                    let _ = version_targets::Entity::find_by_id(target.id)
+                        .lock_exclusive_pg(tx)
+                        .one(tx)
+                        .await?;
                     // Reject delayed hold creation when an active download claim already covers
                     // this target or episode so we don't accumulate duplicate queued holds.
                     for chunk in claim_keys.chunks(SQL_IN_CHUNK_SIZE) {

@@ -5,6 +5,7 @@
 //! [`HousekeepingPruningJobHandler`].
 //! Does *not* own job metadata definitions (`spec.rs`) or domain handlers.
 
+use marquee_db::PgLockExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +18,9 @@ use marquee_db::entities::{
 };
 use marquee_domain::{DelayedGrabState, JobId, JobState, LibraryId, OutboxState, QueueClass};
 use marquee_integrations::http::{redact_secrets_in_text, redact_urls_in_text};
-use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query};
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
+    ActiveModelTrait, ColumnTrait, Condition, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
@@ -120,10 +121,7 @@ impl JobEngine {
                                 .add(jobs::Column::LeasedUntil.lte(now)),
                         );
                     }
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let expired = q.all(tx).await?;
+                    let expired = q.lock_update_skip_locked_pg(tx).all(tx).await?;
 
                     let mut recovered = Vec::new();
                     for row in expired {
@@ -544,17 +542,14 @@ impl JobEngine {
         self.db
             .write_tx_retry(|tx| {
                 Box::pin(async move {
-                    let mut q = jobs::Entity::find()
+                    let q = jobs::Entity::find()
                         .filter(jobs::Column::State.eq(JobState::Queued.as_str()))
                         .filter(jobs::Column::QueueClass.eq(queue_class.as_str()))
                         .filter(jobs::Column::RunAfter.lte(now_fixed))
                         .order_by_desc(jobs::Column::Priority)
                         .order_by_asc(jobs::Column::Id)
                         .limit(1);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        q = q.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
-                    }
-                    let Some(mut job) = q.one(tx).await? else {
+                    let Some(mut job) = q.lock_update_skip_locked_pg(tx).one(tx).await? else {
                         return Ok(None);
                     };
 

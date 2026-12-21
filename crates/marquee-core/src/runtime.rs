@@ -21,8 +21,10 @@ use crate::acquisition::{
 };
 use crate::auth::AuthService;
 use crate::catalog::{
-    CatalogService, CollectionSyncJobHandler, JOB_COLLECTION_SYNC, JOB_MDBLIST_RATINGS_SYNC,
-    JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler, MetadataRefreshJobHandler,
+    AnimeMappingSyncJobHandler, CatalogService, CollectionSyncJobHandler,
+    ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC, JOB_COLLECTION_SYNC, JOB_IMDB_RATINGS_SYNC,
+    JOB_MDBLIST_RATINGS_SYNC, JOB_METADATA_REFRESH, MdbListRatingsSyncJobHandler,
+    MetadataRefreshJobHandler,
 };
 use crate::config_store::ConfigStore;
 use crate::crypto::{SecretKey, SecretKeySource};
@@ -36,8 +38,9 @@ use crate::import_lists::{
     ImportListService, ImportListSyncJobHandler, JOB_IMPORT_LIST_SYNC, JOB_IMPORT_LIST_SYNC_ALL,
 };
 use crate::importer::{
-    ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
-    OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
+    CrossSeedOutboxHandler, ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK,
+    JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler,
+    RecycleBinCleanupJobHandler,
 };
 use crate::invites::{InviteRoleDeleteGuard, InviteService};
 use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
@@ -65,10 +68,7 @@ use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
     ScannerService,
 };
-use crate::settings::{
-    AnimeMappingSyncJobHandler, CrossSeedOutboxHandler, ImdbRatingsSyncJobHandler,
-    JOB_ANIME_MAPPING_SYNC, JOB_IMDB_RATINGS_SYNC, SettingsService,
-};
+use crate::settings::SettingsService;
 use crate::system::{ConfigBackupJobHandler, JOB_CONFIG_BACKUP, SystemService};
 use crate::tags::TagService;
 use crate::targets::{

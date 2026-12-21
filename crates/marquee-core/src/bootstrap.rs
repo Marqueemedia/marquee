@@ -20,8 +20,8 @@ use marquee_domain::quality::{
 };
 use marquee_domain::{QualityProfileId, VersionTargetId};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, PaginatorTrait, QueryFilter, Set, Statement, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, Set, sea_query::OnConflict,
 };
 
 use marquee_db::entities::{
@@ -95,13 +95,7 @@ const ROLE_SPECS: &[BuiltInRoleSpec] = &[
 const PG_SEED_ADVISORY_LOCK_KEY: i64 = 5_571_546_050_697_250_865;
 
 async fn acquire_postgres_seed_lock(tx: &DatabaseTransaction) -> Result<()> {
-    if tx.get_database_backend() == DatabaseBackend::Postgres {
-        tx.execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("SELECT pg_advisory_xact_lock({PG_SEED_ADVISORY_LOCK_KEY})"),
-        ))
-        .await?;
-    }
+    marquee_db::acquire_tx_advisory_lock_key(tx, PG_SEED_ADVISORY_LOCK_KEY).await?;
     Ok(())
 }
 

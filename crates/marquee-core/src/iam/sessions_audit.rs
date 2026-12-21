@@ -9,13 +9,14 @@
 //! `IdentityLifecycleHook`s inside the transaction; audit prefix filtering uses collation-safe
 //! escaped `LIKE` expressions that behave identically on SQLite and PostgreSQL.
 
+use marquee_db::PgLockExt;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use sea_orm::sea_query::{Expr, ExprTrait, LikeExpr};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
+    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect,
 };
 use serde_json::{Value, json};
@@ -283,11 +284,8 @@ impl IamService {
                 let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let mut target_query = users::Entity::find_by_id(&uid_str);
-                    if tx.get_database_backend() == DatabaseBackend::Postgres {
-                        target_query = target_query.lock_exclusive();
-                    }
-                    let target_user = target_query
+                    let target_user = users::Entity::find_by_id(&uid_str)
+                        .lock_exclusive_pg(tx)
                         .one(tx)
                         .await?
                         .ok_or_else(|| {

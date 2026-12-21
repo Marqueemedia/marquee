@@ -15,6 +15,7 @@ mod media_items;
 mod media_queries;
 mod merge;
 mod refresh;
+mod sync_jobs;
 mod types;
 mod unmatched;
 mod validation;
@@ -27,6 +28,10 @@ pub(super) const CATALOG_BATCH_CHUNK_SIZE: usize = 500;
 
 pub use jobs::{CollectionSyncJobHandler, MetadataRefreshJobHandler};
 pub use mdblist_ratings::{JOB_MDBLIST_RATINGS_SYNC, MdbListRatingsSyncJobHandler};
+pub use sync_jobs::{
+    AnimeMappingSyncJobHandler, ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC,
+    JOB_IMDB_RATINGS_SYNC,
+};
 pub(crate) use refresh::detect_daily_series;
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{
