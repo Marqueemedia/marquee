@@ -351,13 +351,18 @@ impl CatalogService {
                     resolved_tvdb = details.tvdb_id;
                 }
                 if resolved_tvdb.is_none()
-                    && let Ok(Some(hit)) = tvdb.find_series_by_remote_id(&tid.to_string()).await
-                    && let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
-                    && ext.tmdb_id == Some(tid)
+                    && let Ok(hits) = tvdb.find_all_series_by_remote_id(&tid.to_string()).await
                 {
-                    // Only trust numeric `/search/remoteid/{id}` matches when TVDB's own
-                    // `remoteIds` confirm the same TMDB ID (numeric IDs collide across providers).
-                    resolved_tvdb = Some(hit.tvdb_id);
+                    // Numeric `/search/remoteid/{id}` matches across multiple providers (TMDB,
+                    // TVMaze, Zap2it, etc.); verify up to 5 candidates against `series_extended`.
+                    for hit in hits.into_iter().take(5) {
+                        if let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
+                            && ext.tmdb_id == Some(tid)
+                        {
+                            resolved_tvdb = Some(hit.tvdb_id);
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -555,11 +560,16 @@ impl CatalogService {
                     target_tvdb = details.tvdb_id;
                 }
                 if target_tvdb.is_none()
-                    && let Ok(Some(hit)) = tvdb.find_series_by_remote_id(&tid.to_string()).await
-                    && let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
-                    && ext.tmdb_id == Some(tid)
+                    && let Ok(hits) = tvdb.find_all_series_by_remote_id(&tid.to_string()).await
                 {
-                    target_tvdb = Some(hit.tvdb_id);
+                    for hit in hits.into_iter().take(5) {
+                        if let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
+                            && ext.tmdb_id == Some(tid)
+                        {
+                            target_tvdb = Some(hit.tvdb_id);
+                            break;
+                        }
+                    }
                 }
             }
 

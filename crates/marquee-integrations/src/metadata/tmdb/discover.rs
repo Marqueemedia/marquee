@@ -90,11 +90,19 @@ impl TmdbClient {
         let page_str = page.max(1).to_string();
         let adult_str = bool_str(self.preferences.include_adult);
 
-        let (path, default_mt, extra_params): (&str, &str, Vec<(&str, String)>) = match shelf {
-            "trending" => ("/trending/all/week", "movies", vec![]),
+        let (path, default_mt, supports_region, supports_include_adult, extra_params): (
+            &str,
+            &str,
+            bool,
+            bool,
+            Vec<(&str, String)>,
+        ) = match shelf {
+            "trending" => ("/trending/all/week", "movies", false, false, vec![]),
             "digital" => (
                 "/discover/movie",
                 "movies",
+                true,
+                true,
                 vec![
                     ("with_release_type", "4".to_string()),
                     ("release_date.lte", today.format("%Y-%m-%d").to_string()),
@@ -111,8 +119,10 @@ impl TmdbClient {
             "theaters" => (
                 "/discover/movie",
                 "movies",
+                true,
+                true,
                 vec![
-                    ("with_release_type", "3".to_string()),
+                    ("with_release_type", "2|3".to_string()),
                     ("release_date.lte", today.format("%Y-%m-%d").to_string()),
                     (
                         "release_date.gte",
@@ -127,6 +137,8 @@ impl TmdbClient {
             "physical" => (
                 "/discover/movie",
                 "movies",
+                true,
+                true,
                 vec![
                     ("with_release_type", "5".to_string()),
                     ("release_date.lte", today.format("%Y-%m-%d").to_string()),
@@ -140,17 +152,23 @@ impl TmdbClient {
                     ("vote_count.gte", "20".to_string()),
                 ],
             ),
-            "upcoming" => ("/movie/upcoming", "movies", vec![]),
-            "tv" => ("/trending/tv/week", "tv", vec![]),
-            _ => ("/trending/all/week", "movies", vec![]),
+            "upcoming" => ("/movie/upcoming", "movies", true, false, vec![]),
+            "tv" => ("/trending/tv/week", "tv", false, false, vec![]),
+            _ => ("/trending/all/week", "movies", false, false, vec![]),
         };
 
+        // Only send query parameters documented for each TMDB route so caching relays share keys
+        // cleanly and strict parameter allowlists never reject unknown query fields.
         let mut params: Vec<(&str, &str)> = vec![
             ("language", self.preferences.language.as_str()),
-            ("region", self.preferences.region.as_str()),
-            ("include_adult", adult_str),
             ("page", page_str.as_str()),
         ];
+        if supports_region {
+            params.push(("region", self.preferences.region.as_str()));
+        }
+        if supports_include_adult {
+            params.push(("include_adult", adult_str));
+        }
         for (k, v) in &extra_params {
             params.push((*k, v.as_str()));
         }

@@ -73,7 +73,8 @@ fn map_language_token(low: &str) -> Option<&'static str> {
         "es" | "spa" | "spanish" => Some("Spanish"),
         "de" | "ger" | "deu" | "german" => Some("German"),
         "it" | "ita" | "italian" => Some("Italian"),
-        "zh" | "zho" | "chi" | "cn" | "cmn" | "yue" | "chinese" | "mandarin" | "cantonese" => {
+        "zh" | "zho" | "zhtw" | "chi" | "cn" | "cmn" | "yue" | "chinese" | "mandarin"
+        | "cantonese" => {
             Some("Chinese")
         }
         "pt" | "por" | "portuguese" => Some("Portuguese"),

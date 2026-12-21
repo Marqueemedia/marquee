@@ -200,7 +200,11 @@ impl TvdbClient {
 
         let started = Instant::now();
         let res = send_with_resilience(&self.resilience, "tvdb", || {
-            client.post(&url).timeout(TVDB_LOGIN_TIMEOUT).json(&body)
+            client
+                .post(&url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .timeout(TVDB_LOGIN_TIMEOUT)
+                .json(&body)
         })
         .await
         .context("TVDB v4 login request failed")?;
@@ -255,7 +259,10 @@ impl TvdbClient {
         match &self.auth {
             TvdbAuth::KeylessRelay => {
                 let res = send_with_resilience(&self.resilience, "tvdb", || {
-                    let mut req = client.get(&url).timeout(TVDB_TIMEOUT);
+                    let mut req = client
+                        .get(&url)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .timeout(TVDB_TIMEOUT);
                     if !query.is_empty() {
                         req = req.query(query);
                     }
@@ -284,7 +291,11 @@ impl TvdbClient {
                 loop {
                     let token = self.direct_token(api_key, pin, session_cache_key).await?;
                     let res = send_with_resilience(&self.resilience, "tvdb", || {
-                        let mut req = client.get(&url).bearer_auth(&token).timeout(TVDB_TIMEOUT);
+                        let mut req = client
+                            .get(&url)
+                            .header(reqwest::header::ACCEPT, "application/json")
+                            .bearer_auth(&token)
+                            .timeout(TVDB_TIMEOUT);
                         if !query.is_empty() {
                             req = req.query(query);
                         }
@@ -327,7 +338,10 @@ impl TvdbClient {
                 let url = format!("{}/languages", self.base_url);
                 let started = Instant::now();
                 let res = send_with_resilience(&self.resilience, "tvdb", || {
-                    client.get(&url).timeout(TVDB_LOGIN_TIMEOUT)
+                    client
+                        .get(&url)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .timeout(TVDB_LOGIN_TIMEOUT)
                 })
                 .await
                 .context("TVDB v4 relay connection test failed")?;
@@ -462,6 +476,12 @@ impl TvdbClient {
                 if let Some(n) = nt.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     translation_aliases.push(n.to_string());
                 }
+                for a in nt.aliases.iter().flatten() {
+                    let trimmed = a.trim();
+                    if !trimmed.is_empty() {
+                        translation_aliases.push(trimmed.to_string());
+                    }
+                }
             }
         }
 
@@ -534,20 +554,34 @@ impl TvdbClient {
             }
         }
 
-        let official_seasons: Vec<_> = raw
-            .seasons
-            .iter()
-            .filter(|s| {
-                s.season_type
-                    .as_ref()
-                    .and_then(|t| t.kind.as_deref())
-                    .is_some_and(|k| k.eq_ignore_ascii_case("official"))
-            })
-            .collect();
-        let active_seasons: Vec<_> = if official_seasons.is_empty() {
-            raw.seasons.iter().collect()
+        // Prefer seasons matching `defaultSeasonType` (so season posters/names align with
+        // `/episodes/default`), falling back to `"official"` and finally all seasons.
+        let default_type_seasons: Vec<_> = match raw.default_season_type {
+            Some(dst) => raw
+                .seasons
+                .iter()
+                .filter(|s| s.season_type.as_ref().and_then(|t| t.id) == Some(dst))
+                .collect(),
+            None => Vec::new(),
+        };
+        let active_seasons: Vec<_> = if !default_type_seasons.is_empty() {
+            default_type_seasons
         } else {
-            official_seasons
+            let official_seasons: Vec<_> = raw
+                .seasons
+                .iter()
+                .filter(|s| {
+                    s.season_type
+                        .as_ref()
+                        .and_then(|t| t.kind.as_deref())
+                        .is_some_and(|k| k.eq_ignore_ascii_case("official"))
+                })
+                .collect();
+            if official_seasons.is_empty() {
+                raw.seasons.iter().collect()
+            } else {
+                official_seasons
+            }
         };
 
         let mut seasons_by_num: HashMap<i32, TvdbSeasonSummary> = HashMap::new();
@@ -620,10 +654,7 @@ impl TvdbClient {
             first_aired: raw.first_aired.filter(|s| !s.trim().is_empty()),
             last_aired: raw.last_aired.filter(|s| !s.trim().is_empty()),
             next_aired: raw.next_aired.filter(|s| !s.trim().is_empty()),
-            status: raw
-                .status
-                .and_then(|s| s.name)
-                .filter(|s| !s.trim().is_empty()),
+            status: normalize_tvdb_status(raw.status.and_then(|s| s.name).as_deref()),
             year,
             original_language: raw
                 .original_language
@@ -658,59 +689,14 @@ impl TvdbClient {
             .await
     }
 
-    pub async fn series_episodes_in_language(
-        &self,
-        tvdb_id: i32,
-        season_type: &str,
-        lang: Option<&str>,
-    ) -> Result<Vec<TvdbEpisode>> {
-        if tvdb_id <= 0 {
-            return Ok(Vec::new());
-        }
-        let clean_type = season_type.trim();
-        let clean_type = if clean_type.is_empty() {
-            "default"
-        } else if clean_type
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            clean_type
-        } else {
-            bail!("Invalid TVDB season_type");
-        };
-
-        let clean_lang = match lang.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(l)
-                if l.len() <= 16
-                    && l.chars()
-                        .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') =>
-            {
-                Some(l.to_ascii_lowercase())
-            }
-            Some(_) => bail!("Invalid TVDB translation language"),
-            None => None,
-        };
-
-        let fallback_path = format!("/series/{tvdb_id}/episodes/{clean_type}");
-        let mut active_path = match &clean_lang {
-            Some(l) => format!("{fallback_path}/{l}"),
-            None => fallback_path.clone(),
-        };
-
+    async fn fetch_episodes_pages(&self, path: &str) -> Result<Vec<TvdbEpisode>> {
         let mut episodes = Vec::new();
         let mut seen_ids = HashSet::new();
         for page in 0..MAX_EPISODE_PAGES {
             let query = [("page", page.to_string())];
-            let mut resp_opt: Option<TvdbEpisodesResponse> =
-                self.authorized_get(&active_path, &query).await?;
-            let is_empty_translated = resp_opt
-                .as_ref()
-                .is_none_or(|r| r.data.as_ref().is_none_or(|d| d.episodes.is_empty()));
-            if is_empty_translated && page == 0 && active_path != fallback_path {
-                active_path = fallback_path.clone();
-                resp_opt = self.authorized_get(&active_path, &query).await?;
-            }
-            let Some(resp) = resp_opt else {
+            let Some(resp): Option<TvdbEpisodesResponse> =
+                self.authorized_get(path, &query).await?
+            else {
                 break;
             };
             let raw_eps = resp.data.map(|d| d.episodes).unwrap_or_default();
@@ -760,6 +746,75 @@ impl TvdbClient {
         Ok(episodes)
     }
 
+    pub async fn series_episodes_in_language(
+        &self,
+        tvdb_id: i32,
+        season_type: &str,
+        lang: Option<&str>,
+    ) -> Result<Vec<TvdbEpisode>> {
+        if tvdb_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let clean_type = season_type.trim();
+        let clean_type = if clean_type.is_empty() {
+            "default"
+        } else if clean_type
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            clean_type
+        } else {
+            bail!("Invalid TVDB season_type");
+        };
+
+        let clean_lang = match lang.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(l)
+                if l.len() <= 16
+                    && l.chars()
+                        .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') =>
+            {
+                Some(l.to_ascii_lowercase())
+            }
+            Some(_) => bail!("Invalid TVDB translation language"),
+            None => None,
+        };
+
+        let fallback_path = format!("/series/{tvdb_id}/episodes/{clean_type}");
+        let Some(lang_code) = clean_lang else {
+            return self.fetch_episodes_pages(&fallback_path).await;
+        };
+
+        let localized_path = format!("{fallback_path}/{lang_code}");
+        let mut episodes = self.fetch_episodes_pages(&localized_path).await?;
+        if episodes.is_empty() {
+            return self.fetch_episodes_pages(&fallback_path).await;
+        }
+
+        // TVDB v4 `/episodes/{season_type}/{lang}` performs strict language lookup without
+        // server-side fallback, so partially-translated series return `name: null` on untranslated
+        // episodes. Backfill missing titles/overviews from the unlocalized endpoint when needed.
+        if episodes.iter().any(|ep| ep.title.is_none())
+            && let Ok(native_eps) = self.fetch_episodes_pages(&fallback_path).await
+            && !native_eps.is_empty()
+        {
+            let native_by_id: HashMap<i64, (Option<String>, Option<String>)> = native_eps
+                .into_iter()
+                .map(|ep| (ep.id, (ep.title, ep.overview)))
+                .collect();
+            for ep in &mut episodes {
+                if let Some((native_title, native_overview)) = native_by_id.get(&ep.id) {
+                    if ep.title.is_none() {
+                        ep.title = native_title.clone();
+                    }
+                    if ep.overview.is_none() {
+                        ep.overview = native_overview.clone();
+                    }
+                }
+            }
+        }
+        Ok(episodes)
+    }
+
     /// Searches TVDB v4 for TV series (`GET /search?query=...&type=series[&year=...]`).
     pub async fn search_series(
         &self,
@@ -787,6 +842,14 @@ impl TvdbClient {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for item in resp.data {
+            if item
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty() && !k.eq_ignore_ascii_case("series"))
+            {
+                continue;
+            }
             let tvdb_id = item
                 .tvdb_id
                 .as_ref()
@@ -881,7 +944,7 @@ impl TvdbClient {
                 year,
                 overview,
                 poster_url,
-                status: item.status.filter(|s| !s.trim().is_empty()),
+                status: normalize_tvdb_status(item.status.as_deref()),
                 original_language: item
                     .primary_language
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -894,11 +957,15 @@ impl TvdbClient {
         Ok(out)
     }
 
-    /// Resolves an external remote ID (e.g. IMDb `"tt0903747"` or TMDB TV ID) to a TVDB series.
-    pub async fn find_series_by_remote_id(
+    /// Resolves an external remote ID (e.g. IMDb `"tt0903747"` or TMDB TV ID) to all matching
+    /// TVDB series candidates (deduplicated by `tvdb_id`).
+    ///
+    /// Numeric IDs can collide across external providers (TMDB, TVMaze, Zap2it, etc.), so callers
+    /// resolving numeric TMDB IDs should iterate candidates and verify `series_extended.tmdb_id`.
+    pub async fn find_all_series_by_remote_id(
         &self,
         remote_id: &str,
-    ) -> Result<Option<TvdbSearchResult>> {
+    ) -> Result<Vec<TvdbSearchResult>> {
         let trimmed = remote_id.trim();
         if trimmed.is_empty()
             || trimmed.len() > 64
@@ -906,19 +973,24 @@ impl TvdbClient {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let path = format!("/search/remoteid/{trimmed}");
         let Some(resp): Option<TvdbRemoteIdSearchResponse> =
             self.authorized_get(&path, &[]).await?
         else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
+        let is_imdb = trimmed.starts_with("tt")
+            && trimmed.len() > 2
+            && trimmed[2..].bytes().all(|b| b.is_ascii_digit());
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for m in resp.data {
             let Some(s) = m.series else {
                 continue;
             };
-            if s.id <= 0 {
+            if s.id <= 0 || !seen.insert(s.id) {
                 continue;
             }
             let name = s.name.unwrap_or_default().trim().to_string();
@@ -932,20 +1004,14 @@ impl TvdbClient {
                         .and_then(|d| d.get(0..4))
                         .and_then(|y| y.parse().ok())
                 });
-            let is_imdb = trimmed.starts_with("tt")
-                && trimmed.len() > 2
-                && trimmed[2..].bytes().all(|b| b.is_ascii_digit());
-            return Ok(Some(TvdbSearchResult {
+            out.push(TvdbSearchResult {
                 tvdb_id: s.id,
                 name: name.clone(),
                 original_name: (!name.is_empty()).then_some(name),
                 year,
                 overview: s.overview.filter(|v| !v.trim().is_empty()),
                 poster_url: normalize_tvdb_image_url(s.image),
-                status: s
-                    .status
-                    .and_then(|st| st.name)
-                    .filter(|v| !v.trim().is_empty()),
+                status: normalize_tvdb_status(s.status.and_then(|st| st.name).as_deref()),
                 original_language: s
                     .original_language
                     .map(|v| v.trim().to_ascii_lowercase())
@@ -953,9 +1019,21 @@ impl TvdbClient {
                 imdb_id: is_imdb.then(|| trimmed.to_string()),
                 tmdb_id: None,
                 aliases: Vec::new(),
-            }));
+            });
         }
-        Ok(None)
+        Ok(out)
+    }
+
+    /// Resolves an external remote ID (e.g. IMDb `"tt0903747"`) to the first matching TVDB series.
+    pub async fn find_series_by_remote_id(
+        &self,
+        remote_id: &str,
+    ) -> Result<Option<TvdbSearchResult>> {
+        Ok(self
+            .find_all_series_by_remote_id(remote_id)
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// Fetches incremental TVDB series updates since `since_unix` (`GET /updates?since=...&type=series`).
@@ -1014,6 +1092,23 @@ impl TvdbClient {
         }
         Ok(out)
     }
+}
+
+/// Normalizes TheTVDB v4 status labels (`"Continuing"`, `"Ended"`, `"Upcoming"`) into Marquee's
+/// canonical lowercase status values (`"continuing"`, `"ended"`, `"announced"`).
+fn normalize_tvdb_status(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "continuing" | "returning series" => "continuing".to_string(),
+        "ended" | "canceled" | "cancelled" => "ended".to_string(),
+        "upcoming" | "planned" | "announced" | "in production" | "post production" | "rumored"
+        | "pilot" | "tba" => "announced".to_string(),
+        other => other.to_string(),
+    };
+    Some(normalized)
 }
 
 fn select_best_artwork(
@@ -1326,5 +1421,131 @@ mod tests {
         let updates = relay.series_updates(1_700_000_000, 2).await.unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].record_id, 424536);
+        assert_eq!(ext.status.as_deref(), Some("continuing"));
+    }
+
+    #[tokio::test]
+    async fn partial_episode_translations_backfill_missing_titles_and_default_season_type_and_remote_ids_work() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+
+        // 1. Partially-translated episodes: ep 1 has English title, ep 2 has null name/overview.
+        Mock::given(method("GET"))
+            .and(path("/series/500/episodes/default/eng"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "episodes": [
+                        { "id": 5001, "name": "English Ep 1", "overview": "Eng overview 1", "seasonNumber": 1, "number": 1 },
+                        { "id": 5002, "name": null, "overview": null, "seasonNumber": 1, "number": 2 }
+                    ]
+                },
+                "links": { "next": null }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/500/episodes/default"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "episodes": [
+                        { "id": 5001, "name": "Native Ep 1", "overview": "Native overview 1", "seasonNumber": 1, "number": 1 },
+                        { "id": 5002, "name": "Native Ep 2", "overview": "Native overview 2", "seasonNumber": 1, "number": 2 }
+                    ]
+                },
+                "links": { "next": null }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. defaultSeasonType (id=3) overrides "official" season filtering, status normalizes
+        //    "Upcoming" -> "announced", and nameTranslations[].aliases are captured.
+        Mock::given(method("GET"))
+            .and(path("/series/500/extended"))
+            .and(query_param("meta", "translations"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "id": 500,
+                    "name": "Default Type Show",
+                    "status": { "name": "Upcoming" },
+                    "defaultSeasonType": 3,
+                    "translations": {
+                        "nameTranslations": [
+                            { "language": "eng", "name": "Default Type Show", "isPrimary": true, "aliases": ["Nested Translation Alias"] }
+                        ],
+                        "overviewTranslations": []
+                    },
+                    "seasons": [
+                        { "id": 10, "number": 1, "name": "Official S1", "type": { "id": 1, "type": "official" } },
+                        { "id": 30, "number": 1, "name": "DVD Default S1", "type": { "id": 3, "type": "dvd" } }
+                    ]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 3. Multiple colliding numeric remoteid candidates are all returned (deduped).
+        Mock::given(method("GET"))
+            .and(path("/search/remoteid/1396"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    { "series": { "id": 99999, "name": "Wrong TVMaze Collision", "status": { "name": "Ended" } } },
+                    { "series": { "id": 81189, "name": "Breaking Bad", "status": { "name": "Ended" } } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let relay = TvdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TvdbPreferences::default(),
+        )
+        .unwrap();
+
+        let eps = relay
+            .series_episodes_in_language(500, "default", Some("eng"))
+            .await
+            .unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].title.as_deref(), Some("English Ep 1"));
+        assert_eq!(eps[0].overview.as_deref(), Some("Eng overview 1"));
+        assert_eq!(eps[1].title.as_deref(), Some("Native Ep 2"));
+        assert_eq!(eps[1].overview.as_deref(), Some("Native overview 2"));
+
+        let ext = relay.series_extended(500).await.unwrap().unwrap();
+        assert_eq!(ext.status.as_deref(), Some("announced"));
+        assert_eq!(ext.seasons.len(), 1);
+        assert_eq!(ext.seasons[0].name.as_deref(), Some("DVD Default S1"));
+        assert!(ext.aliases.iter().any(|a| a == "Nested Translation Alias"));
+
+        let matches = relay.find_all_series_by_remote_id("1396").await.unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].tvdb_id, 99999);
+        assert_eq!(matches[0].status.as_deref(), Some("ended"));
+        assert_eq!(matches[1].tvdb_id, 81189);
+
+        // prefer_english_titles=false with en-US yields None for episode translation route.
+        let native_prefs = TvdbPreferences {
+            language: "en-US".to_string(),
+            region: "US".to_string(),
+            prefer_english_titles: false,
+        };
+        assert_eq!(native_prefs.preferred_tvdb_episode_lang(), None);
+        let de_prefs = TvdbPreferences {
+            language: "de-DE".to_string(),
+            region: "DE".to_string(),
+            prefer_english_titles: false,
+        };
+        assert_eq!(de_prefs.preferred_tvdb_episode_lang(), Some("deu"));
     }
 }

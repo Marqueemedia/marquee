@@ -34,10 +34,20 @@ impl Default for TvdbPreferences {
 }
 
 impl TvdbPreferences {
-    /// Returns the preferred TVDB 3-letter language code (e.g. `"eng"`, `"deu"`).
+    /// Returns the preferred TVDB language ID (e.g. `"eng"`, `"deu"`, `"pt"`, `"zhtw"`).
     /// Falls back to `"eng"` for unmapped languages only when `prefer_english_titles` is enabled.
     pub fn preferred_tvdb_lang(&self) -> Option<&'static str> {
         bcp47_to_tvdb_lang(&self.language).or_else(|| self.prefer_english_titles.then_some("eng"))
+    }
+
+    /// Returns the TVDB language ID for episode translation routes, returning `None` (native/default
+    /// language) when `language` is English but `prefer_english_titles` is disabled.
+    pub fn preferred_tvdb_episode_lang(&self) -> Option<&'static str> {
+        match bcp47_to_tvdb_lang(&self.language) {
+            Some("eng") => self.prefer_english_titles.then_some("eng"),
+            Some(code) => Some(code),
+            None => self.prefer_english_titles.then_some("eng"),
+        }
     }
 
     /// Returns the preferred TVDB 3-letter country code (e.g. `"usa"`, `"gbr"`).
@@ -217,6 +227,8 @@ pub(super) struct TvdbSeriesExtendedRaw {
     #[serde(default)]
     pub airs_time: Option<String>,
     #[serde(default)]
+    pub default_season_type: Option<i64>,
+    #[serde(default)]
     pub translations: Option<TvdbTranslationsRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub genres: Vec<TvdbGenreRaw>,
@@ -329,6 +341,8 @@ pub(super) struct TvdbNameTranslationRaw {
     pub is_alias: Option<bool>,
     #[serde(default)]
     pub is_primary: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub aliases: Vec<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -372,6 +386,8 @@ pub(super) struct TvdbAliasRaw {
 
 #[derive(Deserialize)]
 pub(super) struct TvdbSeasonTypeRaw {
+    #[serde(default)]
+    pub id: Option<i64>,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
 }
@@ -442,6 +458,8 @@ pub(super) struct TvdbSearchResponse {
 
 #[derive(Deserialize)]
 pub(super) struct TvdbSearchItemRaw {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub tvdb_id: Option<TvdbYearRaw>,
     #[serde(rename = "objectID", default)]

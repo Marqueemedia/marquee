@@ -475,29 +475,34 @@ impl ReadModelService {
             if seen_tmdb.contains(&tid) {
                 resolved_tvdb_remote = true;
                 tvdb_resolved_any = true;
-            } else if let Ok(Some(hit)) = tvdb.find_series_by_remote_id(&tid.to_string()).await
-                && let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
-                && ext.tmdb_id == Some(tid)
-            {
-                // Verify numeric remote-ID matches against `series_extended.tmdb_id` so bare
-                // integers from other namespaces (TVMaze/TV.com/AniDB) never return wrong shows.
-                resolved_tvdb_remote = true;
-                tvdb_resolved_any = true;
-                if seen_tvdb.insert(ext.tvdb_id) && seen_tmdb.insert(tid) {
-                    if let Some(ref i) = ext.imdb_id {
-                        seen_imdb.insert(i.trim().to_ascii_lowercase());
+            } else if let Ok(hits) = tvdb.find_all_series_by_remote_id(&tid.to_string()).await {
+                // Verify numeric remote-ID candidates against `series_extended.tmdb_id` so bare
+                // integers from other namespaces (TVMaze/TV.com/AniDB) never return wrong shows
+                // and colliding matches earlier in the array do not hide the real TMDB match.
+                for hit in hits.into_iter().take(5) {
+                    if let Ok(Some(ext)) = tvdb.series_extended(hit.tvdb_id).await
+                        && ext.tmdb_id == Some(tid)
+                    {
+                        resolved_tvdb_remote = true;
+                        tvdb_resolved_any = true;
+                        if seen_tvdb.insert(ext.tvdb_id) && seen_tmdb.insert(tid) {
+                            if let Some(ref i) = ext.imdb_id {
+                                seen_imdb.insert(i.trim().to_ascii_lowercase());
+                            }
+                            results.push(LookupResultView {
+                                media_type: MediaType::Series,
+                                title: ext.name,
+                                year: ext.year,
+                                overview: ext.overview,
+                                poster_url: ext.poster_url,
+                                tmdb_id: Some(tid),
+                                tvdb_id: Some(ext.tvdb_id),
+                                imdb_id: ext.imdb_id,
+                                local_media_item_id: None,
+                            });
+                        }
+                        break;
                     }
-                    results.push(LookupResultView {
-                        media_type: MediaType::Series,
-                        title: ext.name,
-                        year: ext.year,
-                        overview: ext.overview,
-                        poster_url: ext.poster_url,
-                        tmdb_id: Some(tid),
-                        tvdb_id: Some(ext.tvdb_id),
-                        imdb_id: ext.imdb_id,
-                        local_media_item_id: None,
-                    });
                 }
             }
         }

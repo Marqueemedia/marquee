@@ -80,15 +80,17 @@ pub(super) async fn fetch_tmdb_aired_seasons(
     Ok(seasons_input)
 }
 
-/// Resolves the TVDB 3-letter language code from `MetadataSettings`, honoring `prefer_english_titles`.
+/// Resolves the TVDB language ID for episode translation routes from `MetadataSettings`,
+/// returning `None` (native/default language) when `language` is English and `prefer_english_titles` is disabled.
 pub(super) fn resolve_tvdb_lang(meta_settings: Option<&MetadataSettings>) -> Option<&'static str> {
     let Some(m) = meta_settings else {
         return Some("eng");
     };
-    if let Some(code) = bcp47_to_tvdb_lang(&m.language) {
-        return Some(code);
+    match bcp47_to_tvdb_lang(&m.language) {
+        Some("eng") => m.prefer_english_titles.then_some("eng"),
+        Some(code) => Some(code),
+        None => m.prefer_english_titles.then_some("eng"),
     }
-    m.prefer_english_titles.then_some("eng")
 }
 
 /// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`) and

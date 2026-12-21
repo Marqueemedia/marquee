@@ -187,7 +187,10 @@ impl TmdbClient {
     }
 
     fn build_get(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-        let req = client.get(url).timeout(TMDB_TIMEOUT);
+        let req = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(TMDB_TIMEOUT);
         match self.normalized_token() {
             None => req,
             Some(token) if self.is_v4_bearer() => req.bearer_auth(token),
@@ -278,9 +281,12 @@ impl TmdbClient {
         if !res.status().is_success() {
             bail!("TMDB rejected the request (HTTP {})", res.status());
         }
-        let _: serde_json::Value = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
+        let body: serde_json::Value = read_limited_json(res, SMALL_MAX_RESPONSE_BYTES)
             .await
             .context("TMDB /configuration returned invalid JSON")?;
+        if !body.is_object() || body.get("success") == Some(&serde_json::Value::Bool(false)) {
+            bail!("TMDB /configuration returned an error payload");
+        }
         Ok(TmdbTestOutcome {
             ok: true,
             token_type: self.token_type_label().to_string(),
@@ -680,5 +686,102 @@ mod tests {
         assert_eq!(compact_search_fallback("SuperKitties"), None);
         assert_eq!(compact_search_fallback("a b"), None);
         assert_eq!(normalize_compact_title("SuperKitties!"), "superkitties");
+    }
+
+    #[tokio::test]
+    async fn tv_runtime_fallback_discover_route_params_and_configuration_error_guard() {
+        use wiremock::matchers::{header, query_param, query_param_is_missing};
+
+        let server = MockServer::start().await;
+
+        // 1. TV series with empty `episode_run_time` falls back to `last_episode_to_air.runtime`.
+        Mock::given(method("GET"))
+            .and(path("/tv/200"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 200,
+                "name": "Streaming Show",
+                "first_air_date": "2024-05-01",
+                "status": "Returning Series",
+                "episode_run_time": [],
+                "last_episode_to_air": { "runtime": 52 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. `/trending/all/week` must NOT send unsupported `region` or `include_adult` params.
+        Mock::given(method("GET"))
+            .and(path("/trending/all/week"))
+            .and(header("accept", "application/json"))
+            .and(query_param("language", "en-US"))
+            .and(query_param("page", "1"))
+            .and(query_param_is_missing("region"))
+            .and(query_param_is_missing("include_adult"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": 1, "media_type": "movie", "title": "Trending Hit", "popularity": 100.0 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 3. `/movie/upcoming` sends `region` but NOT unsupported `include_adult`.
+        Mock::given(method("GET"))
+            .and(path("/movie/upcoming"))
+            .and(query_param("region", "US"))
+            .and(query_param_is_missing("include_adult"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": 2, "title": "Upcoming Hit", "popularity": 50.0 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 4. `theaters` shelf sends `with_release_type=2|3` (limited + wide theatrical).
+        Mock::given(method("GET"))
+            .and(path("/discover/movie"))
+            .and(query_param("with_release_type", "2|3"))
+            .and(query_param("region", "US"))
+            .and(query_param("include_adult", "false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": 3, "title": "Theater Hit", "popularity": 75.0 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 5. `/configuration` returning `{"success": false}` is rejected even on HTTP 200.
+        Mock::given(method("GET"))
+            .and(path("/configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": false,
+                "status_code": 7,
+                "status_message": "Invalid API key"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let relay = TmdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+
+        let tv = relay.tv_details(200).await.unwrap();
+        assert_eq!(tv.runtime_mins, Some(52));
+
+        let trending = relay.fetch_discover_shelf("trending", 1).await.unwrap();
+        assert_eq!(trending.len(), 1);
+        assert_eq!(trending[0].title, "Trending Hit");
+
+        let upcoming = relay.fetch_discover_shelf("upcoming", 1).await.unwrap();
+        assert_eq!(upcoming.len(), 1);
+
+        let theaters = relay.fetch_discover_shelf("theaters", 1).await.unwrap();
+        assert_eq!(theaters.len(), 1);
+
+        assert!(relay.test_connection().await.is_err());
     }
 }

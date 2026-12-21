@@ -393,6 +393,7 @@ async fn tvdb_only_series_scan_lookup_refresh_unmatched_rematch_and_job() {
 
     let detail = runtime.catalog.get_item(bb_id).await.expect("get breaking bad");
     assert_eq!(detail.title, "Breaking Bad");
+    assert_eq!(detail.status, "ended");
     assert_eq!(
         detail.series_details.as_ref().map(|s| s.episode_ordering),
         Some(EpisodeOrdering::TvdbAired)
@@ -497,4 +498,68 @@ async fn tvdb_only_series_scan_lookup_refresh_unmatched_rematch_and_job() {
     assert_eq!(job.state, marquee_domain::JobState::Succeeded);
     let result = job.result.expect("job result");
     assert!(result.get("skipped").is_none(), "TVDB-only job must not skip: {result}");
+}
+
+#[tokio::test]
+async fn numeric_tmdb_remoteid_lookup_skips_colliding_first_candidate_and_resolves_verified_tvdb_match() {
+    let relay_server = MockServer::start().await;
+
+    // `/v4/search/remoteid/1396` returns a colliding TVMaze show first, then Breaking Bad (81189).
+    Mock::given(method("GET"))
+        .and(path("/v4/search/remoteid/1396"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": [
+                { "series": { "id": 99999, "name": "Colliding TVMaze Show" } },
+                { "series": { "id": 81189, "name": "Breaking Bad" } }
+            ]
+        })))
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/99999/extended"))
+        .and(query_param("meta", "translations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "id": 99999,
+                "name": "Colliding TVMaze Show",
+                "remoteIds": [{ "id": "55555", "sourceName": "TheMovieDB.com" }]
+            }
+        })))
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": {
+                "id": 81189,
+                "name": "Breaking Bad",
+                "year": "2008",
+                "status": { "name": "Ended" },
+                "remoteIds": [
+                    { "id": "tt0903747", "sourceName": "IMDB" },
+                    { "id": "1396", "sourceName": "TheMovieDB.com" }
+                ]
+            }
+        })))
+        .mount(&relay_server)
+        .await;
+
+    let (runtime, _dir) =
+        boot_runtime_with_relay("remoteid_collision.db", Some(relay_server.uri())).await;
+
+    let hits = runtime
+        .read_models
+        .lookup_series(None, None, Some(1396), None)
+        .await
+        .expect("lookup by tmdb_id");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].tvdb_id, Some(81189));
+    assert_eq!(hits[0].tmdb_id, Some(1396));
+    assert_eq!(hits[0].title, "Breaking Bad");
 }

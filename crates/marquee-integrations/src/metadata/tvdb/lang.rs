@@ -4,19 +4,31 @@
 //! Marquee's `MetadataSettings.language` / `region` values into TVDB v4's 3-letter ISO 639-2
 //! language and ISO 3166-1 alpha-3 country codes. Does *not* perform HTTP calls (`tvdb::mod`).
 
-/// Maps a BCP-47 tag (e.g. `"en-US"`, `"de-DE"`, `"ja-JP"`) or 3-letter ISO 639-2 code
-/// to TheTVDB v4's lowercase 3-letter language code (e.g. `"eng"`, `"deu"`, `"jpn"`).
+/// Maps a BCP-47 tag (e.g. `"en-US"`, `"de-DE"`, `"pt-BR"`, `"zh-TW"`) or TVDB/ISO 639-2 code
+/// to TheTVDB v4's lowercase language ID (e.g. `"eng"`, `"deu"`, `"pt"`, `"zhtw"`).
 pub fn bcp47_to_tvdb_lang(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let primary = trimmed
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match primary.as_str() {
+    let normalized = trimmed.replace('_', "-").to_ascii_lowercase();
+    // TVDB v4 uses dedicated language IDs for Brazilian Portuguese (`"pt"`) and Traditional
+    // Chinese (`"zhtw"`) distinct from European Portuguese (`"por"`) and Simplified Chinese (`"zho"`).
+    if normalized == "pt-br" || normalized.starts_with("pt-br-") {
+        return Some("pt");
+    }
+    if normalized == "zhtw"
+        || normalized == "zh-tw"
+        || normalized == "zh-hk"
+        || normalized == "zh-mo"
+        || normalized == "zh-hant"
+        || normalized.starts_with("zh-hant-")
+    {
+        return Some("zhtw");
+    }
+
+    let primary = normalized.split('-').next().unwrap_or("");
+    match primary {
         "en" | "eng" => Some("eng"),
         "de" | "deu" | "ger" => Some("deu"),
         "fr" | "fra" | "fre" => Some("fra"),
@@ -88,6 +100,14 @@ mod tests {
         assert_eq!(bcp47_to_tvdb_lang("de-DE"), Some("deu"));
         assert_eq!(bcp47_to_tvdb_lang("ja-JP"), Some("jpn"));
         assert_eq!(bcp47_to_tvdb_lang("zh-CN"), Some("zho"));
+        assert_eq!(bcp47_to_tvdb_lang("zh-Hans"), Some("zho"));
+        assert_eq!(bcp47_to_tvdb_lang("zh-TW"), Some("zhtw"));
+        assert_eq!(bcp47_to_tvdb_lang("zh-HK"), Some("zhtw"));
+        assert_eq!(bcp47_to_tvdb_lang("zh_Hant_TW"), Some("zhtw"));
+        assert_eq!(bcp47_to_tvdb_lang("pt-BR"), Some("pt"));
+        assert_eq!(bcp47_to_tvdb_lang("pt_BR"), Some("pt"));
+        assert_eq!(bcp47_to_tvdb_lang("pt-PT"), Some("por"));
+        assert_eq!(bcp47_to_tvdb_lang("por"), Some("por"));
         assert_eq!(bcp47_to_tvdb_lang("fra"), Some("fra"));
         assert_eq!(bcp47_to_tvdb_lang(""), None);
 

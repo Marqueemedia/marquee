@@ -634,6 +634,12 @@ pub(super) struct TmdbSeasonRaw {
 }
 
 #[derive(Deserialize)]
+pub(super) struct TmdbAirEpisodeRef {
+    #[serde(default)]
+    pub(super) runtime: Option<i32>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct TmdbTvDetailRaw {
     pub(super) id: i32,
     pub(super) name: String,
@@ -651,6 +657,10 @@ pub(super) struct TmdbTvDetailRaw {
     pub(super) vote_count: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) episode_run_time: Vec<i32>,
+    #[serde(default)]
+    pub(super) last_episode_to_air: Option<TmdbAirEpisodeRef>,
+    #[serde(default)]
+    pub(super) next_episode_to_air: Option<TmdbAirEpisodeRef>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) genres: Vec<TmdbGenre>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

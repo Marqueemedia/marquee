@@ -634,7 +634,7 @@ impl RequestService {
                         } else {
                             "default"
                         };
-                        let lang = tvdb_client.preferences().preferred_tvdb_lang();
+                        let lang = tvdb_client.preferences().preferred_tvdb_episode_lang();
                         let mut eps = tvdb_client
                             .series_episodes_in_language(tid_tvdb, season_type, lang)
                             .await

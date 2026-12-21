@@ -768,7 +768,7 @@ impl ScannerService {
                     } else {
                         "default"
                     };
-                    let lang = tvdb_client.preferences().preferred_tvdb_lang();
+                    let lang = tvdb_client.preferences().preferred_tvdb_episode_lang();
                     let mut tvdb_eps_ok = false;
                     let mut tvdb_eps = match tvdb_client
                         .series_episodes_in_language(tvdb_id, season_type, lang)

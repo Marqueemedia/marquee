@@ -37,6 +37,9 @@ const COLLECTION_DISCOVERY_BATCH_SIZE: usize = 12;
 const COLLECTION_DISCOVERY_CONCURRENCY: usize = 6;
 const CACHE_KEY_TVDB_UPDATES_CURSOR: &str = "tvdb:last_updates_sync_unix";
 const TVDB_UPDATES_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
+/// Quantize TVDB `/updates?since=...` timestamps to 15-minute UTC boundaries so caching relays
+/// can share `/v4/updates` CDN responses across instances without missing any updates.
+const TVDB_UPDATES_BUCKET_SECS: i64 = 15 * 60;
 
 /// Evaluate whether a movie satisfies a collection's `MinimumAvailability` threshold.
 pub(crate) fn movie_meets_minimum_availability(
@@ -120,7 +123,8 @@ impl JobHandler for MetadataRefreshJobHandler {
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|&ts| ts > 0 && now_unix.saturating_sub(ts) <= TVDB_UPDATES_MAX_AGE_SECS);
             if let Some(since_ts) = prev_cursor {
-                match tvdb.series_updates(since_ts, 5).await {
+                let bucketed_since = since_ts - since_ts.rem_euclid(TVDB_UPDATES_BUCKET_SECS);
+                match tvdb.series_updates(bucketed_since, 5).await {
                     Ok(records) => {
                         for rec in records {
                             boosted_tvdb_ids.insert(rec.record_id);

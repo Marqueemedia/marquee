@@ -141,7 +141,20 @@ impl TmdbClient {
             status: normalize_status(raw.status.as_deref()),
             poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
             backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
-            runtime_mins: raw.episode_run_time.into_iter().find(|&r| r > 0),
+            runtime_mins: raw
+                .episode_run_time
+                .into_iter()
+                .find(|&r| r > 0)
+                .or_else(|| {
+                    raw.last_episode_to_air
+                        .and_then(|e| e.runtime)
+                        .filter(|&r| r > 0)
+                })
+                .or_else(|| {
+                    raw.next_episode_to_air
+                        .and_then(|e| e.runtime)
+                        .filter(|&r| r > 0)
+                }),
             genres: raw.genres.into_iter().map(|g| g.name).collect(),
             content_rating,
             vote_average: raw
