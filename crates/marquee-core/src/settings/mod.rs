@@ -38,7 +38,7 @@ pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
-pub const DEFAULT_MARQUEE_METADATA_RELAY_URL: &str = "https://metadata.marqueemedia.org";
+pub const DEFAULT_MARQUEE_METADATA_RELAY_URL: &str = "https://metadata.getmarquee.org";
 
 /// Resolves and validates the runtime metadata relay base URL from `MARQUEE_METADATA_RELAY_URL`.
 /// Defaults to [`DEFAULT_MARQUEE_METADATA_RELAY_URL`] unless explicitly disabled
