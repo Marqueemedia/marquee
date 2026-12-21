@@ -26,7 +26,7 @@ use super::types::{
 };
 use crate::error::CoreError;
 
-const MAX_DISCOVER_PAGE: u32 = 500;
+const MAX_DISCOVER_PAGE: u32 = 100;
 const ALLOWED_DISCOVER_SHELVES: &[&str] = &[
     "trending",
     "digital",

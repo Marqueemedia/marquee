@@ -89,7 +89,7 @@ impl TmdbClient {
         page: u32,
     ) -> Result<Vec<TmdbDiscoverEntry>> {
         let today = chrono::Utc::now().date_naive();
-        let page_num = page.max(1);
+        let page_num = page.clamp(1, 100);
         let page_str = page_num.to_string();
 
         let (path, default_mt, supports_region, supports_include_adult, extra_params): (

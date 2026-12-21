@@ -65,7 +65,8 @@ pub use media_servers::{
 pub use mediainfo::{MediaInfoProber, ProbedMediaInfo, ffprobe_available, parse_ffprobe_json};
 pub use metadata::{
     AniListMediaInfo, AniListNextAiring, AniListRelation, AnimeClient, AnimeCourAiring,
-    CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex, FribbSyncResult,
+    ConditionalFetch, CorrelatedEpisodeUpdate, DEFAULT_MDBLIST_BASE_URL, FribbEntry, FribbIndex,
+    FribbSyncResult,
     MdbListApiError, MdbListApiErrorKind, MdbListClient, MdbListItem, MdbListItemsPage,
     MdbListMediaInfo,
     MdbListNormalizedRating, MdbListSummary, MdbListTarget, MdbListTestOutcome, MdbListUserInfo,

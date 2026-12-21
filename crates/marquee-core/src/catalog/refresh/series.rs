@@ -8,7 +8,7 @@
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{episodes, media_aliases, media_external_ids, seasons, series_details};
 use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, SeriesType};
-use marquee_integrations::metadata::{TmdbClient, TvdbClient};
+use marquee_integrations::metadata::{TmdbClient, TvdbClient, TvdbEpisode, TvdbSeriesExtended};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 use crate::catalog::CatalogService;
@@ -28,7 +28,8 @@ use crate::settings::SettingsService;
 
 use super::enrich::{
     enrich_anime_xem_and_anilist, enrich_seasons_with_tvmaze, fetch_series_seasons_by_ordering,
-    fetch_tvdb_seasons_from_extended,
+    fetch_tvdb_seasons_from_extended, fetch_tvdb_seasons_from_extended_with_etag,
+    group_tvdb_episodes_into_seasons,
 };
 use super::{
     RefreshedMediaFields, apply_refreshed_media_item_fields, collect_tmdb_aliases,
@@ -459,16 +460,63 @@ impl CatalogService {
         now_utc: DateTime<Utc>,
         now: DateTime<FixedOffset>,
     ) -> Result<MediaItemId, CoreError> {
+        let (surviving_id, _) = self
+            .refresh_series_from_tvdb_with_prefetch(
+                id,
+                existing,
+                existing_tmdb_id,
+                existing_imdb_id,
+                tvdb,
+                tvdb_id,
+                tmdb,
+                is_rematch,
+                merge_if_exists,
+                quality,
+                settings,
+                now_utc,
+                now,
+                None,
+                None,
+            )
+            .await?;
+        Ok(surviving_id)
+    }
+
+    /// Same as [`Self::refresh_series_from_tvdb`], optionally reusing pre-fetched TVDB extended
+    /// metadata and/or episodes (from an `ETag`/`If-None-Match` conditional fetch) to avoid
+    /// duplicate HTTP requests, and returning any newly captured TVDB episode response `ETag`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn refresh_series_from_tvdb_with_prefetch(
+        &self,
+        id: MediaItemId,
+        existing: &MediaItemDetail,
+        existing_tmdb_id: Option<i32>,
+        existing_imdb_id: Option<String>,
+        tvdb: &TvdbClient,
+        tvdb_id: i32,
+        tmdb: Option<&TmdbClient>,
+        is_rematch: bool,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        settings: Option<&SettingsService>,
+        now_utc: DateTime<Utc>,
+        now: DateTime<FixedOffset>,
+        prefetched_ext: Option<TvdbSeriesExtended>,
+        prefetched_episodes: Option<Vec<TvdbEpisode>>,
+    ) -> Result<(MediaItemId, Option<String>), CoreError> {
         let meta_settings = match settings {
             Some(s) => s.get_metadata().await.ok().map(|v| v.settings),
             None => None,
         };
 
-        let ext = tvdb
-            .series_extended(tvdb_id)
-            .await
-            .map_err(|e| CoreError::External(e.to_string()))?
-            .ok_or_else(|| CoreError::NotFound(format!("TVDB series #{tvdb_id} not found")))?;
+        let ext = match prefetched_ext {
+            Some(ext) => ext,
+            None => tvdb
+                .series_extended(tvdb_id)
+                .await
+                .map_err(|e| CoreError::External(e.to_string()))?
+                .ok_or_else(|| CoreError::NotFound(format!("TVDB series #{tvdb_id} not found")))?,
+        };
 
         let (effective_ordering, effective_group_id) = if is_rematch {
             let preferred = match settings {
@@ -516,6 +564,7 @@ impl CatalogService {
 
         // 1. Fetch episodes according to active ordering (TVDB primary for TvdbAired/Absolute,
         // or non-pruning fallback when TMDB isn't available).
+        let mut captured_eps_etag: Option<String> = None;
         let (mut seasons_input, full_sync_succeeded, correlation_ordering) = match effective_ordering
         {
             EpisodeOrdering::TmdbEpisodeGroup | EpisodeOrdering::TmdbAired => {
@@ -549,26 +598,40 @@ impl CatalogService {
                 }
             }
             EpisodeOrdering::Absolute => {
-                let seasons = fetch_tvdb_seasons_from_extended(
-                    tvdb,
-                    tvdb_id,
-                    &ext,
-                    "absolute",
-                    meta_settings.as_ref(),
-                )
-                .await?;
+                let seasons = match prefetched_episodes {
+                    Some(eps) if !eps.is_empty() => group_tvdb_episodes_into_seasons(&ext, eps),
+                    _ => {
+                        let (s, etag) = fetch_tvdb_seasons_from_extended_with_etag(
+                            tvdb,
+                            tvdb_id,
+                            &ext,
+                            "absolute",
+                            meta_settings.as_ref(),
+                        )
+                        .await?;
+                        captured_eps_etag = etag;
+                        s
+                    }
+                };
                 let ok = !seasons.is_empty();
                 (seasons, ok, EpisodeOrdering::Absolute)
             }
             EpisodeOrdering::TvdbAired => {
-                let seasons = fetch_tvdb_seasons_from_extended(
-                    tvdb,
-                    tvdb_id,
-                    &ext,
-                    "default",
-                    meta_settings.as_ref(),
-                )
-                .await?;
+                let seasons = match prefetched_episodes {
+                    Some(eps) if !eps.is_empty() => group_tvdb_episodes_into_seasons(&ext, eps),
+                    _ => {
+                        let (s, etag) = fetch_tvdb_seasons_from_extended_with_etag(
+                            tvdb,
+                            tvdb_id,
+                            &ext,
+                            "default",
+                            meta_settings.as_ref(),
+                        )
+                        .await?;
+                        captured_eps_etag = etag;
+                        s
+                    }
+                };
                 let ok = !seasons.is_empty();
                 (seasons, ok, EpisodeOrdering::TvdbAired)
             }
@@ -988,5 +1051,6 @@ impl CatalogService {
                 })
             })
             .await
+            .map(|surviving_id| (surviving_id, captured_eps_etag))
     }
 }

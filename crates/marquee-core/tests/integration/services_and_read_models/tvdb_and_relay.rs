@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use marquee_core::{
     AppRuntime, CreateLibraryInput, EnqueueJobRequest, JOB_METADATA_REFRESH, MetadataSettings,
-    ScanOptions, SecretKey, UpdateMetadataSettingsInput, UpsertSeriesInput,
+    ScanOptions, SecretKey, UpdateMetadataSettingsInput, UpsertMovieInput, UpsertSeriesInput,
     connect_migrate_and_bootstrap,
 };
 use marquee_domain::naming::MediaManagementConfig;
@@ -562,4 +562,309 @@ async fn numeric_tmdb_remoteid_lookup_skips_colliding_first_candidate_and_resolv
     assert_eq!(hits[0].tvdb_id, Some(81189));
     assert_eq!(hits[0].tmdb_id, Some(1396));
     assert_eq!(hits[0].title, "Breaking Bad");
+}
+
+#[tokio::test]
+async fn metadata_refresh_job_revalidates_etags_with_304_and_private_relay_bearer_token() {
+    use secrecy::SecretString;
+    use wiremock::matchers::header;
+
+    let relay_server = MockServer::start().await;
+    let rogue_server = MockServer::start().await;
+
+    // 1. Connectivity probes require the configured private relay Bearer token.
+    Mock::given(method("GET"))
+        .and(path("/3/configuration"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "images": { "secure_base_url": "https://image.tmdb.org/t/p/" }
+        })))
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/languages"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": [{ "id": "eng", "name": "English" }]
+        })))
+        .mount(&relay_server)
+        .await;
+
+    // 2. Movie endpoint: returns 304 when If-None-Match matches, else 200 with weak ETag.
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .and(header("if-none-match", "W/\"movie-v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/3/movie/603"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "W/\"movie-v1\"")
+                .set_body_json(json!({
+                    "id": 603,
+                    "title": "The Matrix",
+                    "release_date": "1999-03-31",
+                    "status": "Released",
+                    "runtime": 136,
+                    "overview": "A hacker discovers reality is a simulation."
+                })),
+        )
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    // 3. TVDB series extended + episodes endpoints: 304 on matching If-None-Match, else 200 + ETag.
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .and(header("if-none-match", "W/\"series-v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "W/\"series-v1\"")
+                .set_body_json(json!({
+                    "status": "success",
+                    "data": {
+                        "id": 81189,
+                        "name": "Breaking Bad",
+                        "firstAired": "2008-01-20",
+                        "year": "2008",
+                        "averageRuntime": 47,
+                        "status": { "name": "Ended" },
+                        "originalNetwork": { "name": "AMC" },
+                        "genres": [{ "name": "Drama" }],
+                        "seasons": [{ "number": 1, "name": "Season 1", "type": { "type": "official" } }]
+                    }
+                })),
+        )
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/episodes/default/eng"))
+        .and(query_param("page", "0"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .and(header("if-none-match", "W/\"eps-v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/series/81189/episodes/default/eng"))
+        .and(query_param("page", "0"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "W/\"eps-v1\"")
+                .set_body_json(json!({
+                    "status": "success",
+                    "data": {
+                        "episodes": [{
+                            "id": 349232,
+                            "name": "Pilot",
+                            "aired": "2008-01-20",
+                            "runtime": 58,
+                            "seasonNumber": 1,
+                            "number": 1,
+                            "absoluteNumber": 1
+                        }]
+                    },
+                    "links": { "next": null }
+                })),
+        )
+        .expect(1)
+        .mount(&relay_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v4/updates"))
+        .and(header("authorization", "Bearer relay-secret-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "data": [],
+            "links": { "next": null }
+        })))
+        .mount(&relay_server)
+        .await;
+
+    // 4. Separate custom base URL must NEVER receive the built-in relay Bearer token.
+    Mock::given(method("GET"))
+        .and(path("/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "images": { "secure_base_url": "https://image.tmdb.org/t/p/" }
+        })))
+        .mount(&rogue_server)
+        .await;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("etag_relay.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = connect_migrate_and_bootstrap(&url).await.expect("db");
+    let key = Arc::new(SecretKey::ephemeral_for_tests());
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let runtime = Arc::new(AppRuntime::with_options_and_relay_auth(
+        db,
+        key.clone(),
+        key.source,
+        HttpClientFactory::new_default(),
+        data_dir,
+        Some(relay_server.uri()),
+        Some(SecretString::from("relay-secret-xyz".to_string())),
+    ));
+    assert!(runtime.settings.has_metadata_relay_token());
+
+    // Disable TVMaze so the test stays 100% offline/hermetic.
+    let mut meta_settings = runtime.settings.get_metadata().await.unwrap().settings;
+    meta_settings.tvmaze_enabled = false;
+    runtime
+        .settings
+        .update_metadata(UpdateMetadataSettingsInput {
+            settings: meta_settings,
+            tmdb_api_key: None,
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            mdblist_api_key: None,
+            trakt_client_secret: None,
+        })
+        .await
+        .unwrap();
+
+    // Verify private relay connectivity tests succeed with Bearer token.
+    let tmdb_test = runtime.settings.test_tmdb(None).await.expect("test_tmdb");
+    assert_eq!(tmdb_test.token_type, "relay");
+    let tvdb_test = runtime.settings.test_tvdb(None, None).await.expect("test_tvdb");
+    assert_eq!(tvdb_test.mode, "relay");
+
+    // Verify custom override URL does NOT receive MARQUEE_METADATA_RELAY_TOKEN.
+    runtime
+        .settings
+        .test_tmdb_with_url(None, Some(&rogue_server.uri()))
+        .await
+        .expect("custom url test");
+    let rogue_reqs = rogue_server.received_requests().await.unwrap();
+    assert_eq!(rogue_reqs.len(), 1);
+    assert!(
+        !rogue_reqs[0].headers.contains_key("authorization"),
+        "built-in relay bearer token must never be forwarded to a different custom URL"
+    );
+
+    // Seed 1 movie and 1 TVDB series.
+    let movie = runtime
+        .catalog
+        .upsert_movie(UpsertMovieInput {
+            title: "Matrix Placeholder".to_string(),
+            year: Some(1999),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            collection_id: None,
+            in_cinemas_date: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            external_ids: vec![(ExternalIdProvider::TmdbMovie, "603".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .expect("upsert movie");
+
+    let series = runtime
+        .catalog
+        .upsert_series(UpsertSeriesInput {
+            media_type: MediaType::Series,
+            title: "BB Placeholder".to_string(),
+            year: Some(2008),
+            overview: None,
+            status: None,
+            poster_url: None,
+            backdrop_url: None,
+            runtime_mins: None,
+            content_rating: None,
+            original_language: None,
+            network_name: None,
+            series_type: SeriesType::Standard,
+            episode_ordering: EpisodeOrdering::TvdbAired,
+            broadcast_type: None,
+            tmdb_episode_group_id: None,
+            external_ids: vec![(ExternalIdProvider::Tvdb, "81189".to_string())],
+            aliases: vec![],
+            genres: vec![],
+            synced_now: false,
+        })
+        .await
+        .expect("upsert series");
+
+    async fn run_refresh_job(runtime: &Arc<AppRuntime>) -> serde_json::Value {
+        let enq = runtime
+            .jobs
+            .enqueue(EnqueueJobRequest {
+                kind: JOB_METADATA_REFRESH.to_string(),
+                queue_class: QueueClass::ExternalApi,
+                payload: json!({ "limit": 10 }),
+                dedup_key: None,
+                priority: 5,
+                max_attempts: 1,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("enqueue");
+        runtime.jobs.dispatch_due_once(runtime).await.expect("dispatch");
+        let mut job = runtime.jobs.get(enq.job_id).await.expect("get job");
+        for _ in 0..100 {
+            if matches!(
+                job.state,
+                marquee_domain::JobState::Succeeded | marquee_domain::JobState::Failed
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            job = runtime.jobs.get(enq.job_id).await.expect("get job");
+        }
+        assert_eq!(job.state, marquee_domain::JobState::Succeeded);
+        job.result.expect("job result")
+    }
+
+    // Run #1: full refresh populates metadata and stores ETags in http_metadata_cache.
+    let res1 = run_refresh_job(&runtime).await;
+    assert_eq!(res1["refreshed"], 2, "run 1 result: {res1}");
+    assert_eq!(res1["not_modified"], 0, "run 1 result: {res1}");
+    assert_eq!(res1["failed"], 0, "run 1 result: {res1}");
+
+    let refreshed_movie = runtime.catalog.get_item(movie.id).await.unwrap();
+    assert_eq!(refreshed_movie.title, "The Matrix");
+    let refreshed_series = runtime.catalog.get_item(series.id).await.unwrap();
+    assert_eq!(refreshed_series.title, "Breaking Bad");
+    assert_eq!(refreshed_series.seasons.len(), 1);
+    assert_eq!(refreshed_series.seasons[0].episodes.len(), 1);
+
+    // Run #2: conditional If-None-Match receives 304 Not Modified for both movie and series.
+    let res2 = run_refresh_job(&runtime).await;
+    assert_eq!(res2["refreshed"], 0, "run 2 result: {res2}");
+    assert_eq!(res2["not_modified"], 2, "run 2 result: {res2}");
+    assert_eq!(res2["failed"], 0, "run 2 result: {res2}");
 }

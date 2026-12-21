@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -171,6 +172,26 @@ impl AppRuntime {
         data_dir: PathBuf,
         metadata_relay_url: Option<String>,
     ) -> Self {
+        Self::with_options_and_relay_auth(
+            db,
+            secret_key,
+            secret_key_source,
+            http_factory,
+            data_dir,
+            metadata_relay_url,
+            None,
+        )
+    }
+
+    pub fn with_options_and_relay_auth(
+        db: DbPools,
+        secret_key: Arc<SecretKey>,
+        secret_key_source: SecretKeySource,
+        http_factory: HttpClientFactory,
+        data_dir: PathBuf,
+        metadata_relay_url: Option<String>,
+        metadata_relay_token: Option<SecretString>,
+    ) -> Self {
         let started_at = Utc::now();
         let tasks = TaskTracker::new();
         let events = EventBus::new();
@@ -206,7 +227,8 @@ impl AppRuntime {
         let ffprobe_semaphore = Arc::new(Semaphore::new(2));
         let settings = SettingsService::new(config_store.clone(), http_factory.clone())
             .with_http_resilience(http_resilience.clone())
-            .with_metadata_relay_url(metadata_relay_url);
+            .with_metadata_relay_url(metadata_relay_url)
+            .with_metadata_relay_token(metadata_relay_token);
         let scanner = ScannerService::new(
             db.clone(),
             config_store.clone(),

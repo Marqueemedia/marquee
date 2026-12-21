@@ -10,6 +10,15 @@ pub mod tvdb;
 
 use anyhow::Result;
 
+/// Outcome of a conditional (`If-None-Match`) metadata fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalFetch<T> {
+    /// Upstream returned `304 Not Modified`; local cached metadata is still fresh.
+    NotModified,
+    /// Upstream returned `200 OK` with fresh data and an optional `ETag` header for future revalidation.
+    Modified { value: T, etag: Option<String> },
+}
+
 pub(crate) use crate::http::deserialize_null_default;
 use crate::resilience::{GatedRetryError, HttpResilience};
 

@@ -12,8 +12,9 @@ use chrono::Utc;
 use futures::future::join_all;
 use marquee_domain::{EpisodeOrdering, MediaItemId};
 use marquee_integrations::metadata::{
-    AnimeCourContext, TmdbClient, TmdbSeasonSummary, TmdbTvDetails, TvdbClient, TvdbSeriesExtended,
-    XemEpisodeMapping, bcp47_to_tvdb_lang, collect_unique_aliases,
+    AnimeCourContext, ConditionalFetch, TmdbClient, TmdbSeasonSummary, TmdbTvDetails, TvdbClient,
+    TvdbEpisode, TvdbSeriesExtended, XemEpisodeMapping, bcp47_to_tvdb_lang,
+    collect_unique_aliases,
 };
 
 use crate::catalog::types::{
@@ -93,27 +94,11 @@ pub(super) fn resolve_tvdb_lang(meta_settings: Option<&MetadataSettings>) -> Opt
     }
 }
 
-/// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`) and
-/// groups them into `UpsertSeasonInput` using TVDB's own season metadata (names & posters).
-pub(super) async fn fetch_tvdb_seasons_from_extended(
-    tvdb: &TvdbClient,
-    tvdb_id: i32,
+/// Groups TVDB episodes into `UpsertSeasonInput` using TVDB's season metadata (names & posters).
+pub(super) fn group_tvdb_episodes_into_seasons(
     ext: &TvdbSeriesExtended,
-    season_type: &str,
-    meta_settings: Option<&MetadataSettings>,
-) -> Result<Vec<UpsertSeasonInput>, CoreError> {
-    let lang = resolve_tvdb_lang(meta_settings);
-    let mut tvdb_eps = tvdb
-        .series_episodes_in_language(tvdb_id, season_type, lang)
-        .await
-        .map_err(|e| CoreError::External(format!("TVDB episodes fetch failed: {e}")))?;
-    if tvdb_eps.is_empty() && season_type != "default" {
-        tvdb_eps = tvdb
-            .series_episodes_in_language(tvdb_id, "default", lang)
-            .await
-            .map_err(|e| CoreError::External(format!("TVDB default episodes fetch failed: {e}")))?;
-    }
-
+    tvdb_eps: Vec<TvdbEpisode>,
+) -> Vec<UpsertSeasonInput> {
     let season_meta_by_num: HashMap<i32, &_> = ext
         .seasons
         .iter()
@@ -138,7 +123,7 @@ pub(super) async fn fetch_tvdb_seasons_from_extended(
             });
     }
 
-    let mapped = grouped
+    grouped
         .into_iter()
         .map(|(snum, eps)| {
             let meta = season_meta_by_num.get(&snum);
@@ -152,8 +137,53 @@ pub(super) async fn fetch_tvdb_seasons_from_extended(
                 episodes: eps,
             }
         })
-        .collect();
-    Ok(mapped)
+        .collect()
+}
+
+/// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`), returning
+/// the grouped seasons plus any response `ETag` suitable for future `If-None-Match` checks.
+pub(super) async fn fetch_tvdb_seasons_from_extended_with_etag(
+    tvdb: &TvdbClient,
+    tvdb_id: i32,
+    ext: &TvdbSeriesExtended,
+    season_type: &str,
+    meta_settings: Option<&MetadataSettings>,
+) -> Result<(Vec<UpsertSeasonInput>, Option<String>), CoreError> {
+    let lang = resolve_tvdb_lang(meta_settings);
+    let (mut tvdb_eps, mut etag) = match tvdb
+        .series_episodes_in_language_conditional(tvdb_id, season_type, lang, None)
+        .await
+        .map_err(|e| CoreError::External(format!("TVDB episodes fetch failed: {e}")))?
+    {
+        ConditionalFetch::Modified { value, etag } => (value, etag),
+        ConditionalFetch::NotModified => (Vec::new(), None),
+    };
+    if tvdb_eps.is_empty() && season_type != "default" {
+        // Fallback to `"default"` episodes — clear ETag so a `"default"` ETag is never stored
+        // under an `"absolute"` cache key.
+        etag = None;
+        tvdb_eps = tvdb
+            .series_episodes_in_language(tvdb_id, "default", lang)
+            .await
+            .map_err(|e| CoreError::External(format!("TVDB default episodes fetch failed: {e}")))?;
+    }
+
+    Ok((group_tvdb_episodes_into_seasons(ext, tvdb_eps), etag))
+}
+
+/// Fetches episodes from TVDB according to `season_type` (`"default"` or `"absolute"`) and
+/// groups them into `UpsertSeasonInput` using TVDB's own season metadata (names & posters).
+pub(super) async fn fetch_tvdb_seasons_from_extended(
+    tvdb: &TvdbClient,
+    tvdb_id: i32,
+    ext: &TvdbSeriesExtended,
+    season_type: &str,
+    meta_settings: Option<&MetadataSettings>,
+) -> Result<Vec<UpsertSeasonInput>, CoreError> {
+    let (seasons, _) =
+        fetch_tvdb_seasons_from_extended_with_etag(tvdb, tvdb_id, ext, season_type, meta_settings)
+            .await?;
+    Ok(seasons)
 }
 
 #[allow(clippy::too_many_arguments)]

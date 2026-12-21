@@ -8,7 +8,7 @@
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{collection_parts, media_aliases, media_items, movie_details};
 use marquee_domain::{ExternalIdProvider, MediaItemId};
-use marquee_integrations::metadata::TmdbClient;
+use marquee_integrations::metadata::{TmdbClient, TmdbMovieDetails};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 
@@ -47,6 +47,33 @@ impl CatalogService {
             .movie_details(tmdb_id)
             .await
             .map_err(|e| CoreError::External(e.to_string()))?;
+        self.apply_tmdb_movie_details(
+            id,
+            existing,
+            tmdb,
+            details,
+            is_rematch,
+            merge_if_exists,
+            quality,
+            now_utc,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn apply_tmdb_movie_details(
+        &self,
+        id: MediaItemId,
+        existing: &MediaItemDetail,
+        tmdb: &TmdbClient,
+        details: TmdbMovieDetails,
+        is_rematch: bool,
+        merge_if_exists: bool,
+        quality: Option<&QualityService>,
+        now_utc: DateTime<Utc>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<MediaItemId, CoreError> {
         let mut raw_ext_ids = vec![(ExternalIdProvider::TmdbMovie, details.tmdb_id.to_string())];
         if let Some(ref imdb) = details.imdb_id {
             raw_ext_ids.push((ExternalIdProvider::Imdb, imdb.clone()));

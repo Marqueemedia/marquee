@@ -18,6 +18,7 @@ use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 use marquee_integrations::http::{HttpClientFactory, same_url_origin, validate_base_url};
 use marquee_integrations::resilience::HttpResilience;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::config_store::ConfigStore;
@@ -84,6 +85,17 @@ pub fn resolve_metadata_relay_url_from_env() -> Option<String> {
         }
         Err(_) => Some(DEFAULT_MARQUEE_METADATA_RELAY_URL.to_string()),
     }
+}
+
+/// Resolves an optional static Bearer token (`MARQUEE_METADATA_RELAY_TOKEN`) for private
+/// self-hosted metadata relays. Returns `None` when unset or blank so public relays remain
+/// 100% keyless and send zero `Authorization` headers.
+pub fn resolve_metadata_relay_token_from_env() -> Option<SecretString> {
+    std::env::var("MARQUEE_METADATA_RELAY_TOKEN")
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(SecretString::from)
 }
 
 pub(super) const SCHEMA_VERSION: i32 = 1;
@@ -246,6 +258,7 @@ pub struct SettingsService {
     pub(super) http: HttpClientFactory,
     pub(super) http_resilience: HttpResilience,
     pub(super) metadata_relay_url: Arc<Option<String>>,
+    pub(super) metadata_relay_token: Arc<Option<SecretString>>,
 }
 
 impl SettingsService {
@@ -255,6 +268,7 @@ impl SettingsService {
             http,
             http_resilience: HttpResilience::new(),
             metadata_relay_url: Arc::new(None),
+            metadata_relay_token: Arc::new(None),
         }
     }
 
@@ -272,8 +286,21 @@ impl SettingsService {
         self
     }
 
+    /// Attaches an optional static Bearer token (`MARQUEE_METADATA_RELAY_TOKEN`) for requests
+    /// sent to the built-in `metadata_relay_url` (never forwarded to arbitrary custom base URLs).
+    pub fn with_metadata_relay_token(mut self, token: Option<SecretString>) -> Self {
+        self.metadata_relay_token = Arc::new(
+            token.filter(|t| !t.expose_secret().trim().is_empty()),
+        );
+        self
+    }
+
     pub fn metadata_relay_url(&self) -> Option<&str> {
         self.metadata_relay_url.as_deref()
+    }
+
+    pub fn has_metadata_relay_token(&self) -> bool {
+        self.metadata_relay_token.is_some()
     }
 
     pub async fn get_general_saved(&self) -> Result<Option<GeneralSettings>, CoreError> {

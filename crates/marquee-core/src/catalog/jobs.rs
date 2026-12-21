@@ -330,6 +330,7 @@ impl JobHandler for MetadataRefreshJobHandler {
 
         let total = i32::try_from(item_ids.len()).unwrap_or(i32::MAX);
         let mut refreshed = 0usize;
+        let mut not_modified = 0usize;
         let mut failed = 0usize;
 
         for (idx, (item_id, title)) in item_ids.into_iter().enumerate() {
@@ -343,14 +344,15 @@ impl JobHandler for MetadataRefreshJobHandler {
             match ctx
                 .runtime
                 .catalog
-                .refresh_media_metadata(
+                .refresh_media_metadata_if_modified(
                     item_id,
                     Some(&ctx.runtime.quality),
                     &ctx.runtime.settings,
                 )
                 .await
             {
-                Ok(_) => refreshed += 1,
+                Ok(true) => refreshed += 1,
+                Ok(false) => not_modified += 1,
                 Err(err) => {
                     failed += 1;
                     tracing::warn!(
@@ -394,21 +396,33 @@ impl JobHandler for MetadataRefreshJobHandler {
             .await;
         }
 
-        let _ = ctx
-            .report_progress(
-                total,
-                total,
-                Some(format!(
-                    "Metadata refresh finished ({refreshed} refreshed, {failed} failed)"
-                )),
+        let summary_msg = if not_modified > 0 {
+            format!(
+                "Metadata refresh finished ({refreshed} refreshed, {not_modified} unchanged, {failed} failed)"
             )
+        } else {
+            format!("Metadata refresh finished ({refreshed} refreshed, {failed} failed)")
+        };
+        let _ = ctx
+            .report_progress(total, total, Some(summary_msg))
             .await;
 
-        tracing::info!(refreshed, failed, "completed scheduled metadata refresh");
+        tracing::info!(
+            refreshed,
+            not_modified,
+            failed,
+            "completed scheduled metadata refresh"
+        );
+        let result_msg = if not_modified > 0 {
+            format!("Refreshed metadata for {refreshed} item(s) ({not_modified} unchanged)")
+        } else {
+            format!("Refreshed metadata for {refreshed} item(s)")
+        };
         Ok(Some(json!({
             "refreshed": refreshed,
+            "not_modified": not_modified,
             "failed": failed,
-            "message": format!("Refreshed metadata for {refreshed} item(s)"),
+            "message": result_msg,
         })))
     }
 }

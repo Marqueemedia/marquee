@@ -24,7 +24,7 @@ use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
     redact_url_secrets, same_url_origin, validate_base_url,
 };
-use crate::metadata::send_with_resilience;
+use crate::metadata::{ConditionalFetch, send_with_resilience};
 use crate::resilience::HttpResilience;
 
 pub use self::dto::{
@@ -49,7 +49,7 @@ const MAX_STORED_CREW: usize = 12;
 #[derive(Clone)]
 enum TmdbAuth {
     ApiKey(SecretString),
-    KeylessRelay,
+    KeylessRelay { bearer_token: Option<SecretString> },
 }
 
 /// Hardened TMDB v3/v4 client with SSRF validation, 429 Retry-After backoff, and bounded JSON parsing.
@@ -129,14 +129,28 @@ impl TmdbClient {
             http,
             resilience: HttpResilience::new(),
             base_url: clean_base,
-            auth: TmdbAuth::KeylessRelay,
+            auth: TmdbAuth::KeylessRelay { bearer_token: None },
             preferences: normalize_tmdb_preferences(preferences),
         })
     }
 
-    /// Returns `true` when this client runs in keyless relay mode.
+    /// Attaches an optional static Bearer token (`RELAY_AUTH_TOKEN`) for private self-hosted
+    /// metadata relays. Ignored in direct API-key mode; never sends credentials to public relays
+    /// when `None`.
+    pub fn with_relay_bearer_token(mut self, token: Option<SecretString>) -> Self {
+        let clean = token.filter(|t| !t.expose_secret().trim().is_empty());
+        if let TmdbAuth::KeylessRelay {
+            ref mut bearer_token,
+        } = self.auth
+        {
+            *bearer_token = clean;
+        }
+        self
+    }
+
+    /// Returns `true` when this client runs in relay mode (public keyless or private Bearer relay).
     pub fn is_relay(&self) -> bool {
-        matches!(self.auth, TmdbAuth::KeylessRelay)
+        matches!(self.auth, TmdbAuth::KeylessRelay { .. })
     }
 
     /// Attaches a shared instance-owned `HttpResilience` coordinator (rate limiter + circuit breaker).
@@ -155,7 +169,15 @@ impl TmdbClient {
 
     fn normalized_token(&self) -> Option<&str> {
         match &self.auth {
-            TmdbAuth::KeylessRelay => None,
+            TmdbAuth::KeylessRelay { bearer_token } => bearer_token.as_ref().map(|secret| {
+                let trimmed = secret.expose_secret().trim();
+                let bytes = trimmed.as_bytes();
+                if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
+                    trimmed[7..].trim()
+                } else {
+                    trimmed
+                }
+            }),
             TmdbAuth::ApiKey(secret) => {
                 let trimmed = secret.expose_secret().trim();
                 let bytes = trimmed.as_bytes();
@@ -169,13 +191,17 @@ impl TmdbClient {
     }
 
     fn is_v4_bearer(&self) -> bool {
-        self.normalized_token()
-            .is_some_and(|token| token.len() > 60 && token.contains('.'))
+        match &self.auth {
+            TmdbAuth::KeylessRelay { bearer_token } => bearer_token.is_some(),
+            TmdbAuth::ApiKey(_) => self
+                .normalized_token()
+                .is_some_and(|token| token.len() > 60 && token.contains('.')),
+        }
     }
 
     fn token_type_label(&self) -> &'static str {
         match &self.auth {
-            TmdbAuth::KeylessRelay => "relay",
+            TmdbAuth::KeylessRelay { .. } => "relay",
             TmdbAuth::ApiKey(_) => {
                 if self.is_v4_bearer() {
                     "v4_bearer"
@@ -198,32 +224,65 @@ impl TmdbClient {
         }
     }
 
-    pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
+    pub(super) async fn get_json_conditional<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
+        if_none_match: Option<&str>,
         context_msg: &str,
-    ) -> Result<T> {
+    ) -> Result<ConditionalFetch<T>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
         let mut sorted_query: Vec<(&str, &str)> = query.to_vec();
         sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let clean_etag = if_none_match.map(str::trim).filter(|s| !s.is_empty());
         let res = send_with_resilience(&self.resilience, "tmdb", || {
             let mut req = self.build_get(&client, &url);
             if !sorted_query.is_empty() {
                 req = req.query(&sorted_query);
+            }
+            if let Some(etag) = clean_etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
             }
             req
         })
         .await
         .with_context(|| context_msg.to_string())?;
 
+        if res.status() == StatusCode::NOT_MODIFIED {
+            return Ok(ConditionalFetch::NotModified);
+        }
         if !res.status().is_success() {
             bail!("TMDB {} returned HTTP {}", path, res.status());
         }
-        read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
+        let etag = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
             .await
-            .with_context(|| format!("Invalid TMDB JSON from {path}"))
+            .with_context(|| format!("Invalid TMDB JSON from {path}"))?;
+        Ok(ConditionalFetch::Modified { value, etag })
+    }
+
+    pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        context_msg: &str,
+    ) -> Result<T> {
+        match self
+            .get_json_conditional(path, query, None, context_msg)
+            .await?
+        {
+            ConditionalFetch::Modified { value, .. } => Ok(value),
+            ConditionalFetch::NotModified => {
+                bail!("TMDB {path} returned unexpected 304 Not Modified without If-None-Match")
+            }
+        }
     }
 
     /// Performs a resilient TMDB GET, returning `Ok(None)` on HTTP 404 instead of an error.
@@ -883,5 +942,112 @@ mod tests {
         assert_eq!(normalize_bcp47_language("FR"), "fr");
         assert_eq!(normalize_region_code("gb"), "GB");
         assert_eq!(normalize_search_query("  Breaking   Bad  "), "breaking bad");
+    }
+
+    #[tokio::test]
+    async fn conditional_etag_revalidation_discover_page_clamp_and_private_relay_bearer_token() {
+        use wiremock::matchers::{header, query_param, query_param_is_missing};
+
+        let server = MockServer::start().await;
+
+        // 1. Conditional 304 when matching If-None-Match is sent with private relay Bearer token.
+        Mock::given(method("GET"))
+            .and(path("/movie/603"))
+            .and(header("authorization", "Bearer private-relay-token"))
+            .and(header("if-none-match", "W/\"1734795000-4821\""))
+            .and(query_param_is_missing("api_key"))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. Initial 200 OK returns weak ETag.
+        Mock::given(method("GET"))
+            .and(path("/movie/603"))
+            .and(header("authorization", "Bearer private-relay-token"))
+            .and(query_param_is_missing("api_key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "W/\"1734795000-4821\"")
+                    .set_body_json(serde_json::json!({
+                        "id": 603,
+                        "title": "The Matrix",
+                        "release_date": "1999-03-31",
+                        "status": "Released"
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 3. Discover page > 100 is clamped to 100 (matching relay cache bound).
+        Mock::given(method("GET"))
+            .and(path("/discover/movie"))
+            .and(query_param("page", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{ "id": 603, "title": "The Matrix", "popularity": 99.0 }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 4. Keyless public relay (no bearer token) sends zero Authorization header.
+        Mock::given(method("GET"))
+            .and(path("/configuration"))
+            .and(wiremock::matchers::header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "images": { "secure_base_url": "https://image.tmdb.org/t/p/" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let private_relay = TmdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TmdbPreferences::default(),
+        )
+        .unwrap()
+        .with_relay_bearer_token(Some(SecretString::from("private-relay-token".to_string())));
+
+        let first = private_relay.movie_details_conditional(603, None).await.unwrap();
+        let captured_etag = match first {
+            ConditionalFetch::Modified { value, etag } => {
+                assert_eq!(value.title, "The Matrix");
+                etag.expect("weak etag should be captured")
+            }
+            ConditionalFetch::NotModified => panic!("expected 200 Modified on first fetch"),
+        };
+        assert_eq!(captured_etag, "W/\"1734795000-4821\"");
+
+        let second = private_relay
+            .movie_details_conditional(603, Some(&captured_etag))
+            .await
+            .unwrap();
+        assert!(matches!(second, ConditionalFetch::NotModified));
+
+        let clamped = private_relay
+            .fetch_discover_shelf("digital", 250)
+            .await
+            .unwrap();
+        assert_eq!(clamped.len(), 1);
+
+        let public_relay = TmdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TmdbPreferences::default(),
+        )
+        .unwrap();
+        public_relay.test_connection().await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let cfg_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/configuration")
+            .unwrap();
+        assert!(
+            !cfg_req.headers.contains_key("authorization"),
+            "public keyless relay must not send Authorization header"
+        );
     }
 }

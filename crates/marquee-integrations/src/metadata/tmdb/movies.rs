@@ -8,6 +8,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::metadata::ConditionalFetch;
+
 use super::dto::{
     TmdbCollectionDetailRaw, TmdbCollectionDetails, TmdbCollectionPart, TmdbCreditPerson,
     TmdbMovieCreditsRaw, TmdbMovieDetailRaw, TmdbMovieDetails, TmdbPagedMovies, TmdbReleaseCountry,
@@ -84,6 +86,20 @@ impl TmdbClient {
     /// Fetches full TMDB movie details including external IDs, release dates, certifications,
     /// alternative titles, collection link, and curated cast/crew credits.
     pub async fn movie_details(&self, tmdb_id: i32) -> Result<TmdbMovieDetails> {
+        match self.movie_details_conditional(tmdb_id, None).await? {
+            ConditionalFetch::Modified { value, .. } => Ok(value),
+            ConditionalFetch::NotModified => {
+                bail!("TMDB /movie/{tmdb_id} returned unexpected 304 Not Modified")
+            }
+        }
+    }
+
+    /// Conditionally fetches TMDB movie details with optional `If-None-Match` (`ETag`) revalidation.
+    pub async fn movie_details_conditional(
+        &self,
+        tmdb_id: i32,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<TmdbMovieDetails>> {
         if tmdb_id <= 0 {
             bail!("Invalid TMDB movie ID {tmdb_id}");
         }
@@ -95,9 +111,12 @@ impl TmdbClient {
             ),
             ("language", self.preferences.language.as_str()),
         ];
-        let raw: TmdbMovieDetailRaw = self
-            .get_json(&path, &params, "TMDB movie details failed")
+        let raw_fetch: ConditionalFetch<TmdbMovieDetailRaw> = self
+            .get_json_conditional(&path, &params, if_none_match, "TMDB movie details failed")
             .await?;
+        let ConditionalFetch::Modified { value: raw, etag } = raw_fetch else {
+            return Ok(ConditionalFetch::NotModified);
+        };
 
         let extract_movie_cert = |c: &TmdbReleaseCountry| {
             c.release_dates
@@ -182,32 +201,35 @@ impl TmdbClient {
             &raw.title,
         );
 
-        Ok(TmdbMovieDetails {
-            tmdb_id: raw.id,
-            imdb_id,
-            title: raw.title,
-            original_title: non_empty_trimmed(raw.original_title),
-            year: parse_year(raw.release_date.as_deref()),
-            overview: non_empty(raw.overview),
-            status: normalize_status(raw.status.as_deref()),
-            poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
-            backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
-            runtime_mins: raw.runtime.filter(|&r| r > 0),
-            genres: raw.genres.into_iter().map(|g| g.name).collect(),
-            content_rating,
-            vote_average: raw
-                .vote_average
-                .filter(|&v| v.is_finite() && v > 0.0 && v <= 10.0),
-            vote_count: raw.vote_count.filter(|&c| c >= 0),
-            original_language: non_empty_trimmed(raw.original_language)
-                .map(|s| s.to_ascii_lowercase()),
-            in_cinemas_date,
-            digital_release_date,
-            physical_release_date,
-            collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
-            collection_name: raw.belongs_to_collection.map(|c| c.name),
-            alternative_titles,
-            credits,
+        Ok(ConditionalFetch::Modified {
+            value: TmdbMovieDetails {
+                tmdb_id: raw.id,
+                imdb_id,
+                title: raw.title,
+                original_title: non_empty_trimmed(raw.original_title),
+                year: parse_year(raw.release_date.as_deref()),
+                overview: non_empty(raw.overview),
+                status: normalize_status(raw.status.as_deref()),
+                poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
+                backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
+                runtime_mins: raw.runtime.filter(|&r| r > 0),
+                genres: raw.genres.into_iter().map(|g| g.name).collect(),
+                content_rating,
+                vote_average: raw
+                    .vote_average
+                    .filter(|&v| v.is_finite() && v > 0.0 && v <= 10.0),
+                vote_count: raw.vote_count.filter(|&c| c >= 0),
+                original_language: non_empty_trimmed(raw.original_language)
+                    .map(|s| s.to_ascii_lowercase()),
+                in_cinemas_date,
+                digital_release_date,
+                physical_release_date,
+                collection_tmdb_id: raw.belongs_to_collection.as_ref().map(|c| c.id),
+                collection_name: raw.belongs_to_collection.map(|c| c.name),
+                alternative_titles,
+                credits,
+            },
+            etag,
         })
     }
 

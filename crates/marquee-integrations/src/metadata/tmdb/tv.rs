@@ -7,6 +7,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::metadata::ConditionalFetch;
+
 use super::dto::{
     TmdbCreditPerson, TmdbEpisodeGroupDetailRaw, TmdbEpisodeGroupDetails, TmdbEpisodeGroupSeason,
     TmdbEpisodeGroupSummary, TmdbEpisodeGroupsResponse, TmdbEpisodeSummary, TmdbMovieCreditsRaw,
@@ -81,6 +83,20 @@ impl TmdbClient {
     /// Fetches full TMDB TV series details including external IDs, content ratings, seasons,
     /// alternative titles, and aggregate cast/crew credits.
     pub async fn tv_details(&self, tmdb_id: i32) -> Result<TmdbTvDetails> {
+        match self.tv_details_conditional(tmdb_id, None).await? {
+            ConditionalFetch::Modified { value, .. } => Ok(value),
+            ConditionalFetch::NotModified => {
+                bail!("TMDB /tv/{tmdb_id} returned unexpected 304 Not Modified")
+            }
+        }
+    }
+
+    /// Conditionally fetches TMDB TV series details with optional `If-None-Match` (`ETag`) revalidation.
+    pub async fn tv_details_conditional(
+        &self,
+        tmdb_id: i32,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<TmdbTvDetails>> {
         if tmdb_id <= 0 {
             bail!("Invalid TMDB TV ID {tmdb_id}");
         }
@@ -92,9 +108,12 @@ impl TmdbClient {
             ),
             ("language", self.preferences.language.as_str()),
         ];
-        let raw: TmdbTvDetailRaw = self
-            .get_json(&path, &params, "TMDB TV details failed")
+        let raw_fetch: ConditionalFetch<TmdbTvDetailRaw> = self
+            .get_json_conditional(&path, &params, if_none_match, "TMDB TV details failed")
             .await?;
+        let ConditionalFetch::Modified { value: raw, etag } = raw_fetch else {
+            return Ok(ConditionalFetch::NotModified);
+        };
 
         let content_rating = raw
             .content_ratings
@@ -132,57 +151,60 @@ impl TmdbClient {
             &raw.name,
         );
 
-        Ok(TmdbTvDetails {
-            tmdb_id: raw.id,
-            tvdb_id: raw.external_ids.tvdb_id.filter(|&id| id > 0),
-            imdb_id: non_empty_trimmed(raw.external_ids.imdb_id),
-            title: raw.name,
-            original_name: non_empty_trimmed(raw.original_name),
-            year: parse_year(raw.first_air_date.as_deref()),
-            overview: non_empty(raw.overview),
-            status: normalize_status(raw.status.as_deref()),
-            poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
-            backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
-            runtime_mins: raw
-                .episode_run_time
-                .into_iter()
-                .find(|&r| r > 0)
-                .or_else(|| {
-                    raw.last_episode_to_air
-                        .and_then(|e| e.runtime)
-                        .filter(|&r| r > 0)
-                })
-                .or_else(|| {
-                    raw.next_episode_to_air
-                        .and_then(|e| e.runtime)
-                        .filter(|&r| r > 0)
-                }),
-            genres: raw.genres.into_iter().map(|g| g.name).collect(),
-            content_rating,
-            vote_average: raw
-                .vote_average
-                .filter(|&v| v.is_finite() && v > 0.0 && v <= 10.0),
-            vote_count: raw.vote_count.filter(|&c| c >= 0),
-            original_language: non_empty_trimmed(raw.original_language)
-                .map(|s| s.to_ascii_lowercase()),
-            network_name: raw
-                .networks
-                .into_iter()
-                .find_map(|n| non_empty_trimmed(Some(n.name))),
-            show_type: non_empty_trimmed(raw.show_type),
-            alternative_titles,
-            seasons: raw
-                .seasons
-                .into_iter()
-                .map(|s| TmdbSeasonSummary {
-                    season_number: s.season_number,
-                    name: non_empty(s.name),
-                    overview: non_empty(s.overview),
-                    poster_url: image_url(TMDB_IMAGE_BASE, s.poster_path),
-                    air_date: non_empty(s.air_date),
-                })
-                .collect(),
-            credits,
+        Ok(ConditionalFetch::Modified {
+            value: TmdbTvDetails {
+                tmdb_id: raw.id,
+                tvdb_id: raw.external_ids.tvdb_id.filter(|&id| id > 0),
+                imdb_id: non_empty_trimmed(raw.external_ids.imdb_id),
+                title: raw.name,
+                original_name: non_empty_trimmed(raw.original_name),
+                year: parse_year(raw.first_air_date.as_deref()),
+                overview: non_empty(raw.overview),
+                status: normalize_status(raw.status.as_deref()),
+                poster_url: image_url(TMDB_IMAGE_BASE, raw.poster_path),
+                backdrop_url: image_url(TMDB_BACKDROP_BASE, raw.backdrop_path),
+                runtime_mins: raw
+                    .episode_run_time
+                    .into_iter()
+                    .find(|&r| r > 0)
+                    .or_else(|| {
+                        raw.last_episode_to_air
+                            .and_then(|e| e.runtime)
+                            .filter(|&r| r > 0)
+                    })
+                    .or_else(|| {
+                        raw.next_episode_to_air
+                            .and_then(|e| e.runtime)
+                            .filter(|&r| r > 0)
+                    }),
+                genres: raw.genres.into_iter().map(|g| g.name).collect(),
+                content_rating,
+                vote_average: raw
+                    .vote_average
+                    .filter(|&v| v.is_finite() && v > 0.0 && v <= 10.0),
+                vote_count: raw.vote_count.filter(|&c| c >= 0),
+                original_language: non_empty_trimmed(raw.original_language)
+                    .map(|s| s.to_ascii_lowercase()),
+                network_name: raw
+                    .networks
+                    .into_iter()
+                    .find_map(|n| non_empty_trimmed(Some(n.name))),
+                show_type: non_empty_trimmed(raw.show_type),
+                alternative_titles,
+                seasons: raw
+                    .seasons
+                    .into_iter()
+                    .map(|s| TmdbSeasonSummary {
+                        season_number: s.season_number,
+                        name: non_empty(s.name),
+                        overview: non_empty(s.overview),
+                        poster_url: image_url(TMDB_IMAGE_BASE, s.poster_path),
+                        air_date: non_empty(s.air_date),
+                    })
+                    .collect(),
+                credits,
+            },
+            etag,
         })
     }
 

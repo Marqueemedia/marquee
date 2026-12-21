@@ -23,7 +23,7 @@ use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
     redact_url_secrets, same_url_origin, validate_base_url,
 };
-use crate::metadata::send_with_resilience;
+use crate::metadata::{ConditionalFetch, send_with_resilience};
 use crate::resilience::HttpResilience;
 
 use self::dto::{
@@ -57,7 +57,9 @@ enum TvdbAuth {
         pin: Option<SecretString>,
         session_cache_key: String,
     },
-    KeylessRelay,
+    KeylessRelay {
+        bearer_token: Option<SecretString>,
+    },
 }
 
 /// Hardened TVDB v4 client supporting:
@@ -75,7 +77,7 @@ pub struct TvdbClient {
 impl std::fmt::Debug for TvdbClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mode = match &self.auth {
-            TvdbAuth::KeylessRelay => "relay",
+            TvdbAuth::KeylessRelay { .. } => "relay",
             TvdbAuth::Direct { pin: Some(_), .. } => "user_pin",
             TvdbAuth::Direct { pin: None, .. } => "project_key",
         };
@@ -154,9 +156,23 @@ impl TvdbClient {
             http,
             resilience: HttpResilience::new(),
             base_url: clean_base,
-            auth: TvdbAuth::KeylessRelay,
+            auth: TvdbAuth::KeylessRelay { bearer_token: None },
             preferences,
         })
+    }
+
+    /// Attaches an optional static Bearer token (`RELAY_AUTH_TOKEN`) for private self-hosted
+    /// metadata relays. Ignored in direct TVDB API-key mode; never sends credentials to public
+    /// relays when `None`, and never calls `POST /login`.
+    pub fn with_relay_bearer_token(mut self, token: Option<SecretString>) -> Self {
+        let clean = token.filter(|t| !t.expose_secret().trim().is_empty());
+        if let TvdbAuth::KeylessRelay {
+            ref mut bearer_token,
+        } = self.auth
+        {
+            *bearer_token = clean;
+        }
+        self
     }
 
     pub fn with_resilience(mut self, resilience: HttpResilience) -> Self {
@@ -178,7 +194,7 @@ impl TvdbClient {
     }
 
     pub fn is_relay(&self) -> bool {
-        matches!(self.auth, TvdbAuth::KeylessRelay)
+        matches!(self.auth, TvdbAuth::KeylessRelay { .. })
     }
 
     async fn login_locked(
@@ -248,42 +264,72 @@ impl TvdbClient {
         Ok(self.login_locked(api_key, pin, session_cache_key).await?.0)
     }
 
-    async fn authorized_get<T: DeserializeOwned>(
+    async fn authorized_get_conditional<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
-    ) -> Result<Option<T>> {
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ConditionalFetch<T>>> {
         let client = self.http.get_or_build_no_redirects(false, None).await?;
         let url = format!("{}{}", self.base_url, path);
         let mut sorted_query: Vec<(&str, &str)> =
             query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         sorted_query.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let clean_etag = if_none_match.map(str::trim).filter(|s| !s.is_empty());
 
         match &self.auth {
-            TvdbAuth::KeylessRelay => {
+            TvdbAuth::KeylessRelay { bearer_token } => {
+                let relay_bearer = bearer_token.as_ref().map(|s| {
+                    let t = s.expose_secret().trim();
+                    let b = t.as_bytes();
+                    if b.len() > 7 && b[..7].eq_ignore_ascii_case(b"bearer ") {
+                        t[7..].trim()
+                    } else {
+                        t
+                    }
+                });
                 let res = send_with_resilience(&self.resilience, "tvdb", || {
                     let mut req = client
                         .get(&url)
                         .header(reqwest::header::ACCEPT, "application/json")
                         .timeout(TVDB_TIMEOUT);
+                    if let Some(tok) = relay_bearer {
+                        req = req.bearer_auth(tok);
+                    }
                     if !sorted_query.is_empty() {
                         req = req.query(&sorted_query);
+                    }
+                    if let Some(etag) = clean_etag {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
                     }
                     req
                 })
                 .await
                 .context("TVDB v4 relay request failed")?;
 
+                if res.status() == StatusCode::NOT_MODIFIED {
+                    return Ok(Some(ConditionalFetch::NotModified));
+                }
                 if res.status() == StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
                 if !res.status().is_success() {
                     bail!("TVDB v4 {} returned HTTP {}", path, res.status());
                 }
+                let etag = res
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let parsed: T = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
                     .await
                     .with_context(|| format!("Invalid TVDB v4 JSON from {path}"))?;
-                Ok(Some(parsed))
+                Ok(Some(ConditionalFetch::Modified {
+                    value: parsed,
+                    etag,
+                }))
             }
             TvdbAuth::Direct {
                 api_key,
@@ -302,6 +348,9 @@ impl TvdbClient {
                         if !sorted_query.is_empty() {
                             req = req.query(&sorted_query);
                         }
+                        if let Some(etag) = clean_etag {
+                            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                        }
                         req
                     })
                     .await
@@ -317,6 +366,9 @@ impl TvdbClient {
                         attempt += 1;
                         continue;
                     }
+                    if res.status() == StatusCode::NOT_MODIFIED {
+                        return Ok(Some(ConditionalFetch::NotModified));
+                    }
                     if res.status() == StatusCode::NOT_FOUND {
                         return Ok(None);
                     }
@@ -324,11 +376,35 @@ impl TvdbClient {
                         bail!("TVDB v4 {} returned HTTP {}", path, res.status());
                     }
 
+                    let etag = res
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let parsed: T = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
                         .await
                         .with_context(|| format!("Invalid TVDB v4 JSON from {path}"))?;
-                    return Ok(Some(parsed));
+                    return Ok(Some(ConditionalFetch::Modified {
+                        value: parsed,
+                        etag,
+                    }));
                 }
+            }
+        }
+    }
+
+    async fn authorized_get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Option<T>> {
+        match self.authorized_get_conditional(path, query, None).await? {
+            None => Ok(None),
+            Some(ConditionalFetch::Modified { value, .. }) => Ok(Some(value)),
+            Some(ConditionalFetch::NotModified) => {
+                bail!("TVDB v4 {path} returned unexpected 304 Not Modified without If-None-Match")
             }
         }
     }
@@ -336,15 +412,28 @@ impl TvdbClient {
     /// Verify TVDB v4 connectivity (`GET /languages` in relay mode, `POST /login` in direct mode).
     pub async fn test_connection(&self) -> Result<TvdbTestOutcome> {
         match &self.auth {
-            TvdbAuth::KeylessRelay => {
+            TvdbAuth::KeylessRelay { bearer_token } => {
                 let client = self.http.get_or_build_no_redirects(false, None).await?;
                 let url = format!("{}/languages", self.base_url);
+                let relay_bearer = bearer_token.as_ref().map(|s| {
+                    let t = s.expose_secret().trim();
+                    let b = t.as_bytes();
+                    if b.len() > 7 && b[..7].eq_ignore_ascii_case(b"bearer ") {
+                        t[7..].trim()
+                    } else {
+                        t
+                    }
+                });
                 let started = Instant::now();
                 let res = send_with_resilience(&self.resilience, "tvdb", || {
-                    client
+                    let mut req = client
                         .get(&url)
                         .header(reqwest::header::ACCEPT, "application/json")
-                        .timeout(TVDB_LOGIN_TIMEOUT)
+                        .timeout(TVDB_LOGIN_TIMEOUT);
+                    if let Some(tok) = relay_bearer {
+                        req = req.bearer_auth(tok);
+                    }
+                    req
                 })
                 .await
                 .context("TVDB v4 relay connection test failed")?;
@@ -390,15 +479,33 @@ impl TvdbClient {
     /// resolving localized title/overview, artwork (poster/backdrop/season posters), genres,
     /// network, content rating, broadcast schedule, aliases, and IMDb/TMDB remote IDs.
     pub async fn series_extended(&self, tvdb_id: i32) -> Result<Option<TvdbSeriesExtended>> {
+        match self.series_extended_conditional(tvdb_id, None).await? {
+            None => Ok(None),
+            Some(ConditionalFetch::Modified { value, .. }) => Ok(Some(value)),
+            Some(ConditionalFetch::NotModified) => {
+                bail!("TVDB v4 /series/{tvdb_id}/extended returned unexpected 304 Not Modified")
+            }
+        }
+    }
+
+    /// Conditionally fetches rich series metadata with optional `If-None-Match` (`ETag`) revalidation.
+    pub async fn series_extended_conditional(
+        &self,
+        tvdb_id: i32,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<ConditionalFetch<TvdbSeriesExtended>>> {
         if tvdb_id <= 0 {
             return Ok(None);
         }
         let path = format!("/series/{tvdb_id}/extended");
         let query = [("meta", "translations".to_string())];
-        let Some(resp): Option<TvdbSeriesExtendedResponse> =
-            self.authorized_get(&path, &query).await?
+        let Some(fetched): Option<ConditionalFetch<TvdbSeriesExtendedResponse>> =
+            self.authorized_get_conditional(&path, &query, if_none_match).await?
         else {
             return Ok(None);
+        };
+        let ConditionalFetch::Modified { value: resp, etag } = fetched else {
+            return Ok(Some(ConditionalFetch::NotModified));
         };
         let Some(raw) = resp.data else {
             return Ok(None);
@@ -648,38 +755,41 @@ impl TvdbClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        Ok(Some(TvdbSeriesExtended {
-            tvdb_id: raw.id,
-            name,
-            original_name,
-            slug: raw.slug.filter(|s| !s.trim().is_empty()),
-            overview,
-            first_aired: raw.first_aired.filter(|s| !s.trim().is_empty()),
-            last_aired: raw.last_aired.filter(|s| !s.trim().is_empty()),
-            next_aired: raw.next_aired.filter(|s| !s.trim().is_empty()),
-            status: normalize_tvdb_status(raw.status.and_then(|s| s.name).as_deref()),
-            year,
-            original_language: raw
-                .original_language
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
-            original_country: raw
-                .original_country
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
-            poster_url,
-            backdrop_url,
-            runtime_mins: raw.average_runtime.filter(|&r| r > 0),
-            network_name,
-            content_rating,
-            genres,
-            airs_days,
-            airs_time,
-            imdb_id,
-            tmdb_id,
-            aliases,
-            season_numbers,
-            seasons,
+        Ok(Some(ConditionalFetch::Modified {
+            value: TvdbSeriesExtended {
+                tvdb_id: raw.id,
+                name,
+                original_name,
+                slug: raw.slug.filter(|s| !s.trim().is_empty()),
+                overview,
+                first_aired: raw.first_aired.filter(|s| !s.trim().is_empty()),
+                last_aired: raw.last_aired.filter(|s| !s.trim().is_empty()),
+                next_aired: raw.next_aired.filter(|s| !s.trim().is_empty()),
+                status: normalize_tvdb_status(raw.status.and_then(|s| s.name).as_deref()),
+                year,
+                original_language: raw
+                    .original_language
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                original_country: raw
+                    .original_country
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                poster_url,
+                backdrop_url,
+                runtime_mins: raw.average_runtime.filter(|&r| r > 0),
+                network_name,
+                content_rating,
+                genres,
+                airs_days,
+                airs_time,
+                imdb_id,
+                tmdb_id,
+                aliases,
+                season_numbers,
+                seasons,
+            },
+            etag,
         }))
     }
 
@@ -692,16 +802,37 @@ impl TvdbClient {
             .await
     }
 
-    async fn fetch_episodes_pages(&self, path: &str) -> Result<Vec<TvdbEpisode>> {
+    async fn fetch_episodes_pages_conditional(
+        &self,
+        path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<Vec<TvdbEpisode>>> {
         let mut episodes = Vec::new();
         let mut seen_ids = HashSet::new();
+        let mut single_page_etag: Option<String> = None;
         for page in 0..MAX_EPISODE_PAGES {
             let query = [("page", page.to_string())];
-            let Some(resp): Option<TvdbEpisodesResponse> =
-                self.authorized_get(path, &query).await?
+            let page_etag = if page == 0 { if_none_match } else { None };
+            let Some(fetched): Option<ConditionalFetch<TvdbEpisodesResponse>> =
+                self.authorized_get_conditional(path, &query, page_etag).await?
             else {
                 break;
             };
+            let ConditionalFetch::Modified { value: resp, etag } = fetched else {
+                if page == 0 {
+                    return Ok(ConditionalFetch::NotModified);
+                }
+                break;
+            };
+            let has_next = resp
+                .links
+                .and_then(|l| l.next)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .is_some();
+            if page == 0 && !has_next {
+                single_page_etag = etag;
+            }
             let raw_eps = resp.data.map(|d| d.episodes).unwrap_or_default();
             if raw_eps.is_empty() {
                 break;
@@ -734,19 +865,14 @@ impl TvdbClient {
                     break;
                 }
             }
-            if added_this_page == 0
-                || episodes.len() >= MAX_SERIES_EPISODES
-                || resp
-                    .links
-                    .and_then(|l| l.next)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-            {
+            if added_this_page == 0 || episodes.len() >= MAX_SERIES_EPISODES || !has_next {
                 break;
             }
         }
-        Ok(episodes)
+        Ok(ConditionalFetch::Modified {
+            value: episodes,
+            etag: single_page_etag,
+        })
     }
 
     pub async fn series_episodes_in_language(
@@ -755,8 +881,32 @@ impl TvdbClient {
         season_type: &str,
         lang: Option<&str>,
     ) -> Result<Vec<TvdbEpisode>> {
+        match self
+            .series_episodes_in_language_conditional(tvdb_id, season_type, lang, None)
+            .await?
+        {
+            ConditionalFetch::Modified { value, .. } => Ok(value),
+            ConditionalFetch::NotModified => {
+                bail!("TVDB v4 /series/{tvdb_id}/episodes returned unexpected 304 Not Modified")
+            }
+        }
+    }
+
+    /// Conditionally fetches series episodes with optional page-0 `If-None-Match` (`ETag`)
+    /// revalidation. Only returns a reusable `etag` when the episode list fits in a single page
+    /// without needing cross-endpoint translation backfill.
+    pub async fn series_episodes_in_language_conditional(
+        &self,
+        tvdb_id: i32,
+        season_type: &str,
+        lang: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalFetch<Vec<TvdbEpisode>>> {
         if tvdb_id <= 0 {
-            return Ok(Vec::new());
+            return Ok(ConditionalFetch::Modified {
+                value: Vec::new(),
+                etag: None,
+            });
         }
         let clean_type = season_type.trim();
         let clean_type = if clean_type.is_empty() {
@@ -784,38 +934,70 @@ impl TvdbClient {
 
         let fallback_path = format!("/series/{tvdb_id}/episodes/{clean_type}");
         let Some(lang_code) = clean_lang else {
-            return self.fetch_episodes_pages(&fallback_path).await;
+            return self
+                .fetch_episodes_pages_conditional(&fallback_path, if_none_match)
+                .await;
         };
 
         let localized_path = format!("{fallback_path}/{lang_code}");
-        let mut episodes = self.fetch_episodes_pages(&localized_path).await?;
+        let localized_fetch = self
+            .fetch_episodes_pages_conditional(&localized_path, if_none_match)
+            .await?;
+        let ConditionalFetch::Modified {
+            value: mut episodes,
+            etag: mut reusable_etag,
+        } = localized_fetch
+        else {
+            return Ok(ConditionalFetch::NotModified);
+        };
         if episodes.is_empty() {
-            return self.fetch_episodes_pages(&fallback_path).await;
+            return match self
+                .fetch_episodes_pages_conditional(&fallback_path, None)
+                .await?
+            {
+                ConditionalFetch::Modified { value, .. } => Ok(ConditionalFetch::Modified {
+                    value,
+                    etag: None,
+                }),
+                ConditionalFetch::NotModified => Ok(ConditionalFetch::Modified {
+                    value: Vec::new(),
+                    etag: None,
+                }),
+            };
         }
 
         // TVDB v4 `/episodes/{season_type}/{lang}` performs strict language lookup without
         // server-side fallback, so partially-translated series return `name: null` on untranslated
         // episodes. Backfill missing titles/overviews from the unlocalized endpoint when needed.
-        if episodes.iter().any(|ep| ep.title.is_none())
-            && let Ok(native_eps) = self.fetch_episodes_pages(&fallback_path).await
-            && !native_eps.is_empty()
-        {
-            let native_by_id: HashMap<i64, (Option<String>, Option<String>)> = native_eps
-                .into_iter()
-                .map(|ep| (ep.id, (ep.title, ep.overview)))
-                .collect();
-            for ep in &mut episodes {
-                if let Some((native_title, native_overview)) = native_by_id.get(&ep.id) {
-                    if ep.title.is_none() {
-                        ep.title = native_title.clone();
-                    }
-                    if ep.overview.is_none() {
-                        ep.overview = native_overview.clone();
+        if episodes.iter().any(|ep| ep.title.is_none()) {
+            reusable_etag = None;
+            if let Ok(ConditionalFetch::Modified {
+                value: native_eps, ..
+            }) = self
+                .fetch_episodes_pages_conditional(&fallback_path, None)
+                .await
+                && !native_eps.is_empty()
+            {
+                let native_by_id: HashMap<i64, (Option<String>, Option<String>)> = native_eps
+                    .into_iter()
+                    .map(|ep| (ep.id, (ep.title, ep.overview)))
+                    .collect();
+                for ep in &mut episodes {
+                    if let Some((native_title, native_overview)) = native_by_id.get(&ep.id) {
+                        if ep.title.is_none() {
+                            ep.title = native_title.clone();
+                        }
+                        if ep.overview.is_none() {
+                            ep.overview = native_overview.clone();
+                        }
                     }
                 }
             }
         }
-        Ok(episodes)
+        Ok(ConditionalFetch::Modified {
+            value: episodes,
+            etag: reusable_etag,
+        })
     }
 
     /// Searches TVDB v4 for TV series (`GET /search?query=...&type=series[&year=...]`).
@@ -1654,5 +1836,141 @@ mod tests {
             prefer_english_titles: false,
         };
         assert_eq!(de_prefs.preferred_tvdb_episode_lang(), Some("deu"));
+    }
+
+    #[tokio::test]
+    async fn conditional_etag_revalidation_and_private_relay_bearer_token() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+
+        // 1. Private relay test_connection uses GET /languages with static Bearer token (never POST /login).
+        Mock::given(method("GET"))
+            .and(path("/languages"))
+            .and(header("authorization", "Bearer priv-relay-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "success",
+                "data": [{ "id": "eng", "name": "English" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. Series extended 304 when matching If-None-Match is sent, else 200 with weak ETag.
+        Mock::given(method("GET"))
+            .and(path("/series/81189/extended"))
+            .and(query_param("meta", "translations"))
+            .and(header("authorization", "Bearer priv-relay-secret"))
+            .and(header("if-none-match", "W/\"ext-v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/81189/extended"))
+            .and(query_param("meta", "translations"))
+            .and(header("authorization", "Bearer priv-relay-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "W/\"ext-v1\"")
+                    .set_body_json(serde_json::json!({
+                        "status": "success",
+                        "data": {
+                            "id": 81189,
+                            "name": "Breaking Bad",
+                            "status": { "name": "Ended" }
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 3. Episodes 304 when matching If-None-Match is sent, else 200 with weak ETag.
+        Mock::given(method("GET"))
+            .and(path("/series/81189/episodes/default"))
+            .and(query_param("page", "0"))
+            .and(header("authorization", "Bearer priv-relay-secret"))
+            .and(header("if-none-match", "W/\"eps-v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/series/81189/episodes/default"))
+            .and(query_param("page", "0"))
+            .and(header("authorization", "Bearer priv-relay-secret"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "W/\"eps-v1\"")
+                    .set_body_json(serde_json::json!({
+                        "status": "success",
+                        "data": {
+                            "episodes": [
+                                { "id": 1, "name": "Pilot", "seasonNumber": 1, "number": 1 }
+                            ]
+                        },
+                        "links": { "next": null }
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let relay = TvdbClient::new_relay(
+            HttpClientFactory::new_default(),
+            server.uri(),
+            TvdbPreferences::default(),
+        )
+        .unwrap()
+        .with_relay_bearer_token(Some(SecretString::from("priv-relay-secret".to_string())));
+
+        let outcome = relay.test_connection().await.unwrap();
+        assert_eq!(outcome.mode, "relay");
+
+        let ext_first = relay.series_extended_conditional(81189, None).await.unwrap().unwrap();
+        let ext_etag = match ext_first {
+            ConditionalFetch::Modified { value, etag } => {
+                assert_eq!(value.name, "Breaking Bad");
+                etag.expect("ext etag should be returned")
+            }
+            ConditionalFetch::NotModified => panic!("expected 200 on first ext fetch"),
+        };
+        assert_eq!(ext_etag, "W/\"ext-v1\"");
+
+        let ext_second = relay
+            .series_extended_conditional(81189, Some(&ext_etag))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ext_second, ConditionalFetch::NotModified));
+
+        let eps_first = relay
+            .series_episodes_in_language_conditional(81189, "default", None, None)
+            .await
+            .unwrap();
+        let eps_etag = match eps_first {
+            ConditionalFetch::Modified { value, etag } => {
+                assert_eq!(value.len(), 1);
+                etag.expect("single-page eps etag should be returned")
+            }
+            ConditionalFetch::NotModified => panic!("expected 200 on first eps fetch"),
+        };
+        assert_eq!(eps_etag, "W/\"eps-v1\"");
+
+        let eps_second = relay
+            .series_episodes_in_language_conditional(81189, "default", None, Some(&eps_etag))
+            .await
+            .unwrap();
+        assert!(matches!(eps_second, ConditionalFetch::NotModified));
+
+        // Verify POST /login was never called in private relay mode.
+        let received = server.received_requests().await.unwrap();
+        assert!(
+            received.iter().all(|r| r.url.path() != "/login"),
+            "relay mode must never call POST /login"
+        );
     }
 }
