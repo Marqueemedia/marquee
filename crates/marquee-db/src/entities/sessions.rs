@@ -11,6 +11,8 @@ pub struct Model {
     pub token_hash: String,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
+    pub auth_provider: Option<String>,
+    pub auth_subject: Option<String>,
     pub expires_at: DateTimeWithTimeZone,
     pub created_at: DateTimeWithTimeZone,
 }

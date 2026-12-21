@@ -1,6 +1,6 @@
 mod fulfill;
 mod options;
-mod policy;
+pub(crate) mod policy;
 pub(crate) mod reconcile;
 mod service;
 mod types;

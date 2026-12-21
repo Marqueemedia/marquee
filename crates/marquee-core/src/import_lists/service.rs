@@ -1,18 +1,29 @@
+//! Import list CRUD, provider validation, secret encryption, and exclusion management.
+//!
+//! Owns `import_lists`, `import_list_tags`, and `import_exclusions` mutations as well as
+//! provider testing/browsing. Does *not* own sync execution (`import_lists::sync`) or
+//! scheduled job registration (`import_lists::jobs`).
+//! Invariants: actor-scoped `create_for_actor` / `update_for_actor` enforce live-DB RBAC
+//! (`system.settings`, `queue.manage` for `search_on_add`, and anti-escalation when targeting
+//! another user's `request_user_id`) so import lists cannot amplify privileges (F-02).
+
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::Utc;
-use marquee_db::entities::{import_exclusions, import_list_tags, import_lists, tags};
+use marquee_db::entities::{import_exclusions, import_list_tags, import_lists, tags, users};
 use marquee_domain::{
     ImportExclusionId, ImportListAction, ImportListId, ImportListMediaFilter,
     ImportListProviderType, LibraryId, MediaType, QualityProfileId, RootFolderId, TagId, UserId,
+    permissions::ROLE_ADMIN,
 };
 use marquee_integrations::http::redact_urls_in_text;
 use marquee_integrations::{
     ImportListProvider, MdbListImportConfig, MdbListImportListProvider, MdbListSummary,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
+    sea_query::OnConflict,
 };
 use secrecy::ExposeSecret;
 use serde_json::Value;
@@ -22,7 +33,9 @@ use super::types::{
     CreateImportExclusionInput, CreateImportListInput, ImportExclusionView, ImportListTestOutcome,
     ImportListView, UpdateImportListInput,
 };
+use crate::auth::{AuthPrincipal, load_principal_conn};
 use crate::error::CoreError;
+use crate::iam::resolve_actor_context_tx;
 
 pub(super) fn import_list_secret_aad(list_id: i64) -> String {
     format!("import_list:{list_id}:secret")
@@ -174,6 +187,15 @@ impl ImportListService {
     }
 
     pub async fn create(&self, input: CreateImportListInput) -> Result<ImportListView, CoreError> {
+        self.create_for_actor(input, None).await
+    }
+
+    /// Create an import list enforcing live-DB RBAC and anti-escalation for the acting principal.
+    pub async fn create_for_actor(
+        &self,
+        input: CreateImportListInput,
+        actor: Option<&AuthPrincipal>,
+    ) -> Result<ImportListView, CoreError> {
         let name = validate_common_fields(
             &input.name,
             input.action,
@@ -191,11 +213,22 @@ impl ImportListService {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let tag_ids = input.tag_ids.clone();
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
 
         let created_id = self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    validate_import_list_actor_and_target_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        input.action,
+                        input.search_on_add,
+                        input.request_user_id,
+                    )
+                    .await?;
                     let am = import_lists::ActiveModel {
                         name: Set(name),
                         provider: Set(input.provider.as_str().to_string()),
@@ -250,6 +283,16 @@ impl ImportListService {
         id: ImportListId,
         input: UpdateImportListInput,
     ) -> Result<ImportListView, CoreError> {
+        self.update_for_actor(id, input, None).await
+    }
+
+    /// Update an import list enforcing live-DB RBAC and anti-escalation for the acting principal.
+    pub async fn update_for_actor(
+        &self,
+        id: ImportListId,
+        input: UpdateImportListInput,
+        actor: Option<&AuthPrincipal>,
+    ) -> Result<ImportListView, CoreError> {
         let existing = self.get(id).await?;
         let name = validate_common_fields(
             &input.name,
@@ -265,10 +308,21 @@ impl ImportListService {
         let secret_key = self.secret_key.clone();
         let secret_override = input.secret_override;
         let tag_ids = input.tag_ids.clone();
+        let actor_id = actor.map(|a| a.user_id);
+        let actor_perms = actor.map(|a| a.permissions.clone());
 
         self.db
             .write_tx(|tx| {
                 Box::pin(async move {
+                    validate_import_list_actor_and_target_tx(
+                        tx,
+                        actor_id,
+                        actor_perms.as_ref(),
+                        input.action,
+                        input.search_on_add,
+                        input.request_user_id,
+                    )
+                    .await?;
                     let row = import_lists::Entity::find_by_id(id.as_i64())
                         .one(tx)
                         .await?
@@ -546,6 +600,112 @@ impl ImportListService {
         }
         Ok(())
     }
+}
+
+/// Validate import-list RBAC invariants inside `write_tx` (F-02):
+/// - Acting principal (when present) must hold live `system.settings` (and `queue.manage` when
+///   `search_on_add` is enabled for `AddToLibrary`).
+/// - Whenever `request_user_id` is set, the target user must exist, not be disabled, and (for
+///   `CreateRequest`) hold `requests.create`.
+/// - When targeting a user other than the acting principal, the actor must hold `system.users`
+///   and `requests.manage` and cannot impersonate a user holding permissions (or system `Admin`)
+///   that the actor does not hold.
+async fn validate_import_list_actor_and_target_tx(
+    tx: &DatabaseTransaction,
+    actor_id: Option<UserId>,
+    actor_perms_cap: Option<&std::collections::BTreeSet<String>>,
+    action: ImportListAction,
+    search_on_add: bool,
+    request_user_id: Option<UserId>,
+) -> Result<(), CoreError> {
+    let resolved_actor = resolve_actor_context_tx(tx, actor_id, actor_perms_cap).await?;
+    if let Some(ref actor) = resolved_actor {
+        if !actor.permissions.contains("system.settings") {
+            return Err(CoreError::Forbidden(
+                "Managing import lists requires 'system.settings' permission".to_string(),
+            ));
+        }
+        if action == ImportListAction::AddToLibrary {
+            if !actor.permissions.contains("library.manage") {
+                return Err(CoreError::Forbidden(
+                    "Import lists that add items directly to a library require 'library.manage' permission"
+                        .to_string(),
+                ));
+            }
+            if search_on_add && !actor.permissions.contains("queue.manage") {
+                return Err(CoreError::Forbidden(
+                    "Enabling search_on_add on an import list requires 'queue.manage' permission"
+                        .to_string(),
+                ));
+            }
+        }
+        if action == ImportListAction::CreateRequest
+            && !actor.permissions.contains("requests.create")
+            && !actor.permissions.contains("requests.manage")
+        {
+            return Err(CoreError::Forbidden(
+                "Import lists that submit media requests require 'requests.create' or 'requests.manage' permission"
+                    .to_string(),
+            ));
+        }
+    }
+
+    if let Some(target_uid) = request_user_id {
+        let target_user = users::Entity::find_by_id(target_uid.to_string())
+            .one(tx)
+            .await?
+            .ok_or_else(|| {
+                CoreError::validation(
+                    "Configured request_user_id does not exist",
+                    Some("request_user_id"),
+                )
+            })?;
+        if target_user.disabled {
+            return Err(CoreError::validation(
+                "Configured request_user_id belongs to a disabled user",
+                Some("request_user_id"),
+            ));
+        }
+        let target_principal = load_principal_conn(tx, &target_user).await?;
+        if action == ImportListAction::CreateRequest
+            && !target_principal.has_permission("requests.create")
+        {
+            return Err(CoreError::validation(
+                "Configured request_user_id does not hold 'requests.create' permission",
+                Some("request_user_id"),
+            ));
+        }
+        if let Some(ref actor) = resolved_actor {
+            if actor_id != Some(target_uid)
+                && (!actor.permissions.contains("system.users")
+                    || !actor.permissions.contains("requests.manage"))
+            {
+                return Err(CoreError::Forbidden(
+                    "Binding an import list to another user requires 'system.users' and 'requests.manage'"
+                        .to_string(),
+                ));
+            }
+            // Enforce privilege subset even when `actor_id == Some(target_uid)` so a narrowed
+            // scoped API key cannot create a background worker executing under the owner's full
+            // unscoped DB permissions (F-02).
+            let target_is_admin = target_principal.roles.iter().any(|r| r == ROLE_ADMIN);
+            if target_is_admin && !actor.is_effective_admin {
+                return Err(CoreError::Forbidden(
+                    "Only an active unrestricted system Admin can bind an import list to a system Admin user"
+                        .to_string(),
+                ));
+            }
+            for perm in &target_principal.permissions {
+                if !actor.permissions.contains(perm) {
+                    return Err(CoreError::Forbidden(format!(
+                        "Cannot bind import list to user holding permission '{perm}' that you do not hold"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn replace_list_tags_tx(

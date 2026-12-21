@@ -26,17 +26,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -75,17 +79,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -97,17 +105,21 @@
         "responses": {
           "204": {
             "description": "MDBList account unlinked and synced watchlist cleared"
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -128,17 +140,31 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "MDBList account not linked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session and watchlist/request permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -159,17 +185,21 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Interactive session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -1420,11 +1450,11 @@
         "operationId": "get_calendar_feed_token",
         "responses": {
           "200": {
-            "description": "Dedicated calendar iCal feed token",
+            "description": "Current user's personal calendar iCal feed token (null if not yet generated)",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CalendarFeedTokenResponse"
+                  "$ref": "#/components/schemas/CalendarFeedTokenStatusResponse"
                 }
               }
             }
@@ -1440,7 +1470,7 @@
             }
           },
           "403": {
-            "description": "Missing calendar.view permission",
+            "description": "Requires interactive session and calendar.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -1453,12 +1483,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -1471,7 +1495,7 @@
         "operationId": "rotate_calendar_feed_token",
         "responses": {
           "200": {
-            "description": "Rotated dedicated calendar iCal feed token",
+            "description": "Minted or rotated personal calendar iCal feed token",
             "content": {
               "application/json": {
                 "schema": {
@@ -1491,7 +1515,7 @@
             }
           },
           "403": {
-            "description": "Missing system.settings or library.manage permission",
+            "description": "Requires interactive session with calendar.view permission",
             "content": {
               "application/json": {
                 "schema": {
@@ -1504,12 +1528,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4148,12 +4166,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4227,12 +4239,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4277,12 +4283,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4419,12 +4419,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4488,6 +4482,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Duplicate username or email",
             "content": {
@@ -4502,12 +4506,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4627,6 +4625,16 @@
           "204": {
             "description": "User deleted"
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Cannot delete last Admin",
             "content": {
@@ -4641,12 +4649,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -4687,6 +4689,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Last Admin lockout or duplicate",
             "content": {
@@ -4701,12 +4713,74 @@
         "security": [
           {
             "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/iam/users/{id}/identities/{identity_id}": {
+      "delete": {
+        "tags": [
+          "IAM"
+        ],
+        "operationId": "revoke_user_identity_admin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User UUID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
           },
           {
-            "BearerAuth": []
+            "name": "identity_id",
+            "in": "path",
+            "description": "External identity ID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserIdentityId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "External login identity unlinked"
           },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Identity not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot unlink sole login method for last active Admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
           {
-            "ApiKeyAuth": []
+            "CookieAuth": []
           }
         ]
       }
@@ -4753,12 +4827,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -4895,12 +4963,65 @@
         "security": [
           {
             "CookieAuth": []
-          },
+          }
+        ]
+      }
+    },
+    "/api/v1/iam/users/{id}/sessions": {
+      "get": {
+        "tags": [
+          "IAM"
+        ],
+        "operationId": "list_user_sessions_admin",
+        "parameters": [
           {
-            "BearerAuth": []
+            "name": "id",
+            "in": "path",
+            "description": "User UUID",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UserId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active sessions for target user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionResponse"
+                  }
+                }
+              }
+            }
           },
+          "403": {
+            "description": "Requires interactive session with system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
           {
-            "ApiKeyAuth": []
+            "CookieAuth": []
           }
         ]
       }
@@ -6008,12 +6129,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       },
@@ -6067,12 +6182,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -6122,12 +6231,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -8652,12 +8755,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -8695,12 +8792,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -12872,6 +12963,14 @@
                 }
               ]
             }
+          },
+          {
+            "name": "include_pinned",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -13939,6 +14038,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Jellyfin/Emby connection failed",
             "content": {
@@ -13953,12 +14062,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14048,6 +14151,16 @@
               }
             }
           },
+          "403": {
+            "description": "Requires interactive session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "503": {
             "description": "OIDC discovery failed",
             "content": {
@@ -14062,12 +14175,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -14109,12 +14216,6 @@
         "security": [
           {
             "CookieAuth": []
-          },
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiKeyAuth": []
           }
         ]
       }
@@ -18206,6 +18307,17 @@
         "properties": {
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "CalendarFeedTokenStatusResponse": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -28819,6 +28931,7 @@
           "media_item_id",
           "title",
           "media_type",
+          "routing_mode",
           "current_library_id",
           "current_library_name",
           "current_root_folder_id",
@@ -28903,6 +29016,9 @@
           },
           "media_type": {
             "$ref": "#/components/schemas/MediaType"
+          },
+          "routing_mode": {
+            "$ref": "#/components/schemas/RoutingMode"
           },
           "suggested_folder_path": {
             "type": [
@@ -31003,6 +31119,12 @@
           "is_current"
         ],
         "properties": {
+          "auth_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -31701,6 +31823,7 @@
           "libraries",
           "indexers",
           "download_clients",
+          "import_lists",
           "total_usages",
           "created_at"
         ],
@@ -31716,6 +31839,11 @@
           },
           "id": {
             "$ref": "#/components/schemas/TagId"
+          },
+          "import_lists": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "indexers": {
             "type": "integer",
@@ -34267,6 +34395,12 @@
           "provider": {
             "type": "string"
           },
+          "provider_issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider_subject": {
             "type": "string"
           }
@@ -34548,6 +34682,7 @@
           "disabled",
           "has_local_password",
           "roles",
+          "role_assignments",
           "permissions",
           "overrides",
           "identities",
@@ -34592,6 +34727,12 @@
               "type": "string"
             }
           },
+          "role_assignments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserRoleAssignmentResponse"
+            }
+          },
           "roles": {
             "type": "array",
             "items": {
@@ -34603,6 +34744,25 @@
             "format": "date-time"
           },
           "username": {
+            "type": "string"
+          }
+        }
+      },
+      "UserRoleAssignmentResponse": {
+        "type": "object",
+        "required": [
+          "role_id",
+          "role_name",
+          "source"
+        ],
+        "properties": {
+          "role_id": {
+            "$ref": "#/components/schemas/RoleId"
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "source": {
             "type": "string"
           }
         }

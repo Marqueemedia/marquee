@@ -10,12 +10,12 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthMethod, AuthSettings, AuthSettingsView, ForwardAuthConfig, JellyfinAuthConfig,
-    OidcPublicConfig, PlexAuthConfig, UpdateAuthSettingsInput,
+    AuthSettings, AuthSettingsView, ForwardAuthConfig, JellyfinAuthConfig, OidcPublicConfig,
+    PlexAuthConfig, UpdateAuthSettingsInput,
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 const MAX_ALLOWED_MACHINE_IDS: usize = 128;
@@ -385,17 +385,11 @@ async fn get_auth(
 async fn update_auth(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<UpdateAuthSettingsBody>,
 ) -> Result<Json<AuthSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
-        return Err(ApiError::Forbidden(
-            "Updating authentication provider settings requires an interactive session login"
-                .to_string(),
-        ));
-    }
     if body.plex.allowed_machine_ids.len() > MAX_ALLOWED_MACHINE_IDS {
         return Err(ApiError::validation(
             "plex.allowed_machine_ids",
@@ -420,11 +414,18 @@ async fn update_auth(
             ),
         ));
     }
+    let prev_fa = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .ok()
+        .map(|a| a.settings.forward_auth);
     let oidc_secret_updated = body.oidc_client_secret.is_some();
     let updated = state
         .runtime
         .settings
-        .update_auth_for_actor(
+        .update_auth_for_actor_context(
             UpdateAuthSettingsInput {
                 settings: AuthSettings {
                     local_auth_enabled: body.local_auth_enabled,
@@ -438,9 +439,23 @@ async fn update_auth(
                     .oidc_client_secret
                     .map(|s| s.expose_secret().to_string()),
             },
+            Some(principal.user_id),
             Some(&principal.permissions),
         )
         .await?;
+    // Flush cached OIDC discovery & JWKS immediately so issuer/client edits take effect right away (FED-06).
+    state.runtime.external_auth.clear_oidc_caches().await;
+    // If Forward-Auth was disabled or its identity/group headers changed, broadcast session
+    // invalidation so open Forward-Auth SSE streams close immediately (`FED-04`).
+    if let Some(prev) = prev_fa {
+        let next_fa = &updated.settings.forward_auth;
+        let fa_security_changed = (prev.enabled && !next_fa.enabled)
+            || prev.effective_headers() != next_fa.effective_headers()
+            || prev.group_role_map != next_fa.group_role_map;
+        if fa_security_changed {
+            state.runtime.auth.sessions().invalidate_all().await;
+        }
+    }
     state
         .record_audit(
             Some(principal.user_id),
@@ -478,19 +493,21 @@ async fn update_auth(
     path = "/settings/auth/oidc/test",
     tag = "Settings",
     request_body = TestOidcDiscoveryBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "OIDC discovery succeeded", body = TestOidcDiscoveryResponse),
         (status = 400, description = "Invalid issuer URL", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope),
         (status = 503, description = "OIDC discovery failed", body = ErrorEnvelope)
     )
 )]
 async fn test_oidc_discovery(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<TestOidcDiscoveryBody>,
 ) -> Result<Json<TestOidcDiscoveryResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
     let res = state
         .runtime
         .external_auth
@@ -507,19 +524,21 @@ async fn test_oidc_discovery(
     path = "/settings/auth/jellyfin/test",
     tag = "Settings",
     request_body = TestJellyfinAuthBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Jellyfin/Emby connection succeeded", body = TestJellyfinAuthResponse),
         (status = 400, description = "Invalid server URL", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session with system.settings and system.users", body = ErrorEnvelope),
         (status = 503, description = "Jellyfin/Emby connection failed", body = ErrorEnvelope)
     )
 )]
 async fn test_jellyfin_auth(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<TestJellyfinAuthBody>,
 ) -> Result<Json<TestJellyfinAuthResponse>, ApiError> {
     principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
     let res = state
         .runtime
         .external_auth

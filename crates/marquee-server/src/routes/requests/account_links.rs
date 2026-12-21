@@ -10,7 +10,7 @@ use axum::{Extension, Json, extract::State, http::StatusCode};
 use secrecy::ExposeSecret;
 use serde_json::json;
 
-use marquee_core::{AuthMethod, DomainEvent, EnqueueJobRequest, JOB_MDBLIST_WATCHLIST_SYNC};
+use marquee_core::{EnqueueJobRequest, JOB_MDBLIST_WATCHLIST_SYNC};
 use marquee_domain::QueueClass;
 
 use super::dto::{
@@ -18,8 +18,9 @@ use super::dto::{
     PlexAccountLinkStatusResponse, PlexLinkPinResponse, PlexLinkPollBody,
     UpdateAccountMdbListBody,
 };
+use super::require_watchlist_write_access;
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{ServerState, SessionUser};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -27,14 +28,15 @@ use crate::routes::jobs::AsyncJobAcceptedResponse;
     get,
     path = "/account/plex",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
-        (status = 200, description = "Current user's Plex account and watchlist link status", body = PlexAccountLinkStatusResponse)
+        (status = 200, description = "Current user's Plex account and watchlist link status", body = PlexAccountLinkStatusResponse),
+        (status = 403, description = "Interactive session required", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_account_plex_status(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<PlexAccountLinkStatusResponse>, ApiError> {
     let status = state
         .runtime
@@ -57,13 +59,8 @@ pub(super) async fn get_account_plex_status(
 )]
 pub(super) async fn start_account_plex_link(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<PlexLinkPinResponse>, ApiError> {
-    if principal.auth_method != AuthMethod::Session {
-        return Err(ApiError::Forbidden(
-            "Linking a Plex account requires an interactive session login".to_string(),
-        ));
-    }
     let pin = state
         .runtime
         .external_auth
@@ -89,14 +86,9 @@ pub(super) async fn start_account_plex_link(
 pub(super) async fn poll_account_plex_link(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<PlexLinkPollBody>,
 ) -> Result<Json<PlexAccountLinkPollResponseDto>, ApiError> {
-    if principal.auth_method != AuthMethod::Session {
-        return Err(ApiError::Forbidden(
-            "Linking a Plex account requires an interactive session login".to_string(),
-        ));
-    }
     if body.pin_id <= 0 {
         return Err(ApiError::BadRequest("Invalid Plex pin_id".to_string()));
     }
@@ -121,26 +113,14 @@ pub(super) async fn poll_account_plex_link(
 pub(super) async fn unlink_account_plex(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<StatusCode, ApiError> {
-    if principal.auth_method != AuthMethod::Session {
-        return Err(ApiError::Forbidden(
-            "Unlinking a Plex account requires an interactive session login".to_string(),
-        ));
-    }
-    let changed = state
+    // WatchlistIdentityLifecycleHook already publishes DomainEvent::WatchlistUpdated on commit.
+    let _ = state
         .runtime
         .external_auth
         .unlink_plex_account(principal.user_id, ctx.audit_context())
         .await?;
-    if changed {
-        state
-            .runtime
-            .events
-            .publish(DomainEvent::WatchlistUpdated {
-                user_id: principal.user_id,
-            });
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -148,13 +128,17 @@ pub(super) async fn unlink_account_plex(
     get,
     path = "/account/mdblist",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Current user MDBList watchlist link status", body = MdbListAccountLinkStatusResponse))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "Current user MDBList watchlist link status", body = MdbListAccountLinkStatusResponse),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn get_account_mdblist_status(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
     let status = state
         .runtime
         .watchlist
@@ -168,17 +152,19 @@ pub(super) async fn get_account_mdblist_status(
     path = "/account/mdblist",
     tag = "Account",
     request_body = UpdateAccountMdbListBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "MDBList account linked or updated", body = MdbListAccountLinkStatusResponse),
-        (status = 400, description = "Invalid API key or request", body = ErrorEnvelope)
+        (status = 400, description = "Invalid API key or request", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn put_account_mdblist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<UpdateAccountMdbListBody>,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
+    require_watchlist_write_access(&principal)?;
     let status = if let Some(key) = body
         .api_key
         .as_ref()
@@ -208,13 +194,17 @@ pub(super) async fn put_account_mdblist(
     delete,
     path = "/account/mdblist",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 204, description = "MDBList account unlinked and synced watchlist cleared"))
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "MDBList account unlinked and synced watchlist cleared"),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
+    )
 )]
 pub(super) async fn unlink_account_mdblist(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<StatusCode, ApiError> {
+    require_watchlist_write_access(&principal)?;
     state
         .runtime
         .watchlist
@@ -227,16 +217,18 @@ pub(super) async fn unlink_account_mdblist(
     post,
     path = "/account/mdblist/sync",
     tag = "Account",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 202, description = "Personal MDBList watchlist sync job queued", body = AsyncJobAcceptedResponse),
-        (status = 400, description = "MDBList account not linked", body = ErrorEnvelope)
+        (status = 400, description = "MDBList account not linked", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive session and watchlist/request permission", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn trigger_account_mdblist_sync(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
+    require_watchlist_write_access(&principal)?;
     let link = state
         .runtime
         .watchlist

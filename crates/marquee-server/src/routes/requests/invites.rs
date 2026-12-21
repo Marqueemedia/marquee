@@ -18,14 +18,14 @@ use marquee_domain::UserInviteId;
 use super::dto::{CreateInviteBody, UserInviteResponse};
 use super::{MAX_POLICY_GRANTS_INPUT, require_request_policy_access};
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
     get,
     path = "/invites",
     tag = "Invites",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "List of shareable user invites", body = [UserInviteResponse]),
         (status = 403, description = "Forbidden", body = ErrorEnvelope)
@@ -33,7 +33,7 @@ use crate::proxy::RequestContext;
 )]
 pub(super) async fn list_invites(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<Vec<UserInviteResponse>>, ApiError> {
     require_request_policy_access(&principal)?;
     let invites = state.runtime.invites.list_invites(&principal).await?;
@@ -45,7 +45,7 @@ pub(super) async fn list_invites(
     path = "/invites",
     tag = "Invites",
     request_body = CreateInviteBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 201, description = "Shareable user invite created", body = UserInviteResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -55,7 +55,7 @@ pub(super) async fn list_invites(
 pub(super) async fn create_invite(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<CreateInviteBody>,
 ) -> Result<(StatusCode, Json<UserInviteResponse>), ApiError> {
     require_request_policy_access(&principal)?;
@@ -96,7 +96,7 @@ pub(super) async fn create_invite(
     path = "/invites/{id}",
     tag = "Invites",
     params(("id" = UserInviteId, Path, description = "Invite ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 204, description = "Invite revoked"),
         (status = 403, description = "Forbidden", body = ErrorEnvelope),
@@ -106,7 +106,7 @@ pub(super) async fn create_invite(
 pub(super) async fn revoke_invite(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     require_request_policy_access(&principal)?;

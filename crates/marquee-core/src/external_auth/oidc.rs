@@ -1,7 +1,18 @@
+//! OpenID Connect (OIDC) Authorization Code + PKCE login, discovery, and JWKS signature verification.
+//!
+//! Owns `oidc_start`, `oidc_callback`, `test_oidc_discovery`, and asymmetric JWS `id_token`
+//! validation (with same-`kid` rotation retry, `azp` verification, `email_verified` gating,
+//! and issuer-scoped identity resolution).
+//! Does *not* own user/role storage (`external_auth::identity`) or HTTP cookie wiring (`marquee-server`).
+//! Invariants: binds pending OIDC state to the active configured issuer + `client_id`; blocks
+//! cloud-metadata SSRF, HTTP downgrades under HTTPS issuers, embedded credentials in discovered
+//! endpoints, HMAC JWS algorithms, and JWKs lacking `"verify"` key_ops.
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
-    jwk::{Jwk, JwkSet, KeyAlgorithm, PublicKeyUse},
+    errors::ErrorKind as JwtErrorKind,
+    jwk::{Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,7 +29,10 @@ use crate::crypto::generate_opaque_token;
 use crate::error::CoreError;
 
 use super::identity::{IdentityResolutionInput, extract_claim_groups, resolve_mapped_roles};
-use super::{ExternalAuthService, OidcDiscoveryTestResult, OidcStartResponse, non_empty_trimmed};
+use super::{
+    ExternalAuthService, OidcDiscoveryTestResult, OidcStartResponse, non_empty_trimmed,
+    normalize_provider_issuer,
+};
 
 #[derive(Clone)]
 pub(super) struct PendingOidcState {
@@ -71,6 +85,8 @@ struct OidcClaims {
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
+    email_verified: Option<bool>,
+    #[serde(default)]
     nonce: Option<String>,
     #[serde(flatten)]
     extra: serde_json::Map<String, Value>,
@@ -122,6 +138,16 @@ fn validate_discovered_endpoint(
         .map_err(|e| CoreError::External(format!("Invalid OIDC {field}: {e}")))?;
     let parsed = Url::parse(trimmed)
         .map_err(|e| CoreError::External(format!("Invalid OIDC {field}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::External(format!(
+            "OIDC {field} must use http:// or https://"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::External(format!(
+            "OIDC {field} must not contain embedded credentials"
+        )));
+    }
     if require_https && !parsed.scheme().eq_ignore_ascii_case("https") {
         return Err(CoreError::External(format!(
             "OIDC {field} must use https:// when issuer_url uses https://"
@@ -201,7 +227,9 @@ impl ExternalAuthService {
             .get(&discovery_url)
             .send()
             .await
-            .map_err(|e| CoreError::External(format!("OIDC discovery failed: {}", e.without_url())))?;
+            .map_err(|e| {
+                CoreError::External(format!("OIDC discovery failed: {}", e.without_url()))
+            })?;
         if !res.status().is_success() {
             return Err(CoreError::External(format!(
                 "OIDC discovery returned HTTP {}",
@@ -286,6 +314,16 @@ impl ExternalAuthService {
         code: &str,
         audit: AuditContext,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        self.oidc_callback_with_prev(state, code, audit, None).await
+    }
+
+    pub async fn oidc_callback_with_prev(
+        &self,
+        state: &str,
+        code: &str,
+        audit: AuditContext,
+        previous_session_token: Option<&str>,
+    ) -> Result<(AuthPrincipal, String), CoreError> {
         let Some(pending) = self.oidc_states.remove(state).await else {
             self.record_login_failure("oidc", None, &audit, "invalid_or_expired_state")
                 .await;
@@ -300,6 +338,21 @@ impl ExternalAuthService {
                 "OIDC authentication is disabled".into(),
             ));
         }
+
+        // Reject stale in-flight OIDC flows if the configured issuer, client_id, or TLS mode changed (FED-06).
+        let configured_issuer_norm = normalize_provider_issuer(&cfg.oidc.issuer_url);
+        let pending_issuer_norm = normalize_provider_issuer(&pending.expected_issuer);
+        if configured_issuer_norm != pending_issuer_norm
+            || cfg.oidc.client_id.trim() != pending.client_id
+            || cfg.oidc.allow_insecure_tls != pending.allow_insecure_tls
+        {
+            self.record_login_failure("oidc", None, &audit, "oidc_config_changed")
+                .await;
+            return Err(CoreError::Unauthorized(
+                "OIDC configuration changed during login; please try again".into(),
+            ));
+        }
+
         let secrets = self.settings.get_auth_secrets().await?;
 
         reject_cloud_metadata_url(&pending.token_endpoint)
@@ -344,7 +397,7 @@ impl ExternalAuthService {
             .map_err(|e| CoreError::External(format!("Invalid OIDC token response: {e}")))?;
 
         // Per OpenID Connect Core 1.0 §3.1.3.3, an id_token is required in the Authorization Code
-        // flow and must be cryptographically verified (JWKS signature, iss, aud, exp, nbf, nonce).
+        // flow and must be cryptographically verified (JWKS signature, iss, aud, azp, exp, nbf, nonce).
         let Some(id_tok) = non_empty_trimmed(token.id_token.as_deref()) else {
             self.record_login_failure("oidc", None, &audit, "missing_id_token")
                 .await;
@@ -388,7 +441,10 @@ impl ExternalAuthService {
                 .send()
                 .await
                 .map_err(|e| {
-                    CoreError::External(format!("OIDC userinfo request failed: {}", e.without_url()))
+                    CoreError::External(format!(
+                        "OIDC userinfo request failed: {}",
+                        e.without_url()
+                    ))
                 })?;
             if !ui_res.status().is_success() {
                 self.record_login_failure("oidc", None, &audit, "userinfo_rejected")
@@ -416,6 +472,11 @@ impl ExternalAuthService {
             }
             if non_empty_trimmed(ui_claims.email.as_deref()).is_none() {
                 ui_claims.email = id_claims.email;
+                if ui_claims.email_verified.is_none() {
+                    ui_claims.email_verified = id_claims.email_verified;
+                }
+            } else if ui_claims.email_verified.is_none() && ui_claims.email == id_claims.email {
+                ui_claims.email_verified = id_claims.email_verified;
             }
             for (k, v) in id_claims.extra {
                 match ui_claims.extra.get(&k) {
@@ -431,10 +492,16 @@ impl ExternalAuthService {
         };
 
         let subject = claims.sub.trim();
-        let email = non_empty_trimmed(claims.email.as_deref());
+        let raw_email = non_empty_trimmed(claims.email.as_deref());
+        // Only persist OIDC email onto `users.email` when verified by the IdP (FED-06).
+        let verified_email = if claims.email_verified == Some(true) {
+            raw_email
+        } else {
+            None
+        };
         let username = non_empty_trimmed(claims.preferred_username.as_deref())
             .or_else(|| non_empty_trimmed(claims.name.as_deref()))
-            .or_else(|| email.and_then(|e| non_empty_trimmed(e.split('@').next())))
+            .or_else(|| raw_email.and_then(|e| non_empty_trimmed(e.split('@').next())))
             .map(str::to_string)
             .unwrap_or_else(|| format!("oidc_{}", subject.chars().take(12).collect::<String>()));
 
@@ -445,9 +512,10 @@ impl ExternalAuthService {
         let user_id = self
             .resolve_or_provision_identity(IdentityResolutionInput {
                 provider: "oidc",
+                provider_issuer: &pending_issuer_norm,
                 subject,
                 username_hint: &username,
-                email,
+                email: verified_email,
                 auto_provision: cfg.oidc.auto_provision,
                 roles: resolved_roles,
                 audit: &audit,
@@ -455,12 +523,14 @@ impl ExternalAuthService {
             .await?;
 
         self.auth
-            .issue_session_for_user(
+            .issue_session_for_user_with_options(
                 user_id,
                 "oidc",
+                Some(subject.to_string()),
                 audit.ip_address,
                 audit.user_agent,
                 Some(cfg.session_lifetime_days),
+                previous_session_token,
             )
             .await
     }
@@ -494,7 +564,9 @@ impl ExternalAuthService {
             .get(jwks_uri)
             .send()
             .await
-            .map_err(|e| CoreError::External(format!("OIDC JWKS fetch failed: {}", e.without_url())))?;
+            .map_err(|e| {
+                CoreError::External(format!("OIDC JWKS fetch failed: {}", e.without_url()))
+            })?;
         if !res.status().is_success() {
             return Err(CoreError::External(format!(
                 "OIDC JWKS endpoint returned HTTP {}",
@@ -529,20 +601,19 @@ impl ExternalAuthService {
             )));
         }
 
+        let mut refreshed = false;
         let mut jwks = self.fetch_jwks(client, jwks_uri, false).await?;
         let jwk = match find_matching_jwk(&jwks, header.kid.as_deref(), header.alg) {
             Some(k) => k,
             None => {
                 // Key rotation: force a single JWKS refresh and retry lookup.
+                refreshed = true;
                 jwks = self.fetch_jwks(client, jwks_uri, true).await?;
                 find_matching_jwk(&jwks, header.kid.as_deref(), header.alg).ok_or_else(|| {
                     CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
                 })?
             }
         };
-
-        let decoding_key = DecodingKey::from_jwk(jwk)
-            .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC JWK: {e}")))?;
 
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[expected_issuer]);
@@ -551,8 +622,30 @@ impl ExternalAuthService {
         validation.validate_nbf = true;
         validation.set_required_spec_claims(&["sub", "exp", "iss", "aud"]);
 
-        let token_data = decode::<OidcClaims>(id_token, &decoding_key, &validation)
-            .map_err(|e| CoreError::Unauthorized(format!("OIDC id_token verification failed: {e}")))?;
+        let decoding_key = DecodingKey::from_jwk(jwk)
+            .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC JWK: {e}")))?;
+
+        let token_data = match decode::<OidcClaims>(id_token, &decoding_key, &validation) {
+            Ok(data) => data,
+            Err(err) if !refreshed && matches!(err.kind(), JwtErrorKind::InvalidSignature) => {
+                // Same-kid key rotation: force a single JWKS refresh and re-verify once (FED-06).
+                let fresh_jwks = self.fetch_jwks(client, jwks_uri, true).await?;
+                let fresh_jwk = find_matching_jwk(&fresh_jwks, header.kid.as_deref(), header.alg)
+                    .ok_or_else(|| {
+                        CoreError::Unauthorized("No matching OIDC signing key found in JWKS".into())
+                    })?;
+                let fresh_key = DecodingKey::from_jwk(fresh_jwk)
+                    .map_err(|e| CoreError::Unauthorized(format!("Invalid OIDC JWK: {e}")))?;
+                decode::<OidcClaims>(id_token, &fresh_key, &validation).map_err(|e| {
+                    CoreError::Unauthorized(format!("OIDC id_token verification failed: {e}"))
+                })?
+            }
+            Err(err) => {
+                return Err(CoreError::Unauthorized(format!(
+                    "OIDC id_token verification failed: {err}"
+                )));
+            }
+        };
 
         if token_data.claims.sub.trim().is_empty() {
             return Err(CoreError::Unauthorized(
@@ -562,15 +655,20 @@ impl ExternalAuthService {
         if token_data.claims.nonce.as_deref() != Some(expected_nonce) {
             return Err(CoreError::Unauthorized("OIDC nonce mismatch".into()));
         }
-        // OIDC Core §3.1.3.7 rules 4-5: if `aud` contains multiple audiences, `azp` must match client_id.
+        // OIDC Core §3.1.3.7 rules 4-5:
+        // - If `azp` is present at all (single or multi-audience), it must match client_id.
+        // - If `aud` contains multiple audiences, `azp` MUST be present and match client_id.
+        let azp_claim = token_data.claims.extra.get("azp");
+        if let Some(azp_val) = azp_claim
+            && azp_val.as_str() != Some(expected_audience)
+        {
+            return Err(CoreError::Unauthorized(
+                "OIDC id_token azp claim does not match client_id".into(),
+            ));
+        }
         if let Some(Value::Array(auds)) = token_data.claims.extra.get("aud")
             && auds.len() > 1
-            && token_data
-                .claims
-                .extra
-                .get("azp")
-                .and_then(Value::as_str)
-                != Some(expected_audience)
+            && azp_claim.and_then(Value::as_str) != Some(expected_audience)
         {
             return Err(CoreError::Unauthorized(
                 "OIDC id_token azp claim does not match client_id for multi-audience token".into(),
@@ -616,11 +714,15 @@ fn is_compatible_signing_jwk(jwk: &Jwk, header_alg: Algorithm) -> bool {
         jwk.common.public_key_use,
         None | Some(PublicKeyUse::Signature)
     );
+    let ops_ok = match jwk.common.key_operations.as_ref() {
+        Some(ops) => ops.contains(&KeyOperations::Verify),
+        None => true,
+    };
     let alg_ok = match jwk.common.key_algorithm {
         Some(ka) => jwk_alg_matches(ka, header_alg),
         None => true,
     };
-    use_ok && alg_ok
+    use_ok && ops_ok && alg_ok
 }
 
 fn find_matching_jwk<'a>(
@@ -686,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn find_matching_jwk_filters_encryption_keys_and_alg_mismatches() {
+    fn find_matching_jwk_filters_encryption_keys_key_ops_and_alg_mismatches() {
         let jwks: JwkSet = serde_json::from_value(json!({
             "keys": [
                 {
@@ -699,26 +801,31 @@ mod tests {
                 {
                     "kty": "OKP",
                     "crv": "Ed25519",
+                    "kid": "encrypt-ops",
+                    "key_ops": ["encrypt"],
+                    "x": "_CaMrINlCa2FlXb3g7oek3YmLnIiNYH1aDogF6Oakck"
+                },
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
                     "kid": "sig-ed",
                     "use": "sig",
                     "alg": "EdDSA",
+                    "key_ops": ["verify"],
                     "x": "_CaMrINlCa2FlXb3g7oek3YmLnIiNYH1aDogF6Oakck"
                 }
             ]
         }))
         .unwrap();
 
-        // Rejects encryption key even when requested by kid.
         assert!(find_matching_jwk(&jwks, Some("enc-key"), Algorithm::EdDSA).is_none());
-        // Rejects alg mismatch.
+        assert!(find_matching_jwk(&jwks, Some("encrypt-ops"), Algorithm::EdDSA).is_none());
         assert!(find_matching_jwk(&jwks, Some("sig-ed"), Algorithm::RS256).is_none());
-        // Matches signing key by kid.
         assert_eq!(
             find_matching_jwk(&jwks, Some("sig-ed"), Algorithm::EdDSA)
                 .and_then(|k| k.common.key_id.as_deref()),
             Some("sig-ed")
         );
-        // Unambiguous single signing key works without kid even when an `enc` key exists.
         assert_eq!(
             find_matching_jwk(&jwks, None, Algorithm::EdDSA)
                 .and_then(|k| k.common.key_id.as_deref()),
@@ -735,16 +842,27 @@ mod tests {
     }
 
     #[test]
-    fn discovery_validation_enforces_https_and_blocks_metadata_while_allowing_cross_host_idps() {
-        // Cross-host HTTPS provider (e.g. Google) succeeds.
+    fn discovery_validation_enforces_https_blocks_metadata_and_embedded_creds() {
         let google = OidcDiscoveryDoc {
             issuer: Some("https://accounts.google.com".to_string()),
             authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
-            userinfo_endpoint: Some("https://openidconnect.googleapis.com/v1/userinfo".to_string()),
+            userinfo_endpoint: Some(
+                "https://openidconnect.googleapis.com/v1/userinfo".to_string(),
+            ),
             jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
         };
         assert!(validate_oidc_discovery_doc("https://accounts.google.com", google).is_ok());
+
+        // Embedded credentials in any discovered endpoint are rejected (FED-06).
+        let embedded_cred = OidcDiscoveryDoc {
+            issuer: Some("https://idp.example.com".to_string()),
+            authorization_endpoint: "https://idp.example.com/auth".to_string(),
+            token_endpoint: "https://user:pass@idp.example.com/token".to_string(),
+            userinfo_endpoint: None,
+            jwks_uri: Some("https://idp.example.com/jwks".to_string()),
+        };
+        assert!(validate_oidc_discovery_doc("https://idp.example.com", embedded_cred).is_err());
 
         // Cloud metadata authorization_endpoint is rejected even under http:// issuer.
         let meta_auth = OidcDiscoveryDoc {

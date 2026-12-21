@@ -1,25 +1,29 @@
 //! External user provisioning and access-grant management (Plex/Jellyfin bulk import & grants).
 //!
 //! Owns creating or linking Marquee accounts for discovered external media server users and
-//! applying initial roles, request profile grants, and quotas. Does *not* own Plex OAuth PIN
-//! login (`external_auth::plex`) or server friend discovery (`external_auth::discovery`).
-//! Invariants: enforces RBAC anti-escalation and never overwrites an existing identity's tokens
-//! across users without explicit unlinking.
+//! revoking provider grants. Does *not* own Plex OAuth PIN login (`external_auth::plex`) or
+//! server friend discovery (`external_auth::discovery`).
+//! Invariants: scopes Jellyfin identities by configured `jellyfin.server_url`; enforces live
+//! effective-Admin anti-escalation; checks usable login methods before removing/reassigning an
+//! Admin's identity; notifies sidecars via `IdentityLifecycleHook` and logs `reassigned_from`.
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Set,
 };
 use serde_json::json;
 
 use marquee_db::entities::{roles, sessions, user_identities, user_roles, users};
 use marquee_domain::UserId;
 
-use crate::auth::{AuditContext, ensure_not_last_admin, load_principal_conn, record_audit_tx};
+use crate::auth::{
+    AuditContext, ensure_not_last_admin, load_auth_login_policy_tx, load_principal_conn,
+    record_audit_tx, user_has_usable_login_tx,
+};
 use crate::error::{CoreError, is_unique_violation};
 use crate::iam::users::{
-    ensure_perms_subset, load_roles_effective_permissions_conn, resolve_actor_permissions_tx,
+    ensure_perms_subset, load_roles_effective_permissions_conn, principal_is_system_admin,
+    resolve_actor_context_tx,
 };
 
 use super::identity::{
@@ -28,6 +32,7 @@ use super::identity::{
 };
 use super::{
     ExternalAuthService, ExternalLinkedUserView, GrantExternalUserInput, non_empty_trimmed,
+    normalize_provider_issuer,
 };
 
 fn normalize_external_provider(raw: &str) -> Result<&'static str, CoreError> {
@@ -41,27 +46,39 @@ fn normalize_external_provider(raw: &str) -> Result<&'static str, CoreError> {
     }
 }
 
-/// Ensures removing or reassigning an external identity does not lock out the last active Admin
-/// (when that Admin has no local password and this is their only external identity).
+/// Ensures removing or reassigning an external identity does not lock out the last active usable
+/// Admin (filtering out non-login rows such as `mdblist` and honoring `local_auth_enabled`, FED-01).
 async fn ensure_not_last_admin_if_sole_identity_tx(
     tx: &DatabaseTransaction,
     user: &users::Model,
+    removing_identity_id: i64,
 ) -> Result<(), CoreError> {
-    if user.password_hash.is_none() {
-        let ident_count = user_identities::Entity::find()
-            .filter(user_identities::Column::UserId.eq(&user.id))
-            .count(tx)
-            .await?;
-        if ident_count <= 1
-            && let Ok(parsed_uid) = user.id.parse::<UserId>()
-        {
-            ensure_not_last_admin(tx, parsed_uid).await?;
-        }
+    let policy = load_auth_login_policy_tx(tx).await?;
+    let still_has_login =
+        user_has_usable_login_tx(tx, user, &policy, Some(removing_identity_id)).await?;
+    if !still_has_login && let Ok(parsed_uid) = user.id.parse::<UserId>() {
+        ensure_not_last_admin(tx, parsed_uid).await?;
     }
     Ok(())
 }
 
 impl ExternalAuthService {
+    async fn resolve_grant_provider_issuer(&self, provider: &str) -> Result<String, CoreError> {
+        if provider == "jellyfin" {
+            let cfg = self.settings.get_auth().await?.settings;
+            let norm = normalize_provider_issuer(&cfg.jellyfin.server_url);
+            if norm.is_empty() {
+                return Err(CoreError::validation(
+                    "Configure and save Jellyfin / Emby Server URL in Auth Settings before granting Jellyfin user access",
+                    Some("server_url"),
+                ));
+            }
+            Ok(norm)
+        } else {
+            Ok(String::new())
+        }
+    }
+
     pub async fn grant_external_user_access(
         &self,
         raw_provider: &str,
@@ -70,6 +87,7 @@ impl ExternalAuthService {
         audit: AuditContext,
     ) -> Result<ExternalLinkedUserView, CoreError> {
         let provider = normalize_external_provider(raw_provider)?;
+        let provider_issuer = self.resolve_grant_provider_issuer(provider).await?;
         let external_id = validate_subject(&input.external_id, "external_id")?;
         let external_username = input.external_username.trim().to_string();
         let external_email =
@@ -78,10 +96,12 @@ impl ExternalAuthService {
         let now = Utc::now().fixed_offset();
         let actor_str = actor_id.map(|u| u.to_string());
         let meta_json = build_identity_metadata_json(&external_username, external_email.as_deref());
+        let hooks = self.identity_hooks.clone();
 
         let (user_id, username, email, role_names, ident_created_at, reassigned_from) = self
             .db
             .write_tx(|tx| {
+                let provider_issuer = provider_issuer.clone();
                 let external_id = external_id.clone();
                 let external_username = external_username.clone();
                 let external_email = external_email.clone();
@@ -90,12 +110,23 @@ impl ExternalAuthService {
                 let role_opt = input.role.clone();
                 let meta_json = meta_json.clone();
                 let actor_str = actor_str.clone();
+                let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let actor_perms = resolve_actor_permissions_tx(tx, actor_id, None).await?;
+                    let actor = resolve_actor_context_tx(tx, actor_id, None).await?;
+                    if let Some(ref actor_ctx) = actor
+                        && (!actor_ctx.permissions.contains("system.settings")
+                            || !actor_ctx.permissions.contains("system.users"))
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Granting external user access requires 'system.settings' and 'system.users'"
+                                .into(),
+                        ));
+                    }
 
                     let existing_ident = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
+                        .filter(user_identities::Column::ProviderIssuer.eq(&provider_issuer))
                         .filter(user_identities::Column::ProviderSubject.eq(&external_id))
                         .one(tx)
                         .await?;
@@ -117,11 +148,19 @@ impl ExternalAuthService {
                                 Some("marquee_user_id"),
                             ));
                         }
-                        if let Some(ref actor_p) = actor_perms {
-                            let target_perms = load_principal_conn(tx, &user).await?.permissions;
+                        if let Some(ref actor_ctx) = actor {
+                            let target_principal = load_principal_conn(tx, &user).await?;
+                            if principal_is_system_admin(&target_principal)
+                                && !actor_ctx.is_effective_admin
+                            {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can link an external identity to a system Admin user"
+                                        .into(),
+                                ));
+                            }
                             ensure_perms_subset(
-                                actor_p,
-                                &target_perms,
+                                &actor_ctx.permissions,
+                                &target_principal.permissions,
                                 "Cannot link an external identity to a user with permissions you do not hold",
                             )?;
                         }
@@ -143,11 +182,17 @@ impl ExternalAuthService {
                                     Some("role"),
                                 )
                             })?;
-                        if let Some(ref actor_p) = actor_perms {
+                        if let Some(ref actor_ctx) = actor {
+                            if role_row.is_system && !actor_ctx.is_effective_admin {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can create an external user with a system role"
+                                        .into(),
+                                ));
+                            }
                             let role_perms =
                                 load_roles_effective_permissions_conn(tx, &[role_row.id]).await?;
                             ensure_perms_subset(
-                                actor_p,
+                                &actor_ctx.permissions,
                                 &role_perms,
                                 "Cannot create an external user with a role holding permissions you do not hold",
                             )?;
@@ -196,25 +241,48 @@ impl ExternalAuthService {
                     let ident_created_at = if let Some(existing_ident) = existing_ident {
                         let is_reassignment = existing_ident.user_id != target_user.id;
                         if is_reassignment {
-                            if let Some(prev_user) = users::Entity::find_by_id(&existing_ident.user_id)
-                                .one(tx)
-                                .await?
+                            if let Some(prev_user) =
+                                users::Entity::find_by_id(&existing_ident.user_id)
+                                    .one(tx)
+                                    .await?
                             {
-                                if let Some(ref actor_p) = actor_perms {
-                                    let prev_perms =
-                                        load_principal_conn(tx, &prev_user).await?.permissions;
+                                if let Some(ref actor_ctx) = actor {
+                                    let prev_principal =
+                                        load_principal_conn(tx, &prev_user).await?;
+                                    if principal_is_system_admin(&prev_principal)
+                                        && !actor_ctx.is_effective_admin
+                                    {
+                                        return Err(CoreError::Forbidden(
+                                            "Only Admins can reassign an external identity from a system Admin user"
+                                                .into(),
+                                        ));
+                                    }
                                     ensure_perms_subset(
-                                        actor_p,
-                                        &prev_perms,
+                                        &actor_ctx.permissions,
+                                        &prev_principal.permissions,
                                         "Cannot reassign an external identity from a user with permissions you do not hold",
                                     )?;
                                 }
-                                ensure_not_last_admin_if_sole_identity_tx(tx, &prev_user).await?;
+                                ensure_not_last_admin_if_sole_identity_tx(
+                                    tx,
+                                    &prev_user,
+                                    existing_ident.id,
+                                )
+                                .await?;
                             }
                             sessions::Entity::delete_many()
                                 .filter(sessions::Column::UserId.eq(&existing_ident.user_id))
                                 .exec(tx)
                                 .await?;
+                            if let (Ok(from_uid), Ok(to_uid)) = (
+                                existing_ident.user_id.parse::<UserId>(),
+                                target_user.id.parse::<UserId>(),
+                            ) {
+                                for hook in &hooks {
+                                    hook.on_identity_reassigned_tx(tx, from_uid, to_uid, provider)
+                                        .await?;
+                                }
+                            }
                             reassigned_from = Some(existing_ident.user_id.clone());
                         }
                         let orig_created_at = existing_ident.created_at;
@@ -228,12 +296,21 @@ impl ExternalAuthService {
                             active.token_updated_at = Set(None);
                         }
                         active.updated_at = Set(now);
-                        active.update(tx).await?;
+                        active.update(tx).await.map_err(|e| {
+                            if is_unique_violation(&e) {
+                                CoreError::Conflict(format!(
+                                    "Target user already has a linked {provider} identity"
+                                ))
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
                         orig_created_at
                     } else {
                         user_identities::ActiveModel {
                             user_id: Set(target_user.id.clone()),
                             provider: Set(provider.to_string()),
+                            provider_issuer: Set(provider_issuer.clone()),
                             provider_subject: Set(external_id.clone()),
                             metadata_json: Set(meta_json),
                             created_at: Set(now),
@@ -241,7 +318,16 @@ impl ExternalAuthService {
                             ..Default::default()
                         }
                         .insert(tx)
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            if is_unique_violation(&e) {
+                                CoreError::Conflict(format!(
+                                    "Target user already has a linked {provider} identity"
+                                ))
+                            } else {
+                                CoreError::from(e)
+                            }
+                        })?;
                         now
                     };
 
@@ -275,6 +361,7 @@ impl ExternalAuthService {
                             "external_id": external_id,
                             "mode": mode,
                             "target_user_id": target_user.id,
+                            "reassigned_from": reassigned_from,
                         })),
                     )
                     .await?;
@@ -295,6 +382,9 @@ impl ExternalAuthService {
             && let Ok(prev_uid) = prev_uid_str.parse::<UserId>()
         {
             self.auth.sessions().invalidate_user(prev_uid).await;
+            for hook in &self.identity_hooks {
+                hook.after_identity_changed(&[prev_uid], provider).await;
+            }
         }
 
         Ok(ExternalLinkedUserView {
@@ -318,18 +408,32 @@ impl ExternalAuthService {
         audit: AuditContext,
     ) -> Result<(), CoreError> {
         let provider = normalize_external_provider(raw_provider)?;
+        let provider_issuer = self.resolve_grant_provider_issuer(provider).await?;
         let subject = validate_subject(external_id, "external_id")?;
         let actor_str = actor_id.map(|u| u.to_string());
+        let hooks = self.identity_hooks.clone();
         let revoked_uid = self
             .db
             .write_tx(|tx| {
+                let provider_issuer = provider_issuer.clone();
                 let subject = subject.clone();
                 let actor_str = actor_str.clone();
+                let hooks = hooks.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let actor_perms = resolve_actor_permissions_tx(tx, actor_id, None).await?;
+                    let actor = resolve_actor_context_tx(tx, actor_id, None).await?;
+                    if let Some(ref actor_ctx) = actor
+                        && (!actor_ctx.permissions.contains("system.settings")
+                            || !actor_ctx.permissions.contains("system.users"))
+                    {
+                        return Err(CoreError::Forbidden(
+                            "Revoking external user access requires 'system.settings' and 'system.users'"
+                                .into(),
+                        ));
+                    }
                     let Some(existing) = user_identities::Entity::find()
                         .filter(user_identities::Column::Provider.eq(provider))
+                        .filter(user_identities::Column::ProviderIssuer.eq(&provider_issuer))
                         .filter(user_identities::Column::ProviderSubject.eq(&subject))
                         .one(tx)
                         .await?
@@ -340,16 +444,24 @@ impl ExternalAuthService {
                     };
                     let uid = existing.user_id.clone();
                     if let Some(target_user) = users::Entity::find_by_id(&uid).one(tx).await? {
-                        if let Some(ref actor_p) = actor_perms {
-                            let target_perms =
-                                load_principal_conn(tx, &target_user).await?.permissions;
+                        if let Some(ref actor_ctx) = actor {
+                            let target_principal = load_principal_conn(tx, &target_user).await?;
+                            if principal_is_system_admin(&target_principal)
+                                && !actor_ctx.is_effective_admin
+                            {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can revoke an external identity for a system Admin user"
+                                        .into(),
+                                ));
+                            }
                             ensure_perms_subset(
-                                actor_p,
-                                &target_perms,
+                                &actor_ctx.permissions,
+                                &target_principal.permissions,
                                 "Cannot revoke an external identity for a user with permissions you do not hold",
                             )?;
                         }
-                        ensure_not_last_admin_if_sole_identity_tx(tx, &target_user).await?;
+                        ensure_not_last_admin_if_sole_identity_tx(tx, &target_user, existing.id)
+                            .await?;
                     }
                     user_identities::Entity::delete_by_id(existing.id)
                         .exec(tx)
@@ -358,6 +470,12 @@ impl ExternalAuthService {
                         .filter(sessions::Column::UserId.eq(&uid))
                         .exec(tx)
                         .await?;
+                    if let Ok(parsed_uid) = uid.parse::<UserId>() {
+                        for hook in &hooks {
+                            hook.on_identity_unlinked_tx(tx, parsed_uid, provider)
+                                .await?;
+                        }
+                    }
                     record_audit_tx(
                         tx,
                         actor_str.as_deref(),
@@ -379,6 +497,9 @@ impl ExternalAuthService {
 
         if let Ok(parsed_uid) = revoked_uid.parse::<UserId>() {
             self.auth.sessions().invalidate_user(parsed_uid).await;
+            for hook in &self.identity_hooks {
+                hook.after_identity_changed(&[parsed_uid], provider).await;
+            }
         }
         Ok(())
     }

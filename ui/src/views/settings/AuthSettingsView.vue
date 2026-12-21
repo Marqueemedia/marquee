@@ -2,7 +2,8 @@
 /**
  * Authentication & External Auth settings view (Local, OIDC, Plex, Jellyfin, Forward-Auth).
  * Delegates form state, dirty tracking, and rollback-safe saves to `useAuthSettings`.
- * Requires `settings.write` to mutate authentication provider configurations.
+ * Requires `system.settings` and `system.users` (interactive session) to mutate authentication
+ * provider configurations.
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { onBeforeRouteLeave } from 'vue-router';
@@ -27,6 +28,7 @@ const {
   loading,
   saving,
   error,
+  modalSaveError,
   feedback,
   hasOidcSecret,
   trustedProxiesConfigured,
@@ -143,13 +145,14 @@ onMounted(() => void load());
 
     <div v-if="loading" class="py-12 text-center text-xs font-mono text-muted">Loading auth settings…</div>
 
-    <form v-else class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="save">
+    <form v-else class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="() => save()">
       <div class="p-4 sm:p-5 space-y-5">
         <LocalAuthTab
           v-if="activeTab === 'local'"
           v-model:confirm-disable-local="confirmDisableLocal"
           :form="form"
           :any-external-enabled="anyExternalEnabled"
+          :can-manage-users="canManageUsers"
           @select-tab="activeTab = $event"
         />
 
@@ -239,6 +242,7 @@ onMounted(() => void load());
       :trusted-proxies-configured="trustedProxiesConfigured"
       :role-options="roleOptions"
       :saving="saving"
+      :save-error="modalSaveError"
       @close="ssoModalOpen = false"
       @save-oidc="handleSaveOidc"
       @save-forward="handleSaveForward"
@@ -254,6 +258,7 @@ onMounted(() => void load());
       :role-options="roleOptions"
       :can-manage-users="canManageUsers"
       :saving="saving"
+      :save-error="modalSaveError"
       :busy-revoke-id="busyRevokeId"
       @close="plexModalOpen = false"
       @save="handleSavePlex"

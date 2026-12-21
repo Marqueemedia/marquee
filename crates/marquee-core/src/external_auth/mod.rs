@@ -1,3 +1,12 @@
+//! External identity federation (OIDC, Plex OAuth PIN, Jellyfin/Emby, Forward-Auth, user grants).
+//!
+//! Owns external provider authentication handshakes, issuer-scoped `user_identities` resolution,
+//! IdP group-to-role synchronization, and admin grant/revoke workflows.
+//! Does *not* own local password/API-key auth (`auth/`), IAM user/role CRUD (`iam/`), or sidecar
+//! watchlist syncing (`watchlist/`); notifies sidecars via `IdentityLifecycleHook`.
+//! Invariants: all external HTTP requests run outside DB write transactions; identities for OIDC
+//! and Jellyfin are scoped by `(provider, provider_issuer, provider_subject)`.
+
 mod discovery;
 mod forward_auth;
 mod grants;
@@ -23,6 +32,7 @@ use marquee_integrations::http::HttpClientFactory;
 use crate::auth::{AuditContext, AuthPrincipal, AuthService, record_audit_tx};
 use crate::crypto::SecretKey;
 use crate::error::CoreError;
+use crate::hooks::IdentityLifecycleHook;
 use crate::settings::SettingsService;
 
 use self::oidc::PendingOidcState;
@@ -156,6 +166,11 @@ pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Canonicalizes an issuer URL or server origin stored in `user_identities.provider_issuer`.
+pub(super) fn normalize_provider_issuer(raw: &str) -> String {
+    crate::auth::normalize_provider_issuer(raw)
+}
+
 #[derive(Clone)]
 pub struct ExternalAuthService {
     db: DbPools,
@@ -169,6 +184,7 @@ pub struct ExternalAuthService {
     plex_link_pins: Cache<i64, PendingPlexLinkPin>,
     instance_client_id_cache: Cache<(), String>,
     plex_api_base: String,
+    identity_hooks: Vec<Arc<dyn IdentityLifecycleHook>>,
 }
 
 impl ExternalAuthService {
@@ -206,13 +222,27 @@ impl ExternalAuthService {
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             plex_api_base: DEFAULT_PLEX_API_BASE.to_string(),
+            identity_hooks: Vec::new(),
         }
+    }
+
+    pub fn with_identity_hook(mut self, hook: Arc<dyn IdentityLifecycleHook>) -> Self {
+        self.identity_hooks.push(hook);
+        self
     }
 
     /// Override the Plex API base URL (intended for integration tests using wiremock).
     pub fn with_plex_api_base(mut self, base_url: impl Into<String>) -> Self {
         self.plex_api_base = base_url.into().trim_end_matches('/').to_string();
         self
+    }
+
+    /// Flushes in-flight OIDC state tokens and cached JWKS keys (invoked when auth settings change).
+    pub async fn clear_oidc_caches(&self) {
+        self.oidc_states.invalidate_all();
+        self.jwks_cache.invalidate_all();
+        self.oidc_states.run_pending_tasks().await;
+        self.jwks_cache.run_pending_tasks().await;
     }
 
     /// Returns a stable, DB-persisted client/device identifier for this Marquee instance

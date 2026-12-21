@@ -156,7 +156,7 @@ struct PlexUserApi {
     thumb: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum PlexDiscoveryPollResponse {
     Pending,
@@ -164,6 +164,19 @@ pub enum PlexDiscoveryPollResponse {
         discovery_token: String,
         servers: Vec<DiscoveredPlexServer>,
     },
+}
+
+impl std::fmt::Debug for PlexDiscoveryPollResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => write!(f, "PlexDiscoveryPollResponse::Pending"),
+            Self::Authenticated { servers, .. } => f
+                .debug_struct("PlexDiscoveryPollResponse::Authenticated")
+                .field("discovery_token", &"[REDACTED]")
+                .field("servers", servers)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -302,6 +315,12 @@ pub async fn poll_discovery_pin(
         return Ok(PlexDiscoveryPollResponse::Pending);
     };
 
+    // Atomically consume the authorized PIN before fetching resources so concurrent polls
+    // cannot mint duplicate discovery sessions (MED-4).
+    if store.pins.remove(&pin_id).await.is_none() {
+        bail!("Plex sign-in PIN has already been consumed or expired");
+    }
+
     let resources_url = format!(
         "{}/api/v2/resources?includeHttps=1&includeRelay=1",
         pending.api_base_url
@@ -323,9 +342,6 @@ pub async fn poll_discovery_pin(
     let resources: Vec<PlexResourceApi> = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
         .await
         .context("Invalid JSON from Plex resources")?;
-
-    // Consume the PIN only after resource discovery succeeds so transient failures can retry.
-    store.pins.invalidate(&pin_id).await;
 
     let mut server_tokens = HashMap::new();
     let mut server_uris = HashMap::new();
@@ -471,7 +487,11 @@ pub async fn discover_owned_machine_id(
 
     let mut fallback: Option<String> = None;
     for r in resources {
-        if !r.provides.split(',').any(|p| p.trim() == "server") {
+        if !r
+            .provides
+            .split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case("server"))
+        {
             continue;
         }
         let mid = r.client_identifier.trim();
@@ -533,6 +553,8 @@ struct PlexHomeUserApi {
     thumb: Option<String>,
     #[serde(default)]
     admin: bool,
+    #[serde(default)]
+    restricted: bool,
 }
 
 /// Fetches the Plex server owner and all shared Plex users who have access to `machine_id`,
@@ -646,6 +668,16 @@ pub async fn fetch_server_users_with_token(
             read_limited_json::<PlexHomeUsersResponse>(home_res, DEFAULT_MAX_RESPONSE_BYTES).await
     {
         for hu in home_data.users {
+            // Skip Managed / restricted Plex Home profiles that lack an independent Plex.tv account
+            // (no username and no email) because they cannot authenticate via Plex OAuth PIN (MED-4).
+            let has_login_handle = hu
+                .username
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || hu.email.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if !hu.admin && (hu.restricted || !has_login_handle) {
+                continue;
+            }
             let plex_id = hu.id.to_string();
             if !seen_ids.insert(plex_id.clone()) {
                 continue;
@@ -737,8 +769,18 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                 let tag = qname.as_ref();
                 if tag.eq_ignore_ascii_case("User") {
                     if let Some(id) = read_attr(e, "id") {
+                        let is_restricted = read_attr(e, "restricted")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                        let raw_username = read_attr(e, "username");
                         let email = read_attr(e, "email");
-                        let username = read_attr(e, "username")
+                        let is_home = read_attr(e, "home").as_deref() == Some("1");
+                        // Managed/restricted Plex Home profiles without a Plex.tv account cannot
+                        // authenticate via Plex OAuth PINs (MED-4).
+                        if is_restricted || (is_home && raw_username.is_none() && email.is_none()) {
+                            current = None;
+                            continue;
+                        }
+                        let username = raw_username
                             .or_else(|| read_attr(e, "title"))
                             .or_else(|| {
                                 email
@@ -746,7 +788,6 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                                     .and_then(|em| em.split('@').next().map(str::to_string))
                             })
                             .unwrap_or_else(|| format!("plex_{id}"));
-                        let is_home = read_attr(e, "home").as_deref() == Some("1");
                         current = Some(PendingUser {
                             plex_id: id,
                             username,
@@ -767,12 +808,17 @@ fn parse_plex_shared_users_xml(xml: &str, target_machine_id: &str) -> Vec<Discov
                 let qname = e.name();
                 let tag = qname.as_ref();
                 if tag.eq_ignore_ascii_case("User") {
-                    if read_attr(e, "home").as_deref() == Some("1")
+                    let is_restricted = read_attr(e, "restricted")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let raw_username = read_attr(e, "username");
+                    let email = read_attr(e, "email");
+                    if !is_restricted
+                        && (raw_username.is_some() || email.is_some())
+                        && read_attr(e, "home").as_deref() == Some("1")
                         && let Some(id) = read_attr(e, "id")
                         && out.len() < 10_000
                     {
-                        let email = read_attr(e, "email");
-                        let username = read_attr(e, "username")
+                        let username = raw_username
                             .or_else(|| read_attr(e, "title"))
                             .or_else(|| {
                                 email
@@ -893,7 +939,8 @@ mod tests {
 </MediaContainer>"#;
         let parsed = parse_plex_shared_users_xml(xml, "machine-abc");
         let ids: Vec<&str> = parsed.iter().map(|u| u.plex_id.as_str()).collect();
-        assert_eq!(ids, vec!["101", "103", "104"]);
-        assert_eq!(parsed[1].username, "Kids Profile");
+        // Managed home profile `103` (no username or email) is excluded (MED-4).
+        assert_eq!(ids, vec!["101", "104"]);
+        assert_eq!(parsed[1].username, "partner");
     }
 }

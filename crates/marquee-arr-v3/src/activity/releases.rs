@@ -60,7 +60,7 @@ pub async fn list_releases(
     ArrPrincipal(principal): ArrPrincipal,
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("queue.view")?;
+    principal.require_permission("library.manage")?;
     let (target_id, is_movie, season, episode) = if let Some(mid) = q.get_i64("movieId") {
         let (detail, _) =
             load_scoped_target_and_item(&runtime, scope, VersionTargetId::new(mid), true, "Movie")

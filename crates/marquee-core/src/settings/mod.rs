@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter,
+    QuerySelect, Set,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +17,10 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use marquee_db::entities::{job_schedules, roles};
+use marquee_db::entities::{
+    job_schedules, roles, user_calendar_tokens, user_roles, users,
+};
+use marquee_domain::{UserId, permissions::ROLE_ADMIN};
 use marquee_integrations::http::{
     HttpClientFactory, is_ssrf_blocked_error, redact_urls_in_text, same_url_origin,
     validate_base_url,
@@ -324,12 +330,22 @@ impl SettingsService {
         &self,
         input: UpdateAuthSettingsInput,
     ) -> Result<AuthSettingsView, CoreError> {
-        self.update_auth_for_actor(input, None).await
+        self.update_auth_for_actor_context(input, None, None).await
     }
 
     pub async fn update_auth_for_actor(
         &self,
+        input: UpdateAuthSettingsInput,
+        actor_permissions: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<AuthSettingsView, CoreError> {
+        self.update_auth_for_actor_context(input, None, actor_permissions)
+            .await
+    }
+
+    pub async fn update_auth_for_actor_context(
+        &self,
         mut input: UpdateAuthSettingsInput,
+        actor_id: Option<UserId>,
         actor_permissions: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<AuthSettingsView, CoreError> {
         if input.settings.session_lifetime_days < 1 || input.settings.session_lifetime_days > 365 {
@@ -505,102 +521,242 @@ impl SettingsService {
                 ));
             }
         }
-        let unique_role_names: Vec<String> = role_checks
+        let owned_role_checks: Vec<(String, String)> = role_checks
             .iter()
-            .map(|(_, name)| (*name).to_string())
+            .map(|(field, name)| ((*field).to_string(), (*name).to_string()))
+            .collect();
+        let unique_role_names: Vec<String> = owned_role_checks
+            .iter()
+            .map(|(_, name)| name.clone())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let found_roles: std::collections::HashMap<String, roles::Model> = roles::Entity::find()
-            .filter(roles::Column::Name.is_in(unique_role_names))
-            .all(self.config.db().read().conn())
-            .await?
-            .into_iter()
-            .map(|r| (r.name.clone(), r))
-            .collect();
-        for (field, role_name) in role_checks {
-            let Some(role_row) = found_roles.get(role_name) else {
-                return Err(CoreError::validation(
-                    format!("Role '{role_name}' does not exist"),
-                    Some(field),
-                ));
-            };
-            if let Some(actor_p) = actor_permissions {
-                let role_perms = crate::iam::users::load_roles_effective_permissions_conn(
-                    self.config.db().read().conn(),
-                    &[role_row.id],
-                )
-                .await?;
-                crate::iam::users::ensure_perms_subset(
-                    actor_p,
-                    &role_perms,
-                    &format!(
-                        "Cannot configure '{field}' with role '{role_name}' holding permissions you do not hold"
-                    ),
-                )?;
-            }
-        }
 
-        let prev_auth = self.get_auth().await?;
-        let mut secrets = self.get_auth_secrets().await?;
-        let has_stored_secret = secrets
-            .oidc_client_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let prev_issuer = {
-            let t = prev_auth.settings.oidc.issuer_url.trim();
-            (!t.is_empty()).then_some(t)
-        };
-        let next_issuer = {
-            let t = input.settings.oidc.issuer_url.trim();
-            (!t.is_empty()).then_some(t)
-        };
-        let mut secret_changed = false;
-        if input.oidc_client_secret.is_none() && has_stored_secret {
-            match (prev_issuer, next_issuer) {
-                (Some(prev), Some(next)) if same_url_origin(prev, next) => {}
-                (None, None) => {}
-                (Some(_), None) => {
-                    // Clearing issuer_url while omitting the secret automatically clears the stored
-                    // secret so a subsequent update setting a new origin can never inherit it.
-                    secrets.oidc_client_secret = None;
-                    secret_changed = true;
-                }
-                (None, Some(_)) | (Some(_), Some(_)) => {
-                    return Err(CoreError::validation(
-                        "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
-                        Some("oidc_client_secret"),
-                    ));
-                }
-            }
-        }
-        if let Some(raw) = input.oidc_client_secret {
-            let trimmed = raw.trim().to_string();
-            secrets.oidc_client_secret = (!trimmed.is_empty()).then_some(trimmed);
-            secret_changed = true;
-        }
+        let next_settings = input.settings;
+        let incoming_secret = input.oidc_client_secret;
+        let actor_perms_cap = actor_permissions.cloned();
+        let config_store = self.config.clone();
+
+        // Execute live actor authorization, role existence/anti-escalation, last-Admin lockout
+        // verification, OIDC secret-origin verification, and settings writes atomically in `write_tx`.
+        let (has_oidc_client_secret, secret_changed) = self
+            .config
+            .db()
+            .write_tx(|tx| {
+                let owned_role_checks = owned_role_checks.clone();
+                let unique_role_names = unique_role_names.clone();
+                let next_settings = next_settings.clone();
+                let incoming_secret = incoming_secret.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
+                let config_store = config_store.clone();
+                Box::pin(async move {
+                    // Serialize concurrent Admin lockout mutations with `ensure_not_last_admin`
+                    // by taking an exclusive row lock on `roles(Admin)` on PostgreSQL first.
+                    let mut admin_role_query =
+                        roles::Entity::find().filter(roles::Column::Name.eq(ROLE_ADMIN));
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        admin_role_query = admin_role_query.lock_exclusive();
+                    }
+                    let admin_role = admin_role_query.one(tx).await?;
+
+                    let live_actor = crate::iam::resolve_actor_context_tx(
+                        tx,
+                        actor_id,
+                        actor_perms_cap.as_ref(),
+                    )
+                    .await?;
+                    if let Some(ref actor) = live_actor {
+                        if !actor.permissions.contains("system.settings") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.settings'".into(),
+                            ));
+                        }
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".into(),
+                            ));
+                        }
+                    }
+
+                    // Prevent total Admin lockout when an interactive admin disables local password login (MED-5).
+                    if !next_settings.local_auth_enabled && actor_id.is_some() {
+                        let next_policy =
+                            crate::auth::AuthLoginPolicySnapshot::from_auth_settings(&next_settings);
+
+                        let auto_provisions_admin = (next_policy.oidc_issuer.is_some()
+                            && next_settings.oidc.auto_provision
+                            && (next_settings.oidc.default_role == ROLE_ADMIN
+                                || next_settings
+                                    .oidc
+                                    .group_role_map
+                                    .values()
+                                    .any(|r| r == ROLE_ADMIN)))
+                            || (next_policy.plex_usable
+                                && next_settings.plex.auto_provision
+                                && next_settings.plex.default_role == ROLE_ADMIN)
+                            || (next_policy.jellyfin_issuer.is_some()
+                                && next_settings.jellyfin.auto_provision
+                                && next_settings.jellyfin.default_role == ROLE_ADMIN)
+                            || (next_policy.forward_auth_enabled
+                                && next_settings.forward_auth.auto_provision
+                                && (next_settings.forward_auth.default_role == ROLE_ADMIN
+                                    || next_settings
+                                        .forward_auth
+                                        .group_role_map
+                                        .values()
+                                        .any(|r| r == ROLE_ADMIN)));
+
+                        let mut has_usable_external_admin = auto_provisions_admin;
+                        if !has_usable_external_admin
+                            && let Some(ref ar) = admin_role
+                        {
+                            let admin_ids: Vec<String> = user_roles::Entity::find()
+                                .filter(user_roles::Column::RoleId.eq(ar.id))
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .map(|ur| ur.user_id)
+                                .collect();
+                            if !admin_ids.is_empty() {
+                                let active_admins = users::Entity::find()
+                                    .filter(users::Column::Id.is_in(admin_ids))
+                                    .filter(users::Column::Disabled.eq(false))
+                                    .all(tx)
+                                    .await?;
+                                for admin_user in &active_admins {
+                                    if crate::auth::user_has_usable_login_tx(
+                                        tx,
+                                        admin_user,
+                                        &next_policy,
+                                        None,
+                                    )
+                                    .await?
+                                    {
+                                        has_usable_external_admin = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !has_usable_external_admin {
+                            return Err(CoreError::validation(
+                                "Cannot disable local authentication until at least one active Admin account has a linked external login identity matching an enabled, configured provider",
+                                Some("local_auth_enabled"),
+                            ));
+                        }
+                    }
+
+                    let found_roles: std::collections::HashMap<String, roles::Model> =
+                        roles::Entity::find()
+                            .filter(roles::Column::Name.is_in(unique_role_names))
+                            .all(tx)
+                            .await?
+                            .into_iter()
+                            .map(|r| (r.name.clone(), r))
+                            .collect();
+
+                    for (field, role_name) in &owned_role_checks {
+                        let Some(role_row) = found_roles.get(role_name) else {
+                            return Err(CoreError::validation(
+                                format!("Role '{role_name}' does not exist"),
+                                Some(field),
+                            ));
+                        };
+                        if let Some(ref actor) = live_actor {
+                            if role_row.is_system && !actor.is_effective_admin {
+                                return Err(CoreError::Forbidden(format!(
+                                    "Only Admins can configure '{field}' to assign system role '{role_name}'"
+                                )));
+                            }
+                            let role_perms = crate::iam::users::load_roles_effective_permissions_conn(
+                                tx,
+                                &[role_row.id],
+                            )
+                            .await?;
+                            crate::iam::users::ensure_perms_subset(
+                                &actor.permissions,
+                                &role_perms,
+                                &format!(
+                                    "Cannot configure '{field}' with role '{role_name}' holding permissions you do not hold"
+                                ),
+                            )?;
+                        }
+                    }
+
+                    let prev_auth: AuthSettings = config_store
+                        .get_json_tx(tx, CONFIG_KEY_AUTH)
+                        .await?
+                        .unwrap_or_default();
+                    let mut secrets: AuthSecrets = config_store
+                        .get_secret_json_tx(tx, CONFIG_KEY_AUTH_SECRETS)
+                        .await?
+                        .unwrap_or_default();
+                    let has_stored_secret = secrets
+                        .oidc_client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let prev_issuer = {
+                        let t = prev_auth.oidc.issuer_url.trim();
+                        (!t.is_empty()).then_some(t)
+                    };
+                    let next_issuer = {
+                        let t = next_settings.oidc.issuer_url.trim();
+                        (!t.is_empty()).then_some(t)
+                    };
+                    let mut secret_changed = false;
+                    if incoming_secret.is_none() && has_stored_secret {
+                        match (prev_issuer, next_issuer) {
+                            (Some(prev), Some(next)) if same_url_origin(prev, next) => {}
+                            (None, None) => {}
+                            (Some(_), None) => {
+                                secrets.oidc_client_secret = None;
+                                secret_changed = true;
+                            }
+                            (None, Some(_)) | (Some(_), Some(_)) => {
+                                return Err(CoreError::validation(
+                                    "Changing oidc.issuer_url origin requires providing a new oidc_client_secret or clearing it explicitly",
+                                    Some("oidc_client_secret"),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(raw) = incoming_secret {
+                        let trimmed = raw.trim().to_string();
+                        secrets.oidc_client_secret = (!trimmed.is_empty()).then_some(trimmed);
+                        secret_changed = true;
+                    }
+
+                    config_store
+                        .upsert_json_tx(tx, CONFIG_KEY_AUTH, &next_settings, SCHEMA_VERSION)
+                        .await?;
+                    if secret_changed {
+                        config_store
+                            .upsert_secret_json_tx(
+                                tx,
+                                CONFIG_KEY_AUTH_SECRETS,
+                                &secrets,
+                                SCHEMA_VERSION,
+                            )
+                            .await?;
+                    }
+                    let has_secret = secrets
+                        .oidc_client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    Ok::<(bool, bool), CoreError>((has_secret, secret_changed))
+                })
+            })
+            .await?;
+
+        self.config.invalidate_key(CONFIG_KEY_AUTH).await;
         if secret_changed {
-            self.config
-                .set_json_and_secret_json(
-                    CONFIG_KEY_AUTH,
-                    &input.settings,
-                    CONFIG_KEY_AUTH_SECRETS,
-                    &secrets,
-                    SCHEMA_VERSION,
-                )
-                .await?;
-        } else {
-            self.config
-                .set_json(CONFIG_KEY_AUTH, &input.settings, SCHEMA_VERSION)
-                .await?;
+            self.config.invalidate_key(CONFIG_KEY_AUTH_SECRETS).await;
         }
 
         Ok(AuthSettingsView {
-            settings: input.settings,
-            has_oidc_client_secret: secrets
-                .oidc_client_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
+            settings: next_settings,
+            has_oidc_client_secret,
         })
     }
 
@@ -808,6 +964,122 @@ impl SettingsService {
             )
             .await?;
         Ok(token)
+    }
+
+    fn user_calendar_token_aad(user_id: UserId) -> Vec<u8> {
+        format!("user_calendar_tokens:{user_id}").into_bytes()
+    }
+
+    /// Reads the authenticated user's personal calendar iCal feed token without writing (`ReadDb`).
+    pub async fn get_user_calendar_feed_token(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<String>, CoreError> {
+        let conn = self.config.db().read().conn();
+        let Some(row) = user_calendar_tokens::Entity::find_by_id(user_id.to_string())
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let aad = Self::user_calendar_token_aad(user_id);
+        let plain = self
+            .config
+            .secret_key()
+            .decrypt_with_aad(&row.token_enc, &aad)
+            .map_err(CoreError::from)?;
+        let trimmed = plain.expose_secret().trim().to_string();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    }
+
+    /// Mints or rotates the authenticated user's personal revocable calendar iCal feed token (`F-09`).
+    pub async fn rotate_user_calendar_feed_token(
+        &self,
+        user_id: UserId,
+    ) -> Result<String, CoreError> {
+        let raw_token = format!("mqc_{}", crate::crypto::generate_opaque_token());
+        let token_hash = crate::crypto::sha256_hex(&raw_token);
+        let aad = Self::user_calendar_token_aad(user_id);
+        let token_enc = self
+            .config
+            .secret_key()
+            .encrypt_with_aad(&raw_token, &aad)
+            .map_err(CoreError::Internal)?;
+        let now = Utc::now().fixed_offset();
+        let uid_str = user_id.to_string();
+
+        self.config
+            .db()
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let token_hash = token_hash.clone();
+                let token_enc = token_enc.clone();
+                Box::pin(async move {
+                    let Some(user) = users::Entity::find_by_id(&uid_str).one(tx).await? else {
+                        return Err(CoreError::NotFound("User not found".to_string()));
+                    };
+                    if user.disabled {
+                        return Err(CoreError::Forbidden("Account is disabled".to_string()));
+                    }
+                    let model = user_calendar_tokens::ActiveModel {
+                        user_id: Set(uid_str),
+                        token_hash: Set(token_hash),
+                        token_enc: Set(token_enc),
+                        created_at: Set(now),
+                        updated_at: Set(now),
+                    };
+                    user_calendar_tokens::Entity::insert(model)
+                        .on_conflict(
+                            sea_orm::sea_query::OnConflict::column(
+                                user_calendar_tokens::Column::UserId,
+                            )
+                            .update_columns([
+                                user_calendar_tokens::Column::TokenHash,
+                                user_calendar_tokens::Column::TokenEnc,
+                                user_calendar_tokens::Column::UpdatedAt,
+                            ])
+                            .to_owned(),
+                        )
+                        .exec_without_returning(tx)
+                        .await?;
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await?;
+
+        Ok(raw_token)
+    }
+
+    /// Verifies a per-user calendar iCal feed token on `ReadDb`, rejecting tokens belonging to
+    /// disabled users or users who no longer hold `calendar.view` (`F-09`).
+    pub async fn verify_user_calendar_feed_token(
+        &self,
+        candidate: &str,
+    ) -> Result<Option<UserId>, CoreError> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let token_hash = crate::crypto::sha256_hex(trimmed);
+        let conn = self.config.db().read().conn();
+        let Some(row) = user_calendar_tokens::Entity::find()
+            .filter(user_calendar_tokens::Column::TokenHash.eq(&token_hash))
+            .one(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(user) = users::Entity::find_by_id(&row.user_id).one(conn).await? else {
+            return Ok(None);
+        };
+        if user.disabled {
+            return Ok(None);
+        }
+        let principal = crate::auth::load_principal_conn(conn, &user).await?;
+        if !principal.has_permission("calendar.view") {
+            return Ok(None);
+        }
+        Ok(Some(principal.user_id))
     }
 
     /// Strictly read-only constant-time verification of a candidate calendar iCal feed token.

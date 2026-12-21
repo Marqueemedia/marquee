@@ -37,7 +37,7 @@ pub struct ImportListView {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CreateImportListInput {
     pub name: String,
     pub provider: ImportListProviderType,
@@ -61,7 +61,21 @@ pub struct CreateImportListInput {
     pub tag_ids: Vec<TagId>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl std::fmt::Debug for CreateImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateImportListInput")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field("secret_override", &self.secret_override.as_ref().map(|_| "[REDACTED]"))
+            .field("request_user_id", &self.request_user_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct UpdateImportListInput {
     pub name: String,
     pub enabled: bool,
@@ -83,6 +97,19 @@ pub struct UpdateImportListInput {
     pub sync_interval_minutes: i32,
     pub request_user_id: Option<UserId>,
     pub tag_ids: Vec<TagId>,
+}
+
+impl std::fmt::Debug for UpdateImportListInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateImportListInput")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("action", &self.action)
+            .field("media_filter", &self.media_filter)
+            .field("secret_override", &self.secret_override.as_ref().map(|_| "[REDACTED]"))
+            .field("request_user_id", &self.request_user_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

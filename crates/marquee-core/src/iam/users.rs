@@ -1,3 +1,13 @@
+//! IAM user CRUD, permission override management, and live-DB anti-escalation helpers.
+//!
+//! Owns `list_users`, `get_user`, `create_user`, `update_user`, `delete_user`,
+//! `set_user_permission_overrides`, and user UI preferences.
+//! Does *not* own role CRUD (`iam::roles`) or session/identity revocation (`iam::sessions_audit`).
+//! Invariants: requires effective system `Admin` whenever assigning `is_system` roles or mutating
+//! system `Admin` users; preserves IdP-synced (`source NOT IN ('manual','local','invite')`) role
+//! rows across manual edits; rejects self-delete/self-disable (`409`); rejects ghost `Deny`
+//! overrides on system `Admin`; filters non-login providers out of `UserView.identities`.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
@@ -11,38 +21,45 @@ use marquee_db::entities::{
     users,
 };
 use marquee_domain::{
-    PermissionEffect, UserId, UserIdentityId,
+    PermissionEffect, RoleId, UserId, UserIdentityId,
     permissions::{
         ALL_PERMISSIONS, PermissionOverride, ROLE_ADMIN, RolePolicy, compute_effective_permissions,
+        is_login_identity_provider,
     },
 };
 
 use crate::auth::{
-    AuditContext, ensure_not_last_admin, load_principal_conn, normalize_and_validate_email,
-    record_audit_tx, validate_username,
+    AuditContext, AuthPrincipal, ensure_not_last_admin, find_user_by_username_ci,
+    load_principal_conn, normalize_and_validate_email, record_audit_tx, validate_username,
 };
 use crate::error::{CoreError, is_unique_violation};
 
 use super::{
     CreateUserInput, IamService, MAX_PREFERENCES_JSON_BYTES, PermissionOverrideInput,
-    UpdateUserInput, UserIdentityView, UserView,
+    UpdateUserInput, UserIdentityView, UserRoleAssignmentView, UserView,
 };
 
-/// Verify all requested role IDs exist in a single `IN (...)` query inside the transaction.
-async fn ensure_roles_exist_tx(
+const MANUAL_ROLE_SOURCES: [&str; 3] = ["manual", "local", "invite"];
+
+/// Live DB snapshot of the acting user's effective permissions and system-Admin status.
+pub(crate) struct ResolvedActor {
+    pub permissions: BTreeSet<String>,
+    pub is_effective_admin: bool,
+}
+
+/// Verify all requested role IDs exist and return their `roles::Model` rows.
+async fn fetch_and_verify_roles_tx(
     tx: &DatabaseTransaction,
     role_ids: &[i64],
-) -> Result<(), CoreError> {
+) -> Result<Vec<roles::Model>, CoreError> {
     if role_ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let found: HashSet<i64> = roles::Entity::find()
+    let rows = roles::Entity::find()
         .filter(roles::Column::Id.is_in(role_ids.to_vec()))
         .all(tx)
-        .await?
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
+        .await?;
+    let found: HashSet<i64> = rows.iter().map(|r| r.id).collect();
     for rid in role_ids {
         if !found.contains(rid) {
             return Err(CoreError::validation(
@@ -51,19 +68,21 @@ async fn ensure_roles_exist_tx(
             ));
         }
     }
-    Ok(())
+    Ok(rows)
 }
 
-/// Resolve the acting principal's effective permissions inside the write transaction.
+/// Resolve the acting principal's live DB permissions and effective system-Admin status inside
+/// the write transaction (IAM-01).
 ///
-/// When `actor_id` is `Some`, reloads the actor's live DB permissions (rejecting missing or
-/// disabled actors) and intersects with `actor_permissions_cap` when provided (e.g. scoped API
-/// keys). Returns `Ok(None)` only for system/CLI operations where both are `None`.
-pub(crate) async fn resolve_actor_permissions_tx(
+/// When `actor_id` is `Some`, reloads live DB permissions (rejecting missing or disabled actors)
+/// and intersects with `actor_permissions_cap` when provided (e.g. scoped API keys).
+/// An actor is an effective system Admin only when they hold `ROLE_ADMIN` in the DB and are NOT
+/// constrained by a narrower permission cap.
+pub(crate) async fn resolve_actor_context_tx(
     tx: &DatabaseTransaction,
     actor_id: Option<UserId>,
     actor_permissions_cap: Option<&BTreeSet<String>>,
-) -> Result<Option<BTreeSet<String>>, CoreError> {
+) -> Result<Option<ResolvedActor>, CoreError> {
     match actor_id {
         Some(aid) => {
             let actor_user = users::Entity::find_by_id(aid.to_string())
@@ -73,14 +92,39 @@ pub(crate) async fn resolve_actor_permissions_tx(
             if actor_user.disabled {
                 return Err(CoreError::Forbidden("Acting user is disabled".into()));
             }
-            let mut perms = load_principal_conn(tx, &actor_user).await?.permissions;
+            let principal = load_principal_conn(tx, &actor_user).await?;
+            let holds_admin_role = principal.roles.iter().any(|r| r == ROLE_ADMIN);
+            let mut perms = principal.permissions;
+            let mut capped_narrower = false;
             if let Some(cap) = actor_permissions_cap {
+                let before_len = perms.len();
                 perms.retain(|p| cap.contains(p));
+                if perms.len() < before_len {
+                    capped_narrower = true;
+                }
             }
-            Ok(Some(perms))
+            Ok(Some(ResolvedActor {
+                permissions: perms,
+                is_effective_admin: holds_admin_role && !capped_narrower,
+            }))
         }
-        None => Ok(actor_permissions_cap.cloned()),
+        None => Ok(actor_permissions_cap.map(|cap| ResolvedActor {
+            permissions: cap.clone(),
+            is_effective_admin: false,
+        })),
     }
+}
+
+/// Convenience wrapper returning only the resolved permission set for callers that do not
+/// need `is_effective_admin`.
+pub(crate) async fn resolve_actor_permissions_tx(
+    tx: &DatabaseTransaction,
+    actor_id: Option<UserId>,
+    actor_permissions_cap: Option<&BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>, CoreError> {
+    Ok(resolve_actor_context_tx(tx, actor_id, actor_permissions_cap)
+        .await?
+        .map(|ctx| ctx.permissions))
 }
 
 pub(crate) fn ensure_perms_subset(
@@ -92,6 +136,10 @@ pub(crate) fn ensure_perms_subset(
         return Err(CoreError::Forbidden(message.to_string()));
     }
     Ok(())
+}
+
+pub(crate) fn principal_is_system_admin(principal: &AuthPrincipal) -> bool {
+    principal.roles.iter().any(|r| r == ROLE_ADMIN)
 }
 
 async fn load_role_policies_conn<C: sea_orm::ConnectionTrait>(
@@ -152,6 +200,40 @@ impl IamService {
     async fn build_user_view(&self, user: &users::Model) -> Result<UserView, CoreError> {
         let conn = self.db.read().conn();
         let principal = load_principal_conn(conn, user).await?;
+        let ur_rows = user_roles::Entity::find()
+            .filter(user_roles::Column::UserId.eq(&user.id))
+            .all(conn)
+            .await?;
+        let rids: Vec<i64> = ur_rows.iter().map(|ur| ur.role_id).collect();
+        let role_names_by_id: HashMap<i64, String> = if rids.is_empty() {
+            HashMap::new()
+        } else {
+            roles::Entity::find()
+                .filter(roles::Column::Id.is_in(rids))
+                .all(conn)
+                .await?
+                .into_iter()
+                .map(|r| (r.id, r.name))
+                .collect()
+        };
+        let mut role_assignments: Vec<UserRoleAssignmentView> = ur_rows
+            .into_iter()
+            .filter_map(|ur| {
+                role_names_by_id
+                    .get(&ur.role_id)
+                    .map(|name| UserRoleAssignmentView {
+                        role_id: RoleId::new(ur.role_id),
+                        role_name: name.clone(),
+                        source: ur.source,
+                    })
+            })
+            .collect();
+        role_assignments.sort_by(|a, b| {
+            a.role_name
+                .cmp(&b.role_name)
+                .then_with(|| a.source.cmp(&b.source))
+        });
+
         let ov_rows = user_permission_overrides::Entity::find()
             .filter(user_permission_overrides::Column::UserId.eq(&user.id))
             .order_by_asc(user_permission_overrides::Column::Permission)
@@ -175,11 +257,14 @@ impl IamService {
             .order_by_asc(user_identities::Column::Id)
             .all(conn)
             .await?;
+        // Filter out non-login token rows such as `mdblist` (FED-01).
         let identities = id_rows
             .into_iter()
+            .filter(|r| is_login_identity_provider(&r.provider))
             .map(|r| UserIdentityView {
                 id: UserIdentityId::new(r.id),
                 provider: r.provider,
+                provider_issuer: (!r.provider_issuer.trim().is_empty()).then_some(r.provider_issuer),
                 provider_subject: r.provider_subject,
                 created_at: r.created_at.with_timezone(&Utc),
             })
@@ -193,8 +278,9 @@ impl IamService {
             has_local_password: user
                 .password_hash
                 .as_deref()
-                .is_some_and(|s| !s.is_empty()),
+                .is_some_and(|s| !s.trim().is_empty()),
             roles: principal.roles,
+            role_assignments,
             permissions: principal.permissions,
             overrides,
             identities,
@@ -213,7 +299,7 @@ impl IamService {
             return Ok(Vec::new());
         }
 
-        // Batch-load all roles, permissions, overrides, and external identities in 5 constant queries.
+        // Batch-load all roles, permissions, overrides, and login identities in 5 constant queries.
         let all_roles = roles::Entity::find().all(conn).await?;
         let role_info_by_id: HashMap<i64, (String, bool)> = all_roles
             .into_iter()
@@ -231,11 +317,22 @@ impl IamService {
 
         let all_user_roles = user_roles::Entity::find().all(conn).await?;
         let mut roles_by_user: HashMap<String, BTreeSet<i64>> = HashMap::new();
+        let mut assignments_by_user: HashMap<String, Vec<UserRoleAssignmentView>> = HashMap::new();
         for ur in all_user_roles {
             roles_by_user
-                .entry(ur.user_id)
+                .entry(ur.user_id.clone())
                 .or_default()
                 .insert(ur.role_id);
+            if let Some((name, _)) = role_info_by_id.get(&ur.role_id) {
+                assignments_by_user
+                    .entry(ur.user_id)
+                    .or_default()
+                    .push(UserRoleAssignmentView {
+                        role_id: RoleId::new(ur.role_id),
+                        role_name: name.clone(),
+                        source: ur.source,
+                    });
+            }
         }
 
         let all_overrides = user_permission_overrides::Entity::find()
@@ -261,12 +358,17 @@ impl IamService {
             .await?;
         let mut identities_by_user: HashMap<String, Vec<UserIdentityView>> = HashMap::new();
         for r in all_identities {
+            if !is_login_identity_provider(&r.provider) {
+                continue;
+            }
             identities_by_user
                 .entry(r.user_id)
                 .or_default()
                 .push(UserIdentityView {
                     id: UserIdentityId::new(r.id),
                     provider: r.provider,
+                    provider_issuer: (!r.provider_issuer.trim().is_empty())
+                        .then_some(r.provider_issuer),
                     provider_subject: r.provider_subject,
                     created_at: r.created_at.with_timezone(&Utc),
                 });
@@ -291,6 +393,12 @@ impl IamService {
                     });
                 }
             }
+            let mut role_assignments = assignments_by_user.remove(&user.id).unwrap_or_default();
+            role_assignments.sort_by(|a, b| {
+                a.role_name
+                    .cmp(&b.role_name)
+                    .then_with(|| a.source.cmp(&b.source))
+            });
             let overrides = overrides_by_user.remove(&user.id).unwrap_or_default();
             let domain_overrides: Vec<PermissionOverride> = overrides
                 .iter()
@@ -309,8 +417,9 @@ impl IamService {
                 has_local_password: user
                     .password_hash
                     .as_deref()
-                    .is_some_and(|s| !s.is_empty()),
+                    .is_some_and(|s| !s.trim().is_empty()),
                 roles: role_names.into_iter().collect(),
+                role_assignments,
                 permissions: effective_perms,
                 overrides,
                 identities,
@@ -375,16 +484,33 @@ impl IamService {
                 let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    ensure_roles_exist_tx(tx, &role_ids).await?;
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    let target_roles = fetch_and_verify_roles_tx(tx, &role_ids).await?;
+                    if let Some(actor) =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
-                        let assigned_perms = load_roles_effective_permissions_tx(tx, &role_ids).await?;
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        if target_roles.iter().any(|r| r.is_system) && !actor.is_effective_admin {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can assign system roles".to_string(),
+                            ));
+                        }
+                        let assigned_perms =
+                            load_roles_effective_permissions_tx(tx, &role_ids).await?;
                         ensure_perms_subset(
-                            &actor_perms,
+                            &actor.permissions,
                             &assigned_perms,
                             "Cannot assign roles granting permissions you do not hold",
                         )?;
+                    }
+
+                    if !username.is_ascii()
+                        && find_user_by_username_ci(tx, &username).await?.is_some()
+                    {
+                        return Err(CoreError::Conflict("Username already exists".to_string()));
                     }
 
                     let row = users::ActiveModel {
@@ -407,10 +533,10 @@ impl IamService {
                         }
                     })?;
 
-                    for rid in role_ids {
+                    for rid in &role_ids {
                         user_roles::ActiveModel {
                             user_id: Set(row.id.clone()),
-                            role_id: Set(rid),
+                            role_id: Set(*rid),
                             source: Set("manual".to_string()),
                         }
                         .insert(tx)
@@ -424,7 +550,12 @@ impl IamService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(json!({ "target_user_id": row.id, "username": username })),
+                        Some(json!({
+                            "target_user_id": row.id,
+                            "username": username,
+                            "role_ids": role_ids,
+                            "disabled": input.disabled,
+                        })),
                     )
                     .await?;
 
@@ -455,6 +586,13 @@ impl IamService {
         actor_permissions: Option<&BTreeSet<String>>,
         audit: AuditContext,
     ) -> Result<UserView, CoreError> {
+        // Prevent an administrator from disabling their own active session (IAM-05).
+        if actor_id == Some(id) && input.disabled == Some(true) {
+            return Err(CoreError::Conflict(
+                "Cannot disable your own account".to_string(),
+            ));
+        }
+
         // Validate input upfront before burning Argon2 CPU or acquiring the DB write lock.
         let validated_username = match input.username {
             Some(ref u) => Some(validate_username(u, "username")?),
@@ -500,28 +638,62 @@ impl IamService {
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
 
-                    let actor_perms =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?;
-                    if let Some(ref ap) = actor_perms {
+                    let actor =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?;
+                    if let Some(ref actor_ctx) = actor {
+                        if !actor_ctx.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
                         let target_principal = load_principal_conn(tx, &existing).await?;
+                        if principal_is_system_admin(&target_principal)
+                            && !actor_ctx.is_effective_admin
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can modify a system Admin user".to_string(),
+                            ));
+                        }
                         ensure_perms_subset(
-                            ap,
+                            &actor_ctx.permissions,
                             &target_principal.permissions,
                             "Cannot modify a user who holds permissions you do not hold",
                         )?;
                     }
 
+                    let mut promoted_to_admin = false;
                     let mut needs_last_admin_check = input_disabled == Some(true);
+                    let mut preserved_idp_role_ids: HashSet<i64> = HashSet::new();
                     if let Some(ref new_roles) = deduped_role_ids {
-                        ensure_roles_exist_tx(tx, new_roles).await?;
-                        if let Some(ref ap) = actor_perms {
+                        let target_roles = fetch_and_verify_roles_tx(tx, new_roles).await?;
+                        if target_roles.iter().any(|r| r.name == ROLE_ADMIN) {
+                            promoted_to_admin = true;
+                        }
+                        if let Some(ref actor_ctx) = actor {
+                            if target_roles.iter().any(|r| r.is_system)
+                                && !actor_ctx.is_effective_admin
+                            {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can assign system roles".to_string(),
+                                ));
+                            }
                             let assigned_perms =
                                 load_roles_effective_permissions_tx(tx, new_roles).await?;
                             ensure_perms_subset(
-                                ap,
+                                &actor_ctx.permissions,
                                 &assigned_perms,
                                 "Cannot assign roles granting permissions you do not hold",
                             )?;
+                        }
+                        // Collect IdP-synced roles that will be preserved across manual updates (IAM-02).
+                        let existing_links = user_roles::Entity::find()
+                            .filter(user_roles::Column::UserId.eq(&uid_str))
+                            .all(tx)
+                            .await?;
+                        for link in existing_links {
+                            if !MANUAL_ROLE_SOURCES.contains(&link.source.as_str()) {
+                                preserved_idp_role_ids.insert(link.role_id);
+                            }
                         }
                         if !needs_last_admin_check {
                             let admin_role_id = roles::Entity::find()
@@ -531,6 +703,7 @@ impl IamService {
                                 .map(|r| r.id);
                             if let Some(arid) = admin_role_id
                                 && !new_roles.contains(&arid)
+                                && !preserved_idp_role_ids.contains(&arid)
                             {
                                 needs_last_admin_check = true;
                             }
@@ -576,12 +749,19 @@ impl IamService {
                             .await?;
                     }
 
-                    if let Some(new_roles) = deduped_role_ids {
+                    if let Some(ref new_roles) = deduped_role_ids {
+                        // Replace only manual/local/invite role assignments; preserve IdP-synced
+                        // (`oidc`, `forward_auth`, etc.) rows without duplicating them into `manual`
+                        // rows so future IdP group revocations still take effect cleanly (IAM-02).
                         user_roles::Entity::delete_many()
                             .filter(user_roles::Column::UserId.eq(&uid_str))
+                            .filter(user_roles::Column::Source.is_in(MANUAL_ROLE_SOURCES))
                             .exec(tx)
                             .await?;
-                        for rid in new_roles {
+                        for &rid in new_roles {
+                            if preserved_idp_role_ids.contains(&rid) {
+                                continue;
+                            }
                             user_roles::ActiveModel {
                                 user_id: Set(uid_str.clone()),
                                 role_id: Set(rid),
@@ -589,6 +769,17 @@ impl IamService {
                             }
                             .insert(tx)
                             .await?;
+                        }
+                        // System Admin unconditionally holds all permissions; prune ghost Deny overrides (IAM-12).
+                        if promoted_to_admin {
+                            user_permission_overrides::Entity::delete_many()
+                                .filter(user_permission_overrides::Column::UserId.eq(&uid_str))
+                                .filter(
+                                    user_permission_overrides::Column::Effect
+                                        .eq(PermissionEffect::Deny.as_str()),
+                                )
+                                .exec(tx)
+                                .await?;
                         }
                     }
 
@@ -601,11 +792,13 @@ impl IamService {
                         audit.user_agent.as_deref(),
                         Some(json!({
                             "target_user_id": uid_str,
+                            "username": updated.username,
                             "username_changed": username_changed,
                             "email_changed": email_changed,
                             "password_changed": password_changed,
                             "disabled": input_disabled,
                             "roles_updated": roles_updated,
+                            "role_ids": deduped_role_ids,
                         })),
                     )
                     .await?;
@@ -636,6 +829,13 @@ impl IamService {
         actor_permissions: Option<&BTreeSet<String>>,
         audit: AuditContext,
     ) -> Result<(), CoreError> {
+        // Reject self-deletion before deleting the user row (avoids fk_audit_logs_user 500, IAM-05).
+        if actor_id == Some(id) {
+            return Err(CoreError::Conflict(
+                "Cannot delete your own account".to_string(),
+            ));
+        }
+
         let uid_str = id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
         let actor_perms_cap = actor_permissions.cloned();
@@ -650,12 +850,24 @@ impl IamService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    let deleted_username = existing.username.clone();
+                    if let Some(actor) =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
                         let target_principal = load_principal_conn(tx, &existing).await?;
+                        if principal_is_system_admin(&target_principal) && !actor.is_effective_admin
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can delete a system Admin user".to_string(),
+                            ));
+                        }
                         ensure_perms_subset(
-                            &actor_perms,
+                            &actor.permissions,
                             &target_principal.permissions,
                             "Cannot delete a user who holds permissions you do not hold",
                         )?;
@@ -672,7 +884,10 @@ impl IamService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(json!({ "target_user_id": uid_str })),
+                        Some(json!({
+                            "target_user_id": uid_str,
+                            "username": deleted_username,
+                        })),
                     )
                     .await?;
                     Ok::<(), CoreError>(())
@@ -713,8 +928,14 @@ impl IamService {
                     Some("overrides"),
                 ));
             }
-            deduped.insert(trimmed.to_string(), ov.effect);
+            if deduped.insert(trimmed.to_string(), ov.effect).is_some() {
+                return Err(CoreError::validation(
+                    format!("Duplicate permission override for '{trimmed}'"),
+                    Some("overrides"),
+                ));
+            }
         }
+        let has_any_deny = deduped.values().any(|eff| *eff == PermissionEffect::Deny);
         let denies_critical_admin = deduped.iter().any(|(perm, eff)| {
             *eff == PermissionEffect::Deny
                 && matches!(perm.as_str(), "system.users" | "system.settings")
@@ -738,18 +959,39 @@ impl IamService {
                         .one(tx)
                         .await?
                         .ok_or_else(|| CoreError::NotFound(format!("User {id} not found")))?;
-                    if let Some(actor_perms) =
-                        resolve_actor_permissions_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    let target_principal = load_principal_conn(tx, &existing).await?;
+                    let target_is_admin = principal_is_system_admin(&target_principal);
+
+                    // System Admin unconditionally holds all permissions; reject ghost Deny rows (IAM-12).
+                    if target_is_admin && has_any_deny {
+                        return Err(CoreError::Conflict(
+                            "Cannot apply Deny permission overrides to a system Admin user; demote from Admin first"
+                                .to_string(),
+                        ));
+                    }
+
+                    if let Some(actor) =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
                     {
-                        let target_principal = load_principal_conn(tx, &existing).await?;
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        if target_is_admin && !actor.is_effective_admin {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can modify permission overrides for a system Admin user"
+                                    .to_string(),
+                            ));
+                        }
                         ensure_perms_subset(
-                            &actor_perms,
+                            &actor.permissions,
                             &target_principal.permissions,
                             "Cannot modify permission overrides for a user who holds permissions you do not hold",
                         )?;
                         for ov in &overrides {
                             if ov.effect == PermissionEffect::Grant
-                                && !actor_perms.contains(&ov.permission)
+                                && !actor.permissions.contains(&ov.permission)
                             {
                                 return Err(CoreError::Forbidden(format!(
                                     "Cannot grant permission '{}' that you do not hold",
@@ -775,7 +1017,7 @@ impl IamService {
                         let resulting_perms =
                             compute_effective_permissions(&role_policies, &domain_overrides);
                         ensure_perms_subset(
-                            &actor_perms,
+                            &actor.permissions,
                             &resulting_perms,
                             "Cannot grant permissions you do not hold",
                         )?;
@@ -787,7 +1029,13 @@ impl IamService {
                         .filter(user_permission_overrides::Column::UserId.eq(&uid_str))
                         .exec(tx)
                         .await?;
+                    let mut granted_perms = Vec::new();
+                    let mut denied_perms = Vec::new();
                     for ov in overrides {
+                        match ov.effect {
+                            PermissionEffect::Grant => granted_perms.push(ov.permission.clone()),
+                            PermissionEffect::Deny => denied_perms.push(ov.permission.clone()),
+                        }
                         user_permission_overrides::ActiveModel {
                             user_id: Set(uid_str.clone()),
                             permission: Set(ov.permission),
@@ -803,7 +1051,12 @@ impl IamService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(json!({ "target_user_id": uid_str })),
+                        Some(json!({
+                            "target_user_id": uid_str,
+                            "username": existing.username,
+                            "grants": granted_perms,
+                            "denies": denied_perms,
+                        })),
                     )
                     .await?;
                     Ok::<(), CoreError>(())

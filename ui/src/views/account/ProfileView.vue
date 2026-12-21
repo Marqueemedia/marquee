@@ -36,6 +36,10 @@ const modalError = ref<string | null>(null);
 const busyAction = ref(false);
 
 const otherSessionsCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
+const showLocalPasswordCard = computed(() => auth.providers?.local_enabled === true);
+const canManageWatchlistLinks = computed(() =>
+  auth.hasAnyPermission(['requests.create', 'requests.manage', 'library.manage']),
+);
 
 async function loadProfileSecurity(): Promise<void> {
   loading.value = true;
@@ -129,6 +133,9 @@ async function onPasswordUpdated(message: string): Promise<void> {
 }
 
 onMounted(() => {
+  if (!auth.providers) {
+    void auth.loadProviders();
+  }
   void loadProfileSecurity();
 });
 </script>
@@ -217,11 +224,13 @@ onMounted(() => {
     />
 
     <MdbListWatchlistAccountCard
+      v-if="canManageWatchlistLinks"
       @feedback="(msg) => { errorMsg = ''; feedbackMsg = msg; }"
       @error="(msg) => { feedbackMsg = ''; errorMsg = msg; }"
     />
 
     <ChangePasswordCard
+      v-if="showLocalPasswordCard"
       @updated="onPasswordUpdated"
       @error="(msg) => (errorMsg = msg)"
     />
@@ -230,6 +239,7 @@ onMounted(() => {
       :api-keys="apiKeys"
       :loading="loading"
       @created="(key) => (apiKeys = [key, ...apiKeys])"
+      @updated="(updated) => (apiKeys = apiKeys.map((k) => (String(k.id) === String(updated.id) ? updated : k)))"
       @revoke="(k) => { modalError = null; pendingDeleteKey = k; }"
       @error="(msg) => (errorMsg = msg)"
     />

@@ -1,27 +1,52 @@
+//! Admin session inspection/revocation, login-identity unlinking, audit querying, and maintenance jobs.
+//!
+//! Owns `list_user_sessions`, `revoke_session`, `revoke_other_sessions`, `revoke_user_identity`,
+//! `list_audit_logs`, `SessionCleanupJobHandler`, and `AuditLogPruningJobHandler`.
+//! Does *not* own interactive cookie issuance (`auth/sessions.rs`) or external IdP login flows
+//! (`external_auth/`).
+//! Invariants: admin cross-user session/identity revocations enforce live-DB anti-escalation;
+//! identity unlinking enforces usable last-Admin & self-lockout protection and invokes
+//! `IdentityLifecycleHook`s inside the transaction; audit prefix filtering uses collation-safe
+//! escaped `LIKE` expressions that behave identically on SQLite and PostgreSQL.
+
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use chrono::Utc;
-use sea_orm::sea_query::{Expr, LikeExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, LikeExpr};
 use sea_orm::{
-    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 use serde_json::{Value, json};
 
-use marquee_db::entities::{audit_logs, sessions};
-use marquee_domain::{AuditLogId, SessionId, UserId};
+use marquee_db::entities::{audit_logs, sessions, user_identities, users};
+use marquee_domain::{
+    AuditLogId, SessionId, UserId, UserIdentityId, permissions::is_login_identity_provider,
+};
 
-use crate::auth::{AuditContext, record_audit_tx};
+use crate::auth::{
+    AuditContext, ensure_not_last_admin, load_auth_login_policy_tx, load_principal_conn,
+    record_audit_tx, user_has_usable_login_tx,
+};
 use crate::error::CoreError;
 use crate::jobs::{JobContext, JobHandler};
 
+use super::users::{ensure_perms_subset, principal_is_system_admin, resolve_actor_context_tx};
 use super::{AuditLogFilter, AuditLogPageResponse, AuditLogView, IamService, SessionView};
 
+/// Escapes SQL `LIKE` wildcards (`\`, `%`, `_`) so prefix filtering works identically across
+/// SQLite and PostgreSQL regardless of database locale/ICU collation (unlike `< 'prefix/'`).
 fn escape_like_prefix(prefix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 1);
+    let mut out = String::with_capacity(prefix.len() + 4);
     for ch in prefix.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
         }
-        out.push(ch);
     }
     out.push('%');
     out
@@ -70,6 +95,7 @@ impl IamService {
                 user_id: uid,
                 ip_address: s.ip_address,
                 user_agent: s.user_agent,
+                auth_provider: s.auth_provider,
                 expires_at: s.expires_at.with_timezone(&Utc),
                 created_at: s.created_at.with_timezone(&Utc),
             });
@@ -84,13 +110,35 @@ impl IamService {
         actor_id: Option<UserId>,
         audit: AuditContext,
     ) -> Result<(), CoreError> {
+        self.revoke_session_with_actor_permissions(
+            session_id,
+            expected_user_id,
+            actor_id,
+            None,
+            audit,
+        )
+        .await
+    }
+
+    /// Revokes a session. When revoking another user's session (`expected_user_id` is `None` and
+    /// `actor_id != Some(target_user_id)`), enforces live-DB anti-escalation (IAM-12).
+    pub async fn revoke_session_with_actor_permissions(
+        &self,
+        session_id: SessionId,
+        expected_user_id: Option<UserId>,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<(), CoreError> {
         let sid_str = session_id.to_string();
         let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
         let token_hash = self
             .db
             .write_tx(|tx| {
                 let sid_str = sid_str.clone();
                 let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
                     let row = sessions::Entity::find_by_id(&sid_str)
@@ -107,13 +155,45 @@ impl IamService {
                         ));
                     }
                     let target_uid = row.user_id.clone();
+
+                    // Anti-escalation when revoking a session belonging to a different user (IAM-12).
+                    if actor_str.as_deref() != Some(target_uid.as_str())
+                        && let Some(actor) =
+                            resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        if let Some(target_user) = users::Entity::find_by_id(&target_uid)
+                            .one(tx)
+                            .await?
+                        {
+                            let target_principal = load_principal_conn(tx, &target_user).await?;
+                            if principal_is_system_admin(&target_principal)
+                                && !actor.is_effective_admin
+                            {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can revoke sessions for a system Admin user"
+                                        .into(),
+                                ));
+                            }
+                            ensure_perms_subset(
+                                &actor.permissions,
+                                &target_principal.permissions,
+                                "Cannot revoke a session for a user who holds permissions you do not hold",
+                            )?;
+                        }
+                    }
+
                     let hash = row.token_hash.clone();
                     sessions::Entity::delete_by_id(&sid_str).exec(tx).await?;
                     record_audit_tx(
                         tx,
                         actor_str.as_deref(),
                         "auth.session_revoked",
-                        None,
+                        row.auth_provider.as_deref(),
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
                         Some(json!({ "session_id": sid_str, "target_user_id": target_uid })),
@@ -178,6 +258,140 @@ impl IamService {
         Ok(count)
     }
 
+    /// Admin-facing revocation of any linked login identity (`oidc`, `plex`, `jellyfin`,
+    /// `forward_auth`) for a user, enforcing anti-escalation, usable last-Admin & self-lockout
+    /// protection, session revocation, and `IdentityLifecycleHook` cleanup (FED-07).
+    pub async fn revoke_user_identity_with_actor_permissions(
+        &self,
+        target_user_id: UserId,
+        identity_id: UserIdentityId,
+        actor_id: Option<UserId>,
+        actor_permissions: Option<&BTreeSet<String>>,
+        audit: AuditContext,
+    ) -> Result<(), CoreError> {
+        let uid_str = target_user_id.to_string();
+        let actor_str = actor_id.map(|u| u.to_string());
+        let actor_perms_cap = actor_permissions.cloned();
+        let hooks = self.identity_hooks.clone();
+
+        let provider = self
+            .db
+            .write_tx(|tx| {
+                let uid_str = uid_str.clone();
+                let actor_str = actor_str.clone();
+                let actor_perms_cap = actor_perms_cap.clone();
+                let hooks = hooks.clone();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let mut target_query = users::Entity::find_by_id(&uid_str);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        target_query = target_query.lock_exclusive();
+                    }
+                    let target_user = target_query
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("User {target_user_id} not found"))
+                        })?;
+
+                    if let Some(actor) =
+                        resolve_actor_context_tx(tx, actor_id, actor_perms_cap.as_ref()).await?
+                    {
+                        if !actor.permissions.contains("system.users") {
+                            return Err(CoreError::Forbidden(
+                                "Missing required permission 'system.users'".to_string(),
+                            ));
+                        }
+                        let target_principal = load_principal_conn(tx, &target_user).await?;
+                        if principal_is_system_admin(&target_principal) && !actor.is_effective_admin
+                        {
+                            return Err(CoreError::Forbidden(
+                                "Only Admins can revoke identities for a system Admin user".into(),
+                            ));
+                        }
+                        ensure_perms_subset(
+                            &actor.permissions,
+                            &target_principal.permissions,
+                            "Cannot revoke an identity for a user who holds permissions you do not hold",
+                        )?;
+                    }
+
+                    let ident = user_identities::Entity::find()
+                        .filter(user_identities::Column::Id.eq(identity_id.as_i64()))
+                        .filter(user_identities::Column::UserId.eq(&uid_str))
+                        .one(tx)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!(
+                                "Identity {} not found for user {target_user_id}",
+                                identity_id.as_i64()
+                            ))
+                        })?;
+
+                    if !is_login_identity_provider(&ident.provider) {
+                        return Err(CoreError::NotFound(format!(
+                            "Login identity {} not found for user {target_user_id}",
+                            identity_id.as_i64()
+                        )));
+                    }
+
+                    let policy = load_auth_login_policy_tx(tx).await?;
+                    let has_remaining_login =
+                        user_has_usable_login_tx(tx, &target_user, &policy, Some(ident.id)).await?;
+                    if !has_remaining_login {
+                        if actor_id == Some(target_user_id) {
+                            return Err(CoreError::Conflict(
+                                "Cannot unlink your only usable login method".to_string(),
+                            ));
+                        }
+                        ensure_not_last_admin(tx, target_user_id).await?;
+                    }
+
+                    let provider = ident.provider.clone();
+                    let subject = ident.provider_subject.clone();
+                    user_identities::Entity::delete_by_id(ident.id)
+                        .exec(tx)
+                        .await?;
+                    sessions::Entity::delete_many()
+                        .filter(sessions::Column::UserId.eq(&uid_str))
+                        .exec(tx)
+                        .await?;
+
+                    for hook in &hooks {
+                        hook.on_identity_unlinked_tx(tx, target_user_id, &provider)
+                            .await?;
+                    }
+
+                    record_audit_tx(
+                        tx,
+                        actor_str.as_deref(),
+                        "iam.user_identity_revoked",
+                        Some(&provider),
+                        audit.ip_address.as_deref(),
+                        audit.user_agent.as_deref(),
+                        Some(json!({
+                            "target_user_id": uid_str,
+                            "username": target_user.username,
+                            "identity_id": identity_id.as_i64(),
+                            "provider": provider,
+                            "provider_subject": subject,
+                        })),
+                    )
+                    .await?;
+
+                    Ok::<String, CoreError>(provider)
+                })
+            })
+            .await?;
+
+        self.auth.sessions().invalidate_user(target_user_id).await;
+        for hook in &self.identity_hooks {
+            hook.after_identity_changed(&[target_user_id], &provider)
+                .await;
+        }
+        Ok(())
+    }
+
     pub async fn list_audit_logs(
         &self,
         filter: AuditLogFilter,
@@ -192,11 +406,10 @@ impl IamService {
         {
             let trimmed = et.trim().to_ascii_lowercase();
             if trimmed.ends_with('.') {
-                use sea_orm::sea_query::ExprTrait;
-                let escaped = escape_like_prefix(&trimmed);
+                // Collation-safe escaped LIKE prefix match (works on SQLite & Postgres ICU/UTF-8).
+                let pattern = escape_like_prefix(&trimmed);
                 q = q.filter(
-                    Expr::col(audit_logs::Column::EventType)
-                        .like(LikeExpr::new(escaped).escape('\\')),
+                    Expr::col(audit_logs::Column::EventType).like(LikeExpr::new(pattern).escape('\\')),
                 );
             } else {
                 q = q.filter(audit_logs::Column::EventType.eq(trimmed));
@@ -248,7 +461,10 @@ pub struct SessionCleanupJobHandler;
 impl JobHandler for SessionCleanupJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
         let deleted = ctx.runtime.auth.cleanup_expired_sessions().await?;
-        Ok(Some(json!({ "deleted_sessions": deleted })))
+        Ok(Some(json!({
+            "deleted_sessions": deleted,
+            "message": format!("Cleaned up {deleted} expired session/API key record(s)"),
+        })))
     }
 }
 
@@ -267,6 +483,7 @@ impl JobHandler for AuditLogPruningJobHandler {
         Ok(Some(json!({
             "older_than_days": days,
             "deleted_audit_logs": deleted,
+            "message": format!("Pruned {deleted} audit log entr(y/ies) older than {days} days"),
         })))
     }
 }
@@ -276,27 +493,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_like_prefix_escapes_sql_wildcards() {
-        assert_eq!(escape_like_prefix("api_key."), r"api\_key.%");
-        assert_eq!(escape_like_prefix("100%_test."), r"100\%\_test.%");
-        assert_eq!(escape_like_prefix(r"a\b."), r"a\\b.%");
+    fn escape_like_prefix_escapes_wildcards_and_appends_percent() {
+        assert_eq!(escape_like_prefix("api_key."), "api\\_key.%");
+        assert_eq!(escape_like_prefix("security."), "security.%");
+        assert_eq!(escape_like_prefix("a%b_c\\d."), "a\\%b\\_c\\\\d.%");
     }
 
     #[tokio::test]
     async fn list_audit_logs_normalizes_uppercase_prefix_filter() {
-        use marquee_db::DbPools;
         use crate::auth::AuthService;
+        use marquee_db::DbPools;
 
         let db = DbPools::connect_and_migrate("sqlite::memory:").await.unwrap();
         let auth = AuthService::new(db.clone());
         let iam = IamService::new(db, auth.clone());
 
-        auth.record_audit(None, "security.rate_limited", None, AuditContext::default(), None)
-            .await
-            .unwrap();
-        auth.record_audit(None, "auth.login_success", None, AuditContext::default(), None)
-            .await
-            .unwrap();
+        auth.record_audit(
+            None,
+            "security.rate_limited",
+            None,
+            AuditContext::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        auth.record_audit(
+            None,
+            "auth.login_success",
+            None,
+            AuditContext::default(),
+            None,
+        )
+        .await
+        .unwrap();
 
         let upper_prefix = iam
             .list_audit_logs(AuditLogFilter {

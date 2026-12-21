@@ -50,6 +50,23 @@ pub(super) fn require_watchlist_access(
     }
 }
 
+/// Requires a non-read-only watchlist/request capability (excludes read-only `Viewer` and
+/// `library.view`-only scoped API keys, closing F-01 / F-12).
+pub(super) fn require_watchlist_write_access(
+    principal: &marquee_core::AuthPrincipal,
+) -> Result<(), ApiError> {
+    if principal.has_permission("requests.create")
+        || principal.has_permission("requests.manage")
+        || principal.has_permission("library.manage")
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden(
+            "Watchlist mutations and external watchlist links require 'requests.create', 'requests.manage', or 'library.manage'".to_string(),
+        ))
+    }
+}
+
 pub(super) fn require_request_settings_access(
     principal: &marquee_core::AuthPrincipal,
 ) -> Result<(), ApiError> {

@@ -28,7 +28,7 @@ use marquee_domain::{
 use marquee_integrations::TmdbDiscoverEntry;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState, check_failed_credential_rate_limit};
+use crate::middleware::{AuthUser, ServerState, SessionUser, check_failed_credential_rate_limit};
 use crate::proxy::RequestContext;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -532,6 +532,19 @@ pub struct CalendarIcsQueryParams {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct CalendarFeedTokenStatusResponse {
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for CalendarFeedTokenStatusResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarFeedTokenStatusResponse")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct CalendarFeedTokenResponse {
     pub token: String,
 }
@@ -545,7 +558,8 @@ impl std::fmt::Debug for CalendarFeedTokenResponse {
 }
 
 /// Authorizes `GET /api/v1/calendar/feed.ics` via either:
-/// 1. `?token=<dedicated_feed_token>` verified in constant time (never logged), OR
+/// 1. `?token=<per_user_feed_token>` verified in constant time against `user_calendar_tokens`
+///    and live user enabled + `calendar.view` status (F-09), OR
 /// 2. Standard `AuthUser` (cookie / Bearer / X-Api-Key) with `calendar.view` permission.
 struct CalendarFeedAccess;
 
@@ -567,8 +581,9 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
                 && state
                     .runtime
                     .settings
-                    .verify_calendar_feed_token(trimmed)
+                    .verify_user_calendar_feed_token(trimmed)
                     .await?
+                    .is_some()
             {
                 return Ok(Self);
             }
@@ -577,7 +592,7 @@ impl FromRequestParts<Arc<ServerState>> for CalendarFeedAccess {
             tracing::warn!(
                 auth_source = "calendar_token",
                 path = %req_path,
-                "rejected invalid calendar feed token"
+                "rejected invalid or revoked calendar feed token"
             );
             return Err(check_failed_credential_rate_limit(
                 state,
@@ -1137,52 +1152,47 @@ async fn get_calendar(
     get,
     path = "/calendar/feed-token",
     tag = "Calendar",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
-        (status = 200, description = "Dedicated calendar iCal feed token", body = CalendarFeedTokenResponse),
+        (status = 200, description = "Current user's personal calendar iCal feed token (null if not yet generated)", body = CalendarFeedTokenStatusResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing calendar.view permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session and calendar.view permission", body = ErrorEnvelope)
     )
 )]
 async fn get_calendar_feed_token(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
-) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
+    SessionUser(principal): SessionUser,
+) -> Result<Json<CalendarFeedTokenStatusResponse>, ApiError> {
     principal.require_permission("calendar.view")?;
     let token = state
         .runtime
         .settings
-        .get_or_create_calendar_feed_token()
+        .get_user_calendar_feed_token(principal.user_id)
         .await?;
-    Ok(Json(CalendarFeedTokenResponse { token }))
+    Ok(Json(CalendarFeedTokenStatusResponse { token }))
 }
 
 #[utoipa::path(
     post,
     path = "/calendar/feed-token/rotate",
     tag = "Calendar",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
-        (status = 200, description = "Rotated dedicated calendar iCal feed token", body = CalendarFeedTokenResponse),
+        (status = 200, description = "Minted or rotated personal calendar iCal feed token", body = CalendarFeedTokenResponse),
         (status = 401, description = "Unauthorized", body = ErrorEnvelope),
-        (status = 403, description = "Missing system.settings or library.manage permission", body = ErrorEnvelope)
+        (status = 403, description = "Requires interactive session with calendar.view permission", body = ErrorEnvelope)
     )
 )]
 async fn rotate_calendar_feed_token(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<CalendarFeedTokenResponse>, ApiError> {
-    if !principal.has_permission("system.settings") && !principal.has_permission("library.manage") {
-        return Err(ApiError::Forbidden(
-            "Rotating calendar feed token requires system.settings or library.manage permission"
-                .to_string(),
-        ));
-    }
+    principal.require_permission("calendar.view")?;
     let token = state
         .runtime
         .settings
-        .rotate_calendar_feed_token()
+        .rotate_user_calendar_feed_token(principal.user_id)
         .await?;
     state
         .record_audit(
@@ -1190,7 +1200,7 @@ async fn rotate_calendar_feed_token(
             "calendar.feed_token_rotated",
             None,
             &ctx,
-            json!({}),
+            json!({ "user_id": principal.user_id.to_string() }),
         )
         .await;
     Ok(Json(CalendarFeedTokenResponse { token }))

@@ -301,12 +301,24 @@ pub struct AuthSettingsView {
     pub has_oidc_client_secret: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UpdateAuthSettingsInput {
     #[serde(flatten)]
     pub settings: AuthSettings,
     /// `None` preserves existing secret; `Some("")` clears it.
     pub oidc_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateAuthSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAuthSettingsInput")
+            .field("settings", &self.settings)
+            .field(
+                "oidc_client_secret",
+                &self.oidc_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

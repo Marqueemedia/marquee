@@ -1,9 +1,18 @@
+//! Personal API key lifecycle, live-permission scope enforcement, and authentication.
+//!
+//! Owns creating, updating, listing, deleting, and authenticating personal API keys.
+//! Does *not* own interactive cookie sessions (`sessions.rs`) or HTTP header extraction
+//! (`marquee-server/src/middleware.rs`).
+//! Invariants: requested scopes must be a subset of the owner's live permissions inside the
+//! write transaction (preventing latent privilege escalation); expired keys do not count toward
+//! the per-user key cap; update/delete broadcast `AuthInvalidation::ApiKey` for live SSE cleanup.
+
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use marquee_db::entities::{api_keys, users};
@@ -116,6 +125,7 @@ impl AuthService {
                 let name = clean_name.to_string();
                 let prefix = key_prefix.clone();
                 let hash = key_hash.clone();
+                let scopes_list = clean_scopes.clone();
                 let scopes_json = scopes_json.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
@@ -130,13 +140,31 @@ impl AuthService {
                         return Err(CoreError::Forbidden("Account is disabled".to_string()));
                     }
 
+                    // Prevent minting latent scopes the user does not currently hold (IAM-13).
+                    if let Some(ref requested_scopes) = scopes_list {
+                        let live_principal = load_principal_conn(tx, &user).await?;
+                        for scope in requested_scopes {
+                            if !live_principal.has_permission(scope) {
+                                return Err(CoreError::Forbidden(format!(
+                                    "Cannot grant API key scope '{scope}' that your account does not hold"
+                                )));
+                            }
+                        }
+                    }
+
+                    // Exclude already-expired keys from the active key cap (IAM-13).
                     let existing_count = api_keys::Entity::find()
                         .filter(api_keys::Column::UserId.eq(&uid))
+                        .filter(
+                            Condition::any()
+                                .add(api_keys::Column::ExpiresAt.is_null())
+                                .add(api_keys::Column::ExpiresAt.gt(now)),
+                        )
                         .count(tx)
                         .await?;
                     if existing_count >= MAX_API_KEYS_PER_USER {
                         return Err(CoreError::validation(
-                            format!("Cannot exceed {MAX_API_KEYS_PER_USER} API keys per user"),
+                            format!("Cannot exceed {MAX_API_KEYS_PER_USER} active API keys per user"),
                             Some("name"),
                         ));
                     }
@@ -161,7 +189,12 @@ impl AuthService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(serde_json::json!({ "api_key_id": row.id, "name": row.name })),
+                        Some(serde_json::json!({
+                            "api_key_id": row.id,
+                            "name": row.name,
+                            "scopes": scopes_list,
+                            "expires_at": expires_at.map(|dt| dt.to_rfc3339()),
+                        })),
                     )
                     .await?;
                     Ok::<_, CoreError>(row)
@@ -212,7 +245,7 @@ impl AuthService {
             None => None,
         };
 
-        let clean_scopes_update: Option<Option<String>> = match scopes {
+        let clean_scopes_vec: Option<Option<Vec<String>>> = match scopes {
             None => None,
             Some(None) => Some(None),
             Some(Some(list)) => {
@@ -235,8 +268,16 @@ impl AuthService {
                         Some("scopes"),
                     ));
                 }
-                let encoded = serde_json::to_string(&deduped.into_iter().collect::<Vec<_>>())
-                    .map_err(|e| CoreError::Internal(e.into()))?;
+                Some(Some(deduped.into_iter().collect::<Vec<_>>()))
+            }
+        };
+
+        let clean_scopes_update: Option<Option<String>> = match &clean_scopes_vec {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(list)) => {
+                let encoded =
+                    serde_json::to_string(list).map_err(|e| CoreError::Internal(e.into()))?;
                 Some(Some(encoded))
             }
         };
@@ -255,9 +296,32 @@ impl AuthService {
             .write_tx(|tx| {
                 let uid = user_id.to_string();
                 let clean_name = clean_name.clone();
+                let clean_scopes_vec = clean_scopes_vec.clone();
                 let clean_scopes_update = clean_scopes_update.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
+                    let mut user_query = users::Entity::find_by_id(&uid);
+                    if tx.get_database_backend() == DatabaseBackend::Postgres {
+                        user_query = user_query.lock_exclusive();
+                    }
+                    let Some(user) = user_query.one(tx).await? else {
+                        return Err(CoreError::NotFound("User not found".to_string()));
+                    };
+                    if user.disabled {
+                        return Err(CoreError::Forbidden("Account is disabled".to_string()));
+                    }
+
+                    if let Some(Some(ref requested_scopes)) = clean_scopes_vec {
+                        let live_principal = load_principal_conn(tx, &user).await?;
+                        for scope in requested_scopes {
+                            if !live_principal.has_permission(scope) {
+                                return Err(CoreError::Forbidden(format!(
+                                    "Cannot grant API key scope '{scope}' that your account does not hold"
+                                )));
+                            }
+                        }
+                    }
+
                     let Some(existing) = api_keys::Entity::find()
                         .filter(api_keys::Column::Id.eq(id.as_i64()))
                         .filter(api_keys::Column::UserId.eq(&uid))
@@ -266,6 +330,15 @@ impl AuthService {
                     else {
                         return Err(CoreError::NotFound("API key not found".to_string()));
                     };
+
+                    if let Some(existing_exp) = existing.expires_at
+                        && existing_exp.with_timezone(&Utc) <= Utc::now()
+                    {
+                        return Err(CoreError::Conflict(
+                            "Cannot modify an expired API key; create a new key instead"
+                                .to_string(),
+                        ));
+                    }
 
                     let mut active: api_keys::ActiveModel = existing.into();
                     if let Some(n) = clean_name {
@@ -278,6 +351,10 @@ impl AuthService {
                         active.expires_at = Set(exp.map(|dt| dt.fixed_offset()));
                     }
                     let saved = active.update(tx).await?;
+                    let saved_scopes = saved
+                        .scopes_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
                     record_audit_tx(
                         tx,
                         Some(&uid),
@@ -285,13 +362,20 @@ impl AuthService {
                         None,
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(serde_json::json!({ "api_key_id": saved.id, "name": saved.name })),
+                        Some(serde_json::json!({
+                            "api_key_id": saved.id,
+                            "name": saved.name,
+                            "scopes": saved_scopes,
+                            "expires_at": saved.expires_at.map(|dt| dt.with_timezone(&Utc).to_rfc3339()),
+                        })),
                     )
                     .await?;
                     Ok::<_, CoreError>(saved)
                 })
             })
             .await?;
+
+        self.sessions.invalidate_api_key(id, user_id).await;
 
         Ok(ApiKeySummary {
             id: ApiKeyId::new(updated.id),
@@ -370,6 +454,7 @@ impl AuthService {
             })
             .await?;
         self.api_key_touch_cache.invalidate(&id.as_i64()).await;
+        self.sessions.invalidate_api_key(id, user_id).await;
         Ok(())
     }
 
@@ -406,6 +491,7 @@ impl AuthService {
         }
 
         let mut principal = load_principal_conn(self.db.read().conn(), &user).await?;
+        principal.api_key_id = Some(ApiKeyId::new(key_row.id));
         if let Some(scopes_raw) = key_row.scopes_json.as_deref() {
             let Ok(scopes) = serde_json::from_str::<Vec<String>>(scopes_raw) else {
                 return Err(CoreError::Unauthorized(

@@ -26,16 +26,17 @@ use super::service::{
 use super::types::{AcceptLocalInviteInput, InviteStatus};
 use super::{InviteService, PendingPlexInvitePin};
 use crate::auth::{AuditContext, AuthPrincipal, normalize_and_validate_email, record_audit_tx};
-use crate::crypto::{MAX_PASSWORD_BYTES, hash_password, sha256_hex};
+use crate::crypto::sha256_hex;
 use crate::error::{CoreError, is_unique_violation};
 use crate::external_auth::identity::{allocate_unique_username, build_identity_metadata_json};
-use crate::external_auth::plex::{create_plex_pin, fetch_plex_user, poll_plex_pin};
+use crate::external_auth::plex::{
+    create_plex_pin, fetch_plex_user, poll_plex_pin, verify_plex_server_access,
+};
 use crate::external_auth::{
     PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
 
 const MIN_USERNAME_CHARS: usize = 2;
-const MIN_PASSWORD_CHARS: usize = 8;
 
 impl InviteService {
     /// Redeems an invite by creating a local username + password account and issuing a session.
@@ -67,18 +68,6 @@ impl InviteService {
                 Some("username"),
             ));
         }
-        if input.password.chars().count() < MIN_PASSWORD_CHARS {
-            return Err(CoreError::validation(
-                format!("Password must be at least {MIN_PASSWORD_CHARS} characters"),
-                Some("password"),
-            ));
-        }
-        if input.password.len() > MAX_PASSWORD_BYTES {
-            return Err(CoreError::validation(
-                format!("Password must not exceed {MAX_PASSWORD_BYTES} bytes"),
-                Some("password"),
-            ));
-        }
         let email = normalize_and_validate_email(input.email.as_deref(), "email")?;
 
         // Fast ReadDb pre-check before spending Argon2id CPU cycles.
@@ -89,13 +78,17 @@ impl InviteService {
             .await?
             .ok_or_else(|| CoreError::NotFound("Invite not found".into()))?;
         ensure_invite_usable(&pre, true, false)?;
+        if load_invite_plex_target(self.db.read().conn(), pre.id)
+            .await?
+            .is_some()
+        {
+            return Err(CoreError::Forbidden(
+                "Plex-targeted invites must be redeemed by signing in with Plex".into(),
+            ));
+        }
 
-        // Hash password outside any DB write transaction.
-        let pw_plain = input.password;
-        let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw_plain))
-            .await
-            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Password hashing join error: {e}")))?
-            .map_err(CoreError::Internal)?;
+        // Route password policy and Argon2id hashing through AuthService's bounded semaphore (IAM-09).
+        let pw_hash = self.auth.hash_password_for_user(&input.password).await?;
 
         let new_uid = self
             .db
@@ -107,18 +100,10 @@ impl InviteService {
                 let audit = audit.clone();
                 Box::pin(async move {
                     let invite = consume_invite_slot_tx(tx, &hash, true, false).await?;
-                    let plex_target = load_invite_plex_target(tx, invite.id).await?;
-                    if let Some(ref target) = plex_target
-                        && user_identities::Entity::find()
-                            .filter(user_identities::Column::Provider.eq("plex"))
-                            .filter(user_identities::Column::ProviderSubject.eq(&target.plex_id))
-                            .one(tx)
-                            .await?
-                            .is_some()
-                    {
-                        return Err(CoreError::Conflict(
-                            "This Plex account already has a Marquee account. Please sign in normally."
-                                .into(),
+                    // Disallow local signup on Plex-targeted invites (F-14 / FED-07).
+                    if load_invite_plex_target(tx, invite.id).await?.is_some() {
+                        return Err(CoreError::Forbidden(
+                            "Plex-targeted invites must be redeemed by signing in with Plex".into(),
                         ));
                     }
 
@@ -146,44 +131,16 @@ impl InviteService {
                         }
                     })?;
 
-                    if let Some(ref target) = plex_target {
-                        let meta_username = target.username.as_deref().unwrap_or(&username);
-                        let meta_email = target.email.as_deref().or(email.as_deref());
-                        let meta_json = build_identity_metadata_json(meta_username, meta_email);
-                        user_identities::ActiveModel {
-                            user_id: Set(uid_str.clone()),
-                            provider: Set("plex".to_string()),
-                            provider_subject: Set(target.plex_id.clone()),
-                            metadata_json: Set(meta_json),
-                            access_token_enc: Set(None),
-                            token_updated_at: Set(None),
-                            created_at: Set(now),
-                            updated_at: Set(now),
-                            ..Default::default()
-                        }
-                        .insert(tx)
-                        .await
-                        .map_err(|e| {
-                            if is_unique_violation(&e) {
-                                CoreError::Conflict(
-                                    "This Plex account already has a Marquee account".into(),
-                                )
-                            } else {
-                                CoreError::from(e)
-                            }
-                        })?;
-                    }
-
                     apply_invite_role_and_policies_tx(tx, &uid_str, &invite, now).await?;
 
                     record_audit_tx(
                         tx,
                         Some(&uid_str),
                         "invites.accepted_local",
-                        Some(&invite.id.to_string()),
+                        Some("invite"),
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
-                        Some(json!({ "username": username })),
+                        Some(json!({ "invite_id": invite.id, "username": username })),
                     )
                     .await?;
 
@@ -306,6 +263,20 @@ impl InviteService {
             ));
         }
 
+        // Enforce Plex server access allowlist on Plex invite redemption as well as login (F-14).
+        if let Err((_, err)) = verify_plex_server_access(
+            &self.http,
+            &pending.api_base_url,
+            &pending.client_identifier,
+            &auth_token,
+            auth_cfg.plex.require_server_access,
+            &auth_cfg.plex.allowed_machine_ids,
+        )
+        .await
+        {
+            return Err(err);
+        }
+
         let plex_user = fetch_plex_user(
             &self.http,
             &pending.api_base_url,
@@ -383,6 +354,7 @@ impl InviteService {
                     let ident = user_identities::ActiveModel {
                         user_id: Set(uid_str.clone()),
                         provider: Set("plex".to_string()),
+                        provider_issuer: Set(String::new()),
                         provider_subject: Set(subject.clone()),
                         metadata_json: Set(meta_json),
                         access_token_enc: Set(None),
@@ -409,10 +381,11 @@ impl InviteService {
                         tx,
                         Some(&uid_str),
                         "invites.accepted_plex",
-                        Some(&invite.id.to_string()),
+                        Some("invite"),
                         audit.ip_address.as_deref(),
                         audit.user_agent.as_deref(),
                         Some(json!({
+                            "invite_id": invite.id,
                             "username": candidate,
                             "plex_subject": subject,
                         })),

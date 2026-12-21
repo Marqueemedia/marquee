@@ -279,7 +279,7 @@ pub async fn rename_preview(
     ArrPrincipal(principal): ArrPrincipal,
     query: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("library.manage")?;
     let (target_id, is_movie) = if let Some(mid) = query.get_i64("movieId").filter(|&id| id > 0) {
         (mid, true)
     } else if let Some(sid) = query.get_i64("seriesId").filter(|&id| id > 0) {

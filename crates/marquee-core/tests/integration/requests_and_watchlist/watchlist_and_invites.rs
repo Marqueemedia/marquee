@@ -274,6 +274,9 @@ async fn plex_link_token_encryption_watchlist_sync_pruning_auto_request_and_stal
         rt.settings.clone(),
         rt.http_factory.clone(),
     )
+    .with_identity_hook(std::sync::Arc::new(
+        marquee_core::watchlist::WatchlistIdentityLifecycleHook::new(rt.events.clone()),
+    ))
     .with_plex_api_base(plex_auth_srv.uri());
 
     // Initially unlinked.
@@ -975,9 +978,64 @@ async fn shareable_invites_anti_escalation_local_and_plex_onboarding_and_enriche
         Err(marquee_core::CoreError::Forbidden(_))
     ));
 
+    // Plex-targeted invite must reject allow_local: true (F-14 / FED-07).
+    let targeted_local_err = invite_svc
+        .create_invite(
+            &admin,
+            CreateInviteInput {
+                label: Some("Bad Targeted Local".to_string()),
+                role_id: Some(req_role_id),
+                allow_local: true,
+                allow_plex: true,
+                target_plex_id: Some("888999".to_string()),
+                ..Default::default()
+            },
+            AuditContext::default(),
+        )
+        .await;
+    assert!(matches!(
+        targeted_local_err,
+        Err(marquee_core::CoreError::Validation { .. })
+    ));
+
     let pin = invite_svc.plex_invite_start(&plex_code).await.unwrap();
-    let (poll_res, plex_sess) = invite_svc
+
+    // Fail-closed server access check (FED-05): when require_server_access is true and no
+    // allowed_machine_ids are configured, plex_invite_poll must reject with 403 Forbidden.
+    let no_servers_err = invite_svc
         .plex_invite_poll(&plex_code, pin.pin_id, AuditContext::default())
+        .await;
+    assert!(matches!(
+        no_servers_err,
+        Err(marquee_core::CoreError::Forbidden(_))
+    ));
+
+    // Configure an allowed Plex server and mount /api/v2/resources so invite onboarding succeeds.
+    let mut auth_cfg = rt.settings.get_auth().await.unwrap().settings;
+    auth_cfg.plex.require_server_access = true;
+    auth_cfg.plex.allowed_machine_ids = vec!["machine-invite-1".to_string()];
+    rt.settings
+        .update_auth(marquee_core::UpdateAuthSettingsInput {
+            settings: auth_cfg,
+            oidc_client_secret: None,
+        })
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/resources"))
+        .and(header("X-Plex-Token", "plex-invite-tok-xyz"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "clientIdentifier": "machine-invite-1",
+                "provides": "server"
+            }
+        ])))
+        .mount(&plex_srv)
+        .await;
+
+    let pin2 = invite_svc.plex_invite_start(&plex_code).await.unwrap();
+    let (poll_res, plex_sess) = invite_svc
+        .plex_invite_poll(&plex_code, pin2.pin_id, AuditContext::default())
         .await
         .unwrap();
     assert!(poll_res.authorized);

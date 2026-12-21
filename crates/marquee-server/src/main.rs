@@ -36,6 +36,16 @@ enum Commands {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    /// Emergency out-of-band recovery: reset an Admin user's password, re-enable the account,
+    /// re-enable local authentication, and revoke all existing sessions and API keys (IAM-08).
+    RecoverAdmin {
+        /// Admin username to recover (case-insensitive)
+        #[arg(long)]
+        username: String,
+        /// Read the new password from stdin (single line) instead of interactive prompt
+        #[arg(long)]
+        password_stdin: bool,
+    },
 }
 
 #[tokio::main]
@@ -45,6 +55,10 @@ async fn main() -> Result<()> {
         Commands::Serve => run_server().await,
         Commands::Healthcheck => run_healthcheck().await,
         Commands::Openapi { output } => export_openapi(output),
+        Commands::RecoverAdmin {
+            username,
+            password_stdin,
+        } => run_recover_admin(&username, password_stdin).await,
     }
 }
 
@@ -135,6 +149,104 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+struct TerminalEchoGuard {
+    restored: bool,
+}
+
+impl TerminalEchoGuard {
+    fn disable_for_stdin() -> Result<Self> {
+        let status = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .context(
+                "Unable to suppress terminal echo via `stty`; re-run with `--password-stdin` to avoid echoing the password",
+            )?;
+        if !status.success() {
+            anyhow::bail!(
+                "Unable to suppress terminal echo via `stty`; re-run with `--password-stdin` to avoid echoing the password"
+            );
+        }
+        Ok(Self { restored: false })
+    }
+
+    fn restore(&mut self) {
+        if !self.restored {
+            self.restored = true;
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    }
+}
+
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+async fn run_recover_admin(username: &str, password_stdin: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+
+    let config_dir = non_empty_env("CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./config"));
+    let database_url = match non_empty_env("DATABASE_URL") {
+        Some(url) => url,
+        None => {
+            let db_path = config_dir.join("marquee.sqlite");
+            if !db_path.is_file() {
+                anyhow::bail!(
+                    "Database file '{}' does not exist. Set CONFIG_DIR or DATABASE_URL to point at your existing Marquee installation.",
+                    db_path.display()
+                );
+            }
+            marquee_db::pools::sqlite_url_for_path(&db_path)
+        }
+    };
+
+    let password = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("Failed to read new password from stdin")?;
+        line.trim_end_matches(&['\r', '\n'][..]).to_string()
+    } else {
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!(
+                "Stdin is not an interactive terminal; pass `--password-stdin` to supply the password via pipe"
+            );
+        }
+        let mut echo_guard = TerminalEchoGuard::disable_for_stdin()?;
+        eprint!("Enter new password for Admin user '{username}' (min 8 characters): ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let read_res = std::io::stdin().read_line(&mut line);
+        echo_guard.restore();
+        eprintln!();
+        read_res.context("Failed to read new password from stdin")?;
+        line.trim_end_matches(&['\r', '\n'][..]).to_string()
+    };
+
+    // Connect directly to the existing database without creating a new secret.key or full runtime.
+    let db = DbPools::connect_and_migrate(&database_url).await?;
+    let auth = marquee_core::AuthService::new(db.clone());
+    let uid = auth
+        .recover_admin_password(username, &password)
+        .await
+        .context("Admin recovery failed")?;
+    db.close_gracefully().await;
+    eprintln!(
+        "Recovered Admin user '{username}' (id={uid}): password updated, account enabled, local authentication enabled, and all prior sessions, API keys, and calendar tokens revoked."
+    );
+    eprintln!(
+        "Note: if `marquee serve` is currently running, restart it so in-memory auth settings and session caches are flushed immediately."
+    );
+    Ok(())
+}
+
 async fn run_server() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
@@ -163,7 +275,16 @@ async fn run_server() -> Result<()> {
     ));
 
     // Load persisted General Settings once at startup to apply log_level and reverse-proxy config.
-    let persisted_general = runtime.settings.get_general_saved().await.ok().flatten();
+    let persisted_general = match runtime.settings.get_general_saved().await {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed loading saved general settings on startup; falling back to environment defaults"
+            );
+            None
+        }
+    };
     if !marquee_server::logging::is_rust_log_overridden()
         && let Some(ref general) = persisted_general
     {
@@ -176,9 +297,6 @@ async fn run_server() -> Result<()> {
 
     let _ = runtime.jobs.recover_all_in_flight_on_startup().await?;
     let _ = runtime.outbox.recover_all_in_flight_on_startup().await?;
-    if let Err(err) = runtime.settings.get_or_create_calendar_feed_token().await {
-        tracing::warn!(error = %err, "failed pre-seeding calendar feed token on startup");
-    }
     JobEngine::spawn_workers(runtime.clone());
     OutboxDispatcher::spawn_loop(runtime.clone(), runtime.default_outbox_handler());
 

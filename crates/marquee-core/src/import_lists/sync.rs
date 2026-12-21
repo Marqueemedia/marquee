@@ -1,3 +1,11 @@
+//! Import list sync engine: fetches remote provider lists, caches Discover snapshots,
+//! and applies `AddToLibrary` or `CreateRequest` actions.
+//!
+//! Owns scheduled and on-demand list synchronization (`sync_due_lists`, `sync_list`).
+//! Does *not* own import list CRUD (`import_lists::service`) or job registration (`import_lists::jobs`).
+//! Invariants: all external HTTP calls occur outside DB write transactions; `CreateRequest`
+//! hoists user/principal resolution once before the loop and refuses disabled or unpermitted users.
+
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -144,7 +152,8 @@ impl ImportListService {
         {
             Ok(p) => p,
             Err(e) => {
-                self.record_sync_status(id, "error", Some(e.to_string()), 0)
+                let redacted = redact_urls_in_text(&e.to_string());
+                self.record_sync_status(id, "error", Some(redacted), 0)
                     .await;
                 return Err(e);
             }
@@ -292,7 +301,80 @@ impl ImportListService {
             (excl_set, existing)
         };
 
-        // 6. Process candidates up to `max_items_per_sync`.
+        // 6. For CreateRequest lists, resolve and validate the target requester ONCE before the loop
+        //    so disabled or demoted users never generate requests (F-02).
+        let request_principal = if list.action == ImportListAction::CreateRequest {
+            let Some(uid) = list.request_user_id else {
+                let msg = "Import list is missing request_user_id".to_string();
+                outcome.errors += 1;
+                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                    .await;
+                self.events.publish(DomainEvent::ImportListSynced {
+                    import_list_id: id,
+                    item_count: cached_count as i32,
+                });
+                return Ok(outcome);
+            };
+            if list.quality_profile_id.is_none() {
+                let msg = "Import list is missing quality_profile_id".to_string();
+                outcome.errors += 1;
+                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                    .await;
+                self.events.publish(DomainEvent::ImportListSynced {
+                    import_list_id: id,
+                    item_count: cached_count as i32,
+                });
+                return Ok(outcome);
+            }
+            let conn = self.db.read().conn();
+            let user_model = match users::Entity::find_by_id(uid.to_string()).one(conn).await? {
+                Some(u) => u,
+                None => {
+                    let msg = "Configured request_user_id user no longer exists".to_string();
+                    tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
+                    outcome.errors += 1;
+                    self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                        .await;
+                    self.events.publish(DomainEvent::ImportListSynced {
+                        import_list_id: id,
+                        item_count: cached_count as i32,
+                    });
+                    return Ok(outcome);
+                }
+            };
+            if user_model.disabled {
+                let msg = "Configured request_user_id belongs to a disabled user".to_string();
+                tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
+                outcome.errors += 1;
+                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                    .await;
+                self.events.publish(DomainEvent::ImportListSynced {
+                    import_list_id: id,
+                    item_count: cached_count as i32,
+                });
+                return Ok(outcome);
+            }
+            let principal = load_principal_conn(conn, &user_model).await?;
+            if !principal.has_permission("requests.create") {
+                let msg =
+                    "Configured request_user_id no longer holds 'requests.create' permission"
+                        .to_string();
+                tracing::warn!(import_list_id = id.as_i64(), user_id = %uid, "{msg}");
+                outcome.errors += 1;
+                self.record_sync_status(id, "error", Some(msg), cached_count as i32)
+                    .await;
+                self.events.publish(DomainEvent::ImportListSynced {
+                    import_list_id: id,
+                    item_count: cached_count as i32,
+                });
+                return Ok(outcome);
+            }
+            Some(principal)
+        } else {
+            None
+        };
+
+        // 7. Process candidates up to `max_items_per_sync`.
         let mut additions_this_run = 0usize;
         let max_add = list.max_items_per_sync.clamp(1, 500) as usize;
 
@@ -345,7 +427,7 @@ impl ImportListService {
                     }
                 }
                 ImportListAction::CreateRequest => {
-                    let Some(uid) = list.request_user_id else {
+                    let Some(ref principal) = request_principal else {
                         outcome.errors += 1;
                         continue;
                     };
@@ -370,19 +452,7 @@ impl ImportListService {
                         note: Some(format!("Imported from list: {}", list.name)),
                         source: RequestSource::ImportList,
                     };
-                    let conn = self.db.read().conn();
-                    let Ok(Some(user_model)) = users::Entity::find_by_id(uid.to_string()).one(conn).await else {
-                        outcome.errors += 1;
-                        continue;
-                    };
-                    let principal = match load_principal_conn(conn, &user_model).await {
-                        Ok(p) => p,
-                        Err(_) => {
-                            outcome.errors += 1;
-                            continue;
-                        }
-                    };
-                    match self.requests.create_request(&principal, req_input).await {
+                    match self.requests.create_request(principal, req_input).await {
                         Ok(_) => {
                             additions_this_run += 1;
                             outcome.requests_created += 1;

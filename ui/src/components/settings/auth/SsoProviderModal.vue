@@ -56,6 +56,7 @@ const props = defineProps<{
   trustedProxiesConfigured: boolean;
   roleOptions: string[];
   saving: boolean;
+  saveError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -319,7 +320,7 @@ function handleSubmit(): void {
     @close="emit('close')"
   >
     <form id="sso-provider-form" class="space-y-4" @submit.prevent="handleSubmit">
-      <p v-if="modalError" class="alert alert-err" role="alert">{{ modalError }}</p>
+      <p v-if="modalError || saveError" class="alert alert-err" role="alert">{{ modalError || saveError }}</p>
 
       <!-- Step 1: Method selector (only shown when adding) -->
       <div v-if="mode === 'add'" class="space-y-2">
@@ -570,7 +571,7 @@ function handleSubmit(): void {
         </div>
 
         <GroupRoleMappingEditor
-          description="Map OIDC token or userinfo group claims to Marquee roles (highest matching role wins)."
+          description="Map OIDC token or userinfo group claims to Marquee roles (all matching mapped roles are granted)."
           placeholder="e.g. marquee-admins"
           :default-role="oidcDraft.default_role"
           :role-options="roleOptions"
@@ -712,7 +713,7 @@ function handleSubmit(): void {
         </label>
 
         <GroupRoleMappingEditor
-          description="Map reverse-proxy group header values to Marquee roles (highest matching role wins)."
+          description="Map reverse-proxy group header values to Marquee roles (all matching mapped roles are granted)."
           placeholder="e.g. admins"
           :default-role="forwardDraft.default_role"
           :role-options="roleOptions"

@@ -1,3 +1,11 @@
+//! Real-time Server-Sent Events (`/api/v1/events`) with RBAC filtering and live revocation.
+//!
+//! Owns per-connection permission filtering, connection caps, and live auth-invalidation teardown.
+//! Does *not* publish domain events (`marquee-core::events`).
+//! Invariants: terminates open streams immediately on `AuthInvalidation` matching the caller's
+//! user, session, or API key (F-05/IAM-06); never emits request/watchlist/queue/system events
+//! outside the caller's effective permissions.
+
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +26,7 @@ use serde_json::json;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use utoipa::IntoParams;
 
+use marquee_core::AuthInvalidation;
 use marquee_core::events::DomainEvent;
 use marquee_domain::UserId;
 
@@ -49,6 +58,7 @@ fn event_allowed_for_principal(
     can_view_library: bool,
     can_view_system: bool,
     can_view_queue: bool,
+    can_create_requests: bool,
     can_manage_requests: bool,
 ) -> bool {
     match event {
@@ -62,12 +72,16 @@ fn event_allowed_for_principal(
         DomainEvent::QueueUpdated
         | DomainEvent::DownloadImported { .. }
         | DomainEvent::DownloadFailed { .. } => can_view_queue,
-        DomainEvent::MediaUpdated { .. } | DomainEvent::ImportListSynced { .. } => can_view_library,
+        DomainEvent::MediaUpdated { .. } => can_view_library,
+        DomainEvent::ImportListSynced { .. } => can_view_system,
         DomainEvent::RequestCreated { user_id, .. }
         | DomainEvent::RequestUpdated { user_id, .. } => {
-            *user_id == principal_user_id || can_manage_requests
+            (*user_id == principal_user_id && can_create_requests) || can_manage_requests
         }
-        DomainEvent::WatchlistUpdated { user_id } => *user_id == principal_user_id,
+        DomainEvent::WatchlistUpdated { user_id } => {
+            *user_id == principal_user_id
+                && (can_view_library || can_create_requests || can_manage_requests)
+        }
     }
 }
 
@@ -102,6 +116,8 @@ pub async fn sse_events(
         principal.require_permission("library.view")?;
     }
     let principal_user_id = principal.user_id;
+    let principal_session_hash = principal.session_token_hash.clone();
+    let principal_api_key_id = principal.api_key_id;
     let can_view_system = principal.has_permission("system.settings");
     let can_view_queue = principal.has_permission("queue.view");
     let allowed_names: Option<HashSet<String>> = q.events.and_then(|raw| {
@@ -139,12 +155,34 @@ pub async fn sse_events(
     let keep_guards = Arc::new((permit, user_guard));
     let event_seq = Arc::new(AtomicU64::new(1));
     let rx = state.runtime.events.subscribe();
-    let shutdown = state.runtime.shutdown.clone().cancelled_owned();
+    let mut inv_rx = state.runtime.auth.sessions().subscribe_invalidations();
+    let shutdown = state.runtime.shutdown.clone();
+
+    let stop_signal = async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                recv = inv_rx.recv() => {
+                    match recv {
+                        Ok(AuthInvalidation::All) => break,
+                        Ok(AuthInvalidation::User { user_id }) if user_id == principal_user_id => break,
+                        Ok(AuthInvalidation::Session { token_hash })
+                            if principal_session_hash.as_deref() == Some(token_hash.as_str()) => break,
+                        Ok(AuthInvalidation::ApiKey { api_key_id, .. })
+                            if principal_api_key_id == Some(api_key_id) => break,
+                        Ok(_) => continue,
+                        // Fail closed on broadcast lag or channel close so client re-authenticates.
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    };
 
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
         Box::pin(
             BroadcastStream::new(rx)
-                .take_until(shutdown)
+                .take_until(stop_signal)
                 .filter_map(move |msg| {
                     let _keep = Arc::clone(&keep_guards);
                     let seq = Arc::clone(&event_seq);
@@ -157,6 +195,7 @@ pub async fn sse_events(
                                 can_view_library,
                                 can_view_system,
                                 can_view_queue,
+                                can_create_requests,
                                 can_manage_requests,
                             ) =>
                         {

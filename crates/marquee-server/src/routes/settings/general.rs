@@ -7,7 +7,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use marquee_core::{AuthMethod, GeneralSettings};
+use marquee_core::GeneralSettings;
 
 use crate::error::ApiError;
 use crate::middleware::{AuthUser, ServerState};
@@ -213,27 +213,6 @@ async fn update_general(
     let frame_ancestors =
         validate_frame_ancestors(&raw_frame_ancestors).map_err(ApiError::BadRequest)?;
 
-    let effective_next_proxies: Vec<String> = if trusted_proxies.is_empty() {
-        proxy_snap.env_trusted_proxies_strings()
-    } else {
-        trusted_proxies.clone()
-    };
-    let current_proxies: Vec<String> = proxy_snap
-        .trusted_proxies
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    if effective_next_proxies != current_proxies {
-        principal.require_permission("system.users")?;
-        if matches!(principal.auth_method, AuthMethod::ApiKey { .. })
-            || !principal.is_effective_admin()
-        {
-            return Err(ApiError::Forbidden(
-                "Modifying trusted_proxies requires an interactive Admin session login".to_string(),
-            ));
-        }
-    }
-
     let next_settings = GeneralSettings {
         instance_name: body.instance_name,
         public_url,
@@ -245,8 +224,24 @@ async fn update_general(
         analytics_enabled: body.analytics_enabled,
     };
 
+    // Security-sensitive network/framing fields (`trusted_proxies`, `public_url`,
+    // `frame_ancestors`) require an interactive Admin session (F-10).
+    let preview_proxy = proxy_snap.apply_general(&next_settings);
+    let security_fields_changed = preview_proxy.trusted_proxies != proxy_snap.trusted_proxies
+        || preview_proxy.public_origin != proxy_snap.public_origin
+        || preview_proxy.base_path != proxy_snap.base_path
+        || preview_proxy.frame_ancestors != proxy_snap.frame_ancestors;
+    if security_fields_changed {
+        principal.require_permission("system.users")?;
+        principal.require_admin_session()?;
+    }
+
     let updated = state.runtime.settings.update_general(next_settings).await?;
     let reloaded_proxy = state.proxy.reload_from_general(&updated);
+    if reloaded_proxy.trusted_proxies != proxy_snap.trusted_proxies {
+        // Close live Forward-Auth SSE streams when proxy trust boundaries change (`FED-04`).
+        state.runtime.auth.sessions().invalidate_all().await;
+    }
     if !crate::logging::is_rust_log_overridden() {
         if !crate::logging::apply_log_level(&updated.log_level) {
             tracing::debug!(

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import MarqueeLogo from '@/components/MarqueeLogo.vue';
 import { completeOidcCallback } from '@/api/auth';
 import { ApiClientError } from '@/lib/api';
+import { sanitizeRedirectPath } from '@/lib/navigation';
 import { useAuthStore } from '@/stores/auth';
 import { useShellStore } from '@/stores/shell';
 
@@ -40,7 +41,14 @@ onMounted(async () => {
     const principal = await completeOidcCallback(state, code);
     auth.adoptPrincipal(principal);
     await shell.initShellTelemetry();
-    await router.replace('/');
+    let storedRedirect: string | null = null;
+    try {
+      storedRedirect = sessionStorage.getItem('marquee_oidc_redirect');
+      sessionStorage.removeItem('marquee_oidc_redirect');
+    } catch {
+      storedRedirect = null;
+    }
+    await router.replace(sanitizeRedirectPath(storedRedirect));
   } catch (err) {
     status.value = 'error';
     errorMessage.value =

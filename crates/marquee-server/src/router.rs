@@ -440,6 +440,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -450,6 +454,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -460,6 +468,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter.clone()),
             )
             .with_state(runtime.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         )
         .nest(
@@ -469,6 +481,10 @@ fn build_router_with_concurrency_semaphore(
                 Some(arr_failure_limiter),
             )
             .with_state(runtime)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                security_audit_middleware,
+            ))
             .layer(arr_timeout),
         );
 

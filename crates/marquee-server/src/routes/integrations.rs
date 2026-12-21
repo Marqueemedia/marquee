@@ -28,7 +28,7 @@ use marquee_integrations::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 fn default_true() -> bool {
@@ -581,12 +581,12 @@ async fn refresh_all_media_servers(
     post,
     path = "/media-servers/plex/pin",
     tag = "MediaServers",
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "Plex PIN created for server discovery", body = PlexPinResponse))
 )]
 async fn create_plex_pin(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
 ) -> Result<Json<PlexPinResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let uid = principal.user_id.to_string();
@@ -599,12 +599,12 @@ async fn create_plex_pin(
     path = "/media-servers/plex/pin/{pin_id}",
     tag = "MediaServers",
     params(("pin_id" = i64, Path, description = "Plex PIN ID")),
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse))
 )]
 async fn poll_plex_pin(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(pin_id): Path<i64>,
 ) -> Result<Json<PlexDiscoveryPollResponse>, ApiError> {
     principal.require_permission("system.settings")?;

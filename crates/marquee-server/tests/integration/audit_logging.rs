@@ -25,14 +25,52 @@ async fn boot_env() -> (TempDir, Arc<AppRuntime>, axum::Router, marquee_core::Au
 async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rejections() {
     let (_dir, runtime, app, admin, api_key) = boot_env().await;
 
-    // 1. IAM mutation records IP and User-Agent.
-    let role_resp = app
+    // 1. IAM mutations reject API keys (require interactive session) and record IP/User-Agent.
+    let (_sess_principal, admin_session_token) = runtime
+        .auth
+        .issue_session_for_user(
+            admin.user_id,
+            "local",
+            None,
+            Some("AuditTestAgent/2.0".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    let api_key_role_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/v1/iam/roles")
                 .header("x-api-key", &api_key)
+                .header(header::USER_AGENT, "AuditTestAgent/1.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Auditor",
+                        "description": "Read-only audit role",
+                        "permissions": ["system.audit"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_role_resp.status(), StatusCode::FORBIDDEN);
+
+    let role_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/iam/roles")
+                .header(
+                    header::COOKIE,
+                    format!("marquee_v2_session={admin_session_token}"),
+                )
+                .header("X-Requested-With", "Marquee")
                 .header(header::USER_AGENT, "AuditTestAgent/1.0")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -72,17 +110,6 @@ async fn audit_logging_covers_iam_settings_integrations_deletes_and_security_rej
     let mut auth_cfg = runtime.settings.get_auth().await.unwrap().settings;
     auth_cfg.forward_auth.enabled = true;
     auth_cfg.forward_auth.auto_provision = true;
-    let (_sess_principal, admin_session_token) = runtime
-        .auth
-        .issue_session_for_user(
-            admin.user_id,
-            "local",
-            None,
-            Some("AuditTestAgent/2.0".to_string()),
-            None,
-        )
-        .await
-        .unwrap();
     let auth_resp = app
         .clone()
         .oneshot(

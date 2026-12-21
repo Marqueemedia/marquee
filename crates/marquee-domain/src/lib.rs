@@ -18,6 +18,9 @@ pub use hygiene::{
     default_blocked_filename_patterns, glob_match_ci, inspect_file_paths, is_archive_extension,
 };
 pub use ids::*;
+pub use permissions::{
+    AuthPolicy, LOGIN_IDENTITY_PROVIDERS, Permission, is_login_identity_provider,
+};
 pub use requests::{
     DEFAULT_QUOTA_WINDOW_DAYS, EffectiveProfileGrant, EffectiveQuotaBucket, EffectiveQuotaLimits,
     MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS, QuotaGlobalDefaults, QuotaOverrideSpec,

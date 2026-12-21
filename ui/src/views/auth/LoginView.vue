@@ -158,6 +158,16 @@ async function beginOidcLogin(): Promise<void> {
   errorMsg.value = '';
   oidcStarting.value = true;
   try {
+    const redirectTarget = sanitizeRedirectPath(route.query.redirect);
+    try {
+      if (redirectTarget && redirectTarget !== '/') {
+        sessionStorage.setItem('marquee_oidc_redirect', redirectTarget);
+      } else {
+        sessionStorage.removeItem('marquee_oidc_redirect');
+      }
+    } catch {
+      // Ignore storage quota / privacy mode failures
+    }
     const callbackUrl = new URL(apiUrl('/auth/oidc/callback'), window.location.origin).toString();
     const res = await startOidcLogin(callbackUrl);
     if (!isSafeHttpUrl(res.authorize_url)) {

@@ -8,6 +8,7 @@ pub struct Model {
     pub id: i64,
     pub user_id: String,
     pub provider: String,
+    pub provider_issuer: String,
     pub provider_subject: String,
     pub metadata_json: Option<String>,
     pub access_token_enc: Option<String>,

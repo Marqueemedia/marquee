@@ -123,7 +123,7 @@ pub async fn list_delay_profiles(
     State(runtime): State<Arc<AppRuntime>>,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rows = runtime.quality.list_delay_profiles().await?;
     Ok(Json(Value::Array(
         rows.iter().map(delay_to_arr_json).collect(),
@@ -135,7 +135,7 @@ pub async fn get_delay_profile(
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let row = runtime
         .quality
         .get_delay_profile(DelayProfileId::new(id))
@@ -263,7 +263,7 @@ pub async fn list_release_profiles(
     State(runtime): State<Arc<AppRuntime>>,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let rows = runtime.quality.list_release_profiles().await?;
     Ok(Json(Value::Array(
         rows.iter().map(release_profile_to_arr_json).collect(),
@@ -275,7 +275,7 @@ pub async fn get_release_profile(
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("system.settings")?;
     let row = runtime
         .quality
         .get_release_profile(ReleaseProfileId::new(id))

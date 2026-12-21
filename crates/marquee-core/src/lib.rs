@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod error;
 pub mod events;
 pub mod external_auth;
+pub mod hooks;
 pub mod iam;
 pub mod import_lists;
 pub mod importer;
@@ -47,8 +48,10 @@ pub use acquisition::{
     TrackedDownloadView,
 };
 pub use auth::{
-    ALL_PERMISSIONS, ApiKeySummary, AuditContext, AuthMethod, AuthPrincipal, AuthService,
-    ROLE_ADMIN, ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER, SetupRequest,
+    ALL_PERMISSIONS, ActorContext, ApiKeySummary, AuditContext, AuthInvalidation, AuthMethod,
+    AuthPolicy, AuthPrincipal, AuthService, LOGIN_IDENTITY_PROVIDERS, Permission, ROLE_ADMIN,
+    ROLE_MODERATOR, ROLE_REQUESTER, ROLE_USER, ROLE_VIEWER, SetupRequest,
+    is_login_identity_provider,
 };
 pub use catalog::{
     AnimeMappingQuery, AnimeMappingView, CatalogService, CollectionDetail, CollectionPartView,
@@ -73,11 +76,12 @@ pub use external_auth::{
     MarqueeUserOptionView, OidcDiscoveryTestResult, OidcStartResponse, PlexAccountLinkPollResponse,
     PlexAccountLinkStatus, PlexLoginPinResponse, PlexLoginPollResponse, plex_identity_token_aad,
 };
+pub use hooks::{IdentityLifecycleHook, RoleDeleteGuard, TargetLifecycleHook};
 pub use iam::{
     AuditLogFilter, AuditLogPageResponse, AuditLogView, CreateUserInput, IamService,
     JOB_AUDIT_LOG_PRUNING, JOB_SESSION_CLEANUP, MAX_PREFERENCES_JSON_BYTES,
     PermissionOverrideInput, RoleView, SaveRoleInput, SessionView, UpdateUserInput,
-    UserIdentityView, UserView,
+    UserIdentityView, UserRoleAssignmentView, UserView,
 };
 pub use import_lists::{
     CreateImportExclusionInput, CreateImportListInput, ImportListService, ImportListSyncOutcome,

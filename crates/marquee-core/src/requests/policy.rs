@@ -16,7 +16,7 @@ use marquee_db::entities::{
     user_permission_overrides, user_request_profile_grants, user_request_quotas, user_roles, users,
 };
 use marquee_domain::permissions::{
-    PermissionOverride, RolePolicy, compute_effective_permissions,
+    PermissionOverride, RolePolicy, compute_effective_permissions, expand_role_permissions,
 };
 use marquee_domain::{
     EffectiveProfileGrant, EffectiveQuotaLimits, MAX_QUOTA_WINDOW_DAYS, MIN_QUOTA_WINDOW_DAYS,
@@ -55,29 +55,42 @@ pub(super) fn is_unlimited_quota(principal: &AuthPrincipal) -> bool {
 
 /// Anti-escalation guard shared across role policy updates, user policy updates, and invites:
 /// a non-Admin actor may not grant auto-approve or unlimited quotas they do not themselves hold.
-pub(crate) fn ensure_actor_can_grant_policy_privileges(
-    actor: &AuthPrincipal,
+pub(crate) fn ensure_actor_can_grant_policy_privileges_from_parts(
+    actor_is_admin: bool,
+    actor_perms: &BTreeSet<String>,
     grants_auto_approve: bool,
     grants_unlimited_quota: bool,
 ) -> Result<(), CoreError> {
-    if actor.is_effective_admin() {
+    if actor_is_admin {
         return Ok(());
     }
-    if grants_auto_approve
-        && !actor.has_permission("requests.auto_approve")
-        && !is_unrestricted_manager(actor)
-    {
+    if grants_auto_approve && !actor_perms.contains("requests.auto_approve") {
         return Err(CoreError::Forbidden(
             "Cannot grant auto-approve without 'requests.auto_approve' permission".to_string(),
         ));
     }
-    if grants_unlimited_quota && !is_unlimited_quota(actor) {
+    if grants_unlimited_quota && !actor_perms.contains("requests.unlimited") {
         return Err(CoreError::Forbidden(
             "Cannot grant unlimited request quota without 'requests.unlimited' permission"
                 .to_string(),
         ));
     }
     Ok(())
+}
+
+/// Anti-escalation guard shared across role policy updates, user policy updates, and invites:
+/// a non-Admin actor may not grant auto-approve or unlimited quotas they do not themselves hold.
+pub(crate) fn ensure_actor_can_grant_policy_privileges(
+    actor: &AuthPrincipal,
+    grants_auto_approve: bool,
+    grants_unlimited_quota: bool,
+) -> Result<(), CoreError> {
+    ensure_actor_can_grant_policy_privileges_from_parts(
+        actor.is_effective_admin(),
+        &actor.permissions,
+        grants_auto_approve,
+        grants_unlimited_quota,
+    )
 }
 
 pub(crate) fn validate_quota_override(spec: &QuotaOverrideSpec) -> Result<(), CoreError> {
@@ -393,38 +406,65 @@ impl RequestService {
                         )));
                     };
 
-                    if let Some(ref actor) = actor_clone
-                        && !actor.is_effective_admin()
-                    {
-                        if role.is_system {
-                            return Err(CoreError::Forbidden(
-                                "Only Admins can modify request policies for system roles"
-                                    .to_string(),
-                            ));
-                        }
-                        let actor_holds_role = user_roles::Entity::find()
-                            .filter(user_roles::Column::UserId.eq(actor.user_id.to_string()))
-                            .filter(user_roles::Column::RoleId.eq(role.id))
-                            .one(tx)
-                            .await?
-                            .is_some();
-                        if actor_holds_role {
-                            return Err(CoreError::Forbidden(
-                                "Cannot modify request policy for a role you hold".to_string(),
-                            ));
-                        }
-                        let role_perms = role_permissions::Entity::find()
-                            .filter(role_permissions::Column::RoleId.eq(role.id))
-                            .all(tx)
-                            .await?;
-                        if role_perms
-                            .iter()
-                            .any(|rp| !actor.permissions.contains(&rp.permission))
+                    if let Some(ref actor) = actor_clone {
+                        let live_actor = crate::iam::users::resolve_actor_context_tx(
+                            tx,
+                            Some(actor.user_id),
+                            Some(&actor.permissions),
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::Forbidden("Acting user does not exist".to_string())
+                        })?;
+                        if !live_actor.permissions.contains("system.users")
+                            && !live_actor.permissions.contains("requests.manage")
                         {
                             return Err(CoreError::Forbidden(
-                                "Cannot modify request policy for a role holding permissions you do not hold"
+                                "Missing required permission 'system.users' or 'requests.manage'"
                                     .to_string(),
                             ));
+                        }
+                        ensure_actor_can_grant_policy_privileges_from_parts(
+                            live_actor.is_effective_admin,
+                            &live_actor.permissions,
+                            grants.iter().any(|g| g.auto_approve == Some(true)),
+                            quota.movie_limit == Some(0) || quota.tv_limit == Some(0),
+                        )?;
+                        if !live_actor.is_effective_admin {
+                            if role.is_system {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can modify request policies for system roles"
+                                        .to_string(),
+                                ));
+                            }
+                            let actor_holds_role = user_roles::Entity::find()
+                                .filter(user_roles::Column::UserId.eq(actor.user_id.to_string()))
+                                .filter(user_roles::Column::RoleId.eq(role.id))
+                                .one(tx)
+                                .await?
+                                .is_some();
+                            if actor_holds_role {
+                                return Err(CoreError::Forbidden(
+                                    "Cannot modify request policy for a role you hold".to_string(),
+                                ));
+                            }
+                            let role_perm_rows: Vec<String> = role_permissions::Entity::find()
+                                .filter(role_permissions::Column::RoleId.eq(role.id))
+                                .all(tx)
+                                .await?
+                                .into_iter()
+                                .map(|rp| rp.permission)
+                                .collect();
+                            let expanded = expand_role_permissions(&RolePolicy {
+                                name: role.name.clone(),
+                                is_system: role.is_system,
+                                permissions: role_perm_rows,
+                            });
+                            crate::iam::users::ensure_perms_subset(
+                                &live_actor.permissions,
+                                &expanded,
+                                "Cannot modify request policy for a role holding permissions you do not hold",
+                            )?;
                         }
                     }
 
@@ -680,6 +720,10 @@ impl RequestService {
                 roles: role_names.clone(),
                 permissions,
                 auth_method: AuthMethod::Session,
+                api_key_id: None,
+                session_token_hash: None,
+                session_provider: None,
+                session_subject: None,
             };
 
             let q = all_quotas.get(&u.id);
@@ -881,25 +925,52 @@ impl RequestService {
                         return Err(CoreError::NotFound(format!("User {user_id} not found")));
                     };
 
-                    if let Some(ref actor) = actor_clone
-                        && !actor.is_effective_admin()
-                    {
-                        if target_user.id == actor.user_id.to_string() {
-                            return Err(CoreError::Forbidden(
-                                "Cannot modify your own request policy".to_string(),
-                            ));
-                        }
-                        let target_principal =
-                            crate::auth::load_principal_conn(tx, &target_user).await?;
-                        if target_principal
-                            .permissions
-                            .iter()
-                            .any(|p| !actor.permissions.contains(p))
+                    if let Some(ref actor) = actor_clone {
+                        let live_actor = crate::iam::users::resolve_actor_context_tx(
+                            tx,
+                            Some(actor.user_id),
+                            Some(&actor.permissions),
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::Forbidden("Acting user does not exist".to_string())
+                        })?;
+                        if !live_actor.permissions.contains("system.users")
+                            && !live_actor.permissions.contains("requests.manage")
                         {
                             return Err(CoreError::Forbidden(
-                                "Cannot modify request policy for a user holding permissions you do not hold"
+                                "Missing required permission 'system.users' or 'requests.manage'"
                                     .to_string(),
                             ));
+                        }
+                        ensure_actor_can_grant_policy_privileges_from_parts(
+                            live_actor.is_effective_admin,
+                            &live_actor.permissions,
+                            overrides.iter().any(|ov| {
+                                ov.effect == PermissionEffect::Grant
+                                    && ov.auto_approve == Some(true)
+                            }),
+                            quota.movie_limit == Some(0) || quota.tv_limit == Some(0),
+                        )?;
+                        if !live_actor.is_effective_admin {
+                            if target_user.id == actor.user_id.to_string() {
+                                return Err(CoreError::Forbidden(
+                                    "Cannot modify your own request policy".to_string(),
+                                ));
+                            }
+                            let target_principal =
+                                crate::auth::load_principal_conn(tx, &target_user).await?;
+                            if crate::iam::users::principal_is_system_admin(&target_principal) {
+                                return Err(CoreError::Forbidden(
+                                    "Only Admins can modify request policy for a system Admin user"
+                                        .to_string(),
+                                ));
+                            }
+                            crate::iam::users::ensure_perms_subset(
+                                &live_actor.permissions,
+                                &target_principal.permissions,
+                                "Cannot modify request policy for a user holding permissions you do not hold",
+                            )?;
                         }
                     }
 
@@ -1507,7 +1578,7 @@ fn summarize_user_auth_providers(
     let mut plex_stale = false;
     for ident in idents {
         let p = ident.provider.trim().to_ascii_lowercase();
-        if !p.is_empty() {
+        if !p.is_empty() && marquee_domain::permissions::is_login_identity_provider(&p) {
             providers.insert(p.clone());
         }
         if p == "plex" {

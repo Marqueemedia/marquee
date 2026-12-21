@@ -217,6 +217,9 @@ async fn create_library(
     Json(body): Json<CreateLibraryBody>,
 ) -> Result<(StatusCode, Json<LibraryResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    if !body.root_folders.is_empty() {
+        principal.require_permission("system.settings")?;
+    }
     if body.root_folders.len() > MAX_ROOT_FOLDERS {
         return Err(ApiError::BadRequest(format!(
             "Cannot specify more than {MAX_ROOT_FOLDERS} root folders"
@@ -394,6 +397,7 @@ async fn add_root_folder(
     Json(body): Json<AddRootFolderBody>,
 ) -> Result<(StatusCode, Json<RootFolderResponse>), ApiError> {
     principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let rf = state
         .runtime
         .libraries

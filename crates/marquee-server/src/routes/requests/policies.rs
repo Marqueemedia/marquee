@@ -28,7 +28,7 @@ use super::{
     require_request_settings_access,
 };
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 #[utoipa::path(
@@ -153,7 +153,7 @@ pub(super) async fn get_role_request_policy(
     tag = "IAM",
     params(("id" = RoleId, Path, description = "Role ID")),
     request_body = UpdateRoleRequestPolicyBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Updated role request policy", body = RoleRequestPolicyResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -164,7 +164,7 @@ pub(super) async fn get_role_request_policy(
 pub(super) async fn put_role_request_policy(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<i64>,
     Json(body): Json<UpdateRoleRequestPolicyBody>,
 ) -> Result<Json<RoleRequestPolicyResponse>, ApiError> {
@@ -191,9 +191,10 @@ pub(super) async fn put_role_request_policy(
         .record_audit(
             Some(principal.user_id),
             "requests.role_policy_updated",
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
             json!({
+                "role_id": id,
                 "role_name": updated.role_name,
                 "grants_count": updated.profile_grants.len(),
             }),
@@ -263,7 +264,7 @@ pub(super) async fn get_user_request_policy(
     tag = "IAM",
     params(("id" = UserId, Path, description = "User UUID")),
     request_body = UpdateUserRequestPolicyBody,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses(
         (status = 200, description = "Updated user request policy", body = UserRequestPolicyResponse),
         (status = 400, description = "Validation error", body = ErrorEnvelope),
@@ -274,7 +275,7 @@ pub(super) async fn get_user_request_policy(
 pub(super) async fn put_user_request_policy(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(id): Path<UserId>,
     Json(body): Json<UpdateUserRequestPolicyBody>,
 ) -> Result<Json<UserRequestPolicyResponse>, ApiError> {
@@ -306,9 +307,10 @@ pub(super) async fn put_user_request_policy(
         .record_audit(
             Some(principal.user_id),
             "requests.user_policy_updated",
-            Some(&id.to_string()),
+            Some("requests"),
             &ctx,
             json!({
+                "target_user_id": id.to_string(),
                 "username": updated.username,
                 "overrides_count": updated.profile_overrides.len(),
             }),

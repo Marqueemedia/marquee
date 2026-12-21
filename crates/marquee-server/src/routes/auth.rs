@@ -25,9 +25,10 @@ use url::Url;
 
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{
-    AuthRateLimiter, AuthUser, SESSION_COOKIE_NAME, ServerState, auth_rate_limit_middleware,
+    AuthRateLimiter, AuthUser, SESSION_COOKIE_NAME, ServerState, SessionUser,
+    auth_rate_limit_middleware,
 };
-use crate::proxy::RequestContext;
+use crate::proxy::{ProxyConfig, RequestContext};
 
 const OIDC_STATE_COOKIE_NAME: &str = "marquee_oidc_state";
 const PLEX_PIN_COOKIE_NAME: &str = "marquee_plex_pin";
@@ -95,6 +96,14 @@ impl From<AuthPrincipal> for PrincipalResponse {
             recycle_bin_path: None,
         }
     }
+}
+
+fn cookie_is_secure(ctx: &RequestContext, proxy: &ProxyConfig) -> bool {
+    ctx.is_https
+        || proxy
+            .public_origin
+            .as_deref()
+            .is_some_and(|o| o.starts_with("https://"))
 }
 
 fn build_session_cookie(
@@ -207,20 +216,6 @@ async fn setup(
         )));
     }
 
-    let (principal, raw_token) = state
-        .runtime
-        .auth
-        .initial_setup(
-            SetupRequest {
-                username: body.username,
-                email: body.email,
-                password: body.password.expose_secret().to_string(),
-            },
-            ctx.client_ip_string(),
-            ctx.user_agent,
-        )
-        .await?;
-
     let lifetime_days = state
         .runtime
         .settings
@@ -228,11 +223,27 @@ async fn setup(
         .await
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
+    let (principal, raw_token) = state
+        .runtime
+        .auth
+        .initial_setup_with_ttl(
+            SetupRequest {
+                username: body.username,
+                email: body.email,
+                password: body.password.expose_secret().to_string(),
+            },
+            ctx.client_ip_string(),
+            ctx.user_agent.clone(),
+            Some(lifetime_days),
+        )
+        .await?;
+
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_session_cookie(
         raw_token,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
         lifetime_days,
     ));
     Ok((StatusCode::CREATED, jar, Json(principal.into())))
@@ -262,23 +273,26 @@ async fn login(
             "Local authentication is disabled".to_string(),
         ));
     }
+    let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (principal, raw_token) = state
         .runtime
         .auth
-        .login_local_with_ttl(
+        .login_local_with_options(
             &body.username,
             body.password.expose_secret(),
             ctx.client_ip_string(),
-            ctx.user_agent,
+            ctx.user_agent.clone(),
             Some(auth_cfg.session_lifetime_days),
+            prev_session.as_deref(),
         )
         .await?;
 
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_session_cookie(
         raw_token,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
         auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
@@ -305,9 +319,10 @@ async fn logout(
             .await?;
     }
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     Ok((
         StatusCode::NO_CONTENT,
-        jar.add(clear_session_cookie(proxy.cookie_path(), ctx.is_https)),
+        jar.add(clear_session_cookie(proxy.cookie_path(), secure)),
     ))
 }
 
@@ -516,14 +531,24 @@ async fn oidc_start(
     if !matches!(parsed_redirect.scheme(), "http" | "https")
         || !parsed_redirect.username().is_empty()
         || parsed_redirect.password().is_some()
+        || parsed_redirect.query().is_some()
         || parsed_redirect.fragment().is_some()
     {
         return Err(ApiError::BadRequest(
-            "OIDC redirect_uri must be a clean http or https URL without credentials or fragments"
+            "OIDC redirect_uri must be a clean http or https URL without credentials, query string, or fragments"
                 .to_string(),
         ));
     }
     let proxy = state.proxy.snapshot();
+    let expected_path = format!(
+        "{}/auth/oidc/callback",
+        proxy.mounted_base_path.trim_end_matches('/')
+    );
+    if parsed_redirect.path() != expected_path {
+        return Err(ApiError::BadRequest(format!(
+            "OIDC redirect_uri path must match '{expected_path}'"
+        )));
+    }
     let redirect_origin = parsed_redirect.origin().ascii_serialization();
     if redirect_origin == "null" {
         return Err(ApiError::BadRequest(
@@ -557,10 +582,11 @@ async fn oidc_start(
         .external_auth
         .oidc_start(trimmed_redirect)
         .await?;
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_oidc_state_cookie(
         res.state.clone(),
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
     ));
     Ok((jar, Json(res.into())))
 }
@@ -592,14 +618,32 @@ async fn oidc_callback(
         .get(OIDC_STATE_COOKIE_NAME)
         .map(|c| c.value().to_string());
     if cookie_state.as_deref() != Some(body.state.as_str()) {
+        state
+            .record_security_audit(
+                None,
+                "auth.login_failed",
+                ctx.client_ip_string(),
+                ctx.user_agent.clone(),
+                serde_json::json!({
+                    "provider": "oidc",
+                    "reason": "state_cookie_mismatch",
+                }),
+            )
+            .await;
         return Err(ApiError::Unauthorized(
             "Missing or mismatched OIDC state cookie".to_string(),
         ));
     }
+    let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (principal, raw_token) = state
         .runtime
         .external_auth
-        .oidc_callback(&body.state, &body.code, ctx.audit_context())
+        .oidc_callback_with_prev(
+            &body.state,
+            &body.code,
+            ctx.audit_context(),
+            prev_session.as_deref(),
+        )
         .await?;
     let lifetime_days = state
         .runtime
@@ -609,15 +653,13 @@ async fn oidc_callback(
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar
-        .add(clear_oidc_state_cookie(
-            proxy.cookie_path(),
-            ctx.is_https,
-        ))
+        .add(clear_oidc_state_cookie(proxy.cookie_path(), secure))
         .add(build_session_cookie(
             raw_token,
             proxy.cookie_path(),
-            ctx.is_https,
+            secure,
             lifetime_days,
         ));
     Ok((jar, Json(principal.into())))
@@ -636,10 +678,11 @@ async fn plex_start(
 ) -> Result<(CookieJar, Json<PlexLoginPinDto>), ApiError> {
     let pin = state.runtime.external_auth.plex_start().await?;
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_plex_pin_cookie(
         pin.pin_id,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
     ));
     Ok((jar, Json(pin.into())))
 }
@@ -668,14 +711,31 @@ async fn plex_poll(
         .get(PLEX_PIN_COOKIE_NAME)
         .map(|c| c.value().to_string());
     if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+        state
+            .record_security_audit(
+                None,
+                "auth.login_failed",
+                ctx.client_ip_string(),
+                ctx.user_agent.clone(),
+                serde_json::json!({
+                    "provider": "plex",
+                    "reason": "pin_cookie_mismatch",
+                }),
+            )
+            .await;
         return Err(ApiError::Unauthorized(
             "Missing or mismatched Plex PIN cookie".to_string(),
         ));
     }
+    let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (res, token_opt) = state
         .runtime
         .external_auth
-        .plex_poll(body.pin_id, ctx.audit_context())
+        .plex_poll_with_prev(
+            body.pin_id,
+            ctx.audit_context(),
+            prev_session.as_deref(),
+        )
         .await?;
     let jar = if let Some(raw_token) = token_opt {
         let lifetime_days = state
@@ -686,16 +746,14 @@ async fn plex_poll(
             .map(|a| a.settings.session_lifetime_days)
             .unwrap_or(30);
         let proxy = state.proxy.snapshot();
-        jar.add(clear_plex_pin_cookie(
-            proxy.cookie_path(),
-            ctx.is_https,
-        ))
-        .add(build_session_cookie(
-            raw_token,
-            proxy.cookie_path(),
-            ctx.is_https,
-            lifetime_days,
-        ))
+        let secure = cookie_is_secure(&ctx, &proxy);
+        jar.add(clear_plex_pin_cookie(proxy.cookie_path(), secure))
+            .add(build_session_cookie(
+                raw_token,
+                proxy.cookie_path(),
+                secure,
+                lifetime_days,
+            ))
     } else {
         jar
     };
@@ -718,13 +776,15 @@ async fn jellyfin_login(
     jar: CookieJar,
     Json(body): Json<LoginBody>,
 ) -> Result<(CookieJar, Json<PrincipalResponse>), ApiError> {
+    let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (principal, raw_token) = state
         .runtime
         .external_auth
-        .jellyfin_login(
+        .jellyfin_login_with_prev(
             &body.username,
             body.password.expose_secret(),
             ctx.audit_context(),
+            prev_session.as_deref(),
         )
         .await?;
     let lifetime_days = state
@@ -735,10 +795,11 @@ async fn jellyfin_login(
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_session_cookie(
         raw_token,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
         lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
@@ -773,60 +834,27 @@ async fn forward_auth_login(
             "Forward-Auth is disabled".to_string(),
         ));
     }
-    // Use the last header value appended by the trusted reverse proxy.
-    let (user_header, email_header, groups_header, group_delimiter) = cfg.effective_headers();
-    let remote_user = headers
-        .get_all(user_header)
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::Unauthorized("Missing Forward-Auth user header".to_string()))?;
-    let remote_email = if email_header.is_empty() {
-        None
-    } else {
-        headers
-            .get_all(email_header)
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    let remote_groups: Vec<String> = if groups_header.is_empty() {
-        Vec::new()
-    } else {
-        headers
-            .get_all(groups_header)
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .map(|raw| {
-                raw.split(group_delimiter)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let extracted = crate::middleware::extract_forward_auth_headers(&headers, &cfg)
+        .map_err(|msg| ApiError::Unauthorized(msg.to_string()))?;
 
+    let prev_session = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
     let (principal, raw_token) = state
         .runtime
         .external_auth
-        .authenticate_forward_auth(
-            remote_user,
-            remote_email,
-            &remote_groups,
+        .authenticate_forward_auth_with_prev(
+            &extracted.user,
+            extracted.email.as_deref(),
+            &extracted.groups,
             ctx.audit_context(),
+            prev_session.as_deref(),
         )
         .await?;
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_session_cookie(
         raw_token,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
         auth_cfg.session_lifetime_days,
     ));
     Ok((jar, Json(principal.into())))
@@ -870,27 +898,42 @@ async fn change_password(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     jar: CookieJar,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Json(body): Json<ChangePasswordBody>,
-) -> Result<StatusCode, ApiError> {
-    if principal.auth_method != AuthMethod::Session {
-        return Err(ApiError::Forbidden(
-            "Changing password requires an interactive session login".to_string(),
-        ));
-    }
+) -> Result<(StatusCode, CookieJar), ApiError> {
     let keep_token = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_string());
-    state
+    let lifetime_days = state
+        .runtime
+        .settings
+        .get_auth()
+        .await
+        .map(|a| a.settings.session_lifetime_days)
+        .unwrap_or(30);
+    let rotated_token = state
         .runtime
         .auth
-        .change_password(
+        .change_password_and_rotate(
             principal.user_id,
             body.current_password.as_ref().map(|s| s.expose_secret()),
             body.new_password.expose_secret(),
             keep_token.as_deref(),
+            Some(lifetime_days),
             ctx.audit_context(),
         )
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let jar = if let Some(new_token) = rotated_token {
+        let proxy = state.proxy.snapshot();
+        let secure = cookie_is_secure(&ctx, &proxy);
+        jar.add(build_session_cookie(
+            new_token,
+            proxy.cookie_path(),
+            secure,
+            lifetime_days,
+        ))
+    } else {
+        jar
+    };
+    Ok((StatusCode::NO_CONTENT, jar))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
@@ -1026,10 +1069,11 @@ async fn accept_local_invite(
         .map(|a| a.settings.session_lifetime_days)
         .unwrap_or(30);
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_session_cookie(
         raw_token,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
         lifetime_days,
     ));
     Ok((StatusCode::CREATED, jar, Json(principal.into())))
@@ -1056,10 +1100,11 @@ async fn plex_invite_start(
 ) -> Result<(CookieJar, Json<PlexLoginPinDto>), ApiError> {
     let res = state.runtime.invites.plex_invite_start(&code).await?;
     let proxy = state.proxy.snapshot();
+    let secure = cookie_is_secure(&ctx, &proxy);
     let jar = jar.add(build_plex_pin_cookie(
         res.pin_id,
         proxy.cookie_path(),
-        ctx.is_https,
+        secure,
     ));
     Ok((jar, Json(res.into())))
 }
@@ -1094,6 +1139,18 @@ async fn plex_invite_poll(
         .get(PLEX_PIN_COOKIE_NAME)
         .map(|c| c.value().to_string());
     if cookie_pin.as_deref() != Some(expected_pin.as_str()) {
+        state
+            .record_security_audit(
+                None,
+                "auth.login_failed",
+                ctx.client_ip_string(),
+                ctx.user_agent.clone(),
+                serde_json::json!({
+                    "provider": "invite",
+                    "reason": "pin_cookie_mismatch",
+                }),
+            )
+            .await;
         return Err(ApiError::Unauthorized(
             "Missing or mismatched Plex PIN cookie".to_string(),
         ));
@@ -1112,11 +1169,12 @@ async fn plex_invite_poll(
             .map(|a| a.settings.session_lifetime_days)
             .unwrap_or(30);
         let proxy = state.proxy.snapshot();
-        jar.add(clear_plex_pin_cookie(proxy.cookie_path(), ctx.is_https))
+        let secure = cookie_is_secure(&ctx, &proxy);
+        jar.add(clear_plex_pin_cookie(proxy.cookie_path(), secure))
             .add(build_session_cookie(
                 raw_token,
                 proxy.cookie_path(),
-                ctx.is_https,
+                secure,
                 lifetime_days,
             ))
     } else {

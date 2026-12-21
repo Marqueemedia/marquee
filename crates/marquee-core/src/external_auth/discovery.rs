@@ -34,7 +34,7 @@ use crate::media_servers::decrypt_media_server_token;
 
 use super::{
     ExternalAuthService, ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
-    MarqueeUserOptionView, non_empty_trimmed, plex_identity_token_aad,
+    MarqueeUserOptionView, non_empty_trimmed, normalize_provider_issuer, plex_identity_token_aad,
 };
 
 const PLEX_DISCOVERY_TOKEN_SETTING_KEY: &str = "auth.plex.discovery_token_enc";
@@ -117,6 +117,7 @@ impl ExternalAuthService {
     async fn load_provider_identity_context(
         &self,
         provider: &str,
+        provider_issuer: Option<&str>,
     ) -> Result<ProviderIdentityContext, CoreError> {
         let conn = self.db.read().conn();
         let all_users = users::Entity::find()
@@ -128,8 +129,12 @@ impl ExternalAuthService {
             .all(conn)
             .await?;
         let all_user_roles = user_roles::Entity::find().all(conn).await?;
-        let idents = user_identities::Entity::find()
-            .filter(user_identities::Column::Provider.eq(provider))
+        let mut idents_q = user_identities::Entity::find()
+            .filter(user_identities::Column::Provider.eq(provider));
+        if let Some(issuer) = provider_issuer {
+            idents_q = idents_q.filter(user_identities::Column::ProviderIssuer.eq(issuer));
+        }
+        let idents = idents_q
             .order_by_asc(user_identities::Column::CreatedAt)
             .all(conn)
             .await?;
@@ -215,7 +220,7 @@ impl ExternalAuthService {
         discovery_token: Option<&str>,
         machine_id: Option<&str>,
     ) -> Result<ExternalAuthUsersView, CoreError> {
-        let ctx = self.load_provider_identity_context("plex").await?;
+        let ctx = self.load_provider_identity_context("plex", Some("")).await?;
 
         let configured_machine_ids: Vec<String> = self
             .settings
@@ -577,7 +582,11 @@ impl ExternalAuthService {
         media_server_id: Option<MediaServerId>,
         secret_key: &SecretKey,
     ) -> Result<ExternalAuthUsersView, CoreError> {
-        let ctx = self.load_provider_identity_context("jellyfin").await?;
+        let auth_cfg = self.settings.get_auth().await?.settings;
+        let jf_issuer = normalize_provider_issuer(&auth_cfg.jellyfin.server_url);
+        let ctx = self
+            .load_provider_identity_context("jellyfin", Some(&jf_issuer))
+            .await?;
 
         let mut server_users = Vec::new();
         if let Some(ms_id) = media_server_id {

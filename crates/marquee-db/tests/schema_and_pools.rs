@@ -17,6 +17,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "user_identities",
     "sessions",
     "api_keys",
+    "user_calendar_tokens",
     "settings",
     "audit_logs",
     "quality_definitions",
@@ -97,7 +98,7 @@ async fn open_sqlite_temp() -> (TempDir, DbPools) {
 }
 
 async fn assert_schema_and_constraints(pools: &DbPools) {
-    assert_eq!(EXPECTED_TABLES.len(), 75);
+    assert_eq!(EXPECTED_TABLES.len(), 76);
     let backend = pools.read().conn().get_database_backend();
 
     // 1. Verify every expected table exists.

@@ -190,7 +190,7 @@ export const routes: RouteRecordRaw[] = [
   settings('integrations', 'integrations', () => import('@/views/settings/IntegrationsSettingsView.vue')),
   settings('metadata', 'metadata', () => import('@/views/settings/MetadataSettingsView.vue')),
   settings('import-lists', 'import-lists', () => import('@/views/settings/ImportListsSettingsView.vue'), [
-    'library.manage',
+    'system.settings',
   ]),
   settings('notifications', 'notifications', () => import('@/views/settings/NotificationsSettingsView.vue')),
   settings('auth', 'auth', () => import('@/views/settings/AuthSettingsView.vue')),

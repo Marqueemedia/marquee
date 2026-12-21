@@ -1,3 +1,12 @@
+//! Jellyfin and Emby credential-delegated external authentication.
+//!
+//! Owns `test_jellyfin_connection` and `jellyfin_login`, authenticating users against the
+//! configured Jellyfin/Emby server via `/Users/AuthenticateByName` and scoping identities by
+//! normalized server URL (`provider_issuer`).
+//! Does *not* own MediaServer library refresh notifications (`marquee-integrations::media_servers`).
+//! Invariants: rejects empty passwords; rejects remote accounts with `Policy.IsDisabled == true`;
+//! sends standard `Authorization: MediaBrowser` header (compatible with Jellyfin 10.9+ and Emby).
+
 use serde_json::{Value, json};
 
 use marquee_integrations::http::{
@@ -8,7 +17,9 @@ use crate::auth::{AuditContext, AuthPrincipal};
 use crate::error::CoreError;
 
 use super::identity::{IdentityResolutionInput, ResolvedRoles};
-use super::{ExternalAuthService, JellyfinConnectionTestResult, non_empty_trimmed};
+use super::{
+    ExternalAuthService, JellyfinConnectionTestResult, non_empty_trimmed, normalize_provider_issuer,
+};
 
 impl ExternalAuthService {
     pub async fn test_jellyfin_connection(
@@ -71,6 +82,17 @@ impl ExternalAuthService {
         password: &str,
         audit: AuditContext,
     ) -> Result<(AuthPrincipal, String), CoreError> {
+        self.jellyfin_login_with_prev(username, password, audit, None)
+            .await
+    }
+
+    pub async fn jellyfin_login_with_prev(
+        &self,
+        username: &str,
+        password: &str,
+        audit: AuditContext,
+        previous_session_token: Option<&str>,
+    ) -> Result<(AuthPrincipal, String), CoreError> {
         let cfg = self.settings.get_auth().await?.settings;
         let label = if cfg.jellyfin.server_type.eq_ignore_ascii_case("emby") {
             "Emby"
@@ -89,6 +111,14 @@ impl ExternalAuthService {
                 Some("username"),
             ));
         }
+        // Reject blank passwords so passwordless Jellyfin accounts cannot log in unauthenticated (MED-3).
+        if password.is_empty() {
+            self.record_login_failure("jellyfin", None, &audit, "empty_password")
+                .await;
+            return Err(CoreError::Unauthorized(format!(
+                "Invalid {label} username or password"
+            )));
+        }
 
         let server_url = cfg.jellyfin.server_url.trim().trim_end_matches('/');
         if server_url.is_empty() {
@@ -99,6 +129,7 @@ impl ExternalAuthService {
         }
         let validated_base = validate_base_url(server_url, "")
             .map_err(|e| CoreError::External(e.to_string()))?;
+        let issuer = normalize_provider_issuer(&validated_base);
 
         let client = self
             .http
@@ -108,16 +139,15 @@ impl ExternalAuthService {
 
         let device_id = self.instance_client_id().await?;
         let auth_url = format!("{validated_base}/Users/AuthenticateByName");
+        let auth_header = format!(
+            "MediaBrowser Client=\"Marquee\", Device=\"Server\", DeviceId=\"{}\", Version=\"{}\"",
+            device_id,
+            env!("CARGO_PKG_VERSION")
+        );
         let res = client
             .post(&auth_url)
-            .header(
-                "X-Emby-Authorization",
-                format!(
-                    "MediaBrowser Client=\"Marquee\", Device=\"Server\", DeviceId=\"{}\", Version=\"{}\"",
-                    device_id,
-                    env!("CARGO_PKG_VERSION")
-                ),
-            )
+            .header("Authorization", &auth_header)
+            .header("X-Emby-Authorization", &auth_header)
             .json(&json!({
                 "Username": trimmed_username,
                 "Pw": password,
@@ -148,6 +178,17 @@ impl ExternalAuthService {
         let jf_user = body
             .get("User")
             .ok_or_else(|| CoreError::External(format!("{label} response missing User object")))?;
+        if jf_user
+            .pointer("/Policy/IsDisabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.record_login_failure("jellyfin", None, &audit, "remote_account_disabled")
+                .await;
+            return Err(CoreError::Unauthorized(format!(
+                "This {label} account is disabled"
+            )));
+        }
         let jf_id = non_empty_trimmed(jf_user.get("Id").and_then(Value::as_str))
             .ok_or_else(|| CoreError::External(format!("{label} User missing Id")))?;
         let jf_name = non_empty_trimmed(jf_user.get("Name").and_then(Value::as_str))
@@ -156,6 +197,7 @@ impl ExternalAuthService {
         let user_id = self
             .resolve_or_provision_identity(IdentityResolutionInput {
                 provider: "jellyfin",
+                provider_issuer: &issuer,
                 subject: jf_id,
                 username_hint: jf_name,
                 email: None,
@@ -166,12 +208,14 @@ impl ExternalAuthService {
             .await?;
 
         self.auth
-            .issue_session_for_user(
+            .issue_session_for_user_with_options(
                 user_id,
                 "jellyfin",
+                Some(jf_id.to_string()),
                 audit.ip_address,
                 audit.user_agent,
                 Some(cfg.session_lifetime_days),
+                previous_session_token,
             )
             .await
     }

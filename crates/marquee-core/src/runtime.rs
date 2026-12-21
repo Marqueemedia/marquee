@@ -42,7 +42,7 @@ use crate::importer::{
     ImportService, JOB_ORGANIZE_APPLY, JOB_ORGANIZE_APPLY_BULK, JOB_RECYCLE_BIN_CLEANUP,
     OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler, RecycleBinCleanupJobHandler,
 };
-use crate::invites::InviteService;
+use crate::invites::{InviteRoleDeleteGuard, InviteService};
 use crate::jobs::{JobContext, JobEngine, JobHandler};
 use crate::libraries::LibraryService;
 use crate::media_fs::{
@@ -62,7 +62,7 @@ use crate::routing::{
 };
 use crate::watchlist::{
     JOB_MDBLIST_WATCHLIST_SYNC, JOB_PLEX_WATCHLIST_SYNC, MdbListWatchlistSyncJobHandler,
-    PlexWatchlistSyncJobHandler, WatchlistService,
+    PlexWatchlistSyncJobHandler, WatchlistIdentityLifecycleHook, WatchlistService,
 };
 use crate::scanner::{
     JOB_LIBRARY_RESCAN, JOB_LIBRARY_SCAN, JOB_LIBRARY_SCAN_ALL, LibraryScanJobHandler,
@@ -173,7 +173,9 @@ impl AppRuntime {
         let tasks = TaskTracker::new();
         let events = EventBus::new();
         let config_store = ConfigStore::new(db.clone(), secret_key.clone());
-        let auth = AuthService::new(db.clone()).with_task_tracker(tasks.clone());
+        let auth = AuthService::new(db.clone())
+            .with_task_tracker(tasks.clone())
+            .with_config_store(config_store.clone());
         let jobs = JobEngine::new(db.clone(), events.clone());
         let quality = QualityService::new(db.clone())
             .with_jobs(jobs.clone())
@@ -275,14 +277,19 @@ impl AppRuntime {
             http_resilience.clone(),
             events.clone(),
         );
-        let iam = IamService::new(db.clone(), auth.clone());
+        let watchlist_identity_hook = Arc::new(WatchlistIdentityLifecycleHook::new(events.clone()));
+        let iam = IamService::new(db.clone(), auth.clone())
+            .with_config_store(config_store.clone())
+            .with_role_delete_guard(Arc::new(InviteRoleDeleteGuard))
+            .with_identity_hook(watchlist_identity_hook.clone());
         let external_auth = ExternalAuthService::new(
             db.clone(),
             secret_key.clone(),
             auth.clone(),
             settings.clone(),
             http_factory.clone(),
-        );
+        )
+        .with_identity_hook(watchlist_identity_hook);
         let invites = InviteService::new(
             db.clone(),
             secret_key.clone(),

@@ -1156,6 +1156,22 @@ export interface paths {
         patch: operations["update_user"];
         trace?: never;
     };
+    "/api/v1/iam/users/{id}/identities/{identity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revoke_user_identity_admin"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/users/{id}/overrides": {
         parameters: {
             query?: never;
@@ -1181,6 +1197,22 @@ export interface paths {
         };
         get: operations["get_user_request_policy"];
         put: operations["put_user_request_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/users/{id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_user_sessions_admin"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -4362,6 +4394,9 @@ export interface components {
         };
         CalendarFeedTokenResponse: {
             token: string;
+        };
+        CalendarFeedTokenStatusResponse: {
+            token?: string | null;
         };
         CatalogImportBody: {
             branch: string;
@@ -7582,6 +7617,7 @@ export interface components {
          */
         SessionId: string;
         SessionResponse: {
+            auth_provider?: string | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -7777,6 +7813,8 @@ export interface components {
             /** Format: int64 */
             download_clients: number;
             id: components["schemas"]["TagId"];
+            /** Format: int64 */
+            import_lists: number;
             /** Format: int64 */
             indexers: number;
             /** Format: int64 */
@@ -8359,6 +8397,7 @@ export interface components {
             created_at: string;
             id: components["schemas"]["UserIdentityId"];
             provider: string;
+            provider_issuer?: string | null;
             provider_subject: string;
         };
         /** @example 1 */
@@ -8434,10 +8473,16 @@ export interface components {
             identities: components["schemas"]["UserIdentityResponse"][];
             overrides: components["schemas"]["PermissionOverrideDto"][];
             permissions: string[];
+            role_assignments: components["schemas"]["UserRoleAssignmentResponse"][];
             roles: string[];
             /** Format: date-time */
             updated_at: string;
             username: string;
+        };
+        UserRoleAssignmentResponse: {
+            role_id: components["schemas"]["RoleId"];
+            role_name: string;
+            source: string;
         };
         /** @enum {string} */
         VersionFolderLayout: "shared_folder" | "separate_folders";
@@ -8600,6 +8645,15 @@ export interface operations {
                     "application/json": components["schemas"]["MdbListAccountLinkStatusResponse"];
                 };
             };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     put_account_mdblist: {
@@ -8633,6 +8687,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     unlink_account_mdblist: {
@@ -8650,6 +8713,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
         };
     };
@@ -8671,6 +8743,24 @@ export interface operations {
                     "application/json": components["schemas"]["AsyncJobAcceptedResponse"];
                 };
             };
+            /** @description MDBList account not linked */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session and watchlist/request permission */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_account_plex_status: {
@@ -8689,6 +8779,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlexAccountLinkStatusResponse"];
+                };
+            };
+            /** @description Interactive session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -9703,13 +9802,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Dedicated calendar iCal feed token */
+            /** @description Current user's personal calendar iCal feed token (null if not yet generated) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CalendarFeedTokenResponse"];
+                    "application/json": components["schemas"]["CalendarFeedTokenStatusResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -9721,7 +9820,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing calendar.view permission */
+            /** @description Requires interactive session and calendar.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -9741,7 +9840,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Rotated dedicated calendar iCal feed token */
+            /** @description Minted or rotated personal calendar iCal feed token */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -9759,7 +9858,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Missing system.settings or library.manage permission */
+            /** @description Requires interactive session with calendar.view permission */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -11329,6 +11428,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserResponse"];
                 };
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Duplicate username or email */
             409: {
                 headers: {
@@ -11420,6 +11528,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Cannot delete last Admin */
             409: {
                 headers: {
@@ -11456,7 +11573,66 @@ export interface operations {
                     "application/json": components["schemas"]["UserResponse"];
                 };
             };
+            /** @description Requires interactive session with system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Last Admin lockout or duplicate */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revoke_user_identity_admin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+                /** @description External identity ID */
+                identity_id: components["schemas"]["UserIdentityId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description External login identity unlinked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Identity not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Cannot unlink sole login method for last active Admin */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11570,6 +11746,47 @@ export interface operations {
                 };
             };
             /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_user_sessions_admin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User UUID */
+                id: components["schemas"]["UserId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active sessions for target user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionResponse"][];
+                };
+            };
+            /** @description Requires interactive session with system.users */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -16712,6 +16929,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Jellyfin/Emby connection failed */
             503: {
                 headers: {
@@ -16769,6 +16995,15 @@ export interface operations {
             };
             /** @description Invalid issuer URL */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Requires interactive session with system.settings and system.users */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

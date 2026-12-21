@@ -5,6 +5,7 @@ import { api, type Operation, type QueryParams, type Schema } from '@/lib/http';
 
 export type ApiKeyResponse = Schema<'ApiKeyResponse'>;
 export type CreateApiKeyBody = Schema<'CreateApiKeyBody'>;
+export type UpdateApiKeyBody = Schema<'UpdateApiKeyBody'>;
 export type CreatedApiKeyResponse = Schema<'CreatedApiKeyResponse'>;
 export type SessionResponse = Schema<'SessionResponse'>;
 export type RevokeSessionsResponse = Schema<'RevokeSessionsResponse'>;
@@ -20,6 +21,11 @@ export function listApiKeys(): Promise<ApiKeyResponse[]> {
 /** Creates an API key. The plaintext key is only returned once, in this response. */
 export function createApiKey(body: CreateApiKeyBody): Promise<CreatedApiKeyResponse> {
   return api.post('/api/v1/security/api-keys', { body });
+}
+
+/** Updates an existing API key's name, scopes, or expiration timestamp. */
+export function updateApiKey(id: string, body: UpdateApiKeyBody): Promise<ApiKeyResponse> {
+  return api.patch('/api/v1/security/api-keys/{id}', { path: { id }, body });
 }
 
 export async function deleteApiKey(id: string): Promise<void> {

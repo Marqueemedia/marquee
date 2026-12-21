@@ -25,6 +25,7 @@ pub struct TagResponse {
     pub libraries: u64,
     pub indexers: u64,
     pub download_clients: u64,
+    pub import_lists: u64,
     pub total_usages: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -37,6 +38,7 @@ impl From<TagSummary> for TagResponse {
             libraries: s.libraries,
             indexers: s.indexers,
             download_clients: s.download_clients,
+            import_lists: s.import_lists,
             total_usages: s.total_usages,
             created_at: s.created_at,
         }
@@ -114,7 +116,15 @@ async fn rename_tag(
     Json(body): Json<RenameTagBody>,
 ) -> Result<Json<TagResponse>, ApiError> {
     principal.require_permission("library.manage")?;
-    let tag = state.runtime.tags.rename(TagId::new(id), &body.name).await?;
+    let tag = state
+        .runtime
+        .tags
+        .rename_for_actor(
+            TagId::new(id),
+            &body.name,
+            principal.has_permission("system.settings"),
+        )
+        .await?;
     Ok(Json(tag.into()))
 }
 
@@ -137,23 +147,11 @@ async fn delete_tag(
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("library.delete")?;
     let tag_id = TagId::new(id);
-    if !principal.has_permission("system.settings") {
-        let tags = state.runtime.tags.list().await?;
-        if let Some(summary) = tags.into_iter().find(|t| t.id == tag_id) {
-            let admin_usages = summary.indexers
-                + summary.download_clients
-                + summary.delay_profiles
-                + summary.release_profiles
-                + summary.routing_rules;
-            if admin_usages > 0 {
-                return Err(ApiError::Forbidden(
-                    "Deleting a tag attached to indexers, download clients, quality profiles, or routing rules requires system.settings permission"
-                        .to_string(),
-                ));
-            }
-        }
-    }
-    state.runtime.tags.delete(tag_id).await?;
+    state
+        .runtime
+        .tags
+        .delete_for_actor(tag_id, principal.has_permission("system.settings"))
+        .await?;
     state
         .record_audit(
             Some(principal.user_id),

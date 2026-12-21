@@ -423,12 +423,32 @@ async fn rbac_sse_arr_v3_and_openapi_id_hardening() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 3. Delete library / root-folder strictly requires `library.delete`, not `library.manage`.
-    let (st, _, created_lib) = send(
+    // 3. Attaching host `root_folders` requires `system.settings` in addition to `library.manage` (`F-04`),
+    //    and deleting a library / root-folder strictly requires `library.delete`, not `library.manage`.
+    let manage_with_settings_key = create_key(
+        "lib-manage-settings",
+        &["library.view", "library.manage", "system.settings"],
+    )
+    .await;
+    let (st, _, _) = send(
         &app,
         Method::POST,
         "/api/v1/libraries",
         &[("X-Api-Key", &manage_only_key)],
+        Some(json!({
+            "name": "Blocked Root Folder Movies",
+            "media_type": "movie",
+            "root_folders": ["/media/rbac1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, created_lib) = send(
+        &app,
+        Method::POST,
+        "/api/v1/libraries",
+        &[("X-Api-Key", &manage_with_settings_key)],
         Some(json!({
             "name": "RBAC Movies",
             "media_type": "movie",

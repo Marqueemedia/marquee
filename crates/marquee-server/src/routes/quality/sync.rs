@@ -104,12 +104,24 @@ pub struct QualitySyncSettingsResponse {
     pub github_token_configured: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct UpdateQualitySyncSettingsBody {
     #[serde(default)]
     pub github_token: Option<String>,
     #[serde(default)]
     pub clear_github_token: bool,
+}
+
+impl std::fmt::Debug for UpdateQualitySyncSettingsBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateQualitySyncSettingsBody")
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("clear_github_token", &self.clear_github_token)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

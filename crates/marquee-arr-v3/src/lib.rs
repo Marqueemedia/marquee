@@ -490,8 +490,10 @@ async fn arr_v3_auth_middleware(
                 user = %principal.username,
                 "arr_v3 request authenticated"
             );
-            req.extensions_mut().insert(principal);
-            next.run(req).await
+            req.extensions_mut().insert(principal.clone());
+            let mut res = next.run(req).await;
+            res.extensions_mut().insert(principal);
+            res
         }
         Err(CoreError::Forbidden(msg)) => {
             tracing::warn!(
@@ -501,6 +503,18 @@ async fn arr_v3_auth_middleware(
                 reason = %msg,
                 "arr_v3 request forbidden"
             );
+            if let Some(ref limiter) = auth_state.failure_limiter
+                && !limiter.record_failure(client_ip).await
+            {
+                tracing::warn!(
+                    method = %method,
+                    path = %path,
+                    auth_source,
+                    client_ip = ?client_ip,
+                    "arr_v3 failed credential rate limit exceeded"
+                );
+                return too_many_requests_response();
+            }
             ArrError::forbidden(msg).into_response()
         }
         Err(err) => {

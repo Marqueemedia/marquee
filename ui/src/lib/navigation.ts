@@ -219,7 +219,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         labelKey: 'nav.settingsPages.importLists.label',
         descKey: 'nav.settingsPages.importLists.desc',
         keywords: ['import', 'lists', 'mdblist', 'discover', 'shelves', 'auto-add', 'sync', 'exclusions'],
-        permissions: ['library.manage'],
+        permissions: ['system.settings'],
         actionPrefixes: ['/settings/import-lists'],
       },
       {

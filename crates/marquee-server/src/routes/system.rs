@@ -15,16 +15,16 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use marquee_core::jobs::DEDUP_CONFIG_BACKUP;
 use marquee_core::outbox::DeadOutboxEventView;
 use marquee_core::{
-    AuthMethod, BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest,
-    FsBrowseResult, FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView,
-    LogTailView, SystemDiagnosticsView, SystemStatusView,
+    BackupEntryView, BackupRestoreSummary, DiskSpaceView, EnqueueJobRequest, FsBrowseResult,
+    FsEntryView, HealthCheckItem, HealthSeverity, JOB_CONFIG_BACKUP, LogFileView, LogTailView,
+    SystemDiagnosticsView, SystemStatusView,
 };
 use marquee_domain::{OutboxEventId, QueueClass};
 
 const RESTORE_UPLOAD_BODY_LIMIT_BYTES: usize = 24 * 1024 * 1024;
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AdminSessionUser, AuthUser, ServerState};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
 
@@ -593,6 +593,8 @@ async fn reload_runtime_after_restore(state: &ServerState) {
             crate::logging::apply_log_level(&general.log_level);
         }
     }
+    state.runtime.external_auth.clear_oidc_caches().await;
+    state.runtime.auth.sessions().invalidate_all().await;
 }
 
 #[utoipa::path(
@@ -610,17 +612,11 @@ async fn reload_runtime_after_restore(state: &ServerState) {
 async fn restore_backup(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    AdminSessionUser(principal): AdminSessionUser,
     Path(filename): Path<String>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if principal.auth_method != AuthMethod::Session || !principal.is_effective_admin() {
-        return Err(ApiError::Forbidden(
-            "Restoring a configuration backup requires an interactive Admin session login"
-                .to_string(),
-        ));
-    }
     let res = state.runtime.system.restore_backup(&filename).await?;
     reload_runtime_after_restore(&state).await;
     state
@@ -690,17 +686,11 @@ async fn download_backup(
 async fn restore_backup_upload(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    AdminSessionUser(principal): AdminSessionUser,
     Json(body): Json<RestoreBackupUploadBody>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if principal.auth_method != AuthMethod::Session || !principal.is_effective_admin() {
-        return Err(ApiError::Forbidden(
-            "Restoring a configuration backup requires an interactive Admin session login"
-                .to_string(),
-        ));
-    }
     let size_bytes = body.content.len();
     let res = state
         .runtime

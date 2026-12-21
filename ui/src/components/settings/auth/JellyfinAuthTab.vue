@@ -139,7 +139,12 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
       </p>
     </div>
     <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer shrink-0">
-      <input v-model="form.jellyfin.enabled" type="checkbox" class="accent-[var(--accent)]" />
+      <input
+        v-model="form.jellyfin.enabled"
+        type="checkbox"
+        :disabled="!canManageUsers"
+        class="accent-[var(--accent)]"
+      />
       <span>{{ form.jellyfin.enabled ? 'Enabled' : 'Disabled' }}</span>
     </label>
   </div>
@@ -151,13 +156,14 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
         <input
           v-model="form.jellyfin.server_url"
           type="url"
+          :disabled="!canManageUsers"
           class="field font-mono text-base sm:text-sm flex-1 min-w-0"
           placeholder="http://jellyfin:8096"
         />
         <button
           type="button"
           class="btn btn-sm shrink-0"
-          :disabled="testing || !form.jellyfin.server_url.trim()"
+          :disabled="!canManageUsers || testing || !form.jellyfin.server_url.trim()"
           @click="runTest"
         >
           <Loader2 v-if="testing" class="h-3.5 w-3.5 animate-spin" />
@@ -168,7 +174,11 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
     </label>
     <label class="block space-y-1">
       <span class="micro-label">Server Type</span>
-      <select v-model="form.jellyfin.server_type" class="field text-base sm:text-sm">
+      <select
+        v-model="form.jellyfin.server_type"
+        :disabled="!canManageUsers"
+        class="field text-base sm:text-sm"
+      >
         <option value="jellyfin">Jellyfin</option>
         <option value="emby">Emby</option>
       </select>
@@ -186,18 +196,32 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
 
   <label class="block space-y-1 max-w-xs">
     <span class="micro-label">Default Role (when granting new users)</span>
-    <select v-model="form.jellyfin.default_role" class="field text-base sm:text-sm">
+    <select
+      v-model="form.jellyfin.default_role"
+      :disabled="!canManageUsers"
+      class="field text-base sm:text-sm"
+    >
       <option v-for="r in roleOptions" :key="r" :value="r">{{ r }}</option>
     </select>
   </label>
 
   <div class="flex flex-wrap gap-4">
     <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-      <input v-model="form.jellyfin.auto_provision" type="checkbox" class="accent-[var(--accent)]" />
+      <input
+        v-model="form.jellyfin.auto_provision"
+        type="checkbox"
+        :disabled="!canManageUsers"
+        class="accent-[var(--accent)]"
+      />
       <span>Auto-provision all server users (unchecked = explicit grant required)</span>
     </label>
     <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-      <input v-model="form.jellyfin.allow_insecure_tls" type="checkbox" class="accent-[var(--accent)]" />
+      <input
+        v-model="form.jellyfin.allow_insecure_tls"
+        type="checkbox"
+        :disabled="!canManageUsers"
+        class="accent-[var(--accent)]"
+      />
       <span>Allow Insecure TLS</span>
     </label>
   </div>

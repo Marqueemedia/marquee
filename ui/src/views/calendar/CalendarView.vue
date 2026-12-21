@@ -35,11 +35,7 @@ import { useShellStore } from '@/stores/shell';
 const auth = useAuthStore();
 const shell = useShellStore();
 const canSearchQueue = computed(() => auth.hasPermission('queue.manage') && auth.canWrite);
-const canRotateFeedToken = computed(
-  () =>
-    (auth.hasPermission('system.settings') || auth.hasPermission('library.manage')) &&
-    auth.canWrite,
-);
+const canRotateFeedToken = computed(() => auth.hasPermission('calendar.view') && auth.canWrite);
 
 type ViewMode = 'month' | 'week' | 'agenda';
 const viewMode = ref<ViewMode>('agenda');
@@ -208,7 +204,16 @@ async function copyIcalUrl(): Promise<void> {
   copyingIcal.value = true;
   error.value = '';
   try {
-    const { token } = await getCalendarFeedToken();
+    const status = await getCalendarFeedToken();
+    let token = status.token;
+    if (!token) {
+      if (!canRotateFeedToken.value) {
+        error.value =
+          'No personal iCal feed token exists yet, and minting one is disabled in Read-Only Safe Mode.';
+        return;
+      }
+      token = (await rotateCalendarFeedToken()).token;
+    }
     const rel = calendarFeedUrl({
       include_unmonitored: includeUnmonitored.value,
       token,
@@ -222,6 +227,8 @@ async function copyIcalUrl(): Promise<void> {
         copyResetTimer = null;
         copiedIcal.value = false;
       }, 2000);
+    } else {
+      error.value = 'Unable to copy automatically — check browser clipboard permissions.';
     }
   } catch (err) {
     error.value = err instanceof ApiClientError ? err.message : 'Failed to load iCal feed token.';
@@ -562,8 +569,8 @@ onMounted(() => void loadCalendar());
 
     <ConfirmModal
       :open="confirmRotateOpen"
-      title="Rotate iCal Feed Token"
-      message="Rotating the iCal feed token will immediately invalidate all previously copied calendar subscription URLs. Existing calendar apps will need to re-subscribe with the new URL."
+      title="Rotate Personal iCal Feed Token"
+      message="Rotating your personal iCal feed token will immediately invalidate your previously copied calendar subscription URLs. Other users' calendar feeds are unaffected."
       confirm-label="Rotate Token"
       danger
       :busy="rotatingToken"

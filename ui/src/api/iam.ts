@@ -5,6 +5,7 @@ import { api, type Schema } from '@/lib/http';
 
 export type UserResponse = Schema<'UserResponse'>;
 export type UserIdentityResponse = Schema<'UserIdentityResponse'>;
+export type UserRoleAssignmentResponse = Schema<'UserRoleAssignmentResponse'>;
 export type CreateUserBody = Schema<'CreateUserBody'>;
 export type UpdateUserBody = Schema<'UpdateUserBody'>;
 export type SetOverridesBody = Schema<'SetOverridesBody'>;
@@ -12,6 +13,7 @@ export type PermissionOverrideDto = Schema<'PermissionOverrideDto'>;
 export type PermissionEffect = Schema<'PermissionEffect'>;
 export type RoleResponse = Schema<'RoleResponse'>;
 export type SaveRoleBody = Schema<'SaveRoleBody'>;
+export type UserSessionResponse = Schema<'SessionResponse'>;
 
 // ── Users ────────────────────────────────────────────────────────────────
 
@@ -39,6 +41,18 @@ export async function deleteUser(id: string): Promise<void> {
 /** Replaces the user's full set of allow/deny permission overrides. */
 export function setUserOverrides(id: string, body: SetOverridesBody): Promise<UserResponse> {
   return api.put('/api/v1/iam/users/{id}/overrides', { path: { id }, body });
+}
+
+/** Lists active sessions for a specific user (requires interactive session + system.users). */
+export function listUserSessionsAdmin(id: string): Promise<UserSessionResponse[]> {
+  return api.get('/api/v1/iam/users/{id}/sessions', { path: { id } });
+}
+
+/** Unlinks a specific external login identity from a user (requires interactive session + system.users). */
+export async function revokeUserIdentityAdmin(userId: string, identityId: string): Promise<void> {
+  await api.delete('/api/v1/iam/users/{id}/identities/{identity_id}', {
+    path: { id: userId, identity_id: identityId },
+  });
 }
 
 // ── Roles ────────────────────────────────────────────────────────────────

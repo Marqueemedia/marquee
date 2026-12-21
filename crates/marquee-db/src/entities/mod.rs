@@ -65,6 +65,7 @@ pub mod settings;
 pub mod tags;
 pub mod tracked_download_episodes;
 pub mod tracked_downloads;
+pub mod user_calendar_tokens;
 pub mod user_identities;
 pub mod user_invites;
 pub mod user_permission_overrides;

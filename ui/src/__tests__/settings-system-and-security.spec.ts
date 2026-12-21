@@ -216,10 +216,22 @@ vi.mock('@/api/iam', () => ({
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     },
+    {
+      id: 'r2',
+      name: 'Viewer',
+      description: 'Read-only access',
+      is_system: true,
+      permissions: ['library.view', 'calendar.view', 'queue.view'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
   ]),
   createUser: vi.fn(),
   updateUser: vi.fn(),
   deleteUser: vi.fn(),
+  setUserOverrides: vi.fn(),
+  listUserSessionsAdmin: vi.fn().mockResolvedValue([]),
+  revokeUserIdentityAdmin: vi.fn(),
   createRole: vi.fn(),
   updateRole: vi.fn(),
   deleteRole: vi.fn(),
@@ -236,6 +248,7 @@ vi.mock('@/api/security', () => ({
     },
   ]),
   createApiKey: vi.fn(),
+  updateApiKey: vi.fn(),
   deleteApiKey: vi.fn(),
   listSessions: vi.fn().mockResolvedValue([]),
   revokeSession: vi.fn(),
@@ -521,13 +534,38 @@ describe('Settings — Integrations, Access & System', () => {
     expect(wrapper.text()).toContain('OIDC / SSO');
   });
 
-  it('renders IamSettingsView users and roles', async () => {
+  it('renders IamSettingsView users and roles, defaults new users to Viewer, and prevents self-delete', async () => {
+    const auth = useAuthStore();
+    auth.adoptPrincipal({
+      user_id: 'u1',
+      username: 'admin',
+      email: 'admin@example.com',
+      roles: ['Admin'],
+      permissions: ['system.users', 'system.settings', 'library.view', 'calendar.view', 'queue.view'],
+      read_only_mode: false,
+    });
     const wrapper = mount(IamSettingsView, {
-      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+      global: { plugins: [i18n], stubs: { RouterLink: { template: '<a><slot /></a>' }, Teleport: true } },
     });
     await flushPromises();
     expect(wrapper.text()).toContain('admin');
     expect(wrapper.text()).toContain('Admin');
+    expect(wrapper.text()).toContain('You');
+
+    // Self-delete button must be disabled.
+    const deleteSelfBtn = wrapper.find('button[aria-label="Delete user admin"]');
+    expect(deleteSelfBtn.exists()).toBe(true);
+    expect((deleteSelfBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+    // Open Add User modal -> Viewer (least-privilege) must be selected, NOT Admin!
+    const addUserBtn = wrapper.findAll('button').find((b) => b.text().includes('Add User'));
+    await addUserBtn!.trigger('click');
+    await flushPromises();
+    const roleBtns = wrapper.findAll('#iam-user-form button[type="button"]');
+    const viewerRoleBtn = roleBtns.find((b) => b.text().trim() === 'Viewer');
+    const adminRoleBtn = roleBtns.find((b) => b.text().trim() === 'Admin');
+    expect(viewerRoleBtn?.classes()).toContain('bg-accent');
+    expect(adminRoleBtn?.classes()).not.toContain('bg-accent');
   });
 
   it('renders SecuritySettingsView API keys, presets, and pointer to External Apps', async () => {

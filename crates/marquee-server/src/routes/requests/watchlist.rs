@@ -19,7 +19,7 @@ use marquee_core::{
 use marquee_domain::{MediaType, QueueClass};
 
 use super::dto::{AddWatchlistItemBody, WatchlistItemResponse};
-use super::require_watchlist_access;
+use super::{require_watchlist_access, require_watchlist_write_access};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::middleware::{AuthUser, ServerState};
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -73,7 +73,7 @@ pub(super) async fn add_watchlist_item(
     AuthUser(principal): AuthUser,
     Json(body): Json<AddWatchlistItemBody>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
-    require_watchlist_access(&principal)?;
+    require_watchlist_write_access(&principal)?;
     let item = state
         .runtime
         .watchlist
@@ -112,7 +112,7 @@ pub(super) async fn remove_watchlist_item(
     AuthUser(principal): AuthUser,
     Path((media_type, tmdb_id)): Path<(MediaType, i32)>,
 ) -> Result<StatusCode, ApiError> {
-    require_watchlist_access(&principal)?;
+    require_watchlist_write_access(&principal)?;
     state
         .runtime
         .watchlist
@@ -136,7 +136,7 @@ pub(super) async fn trigger_watchlist_sync(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    require_watchlist_access(&principal)?;
+    require_watchlist_write_access(&principal)?;
     let link = state
         .runtime
         .external_auth

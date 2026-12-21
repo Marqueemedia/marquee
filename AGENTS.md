@@ -30,19 +30,23 @@ marquee-domain ──▶ marquee-db ──────────────�
 1. **100% `rustls` — Zero OpenSSL:** Never add crates or features that pull in `openssl-sys` or `native-tls`.
 2. **Dual SQLite + PostgreSQL Compatibility (Single-Instance):** Every migration, index, `CHECK` constraint, `OnConflict` upsert, and query must work identically on **SQLite** and **PostgreSQL** and pass CI on both engines. Confine all dialect differences inside `marquee-db`.
 3. **Compile-Time Read/Write Separation:**
-   - HTTP `GET` handlers must only accept `ReadDb` (`DbPools::read()`). Never perform DB writes during `GET` requests.
+   - HTTP `GET` handlers must only accept `ReadDb` (`DbPools::read()`). Never perform DB writes during `GET` requests (including token/feed initialization or PIN state mutation).
    - SQLite writes run through a `max_connections(1)` pool using `BEGIN IMMEDIATE`; reads run through a separate read-only pool (`max_connections(8)`).
-   - Never hold a DB write transaction open across external HTTP calls or slow disk/process I/O (`ffprobe`, file copies).
+   - Never hold a DB write transaction open across external HTTP calls, Argon2 hashing, or slow disk/process I/O (`ffprobe`, file copies).
+   - When rebuilding SQLite tables via `sqlite_rebuild.rs`, recreate **every** index, unique index, and foreign key so SQLite and PostgreSQL schemas never drift.
 4. **Zero Mutable Global State (`OnceLock`):** Never introduce process-global mutable caches, mutex maps, semaphores, rate limiters, or cooldown maps. All runtime state lives inside instance-owned `AppRuntime` (`Arc<AppState>`) for clean test isolation and deterministic lifecycle.
 5. **No External Runtime Dependencies:** Single self-contained binary + DB only (no Redis, separate Node servers, or external queues/brokers).
 6. **Persistent Jobs & Transactional Outbox:**
    - Long-running operations (scans, refreshes, organize/rename, syncs, backups) enqueue into `jobs` (`202 Accepted` `{ job_id }`) and respect `CancellationToken` graceful drain.
    - External side effects after DB commits (media server refreshes, notifications, Cross-Seed webhooks) go through `outbox_events` inside the same write transaction.
-7. **Reverse Proxy & Security Hardening:**
+7. **Reverse Proxy, Zero-Escape RBAC & Wholly-Owned IAM:**
    - Honor `X-Forwarded-*` and Forward-Auth headers **only** when the TCP peer IP matches `TRUSTED_PROXIES`.
    - Enforce `csrf_guard_middleware` on cookie-authenticated `/api/v1/*` mutations (`X-Requested-With: Marquee` + `Origin` checks).
-   - Encrypt all secrets stored in DB tables with ChaCha20-Poly1305; never log plaintext secrets, API keys, or tokens.
-   - Enforce RBAC permissions on all protected routes and preserve last-Admin lockout protection.
+   - Encrypt all secrets stored in DB tables with ChaCha20-Poly1305; never log plaintext secrets, API keys, tokens, or unredacted job error strings; wrap core password/token inputs in `SecretString` (never plaintext `#[derive(Debug)]`).
+   - **Zero-Escape RBAC:** Every `/api/v1/*` and `/api/v3/*` route must explicitly declare a typed permission/session policy (verified by automated route-matrix tests). Keep `/api/v3/*` permissions at least as strict as `/api/v1/*`.
+   - **Interactive Session Control Plane:** Reject `AuthMethod::ApiKey` on `/iam/*`, `/invites*`, `/security/*`, `/settings/auth*`, `/settings/general` security fields (`trusted_proxies`, `public_url`, `frame_ancestors`), `/system/backups/*/restore*`, and `/account/{plex,mdblist}*`.
+   - **Wholly-Owned IAM:** Reload live actor permissions inside `write_tx` (`resolve_actor_permissions_tx` + `expand_role_permissions`), require `is_effective_admin()` for system `Admin` mutations, preserve `user_roles.source` (never overwrite IdP-synced roles as `manual`), scope federated identities by issuer/origin, keep `user_identities` strictly login-only (never store non-login keys like MDBList there), and preserve usable last-Admin lockout protection.
+   - **Config & Backup Safety:** Route persistent settings through `ConfigStore` + the settings/backup registry — never write dynamic per-entity rows directly to `settings`.
 8. **Type-Safe Frontend Contract & Responsive UI:**
    - Annotate 100% of `/api/v1/*` endpoints with `utoipa` and keep `ui/src/api/schema.d.ts` in sync via `openapi-typescript`.
    - Frontend API calls go through `ui/src/lib/api.ts` (respecting `PUBLIC_URL` subpath routing) and typed `ui/src/api/*` modules.
@@ -53,21 +57,29 @@ marquee-domain ──▶ marquee-db ──────────────�
 
 ---
 
-## 3. Module Ownership & Code Documentation Standard
+## 3. Module Ownership, Core-vs-Sidecar Boundaries & Code Documentation
 
-Keep modules cohesive and self-documenting so features are never "tacked on" to unrelated files:
+Keep modules cohesive and self-documenting so features are never "tacked on" to unrelated or top-level files:
 
-1. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
+1. **Core Kernel vs. Strictly 1-Way Sidecars (Never Tack Sidecar Logic Onto Core):**
+   - **Core Kernel** (`auth/`, `iam/`, `external_auth/`, `libraries/`, `catalog/`, `targets/`, `scanner/`, `importer/`, `quality/`, `routing/`, `acquisition/`, `jobs/`, `outbox/`, `config_store/`) must **never** import sidecar modules or sidecar SeaORM entities (`requests`/`media_requests`, `invites`/`user_invites`, `watchlist`/`user_watchlist_items`, `import_lists`). Core exposes narrow lifecycle hooks/registries (`RoleDeleteGuard`, `IdentityLifecycleHook`, `TargetLifecycleHook`, `SettingDescriptor`, `JobSpec`) that sidecars plug into.
+   - **Sidecars** (`requests/`, `invites/`, `watchlist/`, `import_lists/`) must **never** directly query or mutate core auth/RBAC/identity tables (`users`, `roles`, `user_roles`, `role_permissions`, `user_identities`, raw `settings`); they call scoped Core service contracts and `ActorContext`.
+2. **Top-Down Pluggable Target Frameworks (Mirror `downloads/`):**
+   - Multi-provider integrations (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`) keep the trait, declarative `*Capabilities`, shared helpers, and factory in `mod.rs`, with **one dedicated file/module per target** (e.g., `media_servers/{plex/, jellyfin.rs, silo.rs}`).
+   - **Orchestrators coordinate; adapters own quirks:** Keep all external HTTP calls, headers, and protocol quirks strictly inside `marquee-integrations` (never raw `reqwest` in `marquee-core` or `marquee-server`). Consult [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) before calling external APIs.
+3. **One Clear Responsibility per File/Module (Cohesion Over Arbitrary Line Counts):**
    - Do not append unrelated features, endpoints, or helpers onto an existing file just because it is open. If a file is growing past ~800 lines, check whether it has absorbed multiple responsibilities and extract a cohesive domain/feature submodule (or promote `foo.rs` → `foo/{mod.rs, ...}`) rather than creating generic `helpers.rs` / `utils.rs` dumping grounds.
-   - **Orchestrators coordinate; adapters own quirks:** Keep provider/client-specific logic (API versions, auth handshakes, payload quirks, capability differences) inside each integration adapter rather than branching on client/provider types inside `marquee-core` orchestrators.
    - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
-2. **File/Module Headers (Required on All New & Refactored Files):**
+4. **Workspace Skills & Master Architecture Docs:**
+   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), and `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs).
+   - Reference [`docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md`](./docs/ARCHITECTURE_DIRECTION_AND_HANDOFF.md), [`docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md`](./docs/RBAC_ZERO_ESCAPE_AND_SENIOR_PLAN.md), [`docs/IAM_AND_IDENTITY_ARCHITECTURE.md`](./docs/IAM_AND_IDENTITY_ARCHITECTURE.md), and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md).
+5. **File/Module Headers (Required on All New & Refactored Files):**
    - **Rust:** Start every module (`mod.rs` and feature files) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks).
    - **TypeScript / Vue:** Add a concise top-of-file `/** ... */` JSDoc block on composables, helpers, and views/components describing its role, state ownership, and key props/RBAC expectations.
-3. **Public Contract Docs (`///`):**
+6. **Public Contract Docs (`///`):**
    - Document public types/enums in `marquee-domain`, trait contracts and adapter quirks in `marquee-integrations`, and primary service/orchestrator entry points in `marquee-core`—focusing on **invariants, side effects (outbox/events/jobs), and error conditions** rather than restating function names.
    - Skip redundant prose comments on mechanical SeaORM entity fields or self-explanatory `utoipa` DTO structs.
-4. **Inline Comments & Rustdoc Hygiene:**
+7. **Inline Comments & Rustdoc Hygiene:**
    - Use inline `//` comments only to explain *why* non-obvious logic exists (dialect quirks, lock ordering, protocol workarounds).
    - Keep rustdoc intra-doc links valid (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
 

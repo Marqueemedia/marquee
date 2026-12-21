@@ -244,7 +244,7 @@ async fn list_import_lists(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<Json<Vec<ImportListResponse>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let items = state.runtime.import_lists.list().await?;
     Ok(Json(items.into_iter().map(Into::into).collect()))
 }
@@ -266,40 +266,47 @@ async fn create_import_list(
     AuthUser(principal): AuthUser,
     Json(body): Json<CreateImportListBody>,
 ) -> Result<(StatusCode, Json<ImportListResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let created = state
         .runtime
         .import_lists
-        .create(CreateImportListInput {
-            name: body.name,
-            provider: body.provider,
-            enabled: body.enabled,
-            action: body.action,
-            media_filter: body.media_filter,
-            config: body.config,
-            secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
-            show_on_discover: body.show_on_discover,
-            discover_sort_order: body.discover_sort_order,
-            target_library_id: body.target_library_id,
-            quality_profile_id: body.quality_profile_id,
-            root_folder_id: body.root_folder_id,
-            monitored: body.monitored,
-            search_on_add: body.search_on_add,
-            min_rating: body.min_rating,
-            min_year: body.min_year,
-            max_items_per_sync: body.max_items_per_sync,
-            sync_interval_minutes: body.sync_interval_minutes,
-            request_user_id: body.request_user_id,
-            tag_ids: body.tag_ids,
-        })
+        .create_for_actor(
+            CreateImportListInput {
+                name: body.name,
+                provider: body.provider,
+                enabled: body.enabled,
+                action: body.action,
+                media_filter: body.media_filter,
+                config: body.config,
+                secret_override: body.secret_override.map(|s| s.expose_secret().to_string()),
+                show_on_discover: body.show_on_discover,
+                discover_sort_order: body.discover_sort_order,
+                target_library_id: body.target_library_id,
+                quality_profile_id: body.quality_profile_id,
+                root_folder_id: body.root_folder_id,
+                monitored: body.monitored,
+                search_on_add: body.search_on_add,
+                min_rating: body.min_rating,
+                min_year: body.min_year,
+                max_items_per_sync: body.max_items_per_sync,
+                sync_interval_minutes: body.sync_interval_minutes,
+                request_user_id: body.request_user_id,
+                tag_ids: body.tag_ids,
+            },
+            Some(&principal),
+        )
         .await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.created",
-            Some(&created.id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({ "name": created.name, "provider": created.provider.as_str() }),
+            json!({
+                "import_list_id": created.id.as_i64(),
+                "name": created.name,
+                "provider": created.provider.as_str(),
+            }),
         )
         .await;
     Ok((StatusCode::CREATED, Json(created.into())))
@@ -321,7 +328,7 @@ async fn get_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let item = state.runtime.import_lists.get(id).await?;
     Ok(Json(item.into()))
 }
@@ -346,11 +353,11 @@ async fn update_import_list(
     Path(id): Path<ImportListId>,
     Json(body): Json<UpdateImportListBody>,
 ) -> Result<Json<ImportListResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let updated = state
         .runtime
         .import_lists
-        .update(
+        .update_for_actor(
             id,
             UpdateImportListInput {
                 name: body.name,
@@ -373,15 +380,19 @@ async fn update_import_list(
                 request_user_id: body.request_user_id,
                 tag_ids: body.tag_ids,
             },
+            Some(&principal),
         )
         .await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.updated",
-            Some(&id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({ "name": updated.name }),
+            json!({
+                "import_list_id": id.as_i64(),
+                "name": updated.name,
+            }),
         )
         .await;
     Ok(Json(updated.into()))
@@ -401,15 +412,15 @@ async fn delete_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<StatusCode, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     state.runtime.import_lists.delete(id).await?;
     state
         .record_audit(
             Some(principal.user_id),
             "import_list.deleted",
-            Some(&id.to_string()),
+            Some("import_list"),
             &ctx,
-            json!({}),
+            json!({ "import_list_id": id.as_i64() }),
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
@@ -432,7 +443,7 @@ async fn test_import_list(
     AuthUser(principal): AuthUser,
     Json(body): Json<TestImportListBody>,
 ) -> Result<Json<ImportListTestResponse>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let override_key = body
         .secret_override
         .as_ref()
@@ -463,7 +474,7 @@ async fn sync_import_list(
     AuthUser(principal): AuthUser,
     Path(id): Path<ImportListId>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let _ = state.runtime.import_lists.get(id).await?;
     let enqueued = state
         .runtime
@@ -492,7 +503,7 @@ async fn sync_all_import_lists(
     State(state): State<Arc<ServerState>>,
     AuthUser(principal): AuthUser,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let enqueued = state
         .runtime
         .jobs
@@ -525,7 +536,7 @@ async fn browse_mdblist_lists(
     AuthUser(principal): AuthUser,
     Query(query): Query<BrowseMdbListQuery>,
 ) -> Result<Json<Vec<MdbListSummary>>, ApiError> {
-    principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let scope = query.scope.as_deref().unwrap_or("user");
     let items = state
         .runtime

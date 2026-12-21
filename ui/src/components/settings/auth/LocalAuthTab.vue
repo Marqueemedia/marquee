@@ -6,6 +6,7 @@ const props = defineProps<{
   form: AuthFormState;
   confirmDisableLocal: boolean;
   anyExternalEnabled: boolean;
+  canManageUsers?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -43,6 +44,7 @@ function confirmDisable(): void {
       <input
         type="checkbox"
         :checked="form.local_auth_enabled"
+        :disabled="canManageUsers === false"
         class="accent-[var(--accent)]"
         @change="toggleLocalAuth($event)"
       />
@@ -85,6 +87,7 @@ function confirmDisable(): void {
       type="number"
       min="1"
       max="365"
+      :disabled="canManageUsers === false"
       class="field font-mono text-base sm:text-sm"
     />
     <span class="block text-[11px] text-muted">

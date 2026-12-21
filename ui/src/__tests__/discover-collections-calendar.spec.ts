@@ -395,4 +395,39 @@ describe('Discover, Collections & Calendar views', () => {
     expect(wrapper.text()).toContain('Sun');
     expect(wrapper.text()).toContain('Sat');
   });
+
+  it('CalendarView mints a personal feed token when GET /calendar/feed-token returns null', async () => {
+    const dashApi = await import('@/api/dashboard');
+    vi.mocked(dashApi.getCalendarFeedToken).mockResolvedValueOnce({ token: null });
+    vi.mocked(dashApi.rotateCalendarFeedToken).mockClear();
+
+    const router = makeRouter();
+    await router.push('/calendar');
+    await router.isReady();
+
+    const auth = useAuthStore();
+    auth.principal = {
+      user_id: 'u-viewer',
+      username: 'viewer',
+      email: null,
+      roles: ['Viewer'],
+      permissions: ['library.view', 'calendar.view'],
+      read_only_mode: false,
+    };
+
+    const wrapper = mount(CalendarView, { global: { plugins: [i18n, router] } });
+    await flushPromises();
+
+    // Viewer with calendar.view can both copy (auto-minting personal token) and rotate their own token.
+    const copyBtn = wrapper.findAll('button').find((b) => b.text().includes('iCal'));
+    expect(copyBtn).toBeDefined();
+    await copyBtn!.trigger('click');
+    await flushPromises();
+
+    expect(dashApi.getCalendarFeedToken).toHaveBeenCalled();
+    expect(dashApi.rotateCalendarFeedToken).toHaveBeenCalledTimes(1);
+    expect(dashApi.calendarFeedUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ token: 'cal-feed-tok-456' }),
+    );
+  });
 });

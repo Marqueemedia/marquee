@@ -29,6 +29,7 @@ import {
   putAuthSettings,
   revokeExternalAuthUser,
   type AuthSettingsResponse,
+  type UpdateAuthSettingsBody,
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 import { resolvePublicOrigin, toFiniteInt } from '@/lib/formUtils';
@@ -48,6 +49,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   const loading = ref(true);
   const saving = ref(false);
   const error = ref('');
+  const modalSaveError = ref('');
   const feedback = ref('');
   const hasOidcSecret = ref(false);
   const trustedProxiesConfigured = ref(false);
@@ -129,6 +131,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
   });
 
   const savedSnapshot: Ref<string> = ref('');
+  const lastSavedPayload: Ref<UpdateAuthSettingsBody | null> = ref(null);
 
   function currentSnapshot(): string {
     return JSON.stringify({
@@ -189,8 +192,15 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       form.forward_auth.enabled ||
       forwardSessionConfigured.value ||
       form.forward_group_rows.length > 0 ||
-      form.forward_auth.preset !== 'authelia' ||
-      form.forward_auth.user_header !== 'Remote-User',
+      (form.forward_auth.preset !== 'authelia' &&
+        form.forward_auth.preset !== 'custom' &&
+        form.forward_auth.preset !== '') ||
+      (form.forward_auth.user_header.trim() !== '' &&
+        form.forward_auth.user_header.trim() !== 'Remote-User') ||
+      (form.forward_auth.email_header.trim() !== '' &&
+        form.forward_auth.email_header.trim() !== 'Remote-Email') ||
+      (form.forward_auth.groups_header.trim() !== '' &&
+        form.forward_auth.groups_header.trim() !== 'Remote-Groups'),
   );
 
   const ssoActiveCount = computed(
@@ -258,16 +268,69 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     form.jellyfin.allow_insecure_tls = Boolean(a.jellyfin.allow_insecure_tls);
 
     form.forward_auth.enabled = Boolean(a.forward_auth.enabled);
-    form.forward_auth.preset = a.forward_auth.preset || 'authelia';
-    form.forward_auth.user_header = a.forward_auth.user_header || 'Remote-User';
-    form.forward_auth.email_header = a.forward_auth.email_header || 'Remote-Email';
-    form.forward_auth.groups_header = a.forward_auth.groups_header || 'Remote-Groups';
+    form.forward_auth.preset = a.forward_auth.preset || 'custom';
+    form.forward_auth.user_header = a.forward_auth.user_header ?? 'Remote-User';
+    form.forward_auth.email_header = a.forward_auth.email_header ?? '';
+    form.forward_auth.groups_header = a.forward_auth.groups_header ?? '';
     form.forward_auth.group_delimiter = a.forward_auth.group_delimiter || ',';
     form.forward_auth.auto_provision = Boolean(a.forward_auth.auto_provision);
     form.forward_auth.default_role = normalizeRole(a.forward_auth.default_role);
     form.forward_group_rows = mapToRows(a.forward_auth.group_role_map);
 
     savedSnapshot.value = currentSnapshot();
+    lastSavedPayload.value = buildPayloadFromForm();
+  }
+
+  function buildPayloadFromForm(): UpdateAuthSettingsBody {
+    const secretPayload = clearOidcSecret.value
+      ? ''
+      : form.oidc_client_secret.trim() || undefined;
+    return {
+      local_auth_enabled: form.local_auth_enabled,
+      session_lifetime_days: toFiniteInt(form.session_lifetime_days, 30, { min: 1, max: 365 }),
+      oidc: {
+        enabled: form.oidc.enabled,
+        display_name: form.oidc.display_name.trim() || 'SSO',
+        issuer_url: form.oidc.issuer_url.trim(),
+        client_id: form.oidc.client_id.trim(),
+        scopes: form.oidc.scopes.trim() || 'openid profile email',
+        auto_provision: form.oidc.auto_provision,
+        default_role: form.oidc.default_role,
+        group_claim: form.oidc.group_claim.trim() || 'groups',
+        group_role_map: rowsToMap(form.oidc_group_rows),
+        allow_insecure_tls: form.oidc.allow_insecure_tls,
+      },
+      oidc_client_secret: secretPayload,
+      plex: {
+        enabled: form.plex.enabled,
+        auto_provision: form.plex.auto_provision,
+        default_role: form.plex.default_role,
+        require_server_access: form.plex.require_server_access,
+        allowed_machine_ids: form.plex.allowed_machine_ids_text
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      },
+      jellyfin: {
+        enabled: form.jellyfin.enabled,
+        server_url: form.jellyfin.server_url.trim(),
+        server_type: form.jellyfin.server_type,
+        auto_provision: form.jellyfin.auto_provision,
+        default_role: form.jellyfin.default_role,
+        allow_insecure_tls: form.jellyfin.allow_insecure_tls,
+      },
+      forward_auth: {
+        enabled: form.forward_auth.enabled,
+        preset: form.forward_auth.preset,
+        user_header: form.forward_auth.user_header.trim() || 'Remote-User',
+        email_header: form.forward_auth.email_header.trim(),
+        groups_header: form.forward_auth.groups_header.trim(),
+        group_delimiter: form.forward_auth.group_delimiter || ',',
+        auto_provision: form.forward_auth.auto_provision,
+        default_role: form.forward_auth.default_role,
+        group_role_map: rowsToMap(form.forward_group_rows),
+      },
+    };
   }
 
   async function load(): Promise<void> {
@@ -303,67 +366,65 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     }
   }
 
-  async function save(): Promise<boolean> {
+  async function save(sectionOnly?: 'oidc' | 'forward' | 'plex'): Promise<boolean> {
     if (!canManageUsers.value) return false;
     saving.value = true;
     error.value = '';
+    modalSaveError.value = '';
     feedback.value = '';
     try {
-      const secretPayload = clearOidcSecret.value
-        ? ''
-        : form.oidc_client_secret.trim() || undefined;
-      const saved = await putAuthSettings({
-        local_auth_enabled: form.local_auth_enabled,
-        session_lifetime_days: toFiniteInt(form.session_lifetime_days, 30, { min: 1, max: 365 }),
-        oidc: {
-          enabled: form.oidc.enabled,
-          display_name: form.oidc.display_name.trim() || 'SSO',
-          issuer_url: form.oidc.issuer_url.trim(),
-          client_id: form.oidc.client_id.trim(),
-          scopes: form.oidc.scopes.trim() || 'openid profile email',
-          auto_provision: form.oidc.auto_provision,
-          default_role: form.oidc.default_role,
-          group_claim: form.oidc.group_claim.trim() || 'groups',
-          group_role_map: rowsToMap(form.oidc_group_rows),
-          allow_insecure_tls: form.oidc.allow_insecure_tls,
-        },
-        oidc_client_secret: secretPayload,
-        plex: {
-          enabled: form.plex.enabled,
-          auto_provision: form.plex.auto_provision,
-          default_role: form.plex.default_role,
-          require_server_access: form.plex.require_server_access,
-          allowed_machine_ids: form.plex.allowed_machine_ids_text
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-        jellyfin: {
-          enabled: form.jellyfin.enabled,
-          server_url: form.jellyfin.server_url.trim(),
-          server_type: form.jellyfin.server_type,
-          auto_provision: form.jellyfin.auto_provision,
-          default_role: form.jellyfin.default_role,
-          allow_insecure_tls: form.jellyfin.allow_insecure_tls,
-        },
-        forward_auth: {
-          enabled: form.forward_auth.enabled,
-          preset: form.forward_auth.preset,
-          user_header: form.forward_auth.user_header.trim() || 'Remote-User',
-          email_header: form.forward_auth.email_header.trim() || 'Remote-Email',
-          groups_header: form.forward_auth.groups_header.trim(),
-          group_delimiter: form.forward_auth.group_delimiter || ',',
-          auto_provision: form.forward_auth.auto_provision,
-          default_role: form.forward_auth.default_role,
-          group_role_map: rowsToMap(form.forward_group_rows),
-        },
-      });
-      applyAuthResponse(saved);
-      feedback.value = 'Authentication settings saved.';
+      const formPayload = buildPayloadFromForm();
+      let payload: UpdateAuthSettingsBody = formPayload;
+      if (sectionOnly && lastSavedPayload.value) {
+        const base: UpdateAuthSettingsBody = {
+          ...lastSavedPayload.value,
+          oidc_client_secret: undefined,
+        };
+        if (sectionOnly === 'oidc') {
+          payload = {
+            ...base,
+            oidc: formPayload.oidc,
+            oidc_client_secret: formPayload.oidc_client_secret,
+          };
+        } else if (sectionOnly === 'forward') {
+          payload = { ...base, forward_auth: formPayload.forward_auth };
+        } else if (sectionOnly === 'plex') {
+          payload = { ...base, plex: formPayload.plex };
+        }
+      }
+      const saved = await putAuthSettings(payload);
+      if (sectionOnly) {
+        // Preserve any unsaved drafts on other tabs while adopting the saved section & server metadata.
+        const savedLocal = {
+          local_auth_enabled: form.local_auth_enabled,
+          session_lifetime_days: form.session_lifetime_days,
+        };
+        const savedConfirmDisable = confirmDisableLocal.value;
+        const savedJellyfin = { ...form.jellyfin };
+        applyAuthResponse(saved);
+        form.local_auth_enabled = savedLocal.local_auth_enabled;
+        form.session_lifetime_days = savedLocal.session_lifetime_days;
+        confirmDisableLocal.value = savedConfirmDisable;
+        Object.assign(form.jellyfin, savedJellyfin);
+        feedback.value =
+          sectionOnly === 'oidc'
+            ? 'OIDC / SSO settings saved.'
+            : sectionOnly === 'forward'
+              ? 'Forward-Auth settings saved.'
+              : 'Plex Auth settings saved.';
+      } else {
+        applyAuthResponse(saved);
+        feedback.value = 'Authentication settings saved.';
+      }
       return true;
     } catch (err) {
-      error.value =
+      const msg =
         err instanceof ApiClientError ? err.message : 'Failed to save authentication settings.';
+      if (sectionOnly && (ssoModalOpen.value || plexModalOpen.value)) {
+        modalSaveError.value = msg;
+      } else {
+        error.value = msg;
+      }
       return false;
     } finally {
       saving.value = false;
@@ -412,6 +473,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
 
   function openAddSsoModal(): void {
     if (!canManageUsers.value) return;
+    modalSaveError.value = '';
     ssoModalMode.value = 'add';
     ssoModalKind.value = null;
     ssoModalOpen.value = true;
@@ -419,6 +481,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
 
   function openEditSsoModal(kind: SsoProviderKind): void {
     if (!canManageUsers.value) return;
+    modalSaveError.value = '';
     ssoModalMode.value = 'edit';
     ssoModalKind.value = kind;
     ssoModalOpen.value = true;
@@ -435,7 +498,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     form.oidc_client_secret = payload.secret;
     clearOidcSecret.value = payload.clearSecret;
 
-    const ok = await save();
+    const ok = await save('oidc');
     if (ok) {
       ssoModalOpen.value = false;
     } else {
@@ -455,7 +518,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     form.forward_group_rows = payload.groupRows;
     forwardSessionConfigured.value = true;
 
-    const ok = await save();
+    const ok = await save('forward');
     if (ok) {
       ssoModalOpen.value = false;
     } else {
@@ -487,7 +550,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       forwardSessionConfigured.value = true;
       form.forward_auth.enabled = !form.forward_auth.enabled;
     }
-    const ok = await save();
+    const ok = await save(kind === 'oidc' ? 'oidc' : 'forward');
     if (!ok) {
       form.oidc.enabled = prevOidcEnabled;
       form.forward_auth.enabled = prevForwardEnabled;
@@ -533,7 +596,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       form.forward_group_rows = [];
       forwardSessionConfigured.value = false;
     }
-    const ok = await save();
+    const ok = await save(kind === 'oidc' ? 'oidc' : 'forward');
     if (ok) {
       closeRemoveSsoModal();
     } else {
@@ -550,6 +613,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
 
   function openAddPlexModal(): void {
     if (!canManageUsers.value) return;
+    modalSaveError.value = '';
     plexModalMode.value = 'add';
     plexModalMachineId.value = null;
     plexModalOpen.value = true;
@@ -557,6 +621,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
 
   function openEditPlexModal(machineId: string | null): void {
     if (!canManageUsers.value) return;
+    modalSaveError.value = '';
     plexModalMode.value = 'edit';
     plexModalMachineId.value = machineId;
     plexModalOpen.value = true;
@@ -564,6 +629,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
 
   function openPlexUsersModal(machineId: string | null): void {
     if (!canManageUsers.value) return;
+    modalSaveError.value = '';
     plexModalMode.value = 'users';
     plexModalMachineId.value = machineId;
     plexModalOpen.value = true;
@@ -605,7 +671,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     form.plex.auto_provision = payload.auto_provision;
     form.plex.allowed_machine_ids_text = Array.from(new Set(ids)).join(', ');
 
-    const ok = await save();
+    const ok = await save('plex');
     if (ok) {
       plexModalOpen.value = false;
       await handles.reloadPlexTab();
@@ -618,7 +684,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     if (!canManageUsers.value) return;
     const prevEnabled = form.plex.enabled;
     form.plex.enabled = !form.plex.enabled;
-    const ok = await save();
+    const ok = await save('plex');
     if (!ok) {
       form.plex.enabled = prevEnabled;
     }
@@ -645,7 +711,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
       .map((s) => s.trim())
       .filter((s) => s && s !== targetMid);
     form.plex.allowed_machine_ids_text = remaining.join(', ');
-    const ok = await save();
+    const ok = await save('plex');
     if (ok) {
       closeRemovePlexModal();
     } else {
@@ -660,6 +726,7 @@ export function useAuthSettings(handles: AuthTabReloadHandles) {
     loading,
     saving,
     error,
+    modalSaveError,
     feedback,
     hasOidcSecret,
     trustedProxiesConfigured,

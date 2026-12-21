@@ -45,6 +45,7 @@ const props = defineProps<{
   roleOptions: string[];
   canManageUsers: boolean;
   saving: boolean;
+  saveError?: string;
   busyRevokeId: string | null;
 }>();
 
@@ -353,7 +354,7 @@ async function handleGrant(u: ExternalServerUserResponse): Promise<void> {
         <CheckCircle2 class="h-4 w-4 shrink-0" />
         <span>{{ modalFeedback }}</span>
       </div>
-      <p v-if="modalError" class="alert alert-err" role="alert">{{ modalError }}</p>
+      <p v-if="modalError || saveError" class="alert alert-err" role="alert">{{ modalError || saveError }}</p>
 
       <!-- ADD / EDIT SERVER & POLICY MODE -->
       <form v-if="mode === 'add' || mode === 'edit'" class="space-y-4" @submit.prevent="handleSubmit">

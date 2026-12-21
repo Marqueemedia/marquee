@@ -206,17 +206,16 @@ pub async fn list_tag_details(
         .map(|l| (l.id.as_i64(), l.media_type))
         .collect();
     let targets = crate::media::list_scoped_targets(&runtime, scope).await?;
-    let delay_profiles = runtime.quality.list_delay_profiles().await?;
-    let release_profiles = runtime.quality.list_release_profiles().await?;
-
     let include_admin_refs = principal.has_permission("system.settings");
-    let (indexers, download_clients) = if include_admin_refs {
+    let (delay_profiles, release_profiles, indexers, download_clients) = if include_admin_refs {
         (
+            runtime.quality.list_delay_profiles().await?,
+            runtime.quality.list_release_profiles().await?,
             runtime.acquisition.list_indexers().await?,
             runtime.acquisition.list_download_clients().await?,
         )
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
     let out: Vec<Value> = tags
         .into_iter()
@@ -350,7 +349,14 @@ pub async fn update_tag(
     Json(body): Json<ArrTagBody>,
 ) -> Result<Json<Value>, ArrError> {
     principal.require_permission("library.manage")?;
-    let updated = runtime.tags.rename(TagId::new(id), &body.label).await?;
+    let updated = runtime
+        .tags
+        .rename_for_actor(
+            TagId::new(id),
+            &body.label,
+            principal.has_permission("system.settings"),
+        )
+        .await?;
     Ok(Json(json!({
         "id": updated.id.as_i64(),
         "label": updated.name,
@@ -363,23 +369,10 @@ pub async fn delete_tag(
     ArrId(id): ArrId,
 ) -> Result<StatusCode, ArrError> {
     principal.require_permission("library.delete")?;
-    let tag_id = TagId::new(id);
-    if !principal.has_permission("system.settings") {
-        let tags = runtime.tags.list().await?;
-        if let Some(summary) = tags.into_iter().find(|t| t.id == tag_id) {
-            let admin_usages = summary.indexers
-                + summary.download_clients
-                + summary.delay_profiles
-                + summary.release_profiles
-                + summary.routing_rules;
-            if admin_usages > 0 {
-                return Err(ArrError::forbidden(
-                    "Deleting a tag attached to indexers, download clients, quality profiles, or routing rules requires system.settings permission",
-                ));
-            }
-        }
-    }
-    runtime.tags.delete(tag_id).await?;
+    runtime
+        .tags
+        .delete_for_actor(TagId::new(id), principal.has_permission("system.settings"))
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -437,6 +430,7 @@ pub async fn create_root_folder(
     Json(body): Json<ArrAddRootFolderBody>,
 ) -> Result<(StatusCode, Json<Value>), ArrError> {
     principal.require_permission("library.manage")?;
+    principal.require_permission("system.settings")?;
     let libs: Vec<_> = runtime
         .libraries
         .list()
@@ -1036,7 +1030,7 @@ pub async fn list_import_exclusions(
     ArrScopeExt(scope): ArrScopeExt,
     ArrPrincipal(principal): ArrPrincipal,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let items = load_scoped_exclusions(&runtime, scope).await?;
     let out: Vec<Value> = items
@@ -1052,7 +1046,7 @@ pub async fn list_import_exclusions_paged(
     ArrPrincipal(principal): ArrPrincipal,
     q: ArrQuery,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let items = load_scoped_exclusions(&runtime, scope).await?;
     let total = items.len() as u64;
@@ -1081,7 +1075,7 @@ pub async fn get_import_exclusion(
     ArrPrincipal(principal): ArrPrincipal,
     ArrId(id): ArrId,
 ) -> Result<Json<Value>, ArrError> {
-    principal.require_permission("library.view")?;
+    principal.require_permission("library.manage")?;
     let is_sonarr = crate::scope_is_sonarr(&runtime, scope).await?;
     let items = load_scoped_exclusions(&runtime, scope).await?;
     let found = items

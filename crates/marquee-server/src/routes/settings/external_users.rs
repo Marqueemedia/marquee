@@ -12,13 +12,13 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use marquee_core::{
-    AuthMethod, ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
+    ExternalAuthUsersView, ExternalLinkedUserView, ExternalServerUserView,
     GrantExternalUserInput, MarqueeUserOptionView,
 };
 use marquee_domain::MediaServerId;
 
 use crate::error::ApiError;
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, ServerState, SessionUser};
 use crate::proxy::RequestContext;
 
 const MAX_EXTERNAL_ID_LEN: usize = 256;
@@ -186,12 +186,12 @@ fn validate_bounded_text(
     path = "/settings/auth/plex/users",
     tag = "Settings",
     request_body = Option<PlexAuthUsersBody>,
-    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    security(("CookieAuth" = [])),
     responses((status = 200, description = "Discovered Plex server users and granted Marquee accounts", body = ExternalAuthUsersResponse))
 )]
 async fn list_plex_auth_users(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     body: Option<Json<Option<PlexAuthUsersBody>>>,
 ) -> Result<Json<ExternalAuthUsersResponse>, ApiError> {
     principal.require_permission("system.settings")?;
@@ -248,17 +248,12 @@ async fn list_jellyfin_auth_users(
 async fn grant_external_auth_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path(provider): Path<String>,
     Json(body): Json<GrantExternalUserBody>,
 ) -> Result<Json<ExternalLinkedUserResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
-        return Err(ApiError::from(marquee_core::CoreError::Forbidden(
-            "API keys cannot grant external user access".to_string(),
-        )));
-    }
     validate_bounded_text("external_id", &body.external_id, MAX_EXTERNAL_ID_LEN, true)?;
     validate_bounded_text(
         "external_username",
@@ -303,16 +298,11 @@ async fn grant_external_auth_user(
 async fn revoke_external_auth_user(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
-    AuthUser(principal): AuthUser,
+    SessionUser(principal): SessionUser,
     Path((provider, external_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
-    if matches!(principal.auth_method, AuthMethod::ApiKey { .. }) {
-        return Err(ApiError::from(marquee_core::CoreError::Forbidden(
-            "API keys cannot revoke external user access".to_string(),
-        )));
-    }
     validate_bounded_text("external_id", &external_id, MAX_EXTERNAL_ID_LEN, true)?;
     state
         .runtime
