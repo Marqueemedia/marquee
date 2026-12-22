@@ -243,8 +243,8 @@ watch(
         <span>
           {{
             auth.hasPermission('system.settings')
-              ? 'TMDB API key is not configured. Add a TMDB key in Settings to enable Discover shelves.'
-              : 'Discover shelves are unavailable until an administrator configures a TMDB API key.'
+              ? 'TMDB metadata is disabled. Enable the Marquee Metadata Relay or add a TMDB API key in Settings to load Discover shelves.'
+              : 'Discover shelves are unavailable until an administrator enables the Marquee Metadata Relay or configures a TMDB API key.'
           }}
         </span>
       </div>

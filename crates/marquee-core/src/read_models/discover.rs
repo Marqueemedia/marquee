@@ -259,8 +259,11 @@ impl ReadModelService {
                 format!(":{capped}")
             };
             let cache_key = format!(
-                "tmdb:discover:{shelf}:p{page}:{}:{}:{}{base_suffix}",
-                meta.settings.language, meta.settings.region, meta.settings.include_adult
+                "tmdb:discover:{}:{shelf}:p{page}:{}:{}:{}{base_suffix}",
+                meta.tmdb_mode,
+                meta.settings.language,
+                meta.settings.region,
+                meta.settings.include_adult
             );
 
             // Keep GET /discover/shelves strictly read-only on the DB (no write_tx during GET);
@@ -453,8 +456,8 @@ impl ReadModelService {
             format!(":{capped}")
         };
         let cache_key = format!(
-            "tmdb:detail:{normalized_kind}:{tmdb_id}:{}:{}{base_suffix}",
-            meta.settings.language, meta.settings.region
+            "tmdb:detail:{}:{normalized_kind}:{tmdb_id}:{}:{}{base_suffix}",
+            meta.tmdb_mode, meta.settings.language, meta.settings.region
         );
 
         let mut detail = if let Some(cached) = self.discover_detail_cache.get(&cache_key).await {

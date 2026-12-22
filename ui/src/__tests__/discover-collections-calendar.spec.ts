@@ -264,6 +264,30 @@ describe('Discover, Collections & Calendar views', () => {
     wrapper.unmount();
   });
 
+  it('loads DiscoverView shelves when using the Marquee Metadata Relay without a personal TMDB key', async () => {
+    const settingsApi = await import('@/api/settings');
+    vi.mocked(settingsApi.getMetadataSettings).mockResolvedValueOnce({
+      has_tmdb_api_key: false,
+      tmdb_mode: 'relay',
+    } as never);
+
+    const router = makeRouter();
+    await router.push('/discover');
+    await router.isReady();
+    seedAdmin();
+
+    const wrapper = mount(DiscoverView, {
+      attachTo: document.body,
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Trending');
+    expect(wrapper.text()).toContain('Blade Runner 2049');
+    expect(wrapper.text()).not.toContain('TMDB metadata is disabled');
+    wrapper.unmount();
+  });
+
   it('renders CollectionsView with always-visible poster strip, progress, and Sync Collections trigger', async () => {
     const mediaApi = await import('@/api/media');
     vi.mocked(mediaApi.syncCollections).mockClear();

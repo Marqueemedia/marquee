@@ -202,7 +202,7 @@ export function useDiscoverShelves(initialFilterQuery = '') {
       try {
         const meta = await getMetadataSettings();
         if (seq !== loadSeq) return;
-        tmdbConfigured.value = meta.has_tmdb_api_key;
+        tmdbConfigured.value = meta.tmdb_mode ? meta.tmdb_mode !== 'disabled' : meta.has_tmdb_api_key;
       } catch {
         if (seq !== loadSeq) return;
         tmdbConfigured.value = null;
@@ -242,9 +242,10 @@ export function useDiscoverShelves(initialFilterQuery = '') {
       if (
         tmdbConfigured.value === null &&
         tmdbShelfIds.length > 0 &&
-        tmdbShelfIds.every((id) =>
-          (shelfErrors.value[id] ?? '').toLowerCase().includes('tmdb'),
-        )
+        tmdbShelfIds.every((id) => {
+          const msg = (shelfErrors.value[id] ?? '').toLowerCase();
+          return msg.includes('tmdb') && (msg.includes('not configured') || msg.includes('disabled'));
+        })
       ) {
         tmdbConfigured.value = false;
         for (const id of tmdbShelfIds) {

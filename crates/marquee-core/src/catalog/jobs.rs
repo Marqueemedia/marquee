@@ -438,7 +438,7 @@ impl JobHandler for CollectionSyncJobHandler {
         let Ok(tmdb) = ctx.runtime.settings.tmdb_client().await else {
             return Ok(Some(json!({
                 "skipped": true,
-                "message": "Collection sync skipped (TMDB API key not configured)",
+                "message": "Collection sync skipped (TMDB metadata is disabled or not configured)",
             })));
         };
 

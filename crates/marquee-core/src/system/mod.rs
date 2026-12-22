@@ -354,13 +354,13 @@ impl SystemService {
             });
         }
 
-        // 5. Metadata API key
+        // 5. Metadata provider (TMDB via relay or personal API key)
         let meta = self.settings.get_metadata().await?;
-        if !meta.has_tmdb_api_key {
+        if meta.tmdb_mode == "disabled" {
             checks.push(HealthCheckItem {
                 source: "MetadataCheck".to_string(),
                 severity: HealthSeverity::Warning,
-                message: "TMDB API key is not configured.".to_string(),
+                message: "TMDB metadata is disabled; enable the Marquee Metadata Relay or configure a TMDB API key.".to_string(),
             });
         }
 

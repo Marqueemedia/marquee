@@ -203,7 +203,16 @@ export function useDashboardData() {
       listMediaServers(),
     ]);
     checklist.value = [
-      { key: 'tmdb', label: 'TMDB Metadata', to: '/settings/metadata', done: metaRes.status === 'fulfilled' && metaRes.value.has_tmdb_api_key },
+      {
+        key: 'tmdb',
+        label: 'TMDB Metadata',
+        to: '/settings/metadata',
+        done:
+          metaRes.status === 'fulfilled' &&
+          (metaRes.value.tmdb_mode
+            ? metaRes.value.tmdb_mode !== 'disabled'
+            : metaRes.value.has_tmdb_api_key),
+      },
       { key: 'libraries', label: 'Libraries', to: '/settings/libraries', done: shell.libraries.length > 0 },
       { key: 'clients', label: 'Download Clients', to: '/settings/downloads', done: clientRes.status === 'fulfilled' && clientRes.value.length > 0 },
       { key: 'indexers', label: 'Indexers', to: '/settings/indexers', done: idxRes.status === 'fulfilled' && idxRes.value.length > 0 },
