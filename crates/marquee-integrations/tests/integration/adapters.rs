@@ -401,7 +401,7 @@ async fn notification_channels_all_six_providers() {
         .await;
 
     HttpNotificationChannel {
-        http,
+        http: http.clone(),
         channel_type: NotificationChannelType::Webhook,
         public_config: ChannelPublicConfig {
             url: Some(format!("{}/webhook", server.uri())),
@@ -416,6 +416,75 @@ async fn notification_channels_all_six_providers() {
     .send(&payload)
     .await
     .expect("webhook send");
+
+    // 7. Apprise stateless & stateful delivery
+    Mock::given(method("POST"))
+        .and(path("/apprise/notify"))
+        .and(header("Authorization", "Bearer apprise-tok"))
+        .and(body_partial_json(json!({
+            "urls": "slack://TokenA/TokenB",
+            "type": "success",
+            "format": "text"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    HttpNotificationChannel {
+        http: http.clone(),
+        channel_type: NotificationChannelType::Apprise,
+        public_config: ChannelPublicConfig {
+            url: Some(format!("{}/apprise", server.uri())),
+            ..Default::default()
+        },
+        secret_config: ChannelSecretConfig {
+            token: Some("apprise-tok".to_string()),
+            apprise_urls: Some("slack://TokenA/TokenB".to_string()),
+            ..Default::default()
+        },
+        allow_insecure_tls: false,
+    }
+    .send(&payload)
+    .await
+    .expect("apprise stateless send");
+
+    Mock::given(method("POST"))
+        .and(path("/apprise/notify/homelab-key"))
+        .and(body_partial_json(json!({
+            "tag": "media,alerts",
+            "type": "failure",
+            "format": "markdown"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failure_payload = NotificationPayload::new(
+        NotificationEvent::DownloadFailed,
+        "Download Failed",
+        "Release stalled",
+        None,
+    );
+    HttpNotificationChannel {
+        http,
+        channel_type: NotificationChannelType::Apprise,
+        public_config: ChannelPublicConfig {
+            url: Some(format!("{}/apprise", server.uri())),
+            apprise_tags: Some("media,alerts".to_string()),
+            apprise_format: Some("markdown".to_string()),
+            ..Default::default()
+        },
+        secret_config: ChannelSecretConfig {
+            apprise_config_key: Some("homelab-key".to_string()),
+            ..Default::default()
+        },
+        allow_insecure_tls: false,
+    }
+    .send(&failure_payload)
+    .await
+    .expect("apprise stateful send");
 }
 
 #[tokio::test]

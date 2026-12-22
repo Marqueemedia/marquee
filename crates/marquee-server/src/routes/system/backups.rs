@@ -1,14 +1,17 @@
-//! Configuration backup listing, creation, download, deletion, and restore HTTP routes (`/system/backups/*`).
+//! Configuration and SQLite database backup listing, creation, streaming download, deletion,
+//! live settings restore, and staged SQLite restore HTTP routes (`/system/backups/*`).
 //!
 //! Delegates validated backup/restore operations to `marquee-core::system` and reloads runtime
-//! proxy/auth settings after restores.
-//! Invariants: restore endpoints require `AdminSessionSystemSettingsAndUsers` (rejecting API keys);
-//! restore-upload enforces a dedicated 24 MiB `DefaultBodyLimit`.
+//! proxy/auth settings after JSON restores.
+//! Invariants: live restore and staged DB restore mutations require interactive Admin sessions
+//! (`AdminSessionSystemSettingsAndUsers`, rejecting API keys); restore-upload enforces a
+//! dedicated 24 MiB `DefaultBodyLimit`; downloads stream directly from disk via `ReaderStream`.
 
 use std::sync::Arc;
 
 use axum::{
     Extension, Json,
+    body::Body,
     extract::{Path, State},
     http::{StatusCode, header},
     response::IntoResponse,
@@ -16,10 +19,15 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::io::ReaderStream;
 use utoipa::ToSchema;
 
 use marquee_core::jobs::DEDUP_CONFIG_BACKUP;
-use marquee_core::{BackupEntryView, BackupRestoreSummary, EnqueueJobRequest, JOB_CONFIG_BACKUP};
+use marquee_core::{
+    BackupEntryView, BackupKind, BackupRestoreSummary, EnqueueJobRequest, JOB_CONFIG_BACKUP,
+    StagedDbRestoreView,
+};
+use marquee_db::DbEngine;
 use marquee_domain::QueueClass;
 
 use super::safe_attachment_disposition;
@@ -33,9 +41,26 @@ use crate::routes::jobs::AsyncJobAcceptedResponse;
 
 pub(super) const RESTORE_UPLOAD_BODY_LIMIT_BYTES: usize = 24 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKindDto {
+    ConfigJson,
+    SqliteDatabase,
+}
+
+impl From<BackupKind> for BackupKindDto {
+    fn from(k: BackupKind) -> Self {
+        match k {
+            BackupKind::ConfigJson => Self::ConfigJson,
+            BackupKind::SqliteDatabase => Self::SqliteDatabase,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BackupEntryResponse {
     pub filename: String,
+    pub kind: BackupKindDto,
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -44,6 +69,7 @@ impl From<BackupEntryView> for BackupEntryResponse {
     fn from(v: BackupEntryView) -> Self {
         Self {
             filename: v.filename,
+            kind: v.kind.into(),
             size_bytes: v.size_bytes,
             created_at: v.created_at,
         }
@@ -53,6 +79,8 @@ impl From<BackupEntryView> for BackupEntryResponse {
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct CreateBackupBody {
     pub label: Option<String>,
+    #[serde(default)]
+    pub kind: Option<BackupKindDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -66,6 +94,21 @@ impl From<BackupRestoreSummary> for BackupRestoreResponse {
         Self {
             filename: v.filename,
             settings_restored: v.settings_restored,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StagedDbRestoreResponse {
+    pub source_filename: String,
+    pub staged_at: DateTime<Utc>,
+}
+
+impl From<StagedDbRestoreView> for StagedDbRestoreResponse {
+    fn from(v: StagedDbRestoreView) -> Self {
+        Self {
+            source_filename: v.source_filename,
+            staged_at: v.staged_at,
         }
     }
 }
@@ -103,8 +146,17 @@ pub(super) async fn trigger_backup(
     body: Option<Json<Option<CreateBackupBody>>>,
 ) -> Result<(StatusCode, Json<AsyncJobAcceptedResponse>), ApiError> {
     principal.require_permission("system.settings")?;
-    let label = body
-        .and_then(|Json(opt)| opt)
+    let body_inner = body.and_then(|Json(opt)| opt);
+    let kind = body_inner.as_ref().and_then(|b| b.kind);
+    if kind == Some(BackupKindDto::SqliteDatabase)
+        && state.runtime.db.engine() != DbEngine::Sqlite
+    {
+        return Err(ApiError::validation(
+            "kind",
+            "Online SQLite snapshots are only available on SQLite backends; use pg_dump for PostgreSQL",
+        ));
+    }
+    let label = body_inner
         .and_then(|b| b.label)
         .map(|raw| {
             if raw.chars().any(|c| c.is_control()) {
@@ -124,15 +176,20 @@ pub(super) async fn trigger_backup(
         })
         .transpose()?
         .flatten();
+    let dedup_key = match kind {
+        Some(BackupKindDto::ConfigJson) => format!("{DEDUP_CONFIG_BACKUP}:config_json"),
+        Some(BackupKindDto::SqliteDatabase) => format!("{DEDUP_CONFIG_BACKUP}:sqlite_database"),
+        None => DEDUP_CONFIG_BACKUP.to_string(),
+    };
     let enqueued = state
         .runtime
         .jobs
         .enqueue(EnqueueJobRequest {
             kind: JOB_CONFIG_BACKUP.to_string(),
             queue_class: QueueClass::DiskIo,
-            dedup_key: Some(DEDUP_CONFIG_BACKUP.to_string()),
+            dedup_key: Some(dedup_key),
             priority: 5,
-            payload: json!({ "label": label }),
+            payload: json!({ "label": label, "kind": kind }),
             max_attempts: 1,
             created_by_user_id: Some(principal.user_id),
         })
@@ -143,7 +200,7 @@ pub(super) async fn trigger_backup(
             "system.backup_created",
             None,
             &ctx,
-            json!({ "job_id": enqueued.job_id.as_i64(), "label": label }),
+            json!({ "job_id": enqueued.job_id.as_i64(), "label": label, "kind": kind }),
         )
         .await;
     Ok((StatusCode::ACCEPTED, Json(enqueued.into())))
@@ -183,6 +240,12 @@ pub(super) async fn restore_backup(
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     principal.require_permission("system.users")?;
+    if filename.trim().ends_with(".sqlite") {
+        return Err(ApiError::validation(
+            "filename",
+            "SQLite database snapshots cannot be live-restored via this endpoint; use POST /api/v1/system/backups/{filename}/stage-db-restore to stage a safe restore on next restart",
+        ));
+    }
     let res = state.runtime.system.restore_backup(&filename).await?;
     reload_runtime_after_restore(&state).await;
     state
@@ -207,10 +270,10 @@ pub struct RestoreBackupUploadBody {
     get,
     path = "/system/backups/{filename}/download",
     tag = "System",
-    params(("filename" = String, Path, description = "Backup snapshot filename")),
+    params(("filename" = String, Path, description = "Backup snapshot filename (.json or .sqlite)")),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Download backup JSON file", content_type = "application/json", body = Value),
+        (status = 200, description = "Stream backup JSON or SQLite snapshot file", content_type = "application/octet-stream", body = Vec<u8>),
         (status = 400, description = "Invalid backup filename", body = ErrorEnvelope),
         (status = 404, description = "Not found", body = ErrorEnvelope)
     )
@@ -221,20 +284,28 @@ pub(super) async fn download_backup(
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     principal.require_permission("system.settings")?;
-    let bytes = state.runtime.system.read_backup_bytes(&filename).await?;
+    let (file, size_bytes, kind) = state.runtime.system.open_backup_file(&filename).await?;
+    let content_type = match kind {
+        BackupKind::ConfigJson => "application/json",
+        BackupKind::SqliteDatabase => "application/vnd.sqlite3",
+    };
     let safe_disp = safe_attachment_disposition(&filename);
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
     tracing::info!(
         user_id = %principal.user_id,
         filename = %filename,
-        size_bytes = bytes.len(),
+        kind = ?kind,
+        size_bytes,
         "system backup downloaded"
     );
     Ok((
         [
-            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_LENGTH, size_bytes.to_string()),
             (header::CONTENT_DISPOSITION, safe_disp),
         ],
-        bytes,
+        body,
     ))
 }
 
@@ -300,6 +371,100 @@ pub(super) async fn delete_backup(
             None,
             &ctx,
             json!({ "filename": filename }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/system/backups/staged-db-restore",
+    tag = "System",
+    security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
+    responses(
+        (status = 200, description = "Currently staged SQLite database restore awaiting restart, if any", body = Option<StagedDbRestoreResponse>),
+        (status = 403, description = "Missing system.settings permission", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn get_staged_db_restore(
+    State(state): State<Arc<ServerState>>,
+    RequireSystemSettings(_principal): RequireSystemSettings,
+) -> Result<Json<Option<StagedDbRestoreResponse>>, ApiError> {
+    let staged = state
+        .runtime
+        .system
+        .staged_database_restore()
+        .await
+        .map(Into::into);
+    Ok(Json(staged))
+}
+
+#[utoipa::path(
+    post,
+    path = "/system/backups/{filename}/stage-db-restore",
+    tag = "System",
+    params(("filename" = String, Path, description = "SQLite database snapshot filename (.sqlite)")),
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 200, description = "SQLite database snapshot validated and staged for next restart", body = StagedDbRestoreResponse),
+        (status = 400, description = "Invalid snapshot or unsupported database backend", body = ErrorEnvelope),
+        (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope),
+        (status = 404, description = "Backup snapshot not found", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn stage_db_restore(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+    Path(filename): Path<String>,
+) -> Result<Json<StagedDbRestoreResponse>, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    let staged = state.runtime.system.stage_database_restore(&filename).await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.database_restore_staged",
+            None,
+            &ctx,
+            json!({
+                "filename": staged.source_filename,
+                "staged_at": staged.staged_at,
+            }),
+        )
+        .await;
+    Ok(Json(staged.into()))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/system/backups/staged-db-restore",
+    tag = "System",
+    security(("CookieAuth" = [])),
+    responses(
+        (status = 204, description = "Staged SQLite database restore cancelled"),
+        (status = 403, description = "Requires interactive Admin session with system.settings and system.users", body = ErrorEnvelope)
+    )
+)]
+pub(super) async fn cancel_staged_db_restore(
+    State(state): State<Arc<ServerState>>,
+    Extension(ctx): Extension<RequestContext>,
+    AdminSessionSystemSettingsAndUsers(principal): AdminSessionSystemSettingsAndUsers,
+) -> Result<StatusCode, ApiError> {
+    principal.require_permission("system.settings")?;
+    principal.require_permission("system.users")?;
+    state
+        .runtime
+        .system
+        .cancel_staged_database_restore()
+        .await?;
+    state
+        .record_audit(
+            Some(principal.user_id),
+            "system.database_restore_cancelled",
+            None,
+            &ctx,
+            json!({}),
         )
         .await;
     Ok(StatusCode::NO_CONTENT)

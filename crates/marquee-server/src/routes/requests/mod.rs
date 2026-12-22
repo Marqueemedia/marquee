@@ -210,6 +210,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(account_links::start_account_trakt_link))
         .routes(routes!(account_links::poll_account_trakt_link))
         .routes(routes!(account_links::trigger_account_trakt_sync))
+        .routes(routes!(invites::get_invite_email_status))
         .routes(routes!(invites::list_invites, invites::create_invite))
         .routes(routes!(invites::revoke_invite))
 }

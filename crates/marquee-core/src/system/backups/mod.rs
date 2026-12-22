@@ -1,10 +1,12 @@
-//! Configuration backup/restore, SQLite `VACUUM INTO` snapshots, and `ConfigBackupJobHandler`.
+//! Configuration backup/restore, SQLite `VACUUM INTO` snapshots, retention pruning, and `ConfigBackupJobHandler`.
 //!
 //! Owns `SystemService::{list_backups, create_backup, create_database_backup, delete_backup,
-//! read_backup_bytes, restore_backup, restore_backup_bytes}` and re-exports the declarative
-//! settings registry (`settings_registry`) and offline key rotation (`key_rotation`).
+//! open_backup_file, read_backup_bytes, prune_old_backups, restore_backup, restore_backup_bytes}`
+//! and re-exports the declarative settings registry (`settings_registry`), staged SQLite restore
+//! (`db_restore`), and offline key rotation (`key_rotation`).
 //! Does *not* own individual settings domain services (`settings/`, `requests/`, `watchlist/`).
 
+mod db_restore;
 mod key_rotation;
 mod settings_registry;
 mod validation;
@@ -34,10 +36,15 @@ use crate::settings::{AuthSettings, CONFIG_KEY_AUTH, CONFIG_KEY_AUTOMATION};
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, JOB_PLEX_WATCHLIST_SYNC, WatchlistSettings};
 
 use super::{
-    SystemService, read_confined_file_bounded, remove_confined_regular_file,
-    validate_safe_filename,
+    SystemService, open_confined_regular_file, read_confined_file_bounded,
+    remove_confined_regular_file, validate_safe_filename,
 };
 
+pub use self::db_restore::{
+    AppliedDbRestoreSummary, PENDING_DB_RESTORE_FILENAME, PENDING_DB_RESTORE_META_FILENAME,
+    StagedDbRestoreView, apply_staged_database_restore_if_pending, restore_sqlite_database_offline,
+    validate_sqlite_snapshot_file,
+};
 pub use self::key_rotation::{KeyRotationSummary, rotate_database_secret_key};
 pub use self::settings_registry::{
     BackupPolicy, SettingDescriptor, find_setting_descriptor, setting_descriptors,
@@ -46,14 +53,34 @@ use self::settings_registry::{is_allowed_setting_key, is_secret_setting_key};
 use self::validation::{validate_auth_settings_backup, validate_known_setting_json};
 
 pub const JOB_CONFIG_BACKUP: &str = "config_backup";
+pub const DEFAULT_BACKUP_RETENTION_PER_KIND: usize = 10;
 const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 const SUPPORTED_BACKUP_SCHEMA_VERSION: i32 = 1;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_BACKUP_SETTINGS: usize = 64;
 
+/// Artifact type stored inside `backup_dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    ConfigJson,
+    SqliteDatabase,
+}
+
+fn backup_kind_from_filename(filename: &str) -> Option<BackupKind> {
+    if filename.ends_with(".json") {
+        Some(BackupKind::ConfigJson)
+    } else if filename.ends_with(".sqlite") {
+        Some(BackupKind::SqliteDatabase)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupEntryView {
     pub filename: String,
+    pub kind: BackupKind,
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
 }
@@ -105,9 +132,12 @@ impl SystemService {
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !fname.ends_with(".json") || fname.starts_with('.') {
+                if fname.starts_with('.') {
                     continue;
                 }
+                let Some(kind) = backup_kind_from_filename(fname) else {
+                    continue;
+                };
                 if let Ok(meta) = entry.metadata() {
                     let created_at = meta
                         .modified()
@@ -116,6 +146,7 @@ impl SystemService {
                         .unwrap_or_else(Utc::now);
                     out.push(BackupEntryView {
                         filename: fname.to_string(),
+                        kind,
                         size_bytes: meta.len(),
                         created_at,
                     });
@@ -222,6 +253,7 @@ impl SystemService {
 
         Ok(BackupEntryView {
             filename,
+            kind: BackupKind::ConfigJson,
             size_bytes,
             created_at: now,
         })
@@ -349,16 +381,19 @@ impl SystemService {
 
         Ok(BackupEntryView {
             filename,
+            kind: BackupKind::SqliteDatabase,
             size_bytes,
             created_at: now,
         })
     }
 
+    /// Deletes a `.json` config backup or `.sqlite` database snapshot from `backup_dir`
+    /// using capability-confined file removal (`cap-std`).
     pub async fn delete_backup(&self, filename: &str) -> Result<(), CoreError> {
         let safe = validate_safe_filename(filename)?;
-        if !safe.ends_with(".json") {
+        if backup_kind_from_filename(&safe).is_none() {
             return Err(CoreError::validation(
-                "Backup filename must end with .json",
+                "Backup filename must end with .json or .sqlite",
                 Some("filename"),
             ));
         }
@@ -369,8 +404,104 @@ impl SystemService {
         })
         .await
         .map_err(|e| CoreError::Internal(anyhow::anyhow!("delete_backup join failed: {e}")))??;
-        tracing::info!(filename = %safe_for_log, "deleted configuration backup");
+        tracing::info!(filename = %safe_for_log, "deleted backup file");
         Ok(())
+    }
+
+    /// Opens a `.json` or `.sqlite` backup file inside `backup_dir` for streaming downloads
+    /// without buffering the entire file into memory.
+    pub async fn open_backup_file(
+        &self,
+        filename: &str,
+    ) -> Result<(tokio::fs::File, u64, BackupKind), CoreError> {
+        let safe = validate_safe_filename(filename)?;
+        let kind = backup_kind_from_filename(&safe).ok_or_else(|| {
+            CoreError::validation(
+                "Backup filename must end with .json or .sqlite",
+                Some("filename"),
+            )
+        })?;
+        let dir = self.backup_dir.clone();
+        let (std_file, len) = tokio::task::spawn_blocking(move || {
+            let file = open_confined_regular_file(&dir, &safe, "Backup")?;
+            let len = file
+                .metadata()
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!(
+                        "Failed stating Backup '{safe}': {e}"
+                    ))
+                })?
+                .len();
+            Ok::<(std::fs::File, u64), CoreError>((file, len))
+        })
+        .await
+        .map_err(|e| CoreError::Internal(anyhow::anyhow!("open_backup_file join failed: {e}")))??;
+
+        Ok((tokio::fs::File::from_std(std_file), len, kind))
+    }
+
+    /// Prunes the oldest backup files beyond `max_per_kind` for each backup kind.
+    ///
+    /// Pre-restore safety snapshots (`marquee-db-pre-restore-*.sqlite`) are retained in their own
+    /// bucket up to `max_per_kind` so routine scheduled snapshots never evict safety backups.
+    pub async fn prune_old_backups(&self, max_per_kind: usize) -> Result<usize, CoreError> {
+        let backups = self.list_backups().await?;
+        let mut config_json = Vec::new();
+        let mut sqlite_regular = Vec::new();
+        let mut sqlite_pre_restore = Vec::new();
+
+        for entry in backups {
+            match entry.kind {
+                BackupKind::ConfigJson => config_json.push(entry.filename),
+                BackupKind::SqliteDatabase => {
+                    if entry.filename.starts_with("marquee-db-pre-restore-") {
+                        sqlite_pre_restore.push(entry.filename);
+                    } else {
+                        sqlite_regular.push(entry.filename);
+                    }
+                }
+            }
+        }
+
+        let mut to_delete = Vec::new();
+        for bucket in [config_json, sqlite_regular, sqlite_pre_restore] {
+            if bucket.len() > max_per_kind {
+                to_delete.extend(bucket.into_iter().skip(max_per_kind));
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        let dir = self.backup_dir.clone();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let mut count = 0usize;
+            for name in to_delete {
+                match remove_confined_regular_file(&dir, &name, "Backup") {
+                    Ok(()) => count += 1,
+                    Err(CoreError::NotFound(_)) => {}
+                    Err(err) => {
+                        tracing::warn!(filename = %name, error = %err, "failed pruning old backup");
+                    }
+                }
+            }
+            count
+        })
+        .await
+        .map_err(|e| {
+            CoreError::Internal(anyhow::anyhow!("prune_old_backups join failed: {e}"))
+        })?;
+
+        if deleted > 0 {
+            tracing::info!(
+                deleted,
+                max_per_kind,
+                "pruned old backup files beyond retention limit"
+            );
+        }
+
+        Ok(deleted)
     }
 
     pub async fn read_backup_bytes(&self, filename: &str) -> Result<Vec<u8>, CoreError> {
@@ -687,6 +818,11 @@ impl SystemService {
 }
 
 /// Scheduled/on-demand job handler for `config_backup`.
+///
+/// Accepts optional `payload.kind` (`"config_json"`, `"sqlite_database"`, or `"both"` / omitted).
+/// Scheduled runs (omitted/`"both"`) create both an online SQLite database snapshot and a JSON
+/// configuration export on SQLite backends (JSON-only on PostgreSQL), then prune old backups
+/// beyond [`DEFAULT_BACKUP_RETENTION_PER_KIND`].
 pub struct ConfigBackupJobHandler;
 
 #[async_trait]
@@ -696,15 +832,83 @@ impl JobHandler for ConfigBackupJobHandler {
             anyhow::bail!("Config backup cancelled");
         }
         let label = ctx.payload.get("label").and_then(Value::as_str);
-        let entry = ctx.runtime.system.create_backup(label).await?;
+        let kind_raw = ctx
+            .payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let result = match kind_raw {
+            Some("config_json") => {
+                let entry = ctx.runtime.system.create_backup(label).await?;
+                json!({
+                    "filename": entry.filename,
+                    "kind": entry.kind,
+                    "size_bytes": entry.size_bytes,
+                    "created_at": entry.created_at,
+                })
+            }
+            Some("sqlite_database") => {
+                let entry = ctx.runtime.system.create_database_backup(label).await?;
+                json!({
+                    "filename": entry.filename,
+                    "kind": entry.kind,
+                    "size_bytes": entry.size_bytes,
+                    "created_at": entry.created_at,
+                })
+            }
+            Some("both") | None => {
+                let db_entry = if ctx.runtime.db.engine() == marquee_db::DbEngine::Sqlite {
+                    Some(ctx.runtime.system.create_database_backup(label).await?)
+                } else {
+                    None
+                };
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Config backup cancelled");
+                }
+                let json_entry = ctx.runtime.system.create_backup(label).await?;
+                if let Some(db) = db_entry {
+                    json!({
+                        "filename": json_entry.filename,
+                        "kind": json_entry.kind,
+                        "size_bytes": json_entry.size_bytes,
+                        "created_at": json_entry.created_at,
+                        "database_filename": db.filename,
+                        "database_size_bytes": db.size_bytes,
+                        "backups": [db, json_entry],
+                    })
+                } else {
+                    json!({
+                        "filename": json_entry.filename,
+                        "kind": json_entry.kind,
+                        "size_bytes": json_entry.size_bytes,
+                        "created_at": json_entry.created_at,
+                    })
+                }
+            }
+            Some(other) => {
+                return Err(CoreError::validation(
+                    format!("Unsupported backup kind '{other}'"),
+                    Some("kind"),
+                )
+                .into());
+            }
+        };
+
+        if let Err(err) = ctx
+            .runtime
+            .system
+            .prune_old_backups(DEFAULT_BACKUP_RETENTION_PER_KIND)
+            .await
+        {
+            tracing::warn!(error = %err, "failed pruning old backups after backup job");
+        }
+
         if ctx.cancel.is_cancelled() {
             anyhow::bail!("Config backup cancelled");
         }
-        Ok(Some(json!({
-            "filename": entry.filename,
-            "size_bytes": entry.size_bytes,
-            "created_at": entry.created_at,
-        })))
+        Ok(Some(result))
     }
 }
 
@@ -817,7 +1021,23 @@ mod tests {
         assert!(is_secret_setting_key(KEY_PROWLARR_API_KEY));
         assert!(is_secret_setting_key(CONFIG_KEY_CALENDAR_FEED_TOKEN));
         assert!(is_secret_setting_key(CONFIG_KEY_AUTH_SECRETS));
+        assert!(is_secret_setting_key(crate::settings::CONFIG_KEY_EMAIL_SECRETS));
         assert!(!is_secret_setting_key(CONFIG_KEY_GENERAL));
+        assert!(!is_secret_setting_key(crate::settings::CONFIG_KEY_EMAIL));
+        assert!(
+            validate_known_setting_json(
+                crate::settings::CONFIG_KEY_EMAIL,
+                r#"{"enabled":true,"host":"169.254.169.254","port":587,"from_address":"a@b.com"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            validate_known_setting_json(
+                crate::settings::CONFIG_KEY_EMAIL,
+                r#"{"enabled":true,"host":"smtp.example.com","port":587,"from_address":"a@b.com"}"#
+            )
+            .is_ok()
+        );
     }
 
     #[cfg(unix)]
@@ -969,5 +1189,115 @@ mod tests {
             ),
             "restore_backup_bytes must reject payloads exceeding MAX_BACKUP_BYTES"
         );
+    }
+
+    #[tokio::test]
+    async fn unified_backup_listing_streaming_open_delete_and_retention_pruning() {
+        use std::sync::Arc;
+        use tempfile::TempDir;
+        use tokio::io::AsyncReadExt;
+        use crate::{ConfigStore, SecretKeySource, SettingsService};
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("unified_backup.sqlite");
+        let url = marquee_db::pools::sqlite_url_for_path(&db_path);
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(
+            cfg.clone(),
+            marquee_integrations::http::HttpClientFactory::new_default(),
+        );
+        let sys = SystemService::new(
+            pools.clone(),
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            dir.path().to_path_buf(),
+        );
+
+        let json_entry = sys.create_backup(Some("cfg")).await.unwrap();
+        assert_eq!(json_entry.kind, BackupKind::ConfigJson);
+        let db_entry = sys.create_database_backup(Some("db")).await.unwrap();
+        assert_eq!(db_entry.kind, BackupKind::SqliteDatabase);
+
+        // Hidden dotfile and unrelated extension are ignored by list_backups.
+        std::fs::write(sys.backup_dir().join(".hidden.sqlite"), b"ignored").unwrap();
+        std::fs::write(sys.backup_dir().join("notes.txt"), b"ignored").unwrap();
+
+        let listed = sys.list_backups().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|e| e.filename == json_entry.filename && e.kind == BackupKind::ConfigJson));
+        assert!(listed.iter().any(|e| e.filename == db_entry.filename && e.kind == BackupKind::SqliteDatabase));
+
+        // Streaming open works for both .json and .sqlite and reports accurate length.
+        let (mut db_file, db_len, db_kind) = sys.open_backup_file(&db_entry.filename).await.unwrap();
+        assert_eq!(db_kind, BackupKind::SqliteDatabase);
+        assert_eq!(db_len, db_entry.size_bytes);
+        let mut magic = [0u8; 16];
+        db_file.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, b"SQLite format 3\0");
+
+        let (mut json_file, json_len, json_kind) = sys.open_backup_file(&json_entry.filename).await.unwrap();
+        assert_eq!(json_kind, BackupKind::ConfigJson);
+        assert_eq!(json_len, json_entry.size_bytes);
+        let mut buf = Vec::new();
+        json_file.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf.len() as u64, json_len);
+
+        // Delete works for .sqlite as well as .json.
+        sys.delete_backup(&db_entry.filename).await.unwrap();
+        assert_eq!(sys.list_backups().await.unwrap().len(), 1);
+        sys.delete_backup(&json_entry.filename).await.unwrap();
+        assert!(sys.list_backups().await.unwrap().is_empty());
+
+        // Retention pruning keeps newest 10 per kind and preserves pre-restore safety backups.
+        for idx in 0..12u32 {
+            std::fs::write(
+                sys.backup_dir().join(format!("marquee-backup-20260101-{idx:06}.json")),
+                b"{}",
+            )
+            .unwrap();
+            std::fs::write(
+                sys.backup_dir().join(format!("marquee-db-20260101-{idx:06}.sqlite")),
+                b"SQLite format 3\0",
+            )
+            .unwrap();
+        }
+        // A manual snapshot whose label happens to contain "pre-restore" must prune in the
+        // regular bucket, while automatic `marquee-db-pre-restore-*.sqlite` stays protected.
+        std::fs::write(
+            sys.backup_dir().join("marquee-db-20250101-000000-pre-restore-manual.sqlite"),
+            b"SQLite format 3\0",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.backup_dir().join("marquee-db-pre-restore-20260101-000000.sqlite"),
+            b"SQLite format 3\0",
+        )
+        .unwrap();
+
+        let pruned = sys.prune_old_backups(DEFAULT_BACKUP_RETENTION_PER_KIND).await.unwrap();
+        assert_eq!(pruned, 5);
+
+        let remaining = sys.list_backups().await.unwrap();
+        let json_count = remaining.iter().filter(|b| b.kind == BackupKind::ConfigJson).count();
+        let regular_sqlite_count = remaining
+            .iter()
+            .filter(|b| {
+                b.kind == BackupKind::SqliteDatabase
+                    && !b.filename.starts_with("marquee-db-pre-restore-")
+            })
+            .count();
+        let pre_restore_count = remaining
+            .iter()
+            .filter(|b| b.filename.starts_with("marquee-db-pre-restore-"))
+            .count();
+        assert_eq!(json_count, 10);
+        assert_eq!(regular_sqlite_count, 10);
+        assert_eq!(pre_restore_count, 1);
+
+        pools.close_gracefully().await;
     }
 }

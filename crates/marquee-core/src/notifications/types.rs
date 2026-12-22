@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use marquee_domain::{NotificationChannelId, NotificationChannelType};
+use marquee_integrations::SmtpError;
 use marquee_integrations::http::is_ssrf_blocked_error;
 use marquee_integrations::notifications::{ChannelPublicConfig, ChannelSecretConfig};
 use marquee_integrations::resilience::ClassifiedHttpError;
@@ -28,11 +29,17 @@ pub struct NotificationChannelView {
     pub on_delete: bool,
     pub on_download_failed: bool,
     pub on_health_issue: bool,
+    pub on_request_pending: bool,
+    pub on_request_approved: bool,
+    pub on_request_declined: bool,
+    pub on_request_available: bool,
     pub config: ChannelPublicConfig,
     pub has_webhook_url: bool,
     pub has_token: bool,
     pub has_user_key: bool,
     pub has_signing_secret: bool,
+    pub has_apprise_urls: bool,
+    pub has_apprise_config_key: bool,
     pub last_status: Option<String>,
     pub last_error: Option<String>,
     pub last_sent_at: Option<DateTime<Utc>>,
@@ -63,6 +70,14 @@ pub struct SaveNotificationChannelInput {
     #[serde(default = "default_true")]
     pub on_health_issue: bool,
     #[serde(default)]
+    pub on_request_pending: bool,
+    #[serde(default)]
+    pub on_request_approved: bool,
+    #[serde(default)]
+    pub on_request_declined: bool,
+    #[serde(default)]
+    pub on_request_available: bool,
+    #[serde(default)]
     pub config: ChannelPublicConfig,
     /// Sensitive fields; `None` preserves existing values on update, `Some("")` on a subfield clears it.
     pub secrets: Option<ChannelSecretConfig>,
@@ -91,6 +106,9 @@ pub(super) struct DetailedNotificationOutcome {
 pub(super) fn classify_notification_error(err: &anyhow::Error) -> (bool, Option<StdDuration>) {
     if let Some(http_err) = err.downcast_ref::<ClassifiedHttpError>() {
         return (http_err.permanent, http_err.retry_after);
+    }
+    if let Some(smtp_err) = err.downcast_ref::<SmtpError>() {
+        return (smtp_err.is_permanent(), None);
     }
     if is_ssrf_blocked_error(err.as_ref()) {
         return (true, None);

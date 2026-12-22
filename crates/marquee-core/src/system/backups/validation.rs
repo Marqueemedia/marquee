@@ -29,8 +29,9 @@ use crate::routing::{CONFIG_KEY_VERSIONS_SETTINGS, VersionsSettings};
 use crate::settings::{
     AuthSecrets, AuthSettings, AutomationSecrets, AutomationSettings, CONFIG_KEY_AUTH,
     CONFIG_KEY_AUTH_SECRETS, CONFIG_KEY_AUTOMATION, CONFIG_KEY_AUTOMATION_SECRETS,
-    CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA, CONFIG_KEY_METADATA_SECRETS, GeneralSettings,
-    MetadataSecrets, MetadataSettings,
+    CONFIG_KEY_EMAIL, CONFIG_KEY_EMAIL_SECRETS, CONFIG_KEY_GENERAL, CONFIG_KEY_METADATA,
+    CONFIG_KEY_METADATA_SECRETS, EmailSecrets, EmailSettings, GeneralSettings, MetadataSecrets,
+    MetadataSettings, validate_and_normalize_email_settings,
 };
 use crate::watchlist::{CONFIG_KEY_WATCHLIST_SETTINGS, WatchlistSettings};
 
@@ -652,6 +653,13 @@ pub(super) fn validate_known_setting_json(key: &str, json_text: &str) -> Result<
         }
         CONFIG_KEY_METADATA_SECRETS => {
             serde_json::from_str::<MetadataSecrets>(json_text).map_err(parse_err)?;
+        }
+        CONFIG_KEY_EMAIL => {
+            let mut parsed = serde_json::from_str::<EmailSettings>(json_text).map_err(parse_err)?;
+            validate_and_normalize_email_settings(&mut parsed)?;
+        }
+        CONFIG_KEY_EMAIL_SECRETS => {
+            serde_json::from_str::<EmailSecrets>(json_text).map_err(parse_err)?;
         }
         CONFIG_KEY_MEDIA_MANAGEMENT => {
             let parsed =

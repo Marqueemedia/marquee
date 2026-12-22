@@ -28,10 +28,10 @@ use crate::migration::{Migrator, MigratorTrait};
 
 mod sqlite_fs;
 
-pub use sqlite_fs::sqlite_url_for_path;
+pub use sqlite_fs::{sqlite_path_from_url, sqlite_url_for_path};
 use sqlite_fs::{
     detect_sqlite_network_fs, ensure_sqlite_parent_dir, precreate_sqlite_file_0600,
-    sqlite_path_from_url, strip_ascii_prefix, tighten_sqlite_sidecar_files_0600,
+    strip_ascii_prefix, tighten_sqlite_sidecar_files_0600,
 };
 #[cfg(test)]
 use sqlite_fs::detect_network_fs_from_mountinfo;

@@ -33,7 +33,7 @@
 | **Download Client** | Transmission RPC | https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md | `marquee-integrations/src/downloads/transmission.rs` | `X-Transmission-Session-Id` cache (20m) + 1× 409 retry | Detects `X-Transmission-Rpc-Version` header (**done in Step 4**); full JSON-RPC 2.0 mode planned when Transmission 4.1+ drops legacy RPC |
 | **Download Client** | Deluge Web JSON-RPC | https://deluge.readthedocs.io/en/latest/reference/webjsonrpc.html | `marquee-integrations/src/downloads/deluge.rs` | `_session_id` cache (20m) + 1× auth/daemon reconnect retry | Auto-reconnects via `web.connected`/`web.connect` on restarted `deluged` (**done in Step 4**) |
 | **Download Client** | rTorrent XML-RPC | https://rtorrent-docs.readthedocs.io/en/latest/cmd-ref.html | `marquee-integrations/src/downloads/rtorrent.rs` | None | `d.erase` does not delete local files; relocate/seed-limits unsupported |
-| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth (**done in Step 3**) |
+| **Notifications** | Discord / Telegram / Pushover / Gotify / ntfy / Webhook / Apprise / Custom Script | See §7 below | `marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs` | Outbox retries + `Retry-After` | Split into per-channel files + `NotificationChannelCapabilities` + Telegram `{"ok": false}` check + ntfy Basic Auth + Apprise stateless/stateful + hardened Custom Script local hook |
 | **Automation** | Cross-Seed Webhook | https://www.cross-seed.org/docs/reference/api | `marquee-integrations/src/cross_seed.rs`, `marquee-core/src/importer/cross_seed.rs` | Outbox retries + `Retry-After` | Extracted out of `marquee-core` into `marquee-integrations` (**done in Step 3**) & outbox handler moved out of `settings/` into `importer/cross_seed.rs`; configurable `allow_insecure_tls` optional future enhancement |
 
 ---
@@ -551,8 +551,8 @@ All outbound HTTP in Marquee v2 builds on `crates/marquee-integrations/src/http.
 
 ## 7. Notifications & Webhooks
 
-### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook}.rs`)
-All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, `get_or_build_no_redirects`, declarative `NotificationChannelCapabilities`, and `build_notification_channel(...)`.
+### 7.1 Notification Channels (`crates/marquee-integrations/src/notifications/{mod,discord,ntfy,gotify,pushover,telegram,webhook,apprise,custom_script}.rs`)
+All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-After` handling, SSRF checks, `get_or_build_no_redirects`, declarative `NotificationChannelCapabilities`, and `build_notification_channel_with_data_dir(...)`.
 
 | Channel | Official Docs | Current Usage | Possible Future Usage | Never Use |
 | :--- | :--- | :--- | :--- | :--- |
@@ -561,7 +561,9 @@ All channels run through `OutboxDispatcher` with `ClassifiedHttpError` + `Retry-
 | **Pushover** | https://pushover.net/api | `POST https://api.pushover.net/1/messages.json` (`priority: -2..=1`) | `url` + `url_title` deep-link back to Marquee; `sound`; `device` targeting | `priority: 2` (emergency) without explicit `retry` (>=30s) and `expire` (<=10800s) — Pushover rejects it with `400` |
 | **Gotify** | https://gotify.net/docs/apidocs | `POST {url}/message` (`X-Gotify-Key` header, `priority: 0..=10`) | `extras.client::display.contentType: "text/markdown"` and `client::notification.click.url` | Passing `?token=` in query string instead of `X-Gotify-Key` header |
 | **ntfy** | https://docs.ntfy.sh/ | `POST {root_url}` JSON (`topic`, `title`, `message`, `tags`, `priority: 1..=5`, optional `Bearer` token or HTTP `Basic` auth when both `username` & `token` are set) | `click` URL, `actions` buttons | Sending non-ASCII raw headers (JSON body avoids this — keep JSON publishing) |
+| **Apprise** | https://github.com/caronc/apprise-api | Stateless `POST {base}/notify` (`urls`, `title`, `body`, `type`, `format`) and stateful `POST {base}/notify/{key}` (optional `tag`); optional HTTP `Basic` or `Bearer` auth; 15s timeout, no redirects | File attachments (`attach`) if ever needed | Storing `apprise_urls` or `config_key` in plaintext `config_json`; logging raw Apprise service URLs (e.g. `slack://`, `mailto://`) in errors; following redirects |
 | **Generic Webhook** | Internal contract | `POST {url}` JSON `NotificationPayload`, `X-Marquee-Event`, optional `X-Marquee-Signature-256` HMAC-SHA256 | Configurable custom headers (redacted) | Unsigned webhooks on untrusted networks; following redirects on webhook delivery |
+| **Custom Script** | Local executable contract | Direct `tokio::process::Command::new` with `env_clear()`, structured `MARQUEE_*` env vars, JSON payload on `stdin`, 1–120s timeout (`kill_on_drop`), 64 KiB output capture cap; interactive Admin session only | Optional working directory outside `data_dir` | Invoking via `sh -c`/`bash -c`/`cmd /C`; inheriting host env secrets (`MARQUEE_SECRET_KEY`, `DATABASE_URL`); executing symlinks or scripts inside `data_dir`; allowing API keys or non-Admin roles to create/edit/test scripts |
 
 ### 7.2 Cross-Seed Webhook
 - **Official Docs:** https://www.cross-seed.org/docs/reference/api

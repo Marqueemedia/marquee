@@ -42,6 +42,8 @@ use crate::runtime::AppRuntime;
 pub const OUTBOX_TOPIC_MEDIA_SERVER_REFRESH: &str = "media_server.refresh_path";
 pub const OUTBOX_TOPIC_NOTIFICATION_DISPATCH: &str = "notification.dispatch";
 pub const OUTBOX_TOPIC_CROSS_SEED_WEBHOOK: &str = "cross_seed.webhook";
+pub const OUTBOX_TOPIC_EMAIL_SEND: &str = "email.send";
+pub const OUTBOX_TOPIC_INVITE_EMAIL: &str = "invite.send_email";
 
 pub const MAX_OUTBOX_ATTEMPTS: i32 = 8;
 pub const MEDIA_SERVER_REFRESH_DEBOUNCE_SECS: i64 = 15;

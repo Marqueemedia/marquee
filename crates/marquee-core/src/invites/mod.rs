@@ -3,6 +3,7 @@
 //! Owns `InviteService` and `InviteRoleDeleteGuard` (registered on Core `IamService` via
 //! `RoleDeleteGuard` so Core `iam/` never imports `user_invites`).
 
+mod email;
 mod redeem;
 mod service;
 mod types;
@@ -25,6 +26,7 @@ use crate::external_auth::ExternalAuthService;
 use crate::hooks::RoleDeleteGuard;
 use crate::settings::SettingsService;
 
+pub use email::InviteEmailOutboxHandler;
 pub use types::{
     AcceptLocalInviteInput, CreateInviteInput, InviteStatus, PublicInvitePreview, UserInviteView,
 };

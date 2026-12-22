@@ -930,6 +930,7 @@ async fn stage1b_revoke_invite_anti_escalation_and_reassignment_clears_oauth_tok
                 target_plex_id: None,
                 target_plex_username: None,
                 target_plex_email: None,
+                ..Default::default()
             },
             AuditContext::default(),
         )

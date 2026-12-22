@@ -1,18 +1,23 @@
-//! Pluggable Notification Channel target framework (Discord, ntfy, Gotify, Pushover, Telegram, Webhook).
+//! Pluggable Notification Channel target framework (Discord, Email, ntfy, Gotify, Pushover, Telegram, Webhook, Apprise, Custom Script).
 //!
 //! Owns the [`NotificationChannel`] trait, declarative [`NotificationChannelCapabilities`] +
 //! [`notification_channel_capabilities`], [`build_notification_channel`] factory, shared payload
 //! types, RFC 2104 HMAC-SHA256 signing, and shared message-formatting / error-redaction helpers.
-//! Each concrete provider lives in its own file (`discord.rs`, `ntfy.rs`, `gotify.rs`,
-//! `pushover.rs`, `telegram.rs`, `webhook.rs`).
+//! Each concrete provider lives in its own file (`discord.rs`, `email.rs`, `ntfy.rs`, `gotify.rs`,
+//! `pushover.rs`, `telegram.rs`, `webhook.rs`, `apprise.rs`, `custom_script.rs`).
 //! Does *not* own DB persistence, outbox dispatch, or secret encryption (`marquee-core::notifications`).
 
+pub mod apprise;
+pub mod custom_script;
 pub mod discord;
+pub mod email;
 pub mod gotify;
 pub mod ntfy;
 pub mod pushover;
 pub mod telegram;
 pub mod webhook;
+
+use std::path::PathBuf;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -29,7 +34,16 @@ use crate::http::{
 };
 use crate::resilience::{ClassifiedHttpError, parse_rate_limit_retry_after};
 
+pub use apprise::{
+    AppriseChannel, apprise_notification_type, parse_apprise_urls, validate_apprise_config_key,
+};
+pub use custom_script::{
+    CustomScriptChannel, DEFAULT_SCRIPT_TIMEOUT_SECS, MAX_SCRIPT_ARG_LEN, MAX_SCRIPT_ARGS,
+    MAX_SCRIPT_TIMEOUT_SECS, MIN_SCRIPT_TIMEOUT_SECS, validate_custom_script_path,
+    validate_script_args,
+};
 pub use discord::DiscordChannel;
+pub use email::{EmailChannel, MAX_EMAIL_RECIPIENTS, validate_email_recipients};
 pub use gotify::GotifyChannel;
 pub use ntfy::NtfyChannel;
 pub use pushover::PushoverChannel;
@@ -51,6 +65,13 @@ pub struct NotificationChannelCapabilities {
     pub supports_priority: bool,
     pub priority_min: Option<i32>,
     pub priority_max: Option<i32>,
+    pub supports_apprise_urls_secret: bool,
+    pub supports_apprise_tags: bool,
+    pub supports_apprise_stateless_key: bool,
+    pub requires_script_path: bool,
+    pub supports_script_args: bool,
+    pub supports_script_timeout: bool,
+    pub requires_recipients: bool,
 }
 
 /// Returns the static declarative capabilities for a [`NotificationChannelType`].
@@ -71,6 +92,13 @@ pub const fn notification_channel_capabilities(
             supports_priority: false,
             priority_min: None,
             priority_max: None,
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
         },
         NotificationChannelType::Ntfy => NotificationChannelCapabilities {
             requires_url: true,
@@ -85,6 +113,13 @@ pub const fn notification_channel_capabilities(
             supports_priority: true,
             priority_min: Some(1),
             priority_max: Some(5),
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
         },
         NotificationChannelType::Gotify => NotificationChannelCapabilities {
             requires_url: true,
@@ -99,6 +134,13 @@ pub const fn notification_channel_capabilities(
             supports_priority: true,
             priority_min: Some(0),
             priority_max: Some(10),
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
         },
         NotificationChannelType::Pushover => NotificationChannelCapabilities {
             requires_url: false,
@@ -113,6 +155,13 @@ pub const fn notification_channel_capabilities(
             supports_priority: true,
             priority_min: Some(-2),
             priority_max: Some(1),
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
         },
         NotificationChannelType::Telegram => NotificationChannelCapabilities {
             requires_url: false,
@@ -127,6 +176,13 @@ pub const fn notification_channel_capabilities(
             supports_priority: false,
             priority_min: None,
             priority_max: None,
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
         },
         NotificationChannelType::Webhook => NotificationChannelCapabilities {
             requires_url: true,
@@ -141,6 +197,76 @@ pub const fn notification_channel_capabilities(
             supports_priority: false,
             priority_min: None,
             priority_max: None,
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
+        },
+        NotificationChannelType::Apprise => NotificationChannelCapabilities {
+            requires_url: true,
+            supports_url_override: false,
+            requires_webhook_url_secret: false,
+            requires_token: false,
+            supports_optional_token: true,
+            supports_username: true,
+            requires_chat_id: false,
+            requires_user_key: false,
+            supports_signing_secret: false,
+            supports_priority: false,
+            priority_min: None,
+            priority_max: None,
+            supports_apprise_urls_secret: true,
+            supports_apprise_tags: true,
+            supports_apprise_stateless_key: true,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: false,
+        },
+        NotificationChannelType::CustomScript => NotificationChannelCapabilities {
+            requires_url: false,
+            supports_url_override: false,
+            requires_webhook_url_secret: false,
+            requires_token: false,
+            supports_optional_token: false,
+            supports_username: false,
+            requires_chat_id: false,
+            requires_user_key: false,
+            supports_signing_secret: false,
+            supports_priority: false,
+            priority_min: None,
+            priority_max: None,
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: true,
+            supports_script_args: true,
+            supports_script_timeout: true,
+            requires_recipients: false,
+        },
+        NotificationChannelType::Email => NotificationChannelCapabilities {
+            requires_url: false,
+            supports_url_override: false,
+            requires_webhook_url_secret: false,
+            requires_token: false,
+            supports_optional_token: false,
+            supports_username: false,
+            requires_chat_id: false,
+            requires_user_key: false,
+            supports_signing_secret: false,
+            supports_priority: false,
+            priority_min: None,
+            priority_max: None,
+            supports_apprise_urls_secret: false,
+            supports_apprise_tags: false,
+            supports_apprise_stateless_key: false,
+            requires_script_path: false,
+            supports_script_args: false,
+            supports_script_timeout: false,
+            requires_recipients: true,
         },
     }
 }
@@ -228,10 +354,10 @@ impl NotificationPayload {
 /// Non-sensitive per-channel configuration stored in `config_json`.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct ChannelPublicConfig {
-    /// Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`.
+    /// Target URL for `ntfy`, `gotify`, `webhook`, `apprise`, or optional API base override for `pushover`/`telegram`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Optional Discord display username override or ntfy Basic Auth username (when paired with `token`).
+    /// Optional Discord display username override or ntfy/Apprise Basic Auth username (when paired with `token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// Telegram chat ID (e.g. `-1001234567890`).
@@ -240,6 +366,24 @@ pub struct ChannelPublicConfig {
     /// Optional ntfy/Gotify/Pushover priority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// Optional Apprise tag filter for stateful `/notify/{key}` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apprise_tags: Option<String>,
+    /// Optional Apprise message format (`text` or `markdown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apprise_format: Option<String>,
+    /// Absolute path to local executable for `custom_script` channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
+    /// Optional positional arguments passed directly to `custom_script` executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_args: Option<Vec<String>>,
+    /// Optional execution timeout in seconds for `custom_script` (default 30, clamped 1–120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Recipient email addresses for `email` notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for ChannelPublicConfig {
@@ -249,6 +393,12 @@ impl std::fmt::Debug for ChannelPublicConfig {
             .field("username", &self.username)
             .field("chat_id", &self.chat_id)
             .field("priority", &self.priority)
+            .field("apprise_tags", &self.apprise_tags)
+            .field("apprise_format", &self.apprise_format)
+            .field("script_path", &self.script_path)
+            .field("script_args", &self.script_args)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("recipients", &self.recipients)
             .finish()
     }
 }
@@ -259,7 +409,7 @@ pub struct ChannelSecretConfig {
     /// Discord webhook URL (contains bearer token in path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_url: Option<String>,
-    /// Bearer/API/Bot/App token (ntfy, Gotify, Pushover, Telegram) or ntfy Basic Auth password.
+    /// Bearer/API/Bot/App token (ntfy, Gotify, Pushover, Telegram, Apprise) or Basic Auth password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     /// Pushover user/group key.
@@ -268,6 +418,12 @@ pub struct ChannelSecretConfig {
     /// Optional HMAC-SHA256 signing secret for generic webhooks (`X-Marquee-Signature-256`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_secret: Option<String>,
+    /// Apprise stateless notification service URLs (newline/comma-separated; may contain credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apprise_urls: Option<String>,
+    /// Apprise stateful server configuration key (`POST {base_url}/notify/{config_key}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apprise_config_key: Option<String>,
 }
 
 impl std::fmt::Debug for ChannelSecretConfig {
@@ -282,6 +438,14 @@ impl std::fmt::Debug for ChannelSecretConfig {
             .field(
                 "signing_secret",
                 &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "apprise_urls",
+                &self.apprise_urls.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "apprise_config_key",
+                &self.apprise_config_key.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
     }
@@ -308,6 +472,16 @@ impl ChannelSecretConfig {
                 .as_deref()
                 .map(str::trim)
                 .is_none_or(str::is_empty)
+            && self
+                .apprise_urls
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self
+                .apprise_config_key
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
     }
 
     /// Merge incoming secret fields on top of an existing secret config.
@@ -325,6 +499,12 @@ impl ChannelSecretConfig {
         if let Some(v) = incoming.signing_secret.as_deref().map(str::trim) {
             self.signing_secret = (!v.is_empty()).then(|| v.to_string());
         }
+        if let Some(v) = incoming.apprise_urls.as_deref().map(str::trim) {
+            self.apprise_urls = (!v.is_empty()).then(|| v.to_string());
+        }
+        if let Some(v) = incoming.apprise_config_key.as_deref().map(str::trim) {
+            self.apprise_config_key = (!v.is_empty()).then(|| v.to_string());
+        }
     }
 }
 
@@ -340,6 +520,26 @@ pub fn build_notification_channel(
     public_config: ChannelPublicConfig,
     secret_config: ChannelSecretConfig,
     allow_insecure_tls: bool,
+) -> Box<dyn NotificationChannel> {
+    build_notification_channel_with_data_dir(
+        http,
+        channel_type,
+        public_config,
+        secret_config,
+        allow_insecure_tls,
+        None,
+    )
+}
+
+/// Factory instantiating the target [`NotificationChannel`] with optional `data_dir` confinement
+/// for [`CustomScriptChannel`].
+pub fn build_notification_channel_with_data_dir(
+    http: HttpClientFactory,
+    channel_type: NotificationChannelType,
+    public_config: ChannelPublicConfig,
+    secret_config: ChannelSecretConfig,
+    allow_insecure_tls: bool,
+    excluded_data_dir: Option<PathBuf>,
 ) -> Box<dyn NotificationChannel> {
     match channel_type {
         NotificationChannelType::Discord => Box::new(DiscordChannel::new(
@@ -378,6 +578,16 @@ pub fn build_notification_channel(
             secret_config,
             allow_insecure_tls,
         )),
+        NotificationChannelType::Apprise => Box::new(AppriseChannel::new(
+            http,
+            public_config,
+            secret_config,
+            allow_insecure_tls,
+        )),
+        NotificationChannelType::CustomScript => Box::new(
+            CustomScriptChannel::new(public_config).with_excluded_data_dir(excluded_data_dir),
+        ),
+        NotificationChannelType::Email => Box::new(EmailChannel::unconfigured(public_config)),
     }
 }
 
@@ -583,5 +793,15 @@ mod tests {
         assert!(notification_channel_capabilities(NotificationChannelType::Pushover).requires_user_key);
         assert!(notification_channel_capabilities(NotificationChannelType::Telegram).requires_chat_id);
         assert!(notification_channel_capabilities(NotificationChannelType::Webhook).supports_signing_secret);
+        let apprise = notification_channel_capabilities(NotificationChannelType::Apprise);
+        assert!(apprise.requires_url);
+        assert!(apprise.supports_apprise_urls_secret);
+        assert!(apprise.supports_apprise_tags);
+        assert!(apprise.supports_apprise_stateless_key);
+        let script = notification_channel_capabilities(NotificationChannelType::CustomScript);
+        assert!(script.requires_script_path);
+        assert!(script.supports_script_args);
+        assert!(script.supports_script_timeout);
+        assert!(!script.requires_url);
     }
 }

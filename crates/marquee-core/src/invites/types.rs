@@ -115,6 +115,12 @@ pub struct CreateInviteInput {
     pub target_plex_username: Option<String>,
     #[serde(default)]
     pub target_plex_email: Option<String>,
+    /// Optional recipient email address for sending the invitation via outbound SMTP.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// When `true`, enqueues an outbound invitation email via `OUTBOX_TOPIC_INVITE_EMAIL`.
+    #[serde(default)]
+    pub send_email: bool,
 }
 
 fn default_true() -> bool {

@@ -49,15 +49,18 @@ use crate::outbox::{OutboxDispatcher, OutboxEventInput};
 use crate::settings::SettingsService;
 
 pub use self::backups::{
-    BackupEntryView, BackupPolicy, BackupRestoreSummary, ConfigBackupJobHandler,
-    JOB_CONFIG_BACKUP, KeyRotationSummary, SettingDescriptor, find_setting_descriptor,
-    rotate_database_secret_key, setting_descriptors,
+    AppliedDbRestoreSummary, BackupEntryView, BackupKind, BackupPolicy, BackupRestoreSummary,
+    ConfigBackupJobHandler, DEFAULT_BACKUP_RETENTION_PER_KIND, JOB_CONFIG_BACKUP,
+    KeyRotationSummary, PENDING_DB_RESTORE_FILENAME, PENDING_DB_RESTORE_META_FILENAME,
+    SettingDescriptor, StagedDbRestoreView, apply_staged_database_restore_if_pending,
+    find_setting_descriptor, restore_sqlite_database_offline, rotate_database_secret_key,
+    setting_descriptors, validate_sqlite_snapshot_file,
 };
 pub use self::changelog::{ChangelogEntry, embedded_changelog};
 pub use self::fs_browse::{FsBrowseResult, FsEntryView};
 pub(in crate::system) use self::fs_browse::{
-    open_confined_regular_file, read_confined_file_bounded, remove_confined_regular_file,
-    validate_safe_filename,
+    open_confined_dir, open_confined_regular_file, read_confined_file_bounded,
+    remove_confined_regular_file, validate_safe_filename,
 };
 pub use self::logs::{LogFileView, LogTailView};
 pub use self::updates::UpdateCheckView;

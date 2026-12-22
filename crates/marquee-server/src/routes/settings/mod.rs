@@ -11,6 +11,7 @@ use crate::middleware::ServerState;
 
 mod auth;
 mod automation;
+mod email;
 mod external_users;
 mod general;
 mod metadata;
@@ -21,6 +22,10 @@ pub use auth::{
     TestOidcDiscoveryResponse, UpdateAuthSettingsBody,
 };
 pub use automation::AutomationSettingsDto;
+pub use email::{
+    EmailSettingsResponse, TestEmailSettingsBody, TestEmailSettingsResponse,
+    UpdateEmailSettingsBody,
+};
 pub use external_users::{
     ExternalAuthUsersResponse, ExternalLinkedUserResponse, ExternalServerUserResponse,
     GrantExternalUserBody, JellyfinAuthUsersQuery, MarqueeUserOptionResponse, PlexAuthUsersBody,
@@ -41,5 +46,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .merge(auth::router())
         .merge(external_users::router())
         .merge(automation::router())
+        .merge(email::router())
         .merge(metadata::router())
 }

@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.0.0-rc.5"
+version = "2.0.0-rc.6"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
@@ -27,7 +27,7 @@ marquee-arr-v3 = { path = "crates/marquee-arr-v3" }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 time = "0.3"
 futures = "0.3"
@@ -63,6 +63,15 @@ reqwest = { version = "0.13", default-features = false, features = [
     "query",
     "multipart",
     "socks",
+] }
+lettre = { version = "0.11", default-features = false, features = [
+    "tokio1",
+    "tokio1-rustls",
+    "aws-lc-rs",
+    "rustls-platform-verifier",
+    "smtp-transport",
+    "builder",
+    "hostname",
 ] }
 backon = "1.7"
 moka = { version = "0.12", features = ["future"] }

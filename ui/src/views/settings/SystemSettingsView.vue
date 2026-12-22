@@ -82,7 +82,14 @@ async function loadTab(): Promise<void> {
     } else if (activeTab.value === 'tasks') {
       schedules.value = await listSchedules();
     } else if (activeTab.value === 'backups') {
-      backups.value = await listBackups();
+      const [list, st] = await Promise.all([
+        listBackups(),
+        status.value ? Promise.resolve(status.value) : getSystemStatus().catch(() => null),
+      ]);
+      backups.value = list;
+      if (st) {
+        status.value = st;
+      }
     } else {
       const [files, gen] = await Promise.all([
         listLogFiles(),
@@ -267,6 +274,7 @@ onMounted(() => void loadTab());
       v-else-if="activeTab === 'backups'"
       :backups="backups"
       :can-restore-backups="canRestoreBackups"
+      :database-backend="status?.database_backend ?? 'sqlite'"
       @reload="loadTab()"
       @feedback="feedback = $event"
       @error="error = $event"

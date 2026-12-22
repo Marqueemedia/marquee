@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "2.0.0-rc.5"
+    "version": "2.0.0-rc.6"
   },
   "paths": {
     "/api/v1/account/mdblist": {
@@ -6637,6 +6637,41 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/invites/email-status": {
+      "get": {
+        "tags": [
+          "Invites"
+        ],
+        "operationId": "get_invite_email_status",
+        "responses": {
+          "200": {
+            "description": "Whether outbound SMTP and Public URL are configured for invite emails",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteEmailStatusResponse"
                 }
               }
             }
@@ -14997,6 +15032,125 @@
         ]
       }
     },
+    "/api/v1/settings/email": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "get_email",
+        "responses": {
+          "200": {
+            "description": "Outbound SMTP email settings (secrets redacted)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailSettingsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "update_email",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEmailSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Outbound SMTP email settings updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailSettingsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/email/test": {
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "operationId": "test_email",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestEmailSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Outbound SMTP test email result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestEmailSettingsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/general": {
       "get": {
         "tags": [
@@ -15754,6 +15908,80 @@
         ]
       }
     },
+    "/api/v1/system/backups/staged-db-restore": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "get_staged_db_restore",
+        "responses": {
+          "200": {
+            "description": "Currently staged SQLite database restore awaiting restart, if any",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/StagedDbRestoreResponse"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing system.settings permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          },
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "cancel_staged_db_restore",
+        "responses": {
+          "204": {
+            "description": "Staged SQLite database restore cancelled"
+          },
+          "403": {
+            "description": "Requires interactive Admin session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/system/backups/{filename}": {
       "delete": {
         "tags": [
@@ -15799,7 +16027,7 @@
           {
             "name": "filename",
             "in": "path",
-            "description": "Backup snapshot filename",
+            "description": "Backup snapshot filename (.json or .sqlite)",
             "required": true,
             "schema": {
               "type": "string"
@@ -15808,10 +16036,17 @@
         ],
         "responses": {
           "200": {
-            "description": "Download backup JSON file",
+            "description": "Stream backup JSON or SQLite snapshot file",
             "content": {
-              "application/json": {
-                "schema": {}
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
               }
             }
           },
@@ -15889,6 +16124,72 @@
           },
           "404": {
             "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "CookieAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/system/backups/{filename}/stage-db-restore": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "stage_db_restore",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "SQLite database snapshot filename (.sqlite)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SQLite database snapshot validated and staged for next restart",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StagedDbRestoreResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid snapshot or unsupported database backend",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires interactive Admin session with system.settings and system.users",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup snapshot not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -18461,6 +18762,7 @@
         "type": "object",
         "required": [
           "filename",
+          "kind",
           "size_bytes",
           "created_at"
         ],
@@ -18472,12 +18774,22 @@
           "filename": {
             "type": "string"
           },
+          "kind": {
+            "$ref": "#/components/schemas/BackupKindDto"
+          },
           "size_bytes": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
           }
         }
+      },
+      "BackupKindDto": {
+        "type": "string",
+        "enum": [
+          "config_json",
+          "sqlite_database"
+        ]
       },
       "BackupRestoreResponse": {
         "type": "object",
@@ -19438,6 +19750,20 @@
         "type": "object",
         "description": "Non-sensitive per-channel configuration stored in `config_json`.",
         "properties": {
+          "apprise_format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Apprise message format (`text` or `markdown`)."
+          },
+          "apprise_tags": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Apprise tag filter for stateful `/notify/{key}` requests."
+          },
           "chat_id": {
             "type": [
               "string",
@@ -19453,25 +19779,73 @@
             "format": "int32",
             "description": "Optional ntfy/Gotify/Pushover priority."
           },
+          "recipients": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Recipient email addresses for `email` notification channels."
+          },
+          "script_args": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional positional arguments passed directly to `custom_script` executable."
+          },
+          "script_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absolute path to local executable for `custom_script` channels."
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional execution timeout in seconds for `custom_script` (default 30, clamped 1–120).",
+            "minimum": 0
+          },
           "url": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Target URL for `ntfy`, `gotify`, `webhook`, or optional API base override for `pushover`/`telegram`."
+            "description": "Target URL for `ntfy`, `gotify`, `webhook`, `apprise`, or optional API base override for `pushover`/`telegram`."
           },
           "username": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Optional Discord display username override or ntfy Basic Auth username (when paired with `token`)."
+            "description": "Optional Discord display username override or ntfy/Apprise Basic Auth username (when paired with `token`)."
           }
         }
       },
       "ChannelSecretBody": {
         "type": "object",
         "properties": {
+          "apprise_config_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "apprise_urls": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "signing_secret": {
             "type": [
               "string",
@@ -19831,6 +20205,16 @@
       "CreateBackupBody": {
         "type": "object",
         "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BackupKindDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "label": {
             "type": [
               "string",
@@ -19967,6 +20351,13 @@
           "allow_plex": {
             "type": "boolean"
           },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional recipient email address when `send_email` is enabled."
+          },
           "expires_in_hours": {
             "type": [
               "integer",
@@ -20011,6 +20402,10 @@
                 "type": "null"
               }
             ]
+          },
+          "send_email": {
+            "type": "boolean",
+            "description": "Send an invitation email via the configured outbound SMTP relay."
           },
           "target_plex_email": {
             "type": [
@@ -21514,6 +21909,65 @@
           },
           "upgrade_allowed": {
             "type": "boolean"
+          }
+        }
+      },
+      "EmailSettingsResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "host",
+          "port",
+          "encryption",
+          "from_address",
+          "from_name",
+          "allow_insecure_tls",
+          "has_username",
+          "has_password",
+          "public_url_configured",
+          "is_configured"
+        ],
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "encryption": {
+            "$ref": "#/components/schemas/SmtpEncryption"
+          },
+          "from_address": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": "string"
+          },
+          "has_password": {
+            "type": "boolean"
+          },
+          "has_username": {
+            "type": "boolean"
+          },
+          "host": {
+            "type": "string"
+          },
+          "is_configured": {
+            "type": "boolean"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "public_url_configured": {
+            "type": "boolean"
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -23669,6 +24123,21 @@
           },
           "status": {
             "type": "string"
+          }
+        }
+      },
+      "InviteEmailStatusResponse": {
+        "type": "object",
+        "required": [
+          "smtp_configured",
+          "public_url_configured"
+        ],
+        "properties": {
+          "public_url_configured": {
+            "type": "boolean"
+          },
+          "smtp_configured": {
+            "type": "boolean"
           }
         }
       },
@@ -26085,11 +26554,17 @@
           "on_delete",
           "on_download_failed",
           "on_health_issue",
+          "on_request_pending",
+          "on_request_approved",
+          "on_request_declined",
+          "on_request_available",
           "config",
           "has_webhook_url",
           "has_token",
           "has_user_key",
           "has_signing_secret",
+          "has_apprise_urls",
+          "has_apprise_config_key",
           "created_at",
           "updated_at"
         ],
@@ -26108,6 +26583,12 @@
             "format": "date-time"
           },
           "enabled": {
+            "type": "boolean"
+          },
+          "has_apprise_config_key": {
+            "type": "boolean"
+          },
+          "has_apprise_urls": {
             "type": "boolean"
           },
           "has_signing_secret": {
@@ -26165,6 +26646,18 @@
           "on_rename": {
             "type": "boolean"
           },
+          "on_request_approved": {
+            "type": "boolean"
+          },
+          "on_request_available": {
+            "type": "boolean"
+          },
+          "on_request_declined": {
+            "type": "boolean"
+          },
+          "on_request_pending": {
+            "type": "boolean"
+          },
           "on_upgrade": {
             "type": "boolean"
           },
@@ -26182,7 +26675,10 @@
           "gotify",
           "pushover",
           "telegram",
-          "webhook"
+          "webhook",
+          "apprise",
+          "custom_script",
+          "email"
         ]
       },
       "ObservedProxyHeadersDto": {
@@ -31734,6 +32230,18 @@
           "on_rename": {
             "type": "boolean"
           },
+          "on_request_approved": {
+            "type": "boolean"
+          },
+          "on_request_available": {
+            "type": "boolean"
+          },
+          "on_request_declined": {
+            "type": "boolean"
+          },
+          "on_request_pending": {
+            "type": "boolean"
+          },
           "on_upgrade": {
             "type": "boolean"
           },
@@ -32767,6 +33275,15 @@
           }
         }
       },
+      "SmtpEncryption": {
+        "type": "string",
+        "description": "Outbound SMTP TLS mode.",
+        "enum": [
+          "start_tls",
+          "implicit_tls",
+          "none"
+        ]
+      },
       "SourceKind": {
         "type": "string",
         "enum": [
@@ -32775,6 +33292,22 @@
           "collection",
           "arr_api"
         ]
+      },
+      "StagedDbRestoreResponse": {
+        "type": "object",
+        "required": [
+          "source_filename",
+          "staged_at"
+        ],
+        "properties": {
+          "source_filename": {
+            "type": "string"
+          },
+          "staged_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       },
       "SyncEpisodesBody": {
         "type": "object",
@@ -33122,6 +33655,50 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "TestEmailSettingsBody": {
+        "type": "object",
+        "required": [
+          "recipient_email"
+        ],
+        "properties": {
+          "overrides": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpdateEmailSettingsBody",
+                "description": "Optional unsaved SMTP settings to test before saving."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recipient_email": {
+            "type": "string",
+            "description": "Destination email address that will receive the test message."
+          }
+        }
+      },
+      "TestEmailSettingsResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "latency_ms",
+          "message"
+        ],
+        "properties": {
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
           }
         }
       },
@@ -34429,6 +35006,54 @@
               "boolean",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateEmailSettingsBody": {
+        "type": "object",
+        "properties": {
+          "allow_insecure_tls": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "encryption": {
+            "$ref": "#/components/schemas/SmtpEncryption"
+          },
+          "from_address": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`None` preserves existing SMTP password; `Some(\"\")` clears it."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`None` preserves existing SMTP username; `Some(\"\")` clears it."
           }
         }
       },

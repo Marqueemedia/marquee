@@ -1,7 +1,8 @@
 //! Binary entry point and CLI dispatcher for Marquee v2.
 //!
-//! Owns `clap` subcommands (`serve`, `healthcheck`, `openapi`, `recover-admin`, `rotate-key`),
-//! database/runtime bootstrap, graceful signal shutdown, and Axum TCP listener binding.
+//! Owns `clap` subcommands (`serve`, `healthcheck`, `openapi`, `recover-admin`, `rotate-key`,
+//! `restore-db`), database/runtime bootstrap, startup staged-DB swap, graceful signal shutdown,
+//! and Axum TCP listener binding.
 //! Delegates domain services, background jobs, and recovery mutations to `marquee-core` and `marquee-db`.
 
 #![forbid(unsafe_code)]
@@ -60,6 +61,12 @@ enum Commands {
     /// Offline secret key rotation: re-encrypt every AEAD-encrypted database column from
     /// `MARQUEE_PREVIOUS_SECRET_KEY` onto the active `MARQUEE_SECRET_KEY` (or `CONFIG_DIR/secret.key`).
     RotateKey,
+    /// Offline SQLite database restore: validate a `.sqlite` snapshot, back up the current live
+    /// database into `CONFIG_DIR/backups`, remove stale WAL/SHM sidecars, and swap cleanly.
+    RestoreDb {
+        /// Path to the SQLite database snapshot file to restore
+        snapshot_path: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -74,6 +81,7 @@ async fn main() -> Result<()> {
             password_stdin,
         } => run_recover_admin(&username, password_stdin).await,
         Commands::RotateKey => run_rotate_key().await,
+        Commands::RestoreDb { snapshot_path } => run_restore_db(&snapshot_path).await,
     }
 }
 
@@ -426,6 +434,46 @@ async fn run_rotate_key() -> Result<()> {
     Ok(())
 }
 
+async fn run_restore_db(snapshot_path: &Path) -> Result<()> {
+    let config_dir = non_empty_env("CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./config"));
+    let _instance_lock = InstanceLockGuard::acquire(&config_dir, "marquee restore-db")?;
+    let database_url = non_empty_env("DATABASE_URL").unwrap_or_else(|| {
+        let db_path = config_dir.join("marquee.sqlite");
+        marquee_db::pools::sqlite_url_for_path(&db_path)
+    });
+    let backup_dir = config_dir.join("backups");
+
+    let summary = marquee_core::restore_sqlite_database_offline(
+        &config_dir,
+        &backup_dir,
+        &database_url,
+        snapshot_path,
+    )
+    .await
+    .context("Offline SQLite database restore failed")?;
+
+    // Run migrations cleanly on the restored DB so the restored schema matches this binary.
+    let db = DbPools::connect_and_migrate(&database_url)
+        .await
+        .context("Failed opening/migrating restored SQLite database")?;
+    db.close_gracefully().await;
+
+    if let Some(ref pre_restore) = summary.pre_restore_backup_path {
+        eprintln!(
+            "Saved pre-restore safety backup to '{}'.",
+            pre_restore.display()
+        );
+    }
+    eprintln!(
+        "Restored SQLite database from '{}' to '{}'. You may now start `marquee serve`.",
+        snapshot_path.display(),
+        summary.live_db_path.display()
+    );
+    Ok(())
+}
+
 async fn run_server() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
@@ -438,6 +486,28 @@ async fn run_server() -> Result<()> {
         let db_path = config_dir.join("marquee.sqlite");
         marquee_db::pools::sqlite_url_for_path(&db_path)
     });
+    let backup_dir = config_dir.join("backups");
+    if let Some(applied) = marquee_core::apply_staged_database_restore_if_pending(
+        &config_dir,
+        &backup_dir,
+        &database_url,
+    )
+    .await
+    .context("Failed applying staged SQLite database restore on startup")?
+    {
+        tracing::warn!(
+            source_filename = applied.source_filename.as_deref().unwrap_or("unknown"),
+            staged_at = applied.staged_at.map(|t| t.to_rfc3339()).as_deref().unwrap_or("unknown"),
+            live_db_path = %applied.live_db_path.display(),
+            pre_restore_backup = applied
+                .pre_restore_backup_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .as_deref()
+                .unwrap_or("none"),
+            "APPLIED STAGED SQLITE DATABASE RESTORE ON STARTUP; continuing boot and running pending migrations"
+        );
+    }
     let bind_addr: SocketAddr = non_empty_env("MARQUEE_BIND")
         .unwrap_or_else(|| "0.0.0.0:9898".to_string())
         .parse()

@@ -675,10 +675,11 @@ async fn m0019_sidecar_boundaries_backfill_and_down_up_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    // 2. Roll back migrations 0021, 0020, and 0019 so legacy pre-0019 schema is active.
-    Migrator::down(&conn, Some(3))
+    // 2. Roll back migrations down to 0019 so legacy pre-0019 schema is active.
+    let steps_to_0019 = (Migrator::migrations().len() - 18) as u32;
+    Migrator::down(&conn, Some(steps_to_0019))
         .await
-        .expect("m0021+m0020+m0019::down must succeed cleanly");
+        .expect("latest..=m0019::down must succeed cleanly");
 
     let now = Utc::now().fixed_offset();
     let now_str = Utc::now().to_rfc3339();
@@ -1042,9 +1043,10 @@ async fn m0020_media_server_silo_check_and_machine_id_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(2))
+    let steps_to_0020 = (Migrator::migrations().len() - 19) as u32;
+    Migrator::down(&conn, Some(steps_to_0020))
         .await
-        .expect("m0020::down (after m0021::down) must succeed cleanly");
+        .expect("latest..=m0020::down must succeed cleanly");
     let remaining: i64 = conn
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -1219,12 +1221,147 @@ async fn m0021_trakt_support_check_and_rollback_roundtrip() {
         .unwrap();
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
 
-    Migrator::down(&conn, Some(1))
+    let steps_to_0021 = (Migrator::migrations().len() - 20) as u32;
+    Migrator::down(&conn, Some(steps_to_0021))
         .await
-        .expect("m0021::down must succeed cleanly");
+        .expect("latest..=m0021::down must succeed cleanly");
     Migrator::up(&conn, None)
         .await
-        .expect("m0021::up re-apply must succeed cleanly");
+        .expect("m0021..=latest::up re-apply must succeed cleanly");
+}
+
+#[tokio::test]
+async fn m0022_notification_apprise_and_script_check_and_rollback_roundtrip() {
+    use std::str::FromStr;
+
+    use marquee_db::entities::notification_channels;
+    use marquee_db::migration::Migrator;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{DatabaseBackend, SqlxSqliteConnector};
+    use sea_orm_migration::MigratorTrait;
+
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("m0022_notifications.sqlite");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let pools = DbPools::connect_and_migrate(&url)
+        .await
+        .expect("connect and migrate");
+    let now = Utc::now().fixed_offset();
+
+    // 1. Inserting Apprise, CustomScript, and existing Discord rows succeeds.
+    let (apprise, script, discord) = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                let apprise = notification_channels::ActiveModel {
+                    name: Set("Homelab Apprise".to_string()),
+                    channel_type: Set("apprise".to_string()),
+                    config_json: Set(r#"{"url":"http://apprise:8000"}"#.to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let script = notification_channels::ActiveModel {
+                    name: Set("Post-Import Script".to_string()),
+                    channel_type: Set("custom_script".to_string()),
+                    config_json: Set(r#"{"script_path":"/usr/local/bin/notify.sh"}"#.to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                let discord = notification_channels::ActiveModel {
+                    name: Set("Discord Alerts".to_string()),
+                    channel_type: Set("discord".to_string()),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await?;
+                Ok::<_, sea_orm::DbErr>((apprise, script, discord))
+            })
+        })
+        .await
+        .expect("insert apprise, custom_script, and discord channels");
+    assert_eq!(apprise.channel_type, "apprise");
+    assert_eq!(script.channel_type, "custom_script");
+
+    // 2. Unknown channel_type is rejected by CHECK constraint.
+    let bad = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                notification_channels::ActiveModel {
+                    name: Set("Bad Provider".to_string()),
+                    channel_type: Set("carrier_pigeon".to_string()),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(bad.is_err(), "CHECK constraint must reject unknown channel_type");
+
+    // 3. UNIQUE(name) constraint must survive SQLite table rebuild.
+    let dup = pools
+        .write_tx(|tx| {
+            Box::pin(async move {
+                notification_channels::ActiveModel {
+                    name: Set("Discord Alerts".to_string()),
+                    channel_type: Set("webhook".to_string()),
+                    config_json: Set("{}".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(tx)
+                .await
+            })
+        })
+        .await;
+    assert!(dup.is_err(), "UNIQUE(name) must remain enforced after m0022 rebuild");
+
+    pools.close_gracefully().await;
+
+    // 4. Rollback m0022::down removes apprise & custom_script while keeping discord, then re-up succeeds.
+    let opts = SqliteConnectOptions::from_str(&url)
+        .unwrap()
+        .foreign_keys(true);
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(raw_pool);
+
+    let steps_to_0022 = (Migrator::migrations().len() - 21) as u32;
+    Migrator::down(&conn, Some(steps_to_0022))
+        .await
+        .expect("latest..=m0022::down must succeed cleanly");
+
+    let discord_remaining: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!("SELECT COUNT(*) FROM notification_channels WHERE id = {}", discord.id),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(discord_remaining, 1, "existing discord channel must survive m0022::down");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("m0022::up re-apply must succeed cleanly");
 }
 
 

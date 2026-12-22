@@ -5,6 +5,7 @@
 //! delivery (`crate::importer::cross_seed`), HTTP ETag caching (`crate::http_cache`), or
 //! catalog sync jobs (`crate::catalog::sync_jobs`).
 
+mod email;
 mod metadata;
 mod types;
 
@@ -24,11 +25,13 @@ use url::Url;
 use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 
+pub use self::email::validate_and_normalize_email_settings;
 pub use self::types::{
     AuthSecrets, AuthSettings, AuthSettingsView, AutomationSecrets, AutomationSettings,
-    AutomationSettingsView, ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig,
-    MetadataSecrets, MetadataSettings, MetadataSettingsView, OidcPublicConfig, PlexAuthConfig,
-    TvMazeTestOutcome, UpdateAuthSettingsInput, UpdateAutomationSettingsInput,
+    AutomationSettingsView, EmailSecrets, EmailSettings, EmailSettingsView, EmailTestOutcome,
+    ForwardAuthConfig, GeneralSettings, JellyfinAuthConfig, MetadataSecrets, MetadataSettings,
+    MetadataSettingsView, OidcPublicConfig, PlexAuthConfig, TvMazeTestOutcome,
+    UpdateAuthSettingsInput, UpdateAutomationSettingsInput, UpdateEmailSettingsInput,
     UpdateMetadataSettingsInput,
 };
 
@@ -39,6 +42,8 @@ pub const CONFIG_KEY_AUTOMATION: &str = "settings.automation";
 pub const CONFIG_KEY_AUTOMATION_SECRETS: &str = "settings.automation.secrets";
 pub const CONFIG_KEY_METADATA: &str = "settings.metadata";
 pub const CONFIG_KEY_METADATA_SECRETS: &str = "settings.metadata.secrets";
+pub const CONFIG_KEY_EMAIL: &str = "settings.email";
+pub const CONFIG_KEY_EMAIL_SECRETS: &str = "settings.email.secrets";
 pub const DEFAULT_MARQUEE_METADATA_RELAY_URL: &str = "https://metadata.getmarquee.org";
 
 /// Resolves and validates the runtime metadata relay base URL from `MARQUEE_METADATA_RELAY_URL`.

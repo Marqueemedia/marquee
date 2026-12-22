@@ -51,14 +51,15 @@ use crate::importer::{
     JOB_RECYCLE_BIN_CLEANUP, OrganizeApplyBulkJobHandler, OrganizeApplyJobHandler,
     RecycleBinCleanupJobHandler,
 };
-use crate::invites::{InviteRoleDeleteGuard, InviteService};
+use crate::invites::{InviteEmailOutboxHandler, InviteRoleDeleteGuard, InviteService};
 use crate::jobs::{HousekeepingPruningJobHandler, JOB_HOUSEKEEPING_PRUNING, JobEngine};
 use crate::libraries::LibraryService;
 use crate::media_servers::{MediaServerOutboxHandler, MediaServerService};
-use crate::notifications::{NotificationOutboxHandler, NotificationService};
+use crate::notifications::{EmailOutboxHandler, NotificationOutboxHandler, NotificationService};
 use crate::outbox::{
-    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_MEDIA_SERVER_REFRESH,
-    OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher, OutboxHandler, RoutingOutboxHandler,
+    OUTBOX_TOPIC_CROSS_SEED_WEBHOOK, OUTBOX_TOPIC_EMAIL_SEND, OUTBOX_TOPIC_INVITE_EMAIL,
+    OUTBOX_TOPIC_MEDIA_SERVER_REFRESH, OUTBOX_TOPIC_NOTIFICATION_DISPATCH, OutboxDispatcher,
+    OutboxHandler, RoutingOutboxHandler,
 };
 use crate::quality::{
     JOB_PROFILE_SYNC, JOB_RECOMPUTE_PROFILE_CUTOFFS, ProfileSyncJobHandler, QualityService,
@@ -267,7 +268,9 @@ impl AppRuntime {
             MediaServerService::new(db.clone(), secret_key.clone(), http_factory.clone())
                 .with_config_store(config_store.clone());
         let notifications =
-            NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone());
+            NotificationService::new(db.clone(), secret_key.clone(), http_factory.clone())
+                .with_data_dir(data_dir.clone())
+                .with_settings(settings.clone());
         let system = SystemService::new(
             db.clone(),
             config_store.clone(),
@@ -462,6 +465,21 @@ impl AppRuntime {
                     Arc::new(CrossSeedOutboxHandler::new(
                         self.settings.clone(),
                         self.http_factory.clone(),
+                    )),
+                )
+                .register(
+                    OUTBOX_TOPIC_EMAIL_SEND,
+                    Arc::new(EmailOutboxHandler::new(
+                        self.settings.clone(),
+                        self.iam.clone(),
+                    )),
+                )
+                .register(
+                    OUTBOX_TOPIC_INVITE_EMAIL,
+                    Arc::new(InviteEmailOutboxHandler::new(
+                        self.db.clone(),
+                        self.secret_key.clone(),
+                        self.settings.clone(),
                     )),
                 ),
         )

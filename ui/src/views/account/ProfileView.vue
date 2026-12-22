@@ -8,7 +8,7 @@
  */
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
-import { CheckCircle2, Palette } from 'lucide-vue-next';
+import { CheckCircle2, Mail, Palette } from 'lucide-vue-next';
 import ActiveSessionsCard from '@/components/account/ActiveSessionsCard.vue';
 import ChangePasswordCard from '@/components/account/ChangePasswordCard.vue';
 import PersonalApiKeysCard from '@/components/account/PersonalApiKeysCard.vue';
@@ -27,8 +27,10 @@ import {
 } from '@/api/security';
 import { ApiClientError } from '@/lib/api';
 import { useAuthStore } from '@/stores/auth';
+import { usePreferencesStore } from '@/stores/preferences';
 
 const auth = useAuthStore();
+const prefs = usePreferencesStore();
 const router = useRouter();
 
 const apiKeys = ref<ApiKeyResponse[]>([]);
@@ -140,10 +142,35 @@ async function onPasswordUpdated(message: string): Promise<void> {
   await loadProfileSecurity();
 }
 
+const emailNotificationsEnabled = computed(
+  () => prefs.getSection<boolean>('email_notifications_enabled') !== false,
+);
+const savingEmailPref = ref(false);
+
+async function toggleEmailNotifications(ev: Event): Promise<void> {
+  const checked = (ev.target as HTMLInputElement).checked;
+  savingEmailPref.value = true;
+  errorMsg.value = '';
+  feedbackMsg.value = '';
+  try {
+    const ok = await prefs.setSection('email_notifications_enabled', checked, true);
+    if (ok) {
+      feedbackMsg.value = checked
+        ? 'Email notifications for request updates enabled.'
+        : 'Email notifications for request updates disabled.';
+    } else {
+      errorMsg.value = 'Unable to save email notification preference.';
+    }
+  } finally {
+    savingEmailPref.value = false;
+  }
+}
+
 onMounted(() => {
   if (!auth.providers) {
     void auth.loadProviders();
   }
+  void prefs.load();
   void loadProfileSecurity();
 });
 </script>
@@ -223,6 +250,35 @@ onMounted(() => {
             </span>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- Email Notification Preferences -->
+    <section class="border border-border bg-card rounded-ui overflow-hidden">
+      <div class="flex items-center gap-2 border-b border-border bg-obi px-4 py-2.5">
+        <Mail class="h-3.5 w-3.5 text-muted shrink-0" />
+        <h3 class="micro-label">EMAIL NOTIFICATIONS</h3>
+      </div>
+      <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="space-y-0.5 min-w-0">
+          <div class="text-xs font-medium text-fg">Request status updates</div>
+          <p class="text-xs text-muted">
+            Receive an email at
+            <strong class="font-mono text-fg">{{ auth.principal?.email || 'your account email' }}</strong>
+            when your media requests are approved, declined, or become available.
+          </p>
+        </div>
+        <label class="inline-flex items-center gap-2 text-xs font-medium text-fg cursor-pointer select-none shrink-0">
+          <input
+            type="checkbox"
+            :checked="emailNotificationsEnabled"
+            :disabled="savingEmailPref"
+            class="rounded border-border accent-accent"
+            aria-label="Receive email notifications for request updates"
+            @change="toggleEmailNotifications"
+          />
+          <span>{{ emailNotificationsEnabled ? 'Enabled' : 'Disabled' }}</span>
+        </label>
       </div>
     </section>
 

@@ -108,6 +108,7 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/api/v1/iam/users/{id}/request-policy"),
     ("GET", "/api/v1/iam/users/{id}/sessions"),
     ("DELETE", "/api/v1/iam/users/{id}/identities/{identity_id}"),
+    ("GET", "/api/v1/invites/email-status"),
     ("GET", "/api/v1/invites"),
     ("POST", "/api/v1/invites"),
     ("DELETE", "/api/v1/invites/{id}"),
@@ -126,7 +127,11 @@ const SESSION_ONLY_V1_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/settings/auth/plex/users"),
     ("POST", "/api/v1/settings/auth/providers/{provider}/users/grant"),
     ("DELETE", "/api/v1/settings/auth/providers/{provider}/users/{external_id}"),
+    ("PUT", "/api/v1/settings/email"),
+    ("POST", "/api/v1/settings/email/test"),
     ("POST", "/api/v1/system/backups/{filename}/restore"),
+    ("POST", "/api/v1/system/backups/{filename}/stage-db-restore"),
+    ("DELETE", "/api/v1/system/backups/staged-db-restore"),
     ("POST", "/api/v1/system/backups/restore-upload"),
 ];
 
@@ -584,6 +589,13 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
             Some(json!({ "poll_id": "nonexistent" })),
         ),
         (Method::POST, "/api/v1/import-lists/sync-all", None),
+        (Method::GET, "/api/v1/system/backups/staged-db-restore", None),
+        (
+            Method::POST,
+            "/api/v1/system/backups/snap.sqlite/stage-db-restore",
+            None,
+        ),
+        (Method::DELETE, "/api/v1/system/backups/staged-db-restore", None),
     ] {
         let (st, _, resp) = send(&app, method.clone(), uri, &viewer_headers, body).await;
         assert_eq!(
@@ -1013,5 +1025,396 @@ async fn step1_hardening_regressions_subpath_csrf_fa_groups_idp_roles_import_lis
             .iter()
             .any(|it| it["event_type"].as_str() == Some("security.permission_denied")),
         "expected security. prefix filter to match security.permission_denied: {audit_body}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_script_notification_enforces_interactive_admin_session_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, runtime, app, _admin, admin_key) =
+        boot_admin_env("custom_script_rbac.sqlite", ProxyConfig::default()).await;
+    let (_, admin_session) = runtime
+        .auth
+        .login_local("admin", "StrongPassword123!", None, None)
+        .await
+        .unwrap();
+    let admin_cookie = format!("marquee_v2_session={admin_session}");
+
+    // Create a valid executable script outside Marquee's data_dir.
+    let script_dir = tempfile::TempDir::new().expect("temp script dir");
+    let script_path = script_dir.path().join("notify.sh");
+    std::fs::write(&script_path, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+    let script_path_str = script_path.to_string_lossy().to_string();
+
+    // Create a non-Admin user who holds `system.settings` (delegated settings operator).
+    let settings_role = runtime
+        .iam
+        .create_role(
+            SaveRoleInput {
+                name: "SettingsDelegate".to_string(),
+                description: Some("Has system.settings but is not system Admin".to_string()),
+                permissions: vec!["system.settings".to_string(), "library.view".to_string()],
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let delegate_user = runtime
+        .iam
+        .create_user(
+            CreateUserInput {
+                username: "settings_delegate".to_string(),
+                email: None,
+                password: Some("DelegatePass123!".to_string()),
+                role_ids: vec![settings_role.id],
+                disabled: false,
+            },
+            None,
+            AuditContext::default(),
+        )
+        .await
+        .unwrap();
+    let (_, delegate_session) = runtime
+        .auth
+        .login_local("settings_delegate", "DelegatePass123!", None, None)
+        .await
+        .unwrap();
+    let delegate_cookie = format!("marquee_v2_session={delegate_session}");
+    let (_, delegate_key) = runtime
+        .auth
+        .create_api_key(delegate_user.id, "DelegateKey", None)
+        .await
+        .unwrap();
+
+    let script_payload = json!({
+        "name": "Local Exec Hook",
+        "channel_type": "custom_script",
+        "enabled": true,
+        "config": {
+            "script_path": script_path_str,
+            "script_args": ["--ping"],
+            "timeout_secs": 10
+        }
+    });
+
+    // 1. Unscoped Admin API key MUST get 403 on create and unsaved test for custom_script.
+    let (st_api_create, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        Some(&admin_key),
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_api_create,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected when creating custom_script notification"
+    );
+
+    let (st_api_test_unsaved, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        Some(&admin_key),
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_api_test_unsaved,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected when testing unsaved custom_script notification"
+    );
+
+    // 1b. Arr v3 API key MUST also be rejected for CustomScript.
+    let (st_arr_create, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v3/notification",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Arr Custom Script",
+            "implementation": "CustomScript",
+            "fields": [{ "name": "path", "value": script_path_str }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_arr_create,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when creating CustomScript notification"
+    );
+
+    // 2. Non-Admin user with `system.settings` (both interactive session and API key) MUST get 403.
+    let (st_del_create, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &[("Cookie", &delegate_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_del_create,
+        StatusCode::FORBIDDEN,
+        "Non-Admin user with system.settings must be rejected when creating custom_script"
+    );
+
+    let (st_del_test_unsaved, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        &[("Cookie", &delegate_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_del_test_unsaved,
+        StatusCode::FORBIDDEN,
+        "Non-Admin user with system.settings must be rejected when testing unsaved custom_script"
+    );
+
+    let (st_del_key_create, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        Some(&delegate_key),
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(st_del_key_create, StatusCode::FORBIDDEN);
+
+    // 3. Interactive Admin session succeeds on create, unsaved test, saved test, and update!
+    let (st_admin_test_unsaved, _, body_unsaved) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications/test",
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_admin_test_unsaved,
+        StatusCode::NO_CONTENT,
+        "Interactive Admin session should succeed testing unsaved custom_script: {body_unsaved}"
+    );
+
+    let (st_admin_create, _, created) = send(
+        &app,
+        Method::POST,
+        "/api/v1/notifications",
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_admin_create,
+        StatusCode::CREATED,
+        "Interactive Admin session should succeed creating custom_script: {created}"
+    );
+    let channel_id = created["id"].as_str().expect("channel id string");
+
+    // 4. Existing custom_script channel MUST reject edit/test/delete by API key AND non-Admin delegate!
+    let (st_api_patch, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/notifications/{channel_id}"),
+        Some(&admin_key),
+        Some(json!({
+            "name": "Hijacked",
+            "channel_type": "webhook",
+            "config": { "url": "https://hooks.example.test/x" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_api_patch,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected when editing an existing custom_script channel"
+    );
+
+    let (st_api_test_saved, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/notifications/{channel_id}/test"),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_api_test_saved,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected when testing a saved custom_script channel"
+    );
+
+    let (st_del_patch, _, _) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/notifications/{channel_id}"),
+        &[("Cookie", &delegate_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_del_patch,
+        StatusCode::FORBIDDEN,
+        "Non-Admin delegate must be rejected when editing a saved custom_script channel"
+    );
+
+    let (st_del_test_saved, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/notifications/{channel_id}/test"),
+        &[("Cookie", &delegate_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_del_test_saved,
+        StatusCode::FORBIDDEN,
+        "Non-Admin delegate must be rejected when testing a saved custom_script channel"
+    );
+
+    let (st_api_delete, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/notifications/{channel_id}"),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_api_delete,
+        StatusCode::FORBIDDEN,
+        "Admin API key must be rejected when deleting a saved custom_script channel"
+    );
+
+    let (st_del_delete, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/notifications/{channel_id}"),
+        &[("Cookie", &delegate_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_del_delete,
+        StatusCode::FORBIDDEN,
+        "Non-Admin delegate must be rejected when deleting a saved custom_script channel"
+    );
+
+    // 4b. Arr v3 API key MUST also be rejected on PUT, DELETE, and POST /test for CustomScript.
+    let (st_arr_put, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v3/notification/{channel_id}"),
+        Some(&admin_key),
+        Some(json!({
+            "name": "Arr Hijack",
+            "implementation": "Webhook",
+            "fields": [{ "name": "url", "value": "https://hooks.example.test/x" }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_arr_put,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when updating an existing CustomScript channel"
+    );
+
+    let (st_arr_delete, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v3/notification/{channel_id}"),
+        Some(&admin_key),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_arr_delete,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when deleting an existing CustomScript channel"
+    );
+
+    let channel_id_num: i64 = channel_id.parse().expect("numeric channel id");
+    let (st_arr_test_saved, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v3/notification/test",
+        Some(&admin_key),
+        Some(json!({ "id": channel_id_num })),
+    )
+    .await;
+    assert_eq!(
+        st_arr_test_saved,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when testing a saved CustomScript channel"
+    );
+
+    let (st_arr_test_unsaved, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v3/notification/test",
+        Some(&admin_key),
+        Some(json!({
+            "name": "Arr Unsaved Custom Script",
+            "implementation": "CustomScript",
+            "fields": [{ "name": "path", "value": script_path_str }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_arr_test_unsaved,
+        StatusCode::FORBIDDEN,
+        "Arr v3 API key must be rejected when testing an unsaved CustomScript channel"
+    );
+
+    // 5. Interactive Admin session succeeds on saved test, update, and delete.
+    let (st_admin_test_saved, _, body_saved_test) = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/notifications/{channel_id}/test"),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_admin_test_saved,
+        StatusCode::NO_CONTENT,
+        "Interactive Admin session should succeed testing saved custom_script: {body_saved_test}"
+    );
+
+    let (st_admin_patch, _, body_patch) = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/notifications/{channel_id}"),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        Some(script_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st_admin_patch,
+        StatusCode::OK,
+        "Interactive Admin session should succeed updating custom_script: {body_patch}"
+    );
+
+    let (st_admin_delete, _, body_delete) = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/notifications/{channel_id}"),
+        &[("Cookie", &admin_cookie), ("X-Requested-With", "Marquee")],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_admin_delete,
+        StatusCode::NO_CONTENT,
+        "Interactive Admin session should succeed deleting custom_script: {body_delete}"
     );
 }

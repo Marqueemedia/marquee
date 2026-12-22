@@ -131,6 +131,8 @@ const EVENT_LABELS: Record<string, string> = {
   'system.backup_created': 'Backup Created',
   'system.backup_deleted': 'Backup Deleted',
   'system.backup_restored': 'Backup Restored',
+  'system.database_restore_staged': 'Database Restore Staged',
+  'system.database_restore_cancelled': 'Database Restore Cancelled',
   'system.outbox_dismissed': 'Outbox Event Dismissed',
   'system.outbox_replayed': 'Outbox Event Replayed',
   'tag.deleted': 'Tag Deleted',
@@ -325,6 +327,16 @@ function buildSummary(ev: AuditLogResponse): string {
             : 'Restored';
       return name ? `${action} backup ${name}.` : `${action} system backup.`;
     }
+
+    case 'system.database_restore_staged': {
+      const name = str(d, 'filename');
+      return name
+        ? `Staged SQLite database restore from ${name} for next restart.`
+        : 'Staged SQLite database restore for next restart.';
+    }
+
+    case 'system.database_restore_cancelled':
+      return 'Cancelled pending SQLite database restore.';
 
     default:
       return formatGenericDetails(d);

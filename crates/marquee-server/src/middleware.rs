@@ -597,14 +597,18 @@ fn is_session_only_mutation_path(raw_path: &str) -> bool {
             | "/calendar/feed-token/rotate"
             | "/media-servers/plex/pin"
             | "/settings/auth"
+            | "/settings/email"
             | "/system/backups/restore-upload"
+            | "/system/backups/staged-db-restore"
     ) || path.starts_with("/auth/invites/")
         || path.starts_with("/iam/")
         || path == "/invites"
         || path.starts_with("/invites/")
         || path.starts_with("/security/")
         || path.starts_with("/settings/auth/")
-        || (path.starts_with("/system/backups/") && path.ends_with("/restore"))
+        || path.starts_with("/settings/email/")
+        || (path.starts_with("/system/backups/")
+            && (path.ends_with("/restore") || path.ends_with("/stage-db-restore")))
 }
 
 pub async fn csrf_guard_middleware(

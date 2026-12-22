@@ -156,6 +156,7 @@ impl SystemService {
 fn is_hidden_data_dir_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with(".secret.key")
+        || lower.starts_with(".marquee-db-restore.")
         || matches!(
             lower.as_str(),
             "secret.key"
