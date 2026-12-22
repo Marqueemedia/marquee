@@ -1,5 +1,20 @@
 [
   {
+    "version": "2.0.0-rc.5",
+    "date": "2026-12-22",
+    "title": "Code Audit Hardening, Update-Check ETags & Mobile Filter Parity",
+    "new": [],
+    "improved": [
+      "Added If-None-Match ETag revalidation, concurrent Cargo.toml/changelog.json fetches, URL scheme validation, and bounded caching to the GitHub branch update checker",
+      "Unified desktop and mobile Library secondary filters via a shared component and added focus trapping and scroll locking to mobile bottom sheets",
+      "Tightened backup directory permissions to 0700 prior to SQLite VACUUM INTO snapshots and decomposed system, pools, media_fs, Calendar, and System Settings modules"
+    ],
+    "fixed": [
+      "Added missing Version Label filter and custom Content Rating fallback to the mobile Library filter sheet",
+      "Fixed matchMedia listener cleanup in the Dashboard store, stale-session async guards in release alerts, and tablet input font sizing on Library and Collections"
+    ]
+  },
+  {
     "version": "2.0.0-rc.4",
     "date": "2026-12-22",
     "title": "UI Layout Consistency, Modal Anchoring & Metadata Attributions",
