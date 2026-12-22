@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/Marqueemedia/marquee/issues</Support>
   <Project>https://github.com/Marqueemedia/marquee</Project>
-  <Overview>Self-contained, single-binary Rust + Vue 3 media manager unifying Movies, TV, Anime, and native Multi-Version libraries (e.g. 4K Remux + 1080p Stream side-by-side) with TRaSH/Profilarr Custom Formats, Radarr/Sonarr v3 API compatibility, and built-in OIDC/Plex/Jellyfin/Forward-Auth RBAC.&#xD;
+  <Overview>Self-contained, single-binary Rust + Vue 3 media manager unifying Movies, TV, Anime, and native Multi-Version libraries (e.g. 4K Remux + 1080p Stream side-by-side) with zero-config Metadata Relay (TheTVDB + TMDB), TRaSH/Profilarr Custom Formats, Media Requests/Watchlists/Import Lists, Radarr/Sonarr v3 API compatibility, and built-in OIDC/Plex/Jellyfin/Forward-Auth RBAC.&#xD;
 &#xD;
 Tips for Unraid:&#xD;
 - Keep /config on a cache/SSD pool (e.g. /mnt/cache/appdata/marquee) for best SQLite WAL performance.&#xD;
@@ -38,6 +38,8 @@ Tips for Unraid:&#xD;
   <Config Name="Bind Address" Target="MARQUEE_BIND" Default="0.0.0.0:9898" Mode="" Description="TCP bind address (use [::]:9898 for dual-stack IPv6 + IPv4)." Type="Variable" Display="advanced" Required="false" Mask="false">0.0.0.0:9898</Config>
   <Config Name="Public URL (Reverse Proxy)" Target="PUBLIC_URL" Default="" Mode="" Description="Optional canonical external URL when behind a reverse proxy or tunnel (e.g. https://marquee.example.com or https://example.com/marquee)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Trusted Proxies" Target="TRUSTED_PROXIES" Default="" Mode="" Description="Optional comma-separated proxy IPs/CIDRs permitted to supply X-Forwarded-* and Forward-Auth headers (e.g. 127.0.0.1/32,172.16.0.0/12,10.0.0.0/8)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Trust Cloudflare Connecting IP" Target="TRUST_CF_CONNECTING_IP" Default="false" Mode="" Description="Set to true when behind Cloudflare Tunnel or proxy (requires TRUSTED_PROXIES) to honor CF-Connecting-IP." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Metadata Relay URL (Optional)" Target="MARQUEE_METADATA_RELAY_URL" Default="" Mode="" Description="Leave blank to use the built-in Marquee Metadata Relay, set a self-hosted relay URL, or set to disabled to turn off relay fallback." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Database URL (Optional PostgreSQL)" Target="DATABASE_URL" Default="" Mode="" Description="Leave blank for zero-config SQLite. Or supply a PostgreSQL 17 URL (e.g. postgres://marquee:password@postgres:5432/marquee?sslmode=disable)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Encryption Key (Optional)" Target="MARQUEE_SECRET_KEY" Default="" Mode="" Description="Optional 32-byte key (base64 or 64-char hex) for DB secret encryption. Auto-generated in /config/secret.key if left blank." Type="Variable" Display="advanced" Required="false" Mask="true"/>
 </Container>

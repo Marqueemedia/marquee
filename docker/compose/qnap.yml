@@ -11,6 +11,7 @@ services:
     image: ghcr.io/marqueemedia/marquee:latest
     container_name: marquee
     restart: unless-stopped
+    stop_grace_period: 20s
     security_opt:
       - no-new-privileges:true
     ports:
