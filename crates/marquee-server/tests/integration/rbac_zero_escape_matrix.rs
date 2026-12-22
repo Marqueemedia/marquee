@@ -438,6 +438,17 @@ async fn viewer_and_scoped_keys_cannot_escape_v1_or_arr_v3_and_emit_audit_logs()
 
     for (key_label, key, method, uri, body) in [
         ("queue.view", &queue_view_key, Method::GET, "/radarr/api/v3/release", None),
+        (
+            "queue.view",
+            &queue_view_key,
+            Method::POST,
+            "/radarr/api/v3/release/push",
+            Some(json!({
+                "title": "Dune.Part.Two.2024.2160p.WEB-DL.x265-GRP",
+                "downloadUrl": "https://indexer.example/download/123",
+                "protocol": "torrent"
+            })),
+        ),
         ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/delayprofile", None),
         ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/releaseprofile", None),
         ("library.view", &lib_view_key, Method::GET, "/radarr/api/v3/exclusions", None),

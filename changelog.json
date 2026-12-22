@@ -7,7 +7,9 @@
       "Added 100% rustls Outbound SMTP Email transport in Settings → Notifications with live test delivery, Email notification channels, user invitation emails, and per-requester request status emails (with Account Profile opt-out)",
       "Added pluggable Apprise notification channel supporting both stateless encrypted service URLs and stateful server config keys with tag filtering",
       "Added Admin-only Custom Script notification channel executing local hooks directly with cleared host environment, structured MARQUEE_* event variables, and JSON stdin payload",
-      "Added Full SQLite Database Backup & Restore in Settings → System → Backups with streaming downloads, automatic retention pruning, safe staged restore on restart, and an offline `marquee restore-db` CLI command"
+      "Added Full SQLite Database Backup & Restore in Settings → System → Backups with streaming downloads, automatic retention pruning, safe staged restore on restart, and an offline `marquee restore-db` CLI command",
+      "Added Autobrr real-time release pushing via Arr v3 `POST /api/v3/release/push` across unified, Radarr, Sonarr, and library-scoped endpoints with full quality, custom format, release profile, blocklist, and delay-profile evaluation",
+      "Added Unpackerr path-scoped `DownloadedMoviesScan` and `DownloadedEpisodesScan` command support (`path`, `downloadClientId`, `importMode`) with per-path job deduplication and seeding-safe Auto import mode"
     ],
     "improved": [
       "Scheduled backup jobs on SQLite now create both a full crash-safe .sqlite snapshot and a portable .json settings export with independent retention pruning",

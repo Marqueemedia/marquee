@@ -7,9 +7,12 @@
 
 mod auto_sweep;
 mod matching;
+mod push;
 mod query_and_rank;
 mod rss_sync;
 mod target_search;
+
+pub use self::push::{PushReleaseOutcome, PushReleaseRequest};
 
 use chrono::{DateTime, Utc};
 use marquee_domain::quality::MatchedFormat;
@@ -18,6 +21,7 @@ use serde::Serialize;
 
 pub(crate) use self::matching::{
     UpgradeTargetContext, is_candidate_upgrade_over_target, match_release_to_item_episodes,
+    normalized_title_variants,
 };
 
 /// Arr-style indexer tag routing: untagged indexers apply to all targets; tagged indexers

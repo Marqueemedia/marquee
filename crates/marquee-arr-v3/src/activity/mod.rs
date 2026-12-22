@@ -31,7 +31,7 @@ pub use manual_import::{manual_import_execute, manual_import_scan, rename_previe
 pub use queue::{
     delete_queue_bulk, delete_queue_item, list_queue, queue_details, queue_status,
 };
-pub use releases::{grab_release, list_releases};
+pub use releases::{grab_release, list_releases, push_release};
 
 pub(super) const MAX_COMMAND_TARGET_IDS: usize = 200;
 

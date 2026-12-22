@@ -6,6 +6,7 @@
 //! Invariant: all search/refresh commands enforce `ctx.scoped_library_id` before enqueueing jobs.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -16,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use marquee_core::jobs::{
     DEDUP_CDH, DEDUP_CONFIG_BACKUP, DEDUP_LIBRARY_SCAN_ALL, DEDUP_MISSING_UPGRADE_SWEEP,
-    DEDUP_RSS_SYNC, is_library_job_kind, is_queue_job_kind, library_scan_dedup_key,
-    target_search_dedup_key,
+    DEDUP_RSS_SYNC, cdh_path_scan_dedup_key, is_library_job_kind, is_queue_job_kind,
+    library_scan_dedup_key, target_search_dedup_key,
 };
 use marquee_core::{
     AppRuntime, AuthPrincipal, EnqueueJobRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
@@ -33,6 +34,8 @@ use super::MAX_COMMAND_TARGET_IDS;
 use super::blocklist::load_scoped_blocklist_entries;
 
 const MAX_COMMAND_NAME_LEN: usize = 128;
+const MAX_COMMAND_PATH_LEN: usize = 4096;
+const MAX_COMMAND_DOWNLOAD_CLIENT_ID_LEN: usize = 256;
 const MAX_COMMAND_LIST_RESULTS: usize = 50;
 const MAX_COMMAND_SCAN_PAGES: u64 = 5;
 const METADATA_REFRESH_TIMEOUT_SECS: u64 = 10;
@@ -47,7 +50,12 @@ const ALLOWED_ARR_COMMAND_FIELDS: &[&str] = &[
     "sendUpdatesToClient",
     "isTypeExclusive",
     "files",
+    "path",
+    "downloadClientId",
+    "importMode",
 ];
+
+const DOWNLOADED_SCAN_ONLY_FIELDS: &[&str] = &["path", "downloadClientId", "importMode"];
 
 fn job_visible_to_principal(job: &JobView, principal: &AuthPrincipal) -> bool {
     if principal.has_permission("system.settings") {
@@ -363,6 +371,17 @@ async fn build_sanitized_command_payload(
 ) -> Result<(Map<String, Value>, Option<i64>), ArrError> {
     // Build a sanitized base payload so callers cannot smuggle internal JobEngine control fields
     // (such as `version_target_id`, `media_item_id`, or cross-scope `library_id`) to escape scope.
+    let is_downloaded_scan = matches!(name, "DownloadedMoviesScan" | "DownloadedEpisodesScan");
+    if !is_downloaded_scan {
+        for field in DOWNLOADED_SCAN_ONLY_FIELDS {
+            if body_obj.contains_key(*field) {
+                return Err(ArrError::bad_request(format!(
+                    "Field '{field}' is only supported for DownloadedMoviesScan and DownloadedEpisodesScan"
+                )));
+            }
+        }
+    }
+
     let mut base_payload = Map::new();
     for key in ALLOWED_ARR_COMMAND_FIELDS {
         if let Some(val) = body_obj.get(*key) {
@@ -855,6 +874,143 @@ async fn handle_targeted_refresh_or_rescan(
     }
 }
 
+async fn handle_downloaded_scan_command(
+    runtime: &AppRuntime,
+    scope: ArrScope,
+    principal: &AuthPrincipal,
+    name: &str,
+    body_obj: &Map<String, Value>,
+    mut base_payload: Map<String, Value>,
+    scoped_library_id: Option<i64>,
+) -> Result<(StatusCode, Json<Value>), ArrError> {
+    let is_movie_cmd = name == "DownloadedMoviesScan";
+    if is_movie_cmd && !scope.allows_media_type(MediaType::Movie) {
+        return Err(ArrError::bad_request(
+            "DownloadedMoviesScan is not valid for a Sonarr/series scope",
+        ));
+    }
+    if !is_movie_cmd && !scope.allows_media_type(MediaType::Series) {
+        return Err(ArrError::bad_request(
+            "DownloadedEpisodesScan is not valid for a Radarr/movie scope",
+        ));
+    }
+    if let Some(lib_id) = scoped_library_id {
+        let lib = runtime.libraries.get(LibraryId::new(lib_id)).await?;
+        let matches_cmd = if is_movie_cmd {
+            lib.media_type == MediaType::Movie
+        } else {
+            matches!(lib.media_type, MediaType::Series | MediaType::Anime)
+        };
+        if !matches_cmd {
+            return Err(ArrError::bad_request(format!(
+                "{name} is not valid for library {lib_id} ({})",
+                lib.media_type
+            )));
+        }
+    }
+
+    let import_mode = match body_obj.get("importMode") {
+        None | Some(Value::Null) => "auto",
+        Some(v) => {
+            let raw = v.as_str().map(str::trim).ok_or_else(|| {
+                ArrError::bad_request("importMode must be 'Auto', 'Move', or 'Copy'")
+            })?;
+            if raw.eq_ignore_ascii_case("auto") {
+                "auto"
+            } else if raw.eq_ignore_ascii_case("move") {
+                "move"
+            } else if raw.eq_ignore_ascii_case("copy") {
+                "copy"
+            } else {
+                return Err(ArrError::bad_request(format!(
+                    "Invalid importMode '{raw}'; expected 'Auto', 'Move', or 'Copy'"
+                )));
+            }
+        }
+    };
+
+    let download_client_id = match body_obj.get("downloadClientId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("downloadClientId must be a string"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_COMMAND_DOWNLOAD_CLIENT_ID_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(ArrError::bad_request("Invalid downloadClientId"));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
+    let scan_path_opt = match body_obj.get("path") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ArrError::bad_request("path must be a non-empty string"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_COMMAND_PATH_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(ArrError::bad_request(
+                    "path must be a non-empty string without control characters",
+                ));
+            }
+            let scan_path = Path::new(trimmed);
+            if !scan_path.is_absolute()
+                || scan_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(ArrError::bad_request(
+                    "path must be an absolute path without '..' components",
+                ));
+            }
+            runtime
+                .ensure_path_within_configured_roots(
+                    principal,
+                    scan_path,
+                    "Scanning download paths outside configured library root folders or remote path mappings requires system.settings permission",
+                )
+                .await?;
+            Some(trimmed.to_string())
+        }
+    };
+
+    let dedup_key = if let Some(scan_path) = scan_path_opt {
+        base_payload.insert("scan_path".to_string(), json!(scan_path));
+        base_payload.insert("import_mode".to_string(), json!(import_mode));
+        if let Some(dcid) = download_client_id {
+            base_payload.insert("download_client_id".to_string(), json!(dcid));
+        }
+        Some(cdh_path_scan_dedup_key(
+            &scan_path,
+            &scope.scope_tag(),
+            name,
+            scoped_library_id,
+        ))
+    } else {
+        Some(DEDUP_CDH.to_string())
+    };
+
+    enqueue_arr_command_job(
+        runtime,
+        principal,
+        JOB_COMPLETED_DOWNLOAD_HANDLING,
+        QueueClass::DiskIo,
+        dedup_key,
+        Value::Object(base_payload),
+    )
+    .await
+}
+
 pub async fn run_command(
     State(runtime): State<Arc<AppRuntime>>,
     ArrScopeExt(scope): ArrScopeExt,
@@ -938,12 +1094,19 @@ pub async fn run_command(
             )
             .await
         }
-        "RescanFolders"
-        | "DownloadedMoviesScan"
-        | "DownloadedEpisodesScan"
-        | "RefreshMonitoredDownloads"
-        | "RssSync"
-        | "Backup" => {
+        "DownloadedMoviesScan" | "DownloadedEpisodesScan" => {
+            handle_downloaded_scan_command(
+                &runtime,
+                scope,
+                &principal,
+                name,
+                body_obj,
+                base_payload,
+                scoped_library_id,
+            )
+            .await
+        }
+        "RescanFolders" | "RefreshMonitoredDownloads" | "RssSync" | "Backup" => {
             let (job_kind, queue_class, dedup_key) = match name {
                 "RescanFolders" => (
                     JOB_LIBRARY_RESCAN,
@@ -954,13 +1117,11 @@ pub async fn run_command(
                             .unwrap_or_else(|| DEDUP_LIBRARY_SCAN_ALL.to_string()),
                     ),
                 ),
-                "DownloadedMoviesScan" | "DownloadedEpisodesScan" | "RefreshMonitoredDownloads" => {
-                    (
-                        JOB_COMPLETED_DOWNLOAD_HANDLING,
-                        QueueClass::DiskIo,
-                        Some(DEDUP_CDH.to_string()),
-                    )
-                }
+                "RefreshMonitoredDownloads" => (
+                    JOB_COMPLETED_DOWNLOAD_HANDLING,
+                    QueueClass::DiskIo,
+                    Some(DEDUP_CDH.to_string()),
+                ),
                 "RssSync" => (
                     JOB_RSS_SYNC,
                     QueueClass::ExternalApi,

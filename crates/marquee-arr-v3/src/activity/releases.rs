@@ -1,18 +1,25 @@
-//! Arr v3 `/release` interactive search and grab handlers.
+//! Arr v3 `/release` and `/release/push` interactive search, grab, and push handlers.
 //!
-//! Owns translating Radarr/Sonarr `/release` GET/POST calls to `AcquisitionService` target search
-//! and release grab entry points. Does *not* own indexer querying or ranking (`marquee-core`).
+//! Owns translating Radarr/Sonarr `/release` GET/POST and `/release/push` POST calls to
+//! `AcquisitionService` target search, grab, and real-time push entry points. Does *not* own
+//! indexer querying or ranking (`marquee-core`).
 //! Invariant: enforces `scoped_library_id` access checks; zero direct SeaORM queries.
 
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::Json;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use marquee_core::{AppRuntime, EvaluatedReleaseView, GrabReleaseRequest};
-use marquee_domain::{DownloadProtocol, EpisodeId, IndexerId, VersionTargetId};
+use marquee_core::{
+    AppRuntime, EvaluatedReleaseView, GrabReleaseRequest, PushReleaseOutcome, PushReleaseRequest,
+};
+use marquee_domain::{
+    DownloadClientId, DownloadProtocol, EpisodeId, IndexerId, MediaType, VersionTargetId,
+};
 
+use super::scope_media_types;
 use crate::media::{arr_quality_payload, find_scoped_episode_target, load_scoped_target_and_item};
 use crate::quality::indexer_flag_name_to_id;
 use crate::{ArrError, ArrPrincipal, ArrQuery, ArrScopeExt};
@@ -285,4 +292,183 @@ pub async fn grab_release(
         "seriesId": if !is_movie { Some(target_id.as_i64()) } else { None },
         "episodeIds": tracked.episode_ids.iter().map(|e| e.as_i64()).collect::<Vec<_>>(),
     })))
+}
+
+fn push_outcome_to_arr(o: &PushReleaseOutcome) -> Value {
+    let flags_mask: i64 = o
+        .flags
+        .iter()
+        .filter_map(|f| indexer_flag_name_to_id(f))
+        .fold(0, |acc, bit| acc | bit);
+    let age_hours = o.age_hours.unwrap_or(0.0);
+    let movie_id = match (o.media_type, o.version_target_id) {
+        (Some(MediaType::Movie), Some(tid)) => Some(tid.as_i64()),
+        _ => None,
+    };
+    let series_id = match (o.media_type, o.version_target_id) {
+        (Some(MediaType::Series | MediaType::Anime), Some(tid)) => Some(tid.as_i64()),
+        _ => None,
+    };
+    json!({
+        "guid": o.guid,
+        "quality": arr_quality_payload(Some(&o.quality)),
+        "customFormats": o.matched_formats.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect::<Vec<_>>(),
+        "customFormatScore": o.custom_format_score,
+        "qualityWeight": o.quality_rank.unwrap_or(0),
+        "age": (age_hours / 24.0).floor().max(0.0) as i64,
+        "ageHours": age_hours,
+        "ageMinutes": age_hours * 60.0,
+        "size": o.size_bytes.unwrap_or(0),
+        "indexerId": o.indexer_id.map(|i| i.as_i64()).unwrap_or(0),
+        "indexer": o.indexer_name,
+        "title": o.title,
+        "fullSeason": o.is_season_pack,
+        "approved": o.approved,
+        "rejected": o.rejected,
+        "rejections": o.rejections,
+        "publishDate": o.published_at,
+        "downloadUrl": o.download_url_redacted,
+        "infoUrl": o.info_url,
+        "protocol": o.protocol.as_str(),
+        "seeders": o.seeders,
+        "leechers": o.leechers,
+        "indexerFlags": flags_mask,
+        "movieId": movie_id,
+        "seriesId": series_id,
+        "episodeIds": o.matched_episode_ids.iter().map(|e| e.as_i64()).collect::<Vec<_>>(),
+    })
+}
+
+fn parse_push_protocol(val: Option<&Value>) -> Result<DownloadProtocol, ArrError> {
+    let raw = val
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ArrError::bad_request(
+                "POST /release/push requires 'protocol' ('torrent' or 'usenet')",
+            )
+        })?;
+    if raw.eq_ignore_ascii_case("torrent") {
+        Ok(DownloadProtocol::Torrent)
+    } else if raw.eq_ignore_ascii_case("usenet") {
+        Ok(DownloadProtocol::Usenet)
+    } else {
+        Err(ArrError::bad_request(format!(
+            "Invalid protocol '{raw}'; expected 'torrent' or 'usenet'"
+        )))
+    }
+}
+
+fn parse_push_indexer_flags(val: Option<&Value>) -> Option<u32> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    if let Some(arr) = v.as_array() {
+        let mask: i64 = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(indexer_flag_name_to_id)
+            .fold(0, |acc, bit| acc | bit);
+        return u32::try_from(mask).ok();
+    }
+    None
+}
+
+pub async fn push_release(
+    State(runtime): State<Arc<AppRuntime>>,
+    ArrScopeExt(scope): ArrScopeExt,
+    ArrPrincipal(principal): ArrPrincipal,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ArrError> {
+    principal.require_permission("queue.manage")?;
+
+    let Some(obj) = body.as_object() else {
+        return Err(ArrError::bad_request(
+            "POST /release/push body must be a JSON object",
+        ));
+    };
+
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ArrError::bad_request("POST /release/push requires non-empty 'title'"))?
+        .to_string();
+
+    let download_url = obj
+        .get("downloadUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ArrError::bad_request("POST /release/push requires non-empty 'downloadUrl'")
+        })?
+        .to_string();
+
+    let protocol = parse_push_protocol(obj.get("protocol"))?;
+
+    let publish_date = match obj.get("publishDate") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| ArrError::bad_request("publishDate must be an ISO-8601 string"))?;
+            if raw.is_empty() {
+                None
+            } else {
+                let parsed = DateTime::parse_from_rfc3339(raw).map_err(|_| {
+                    ArrError::bad_request(
+                        "Invalid publishDate; expected RFC 3339 / ISO-8601 timestamp",
+                    )
+                })?;
+                Some(parsed.with_timezone(&Utc))
+            }
+        }
+    };
+
+    let opt_str = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let opt_pos_i64 = |key: &str| -> Option<i64> {
+        obj.get(key).and_then(Value::as_i64).filter(|&v| v > 0)
+    };
+    let opt_i32 = |key: &str| -> Option<i32> {
+        obj.get(key)
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+
+    let req = PushReleaseRequest {
+        title,
+        download_url,
+        protocol,
+        publish_date,
+        guid: opt_str("guid"),
+        size_bytes: obj.get("size").and_then(Value::as_i64).filter(|&s| s >= 0),
+        indexer: opt_str("indexer"),
+        indexer_id: opt_pos_i64("indexerId").map(IndexerId::new),
+        download_client_id: opt_pos_i64("downloadClientId").map(DownloadClientId::new),
+        info_url: opt_str("infoUrl"),
+        magnet_url: opt_str("magnetUrl"),
+        seeders: opt_i32("seeders"),
+        leechers: opt_i32("leechers"),
+        indexer_flags: parse_push_indexer_flags(obj.get("indexerFlags")),
+        imdb_id: opt_str("imdbId"),
+        tmdb_id: opt_pos_i64("tmdbId"),
+        tvdb_id: opt_pos_i64("tvdbId"),
+        media_type_filter: scope_media_types(scope),
+        library_id_filter: scope.library_id(),
+    };
+
+    let outcomes = runtime.acquisition.evaluate_and_push_release(req).await?;
+    let payload: Vec<Value> = outcomes.iter().map(push_outcome_to_arr).collect();
+    Ok(Json(Value::Array(payload)))
 }
