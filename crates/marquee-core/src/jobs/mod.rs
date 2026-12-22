@@ -67,6 +67,49 @@ pub fn import_list_sync_dedup_key(list_id: impl std::fmt::Display) -> String {
     format!("import_list_sync:{list_id}")
 }
 
+/// Deterministic, length-bounded dedup key for path-scoped completed-download scans
+/// (`DownloadedMoviesScan` / `DownloadedEpisodesScan` with an explicit `path`).
+pub fn cdh_path_scan_dedup_key(
+    scan_path: &str,
+    scope_tag: &str,
+    arr_command: &str,
+    library_id: Option<i64>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut collapsed = String::with_capacity(scan_path.len());
+    let mut prev_slash = false;
+    for ch in scan_path.trim().chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_slash = false;
+        }
+    }
+    let trimmed = if collapsed.len() > 1 {
+        collapsed.trim_end_matches('/')
+    } else {
+        collapsed.as_str()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(arr_command.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope_tag.as_bytes());
+    hasher.update(b"\0");
+    if let Some(lib_id) = library_id {
+        hasher.update(lib_id.to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(trimmed.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("cdh:path:{}", &digest[..32])
+}
+
 pub(super) async fn advance_schedule_from_payload_in_tx(
     tx: &DatabaseTransaction,
     payload_json: &str,

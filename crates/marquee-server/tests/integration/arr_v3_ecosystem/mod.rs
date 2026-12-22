@@ -3,6 +3,7 @@
 //! Shared server boot and HTTP helper live here; tests are split into `core_parity`
 //! and `ecosystem_and_rbac`.
 
+mod autobrr_and_unpackerr;
 mod core_parity;
 mod ecosystem_and_rbac;
 

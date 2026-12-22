@@ -501,7 +501,7 @@ pub(super) fn normalize_match_title(raw: &str) -> String {
 /// Returns all normalized lookup keys for an item title/alias (canonical normalized form plus an
 /// `and`-omitted variant when present, so both `Dungeons.and.Dragons` and `Dungeons.Dragons` match
 /// `Dungeons & Dragons`).
-pub(super) fn normalized_title_variants(raw: &str) -> Vec<String> {
+pub(crate) fn normalized_title_variants(raw: &str) -> Vec<String> {
     let norm = normalize_match_title(raw);
     if norm.is_empty() {
         return Vec::new();

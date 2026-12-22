@@ -817,6 +817,7 @@ fn core_v3_routes_inner() -> Router<Arc<AppRuntime>> {
             "/release",
             get(activity::list_releases).post(activity::grab_release),
         )
+        .route("/release/push", post(activity::push_release))
         .route("/calendar", get(activity::list_calendar))
         .route("/history", get(activity::list_history))
         .route("/history/since", get(activity::list_history_since))

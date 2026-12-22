@@ -6,12 +6,14 @@
 //! Invariants: respects `ctx.cancel` across every step and reports incremental job progress.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use marquee_domain::{LibraryId, MediaType, VersionTargetId};
 use serde_json::{Value, json};
 
-use crate::acquisition::SweepSummary;
+use crate::acquisition::{DownloadedPathScanRequest, SweepSummary};
+use crate::importer::ImportMode;
 use crate::jobs::{JobContext, JobHandler};
 use crate::read_models::WantedFilter;
 
@@ -504,6 +506,88 @@ pub struct CdhJobHandler;
 #[async_trait]
 impl JobHandler for CdhJobHandler {
     async fn handle(&self, ctx: JobContext) -> Result<Option<Value>, anyhow::Error> {
+        if let Some(raw_scan_path) = ctx
+            .payload
+            .get("scan_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let download_client_id = ctx
+                .payload
+                .get("download_client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let import_mode = match ctx
+                .payload
+                .get("import_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "move" => ImportMode::Move,
+                "copy" => ImportMode::Copy,
+                _ => ImportMode::Auto,
+            };
+            let media_types = match ctx
+                .payload
+                .get("arr_command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some("DownloadedMoviesScan") => vec![MediaType::Movie],
+                Some("DownloadedEpisodesScan") => vec![MediaType::Series, MediaType::Anime],
+                _ => match ctx.payload.get("arr_scope").and_then(Value::as_str) {
+                    Some("radarr") => vec![MediaType::Movie],
+                    Some("sonarr") => vec![MediaType::Series, MediaType::Anime],
+                    _ => vec![MediaType::Movie, MediaType::Series, MediaType::Anime],
+                },
+            };
+            let library_id = ctx
+                .payload
+                .get("library_id")
+                .and_then(parse_i64_value)
+                .filter(|id| *id > 0)
+                .map(LibraryId::new);
+
+            ctx.report_progress(
+                0,
+                1,
+                Some(format!("Scanning completed download path '{raw_scan_path}'")),
+            )
+            .await?;
+            let summary = ctx
+                .runtime
+                .acquisition
+                .process_downloaded_path_scan(
+                    DownloadedPathScanRequest {
+                        scan_path: PathBuf::from(raw_scan_path),
+                        download_client_id,
+                        import_mode,
+                        media_types,
+                        library_id,
+                    },
+                    ctx.cancel.clone(),
+                )
+                .await?;
+            let summary_msg = format!(
+                "Path-scoped CDH imported {}, needs_manual {}, failed {}, errors {}",
+                summary.imported,
+                summary.needs_manual,
+                summary.failed,
+                summary.errors.len()
+            );
+            ctx.report_progress(1, 1, Some(summary_msg.clone())).await?;
+            return Ok(Some(json!({
+                "summary": summary,
+                "message": summary_msg,
+            })));
+        }
+
         ctx.report_progress(0, 1, Some("Checking completed downloads".to_string()))
             .await?;
         let summary = ctx

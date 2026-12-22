@@ -17,7 +17,8 @@ pub use types::{
 
 pub(crate) use types::model_to_tracked_view;
 pub(crate) use validation::{
-    build_claim_keys, select_delay_profile, select_download_client_by_tags,
+    build_claim_keys, dedup_episode_ids, select_delay_profile, select_download_client_by_tags,
+    validate_grab_download_url,
 };
 
 use std::collections::HashMap;
@@ -53,8 +54,7 @@ use crate::settings::{AutomationSettings, CONFIG_KEY_AUTOMATION};
 
 use super::{AcquisitionService, SQL_IN_CHUNK_SIZE, clean_opt, validate_required_name};
 use validation::{
-    dedup_episode_ids, episodes_overlap, load_and_validate_target_and_episodes,
-    validate_grab_download_url, validate_usenet_dns_target,
+    episodes_overlap, load_and_validate_target_and_episodes, validate_usenet_dns_target,
 };
 
 impl AcquisitionService {

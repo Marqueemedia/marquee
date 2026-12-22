@@ -13,6 +13,7 @@ mod hygiene;
 mod import_exec;
 mod jobs;
 mod manual_import;
+mod path_scan;
 mod polling;
 mod queue;
 mod transitions;
@@ -38,6 +39,7 @@ pub use self::jobs::{
     CdhJobHandler, MissingUpgradeSweepJobHandler, ProcessDelayedGrabsJobHandler,
     ProwlarrSyncJobHandler, RssSyncJobHandler, TargetSearchJobHandler,
 };
+pub use self::path_scan::DownloadedPathScanRequest;
 
 pub const JOB_RSS_SYNC: &str = "rss_sync";
 pub const JOB_MISSING_UPGRADE_SWEEP: &str = "missing_upgrade_sweep";

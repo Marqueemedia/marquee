@@ -16,17 +16,17 @@ mod types;
 mod validation;
 
 pub use cdh::{
-    CdhCycleSummary, JOB_COMPLETED_DOWNLOAD_HANDLING, JOB_MISSING_UPGRADE_SWEEP,
-    JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC, JOB_TARGET_SEARCH,
-    ProwlarrSyncJobHandler, QueueEntryView, TargetSearchJobHandler,
+    CdhCycleSummary, DownloadedPathScanRequest, JOB_COMPLETED_DOWNLOAD_HANDLING,
+    JOB_MISSING_UPGRADE_SWEEP, JOB_PROCESS_DELAYED_GRABS, JOB_PROWLARR_SYNC, JOB_RSS_SYNC,
+    JOB_TARGET_SEARCH, ProwlarrSyncJobHandler, QueueEntryView, TargetSearchJobHandler,
 };
 pub use grab::{
     DelayedProcessSummary, GrabOutcome, GrabReleaseRequest, PendingDelayedGrabView,
     TrackedDownloadView,
 };
 pub use search::{
-    AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, RssSyncSummary, SweepSummary,
-    TargetSearchResult,
+    AutoSearchOutcome, EvaluatedReleaseView, IndexerSearchTelemetry, PushReleaseOutcome,
+    PushReleaseRequest, RssSyncSummary, SweepSummary, TargetSearchResult,
 };
 pub use types::{
     ActivityHistoryFilter, ActivityHistoryView, AddBlocklistInput, BlocklistEntryView,
