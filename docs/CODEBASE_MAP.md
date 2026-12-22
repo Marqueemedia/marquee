@@ -18,7 +18,7 @@ marquee-domain ──▶ marquee-db ──────────────�
 | :--- | :--- | :--- | :--- |
 | **`marquee-domain`** | `crates/marquee-domain/src/` | Typed IDs (`ids.rs`), string enums (`enums.rs`), permissions (`permissions.rs`), release `parser/`, `quality/` scorer, `naming/` templates, `hygiene.rs`, `routing.rs`, `download_state.rs`, `requests.rs` | `sqlx`/`sea-orm`, `tokio`, `axum`, HTTP clients |
 | **`marquee-db`** | `crates/marquee-db/src/` | Dual SQLite/PostgreSQL `DbPools` (`pools.rs`), `PgLockExt` + `acquire_tx_advisory_lock_key`, SeaORM `entities/`, squashed/incremental `migration/` + `sqlite_rebuild.rs`, atomic `rollups.rs`, `pagination.rs` | Application policy, JSON `settings` parsing, domain heuristics |
-| **`marquee-integrations`** | `crates/marquee-integrations/src/` | Pooled SSRF-safe `http.rs`, `resilience.rs` (RPS/circuit breaker/ETag), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, pluggable target frameworks (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core domain entities; `openssl-sys`/`native-tls` |
+| **`marquee-integrations`** | `crates/marquee-integrations/src/` | Pooled SSRF-safe `http/{mod,ssrf,redact}.rs`, `resilience.rs` (RPS/circuit breaker/ETag), `mediainfo.rs` (`ffprobe`), `cross_seed.rs`, pluggable target frameworks (`downloads/`, `media_servers/`, `notifications/`, `lists/`, `auth_providers/`), `indexers/`, `metadata/`, `quality_sync/` | Direct DB ownership of core domain entities; `openssl-sys`/`native-tls` |
 | **`marquee-core`** | `crates/marquee-core/src/` | Single source of truth for business rules, write transactions, `AppRuntime` (`runtime.rs`), `bootstrap.rs`, `ConfigStore`, `JobEngine` (`jobs/`), `OutboxDispatcher` (`outbox.rs`), Core Kernel services & 1-way Sidecars | Direct `reqwest` calls; SQL dialect `if/else` outside `marquee-db`; sidecar imports inside Core Kernel |
 | **`marquee-arr-v3`** | `crates/marquee-arr-v3/src/` | Radarr/Sonarr v3 compatibility DTO bridge (`activity/`, `integrations/`, `media/`, `quality/`, `system/`) | Direct SeaORM queries; weaker RBAC than `/api/v1/*` |
 | **`marquee-server`** | `crates/marquee-server/src/` | Axum binary (`main.rs`), `router.rs`, security/CSRF/audit `middleware.rs`, `proxy.rs`, `/api/v1/*` `routes/`, `utoipa` OpenAPI + `docs_ui.rs`, embedded `spa.rs` | Business rules; DB writes in `GET` handlers |
@@ -54,7 +54,7 @@ Each multi-provider directory keeps its trait, declarative `*Capabilities`, shar
 | Notifications | `notifications/` | `discord.rs`, `ntfy.rs`, `gotify.rs`, `pushover.rs`, `telegram.rs`, `webhook.rs` |
 | Import Lists | `lists/` | `mdblist.rs`, `trakt.rs` |
 | Auth Providers | `auth_providers/` | `oidc.rs` (plus Plex/Jellyfin/Silo helpers in `media_servers/`) |
-| Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/`, `tvdb/{mod,dto,lang}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `trakt.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
+| Metadata & Indexers | `metadata/`, `indexers/`, `quality_sync/` | `tmdb/{mod,movies,tv,discover,dto}.rs`, `tvdb/{mod,series,episodes,search,dto,lang}.rs`, `trakt/{mod,oauth,feeds,dto}.rs`, `tvmaze.rs`, `imdb.rs`, `mdblist.rs`, `anime/{anilist,fribb,xem}.rs`, `indexers/{client/,prowlarr.rs}`, `quality_sync/{seadex,bad_groups,sync/}` |
 
 Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md) for official docs and **Never Use** rules.
 
@@ -72,7 +72,19 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ---
 
-## 5. Architectural Guard Tests (Run These When Touching Sensitive Seams)
+## 5. Canonical Shared Helpers (Reuse First — Never Rebuild)
+
+| Layer | Location | Reusable Helpers |
+| :--- | :--- | :--- |
+| **HTTP / SSRF / Redaction** | `marquee-integrations/src/http/{mod,ssrf,redact}.rs` | `HttpClientFactory::get_or_build_no_redirects`, `read_limited_{bytes,text,json}`, `validate_base_url`, `same_url_origin`, `reject_cloud_metadata_url`, `redact_secrets_in_text`, `redact_url_secrets`, `cached_long_session_*` |
+| **Resilience & Rate Limits** | `marquee-integrations/src/resilience.rs` | `HttpResilience::{send_with_retry, send_with_retry_gated, acquire_rate_limit, check_rate_limit, parse_retry_after}` |
+| **Metadata Protocol** | `marquee-integrations/src/metadata/mod.rs` | `ConditionalFetch<T>`, `send_with_resilience`, `strip_bearer_prefix`, `extract_etag_header`, `validate_relay_base_url`, `normalize_search_query` |
+| **Core Catalog & Cache** | `marquee-core/src/{catalog,http_cache,crypto}.rs` | `catalog::load_known_catalog_posters`, `catalog::refresh::series::persist_refreshed_series`, `http_cache::{load_cached_etag, store_cached_etag}`, `SecretKey::{encrypt_with_aad, decrypt_with_aad}` |
+| **Frontend Primitives** | `ui/src/{lib,composables,components}/` | `lib/api.ts` (`errorMessage`), `composables/useTraktDeviceAuth.ts`, `lib/metadataOptions.ts`, `components/primitives/ArchitecturalModal.vue`, `components/common/ConfirmModal.vue` |
+
+---
+
+## 6. Architectural Guard Tests (Run These When Touching Sensitive Seams)
 
 | Invariant Guarded | Test Location |
 | :--- | :--- |
@@ -86,7 +98,7 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 
 ---
 
-## 6. Living Reference Docs & Skills
+## 7. Living Reference Docs & Skills
 
 - **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md)
 - **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-code-audit`

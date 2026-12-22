@@ -720,3 +720,77 @@ async fn hydrate_media_item_detail(
         updated_at: row.updated_at.with_timezone(&Utc),
     })
 }
+
+/// Populates `posters` with sanitized local catalog poster URLs for the given TMDB IDs using
+/// bounded 500-ID `IN` chunks (read-only). Existing keys in `posters` are preserved.
+pub(crate) async fn load_known_catalog_posters(
+    conn: &DatabaseConnection,
+    tmdb_ids: &[i32],
+    posters: &mut HashMap<(MediaType, i32), String>,
+) -> Result<(), CoreError> {
+    let unique_ext_ids: Vec<String> = tmdb_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<i32>>()
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+    if unique_ext_ids.is_empty() {
+        return Ok(());
+    }
+    let mut ext_rows = Vec::new();
+    for chunk in unique_ext_ids.chunks(500) {
+        let rows = media_external_ids::Entity::find()
+            .filter(media_external_ids::Column::Provider.is_in(["tmdb_movie", "tmdb_tv"]))
+            .filter(media_external_ids::Column::ExternalId.is_in(chunk.iter().cloned()))
+            .all(conn)
+            .await?;
+        ext_rows.extend(rows);
+    }
+    if ext_rows.is_empty() {
+        return Ok(());
+    }
+    let media_ids: Vec<i64> = ext_rows
+        .iter()
+        .map(|e| e.media_item_id)
+        .collect::<std::collections::HashSet<i64>>()
+        .into_iter()
+        .collect();
+    let mut item_posters: HashMap<i64, String> = HashMap::new();
+    for chunk in media_ids.chunks(500) {
+        let rows: Vec<(i64, Option<String>)> = media_items::Entity::find()
+            .select_only()
+            .column(media_items::Column::Id)
+            .column(media_items::Column::PosterUrl)
+            .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
+            .filter(media_items::Column::PosterUrl.is_not_null())
+            .into_tuple()
+            .all(conn)
+            .await?;
+        for (id, poster_opt) in rows {
+            if let Some(clean) = crate::sanitize_poster_url(poster_opt.as_deref()) {
+                item_posters.insert(id, clean);
+            }
+        }
+    }
+    for ext in ext_rows {
+        if let (Ok(tid), Some(poster)) = (
+            ext.external_id.trim().parse::<i32>(),
+            item_posters.get(&ext.media_item_id),
+        ) {
+            if ext.provider == "tmdb_movie" {
+                posters
+                    .entry((MediaType::Movie, tid))
+                    .or_insert_with(|| poster.clone());
+            } else {
+                posters
+                    .entry((MediaType::Series, tid))
+                    .or_insert_with(|| poster.clone());
+                posters
+                    .entry((MediaType::Anime, tid))
+                    .or_insert_with(|| poster.clone());
+            }
+        }
+    }
+    Ok(())
+}

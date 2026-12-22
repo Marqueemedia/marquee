@@ -282,6 +282,25 @@ fn push_deduped(
     }
 }
 
+fn interleave_buckets(
+    buckets: Vec<Vec<TraktItem>>,
+    collected: &mut Vec<ExternalListItem>,
+    seen: &mut HashSet<TraktDedupKey>,
+    limit: usize,
+) {
+    let max_bucket = buckets.iter().map(Vec::len).max().unwrap_or(0);
+    for idx in 0..max_bucket {
+        for bucket in &buckets {
+            if let Some(item) = bucket.get(idx) {
+                push_deduped(collected, seen, item.clone(), limit);
+            }
+        }
+        if collected.len() >= limit {
+            break;
+        }
+    }
+}
+
 #[async_trait]
 impl ImportListProvider for TraktImportListProvider {
     fn provider_type(&self) -> ImportListProviderType {
@@ -345,17 +364,7 @@ impl ImportListProvider for TraktImportListProvider {
                     buckets.push(bucket);
                 }
                 // Interleave movies & shows when media_scope == All so Discover shelves stay balanced.
-                let max_bucket = buckets.iter().map(Vec::len).max().unwrap_or(0);
-                for idx in 0..max_bucket {
-                    for bucket in &buckets {
-                        if let Some(item) = bucket.get(idx) {
-                            push_deduped(&mut collected, &mut seen, item.clone(), effective_limit);
-                        }
-                    }
-                    if collected.len() >= effective_limit {
-                        break;
-                    }
-                }
+                interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
             }
             TraktImportListKind::CustomList => {
                 let (username, list_slug) = self.config.resolve_custom_list_target()?;
@@ -435,17 +444,7 @@ impl ImportListProvider for TraktImportListProvider {
                     buckets.push(bucket);
                 }
                 // Interleave movies & shows when media_scope == All so movies never starve shows.
-                let max_bucket = buckets.iter().map(Vec::len).max().unwrap_or(0);
-                for idx in 0..max_bucket {
-                    for bucket in &buckets {
-                        if let Some(item) = bucket.get(idx) {
-                            push_deduped(&mut collected, &mut seen, item.clone(), effective_limit);
-                        }
-                    }
-                    if collected.len() >= effective_limit {
-                        break;
-                    }
-                }
+                interleave_buckets(buckets, &mut collected, &mut seen, effective_limit);
             }
         }
 

@@ -16,31 +16,10 @@ import {
   Loader2,
 } from 'lucide-vue-next';
 import type { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
-
-const METADATA_LANGUAGES = [
-  { value: 'en-US', label: 'English (US)' },
-  { value: 'en-GB', label: 'English (UK)' },
-  { value: 'de-DE', label: 'German (de-DE)' },
-  { value: 'fr-FR', label: 'French (fr-FR)' },
-  { value: 'es-ES', label: 'Spanish (es-ES)' },
-  { value: 'it-IT', label: 'Italian (it-IT)' },
-  { value: 'pt-BR', label: 'Portuguese (pt-BR)' },
-  { value: 'nl-NL', label: 'Dutch (nl-NL)' },
-  { value: 'ja-JP', label: 'Japanese (ja-JP)' },
-  { value: 'ko-KR', label: 'Korean (ko-KR)' },
-  { value: 'zh-CN', label: 'Chinese (zh-CN)' },
-];
-
-const METADATA_REGIONS = [
-  { value: 'US', label: 'United States (US)' },
-  { value: 'GB', label: 'United Kingdom (GB)' },
-  { value: 'CA', label: 'Canada (CA)' },
-  { value: 'AU', label: 'Australia (AU)' },
-  { value: 'DE', label: 'Germany (DE)' },
-  { value: 'FR', label: 'France (FR)' },
-  { value: 'ES', label: 'Spain (ES)' },
-  { value: 'JP', label: 'Japan (JP)' },
-];
+import {
+  METADATA_LANGUAGE_OPTIONS as METADATA_LANGUAGES,
+  METADATA_REGION_OPTIONS as METADATA_REGIONS,
+} from '@/lib/metadataOptions';
 
 const props = defineProps<{
   metadata: ReturnType<typeof useMetadataSettingsForm>;

@@ -27,11 +27,9 @@ import {
   syncTraktWatchlist,
   unlinkAccountTrakt,
   type TraktAccountLinkStatusResponse,
-  type TraktDeviceLinkStartResponse,
 } from '@/api/watchlist';
+import { useTraktDeviceAuth } from '@/composables/useTraktDeviceAuth';
 import { errorMessage } from '@/lib/api';
-import { copyToClipboard } from '@/lib/clipboard';
-import { isSafeHttpUrl } from '@/lib/navigation';
 
 const emit = defineEmits<{
   feedback: [message: string];
@@ -44,36 +42,42 @@ const syncing = ref(false);
 const unlinking = ref(false);
 const status = ref<TraktAccountLinkStatusResponse | null>(null);
 
-const deviceAuth = ref<TraktDeviceLinkStartResponse | null>(null);
-const polling = ref(false);
-const copied = ref(false);
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-let pollInFlight = false;
-let pollDeadline = 0;
-let pollSessionId = 0;
-
-function stopPolling(): void {
-  pollSessionId += 1;
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  polling.value = false;
-  pollInFlight = false;
-  deviceAuth.value = null;
-}
+const {
+  deviceAuth,
+  polling,
+  copied,
+  beginAuth: beginTraktLink,
+  stopPolling,
+  copyCode,
+} = useTraktDeviceAuth({
+  start: startAccountTraktLink,
+  poll: async (pollId) => {
+    const res = await pollAccountTraktLink(pollId);
+    if (res.status === 'linked' && res.link) {
+      status.value = res.link;
+      emit(
+        'feedback',
+        res.link.username
+          ? `Connected Trakt account '@${res.link.username}' for Watchlist sync.`
+          : 'Connected Trakt account for Watchlist sync.',
+      );
+      return { status: 'complete' };
+    }
+    if (res.status === 'expired' || res.status === 'denied' || res.status === 'slow_down') {
+      return { status: res.status };
+    }
+    return { status: 'pending' };
+  },
+  onError: (msg) => emit('error', msg),
+  startErrorFallback: 'Unable to start Trakt OAuth Device Flow.',
+  pollErrorFallback: 'Failed to complete Trakt account linking.',
+});
 
 let loadController: AbortController | null = null;
 
 onBeforeUnmount(() => {
   loadController?.abort();
   loadController = null;
-  stopPolling();
-  if (copiedTimer) {
-    clearTimeout(copiedTimer);
-    copiedTimer = null;
-  }
 });
 
 async function loadStatus(): Promise<void> {
@@ -90,92 +94,6 @@ async function loadStatus(): Promise<void> {
     if (loadController === controller) {
       loading.value = false;
     }
-  }
-}
-
-async function copyCode(): Promise<void> {
-  const code = deviceAuth.value?.user_code;
-  if (!code) return;
-  const ok = await copyToClipboard(code);
-  if (!ok) return;
-  copied.value = true;
-  if (copiedTimer) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copied.value = false;
-    copiedTimer = null;
-  }, 2000);
-}
-
-function scheduleNextPoll(sessionId: number, pollId: string, delayMs: number): void {
-  if (sessionId !== pollSessionId || !polling.value) return;
-  pollTimer = setTimeout(() => {
-    void pollOnce(sessionId, pollId, delayMs);
-  }, delayMs);
-}
-
-async function pollOnce(sessionId: number, pollId: string, intervalMs: number): Promise<void> {
-  if (sessionId !== pollSessionId || !polling.value || pollInFlight) return;
-  if (Date.now() >= pollDeadline) {
-    stopPolling();
-    emit('error', 'Trakt activation code expired. Please try again.');
-    return;
-  }
-  pollInFlight = true;
-  try {
-    const res = await pollAccountTraktLink(pollId);
-    if (sessionId !== pollSessionId || !polling.value) return;
-    if (res.status === 'linked' && res.link) {
-      stopPolling();
-      status.value = res.link;
-      emit(
-        'feedback',
-        res.link.username
-          ? `Connected Trakt account '@${res.link.username}' for Watchlist sync.`
-          : 'Connected Trakt account for Watchlist sync.',
-      );
-      return;
-    }
-    if (res.status === 'expired') {
-      stopPolling();
-      emit('error', 'Trakt activation code expired. Please start again.');
-      return;
-    }
-    if (res.status === 'denied') {
-      stopPolling();
-      emit('error', 'Trakt authorization was denied.');
-      return;
-    }
-    const nextDelay = res.status === 'slow_down' ? Math.min(intervalMs + 3000, 15_000) : intervalMs;
-    scheduleNextPoll(sessionId, pollId, nextDelay);
-  } catch (err) {
-    if (sessionId !== pollSessionId) return;
-    stopPolling();
-    emit('error', errorMessage(err, 'Failed to complete Trakt account linking.'));
-  } finally {
-    if (sessionId === pollSessionId) {
-      pollInFlight = false;
-    }
-  }
-}
-
-async function beginTraktLink(): Promise<void> {
-  stopPolling();
-  const sessionId = pollSessionId;
-  polling.value = true;
-  try {
-    const started = await startAccountTraktLink();
-    if (sessionId !== pollSessionId || !polling.value) return;
-    if (!isSafeHttpUrl(started.verification_url)) {
-      throw new Error('Server returned an invalid Trakt verification URL.');
-    }
-    deviceAuth.value = started;
-    pollDeadline = Date.now() + Math.min(started.expires_in, 600) * 1000;
-    const intervalMs = Math.max(started.interval, 3) * 1000;
-    scheduleNextPoll(sessionId, started.poll_id, intervalMs);
-  } catch (err) {
-    if (sessionId !== pollSessionId) return;
-    stopPolling();
-    emit('error', errorMessage(err, 'Unable to start Trakt OAuth Device Flow.'));
   }
 }
 

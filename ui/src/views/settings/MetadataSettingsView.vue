@@ -10,7 +10,6 @@ import { computed, onMounted, ref } from 'vue';
 import {
   CheckCircle2,
   Database,
-  ExternalLink,
   Film,
   FlaskConical,
   Globe,
@@ -25,39 +24,15 @@ import {
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
 import DataAttributionsCard from '@/components/common/DataAttributionsCard.vue';
+import MdbListConfigCard from '@/components/settings/metadata/MdbListConfigCard.vue';
 import TmdbConfigModal from '@/components/settings/metadata/TmdbConfigModal.vue';
+import TraktConfigCard from '@/components/settings/metadata/TraktConfigCard.vue';
 import TvdbConfigModal from '@/components/settings/metadata/TvdbConfigModal.vue';
 import { useMetadataSettingsForm } from '@/composables/useMetadataSettingsForm';
-
-const LANGUAGE_OPTIONS = [
-  { value: 'en-US', label: 'English (US)' },
-  { value: 'en-GB', label: 'English (UK)' },
-  { value: 'de-DE', label: 'German (de-DE)' },
-  { value: 'fr-FR', label: 'French (fr-FR)' },
-  { value: 'es-ES', label: 'Spanish (es-ES)' },
-  { value: 'es-MX', label: 'Spanish (es-MX)' },
-  { value: 'it-IT', label: 'Italian (it-IT)' },
-  { value: 'pt-BR', label: 'Portuguese (pt-BR)' },
-  { value: 'nl-NL', label: 'Dutch (nl-NL)' },
-  { value: 'ja-JP', label: 'Japanese (ja-JP)' },
-  { value: 'ko-KR', label: 'Korean (ko-KR)' },
-  { value: 'zh-CN', label: 'Chinese (zh-CN)' },
-];
-
-const REGION_OPTIONS = [
-  { value: 'US', label: 'United States (US)' },
-  { value: 'GB', label: 'United Kingdom (GB)' },
-  { value: 'CA', label: 'Canada (CA)' },
-  { value: 'AU', label: 'Australia (AU)' },
-  { value: 'DE', label: 'Germany (DE)' },
-  { value: 'FR', label: 'France (FR)' },
-  { value: 'ES', label: 'Spain (ES)' },
-  { value: 'IT', label: 'Italy (IT)' },
-  { value: 'NL', label: 'Netherlands (NL)' },
-  { value: 'JP', label: 'Japan (JP)' },
-  { value: 'KR', label: 'South Korea (KR)' },
-  { value: 'BR', label: 'Brazil (BR)' },
-];
+import {
+  METADATA_LANGUAGE_OPTIONS as LANGUAGE_OPTIONS,
+  METADATA_REGION_OPTIONS as REGION_OPTIONS,
+} from '@/lib/metadataOptions';
 
 const tmdbModalOpen = ref(false);
 const tvdbModalOpen = ref(false);
@@ -568,203 +543,32 @@ onMounted(() => void load());
           </div>
 
           <!-- MDBList Integration Card -->
-          <div class="rounded-ui border border-border bg-bg p-4 space-y-3">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="min-w-0 flex-1 space-y-0.5">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-sm font-semibold text-fg">MDBList</span>
-                  <span
-                    class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip"
-                    :class="hasMdbListKey ? 'bg-ok-soft text-ok' : 'bg-obi text-muted'"
-                  >
-                    {{ hasMdbListKey ? 'Configured' : 'Optional' }}
-                  </span>
-                </div>
-                <p class="text-xs text-muted">
-                  Powers Import Lists, custom Discover shelves, and aggregated Rotten Tomatoes, Metacritic, Letterboxd, and Trakt ratings.
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="Boolean(testing) || (!hasMdbListKey && !form.mdblist_api_key.trim())"
-                  @click="runTest('mdblist')"
-                >
-                  <Loader2 v-if="testing === 'mdblist'" class="h-3.5 w-3.5 animate-spin" />
-                  <FlaskConical v-else class="h-3.5 w-3.5" />
-                  <span>Test</span>
-                </button>
-                <button
-                  v-if="hasMdbListKey"
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="Boolean(testing)"
-                  @click="handleSyncMdbListRatings"
-                >
-                  <Loader2 v-if="testing === 'mdblist_ratings'" class="h-3.5 w-3.5 animate-spin" />
-                  <RefreshCw v-else class="h-3.5 w-3.5" />
-                  <span>Sync Ratings</span>
-                </button>
-                <button
-                  v-if="hasMdbListKey"
-                  type="button"
-                  class="btn btn-sm text-err"
-                  :disabled="saving"
-                  @click="requestClearSecret('mdblist')"
-                >
-                  <span>Clear Key</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-              <label class="block space-y-1 sm:col-span-2">
-                <span class="micro-label">MDBList API Key</span>
-                <input
-                  v-model="form.mdblist_api_key"
-                  type="password"
-                  autocomplete="off"
-                  class="field text-base sm:text-sm font-mono"
-                  :placeholder="hasMdbListKey ? '•••••••• (saved — leave blank to keep)' : 'Paste key from mdblist.com/preferences'"
-                />
-              </label>
-              <label class="block space-y-1">
-                <span class="micro-label">Daily Ratings Budget</span>
-                <input
-                  v-model.number="form.mdblist_daily_request_budget"
-                  type="number"
-                  min="50"
-                  max="50000"
-                  class="field text-base sm:text-sm font-mono"
-                />
-              </label>
-            </div>
-
-            <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div class="flex flex-wrap items-center gap-4">
-                <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer">
-                  <input
-                    v-model="form.mdblist_ratings_sync_enabled"
-                    type="checkbox"
-                    class="accent-[var(--accent)]"
-                  />
-                  <span>Enable Daily Aggregated Ratings Sync</span>
-                </label>
-                <label class="inline-flex items-center gap-2 text-xs text-muted">
-                  <span>Cache TTL (days):</span>
-                  <input
-                    v-model.number="form.mdblist_ratings_ttl_days"
-                    type="number"
-                    min="1"
-                    max="90"
-                    class="field w-20 text-base sm:text-sm font-mono py-1"
-                  />
-                </label>
-              </div>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSection('mdblist')">
-                <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
-                <Save v-else class="h-3.5 w-3.5" />
-                <span>Save MDBList</span>
-              </button>
-            </div>
-          </div>
+          <MdbListConfigCard
+            v-model:api-key="form.mdblist_api_key"
+            v-model:daily-budget="form.mdblist_daily_request_budget"
+            v-model:ratings-sync-enabled="form.mdblist_ratings_sync_enabled"
+            v-model:ratings-ttl-days="form.mdblist_ratings_ttl_days"
+            :has-key="hasMdbListKey"
+            :saving="saving"
+            :testing="testing"
+            @test="runTest('mdblist')"
+            @sync-ratings="handleSyncMdbListRatings"
+            @request-clear-key="requestClearSecret('mdblist')"
+            @save="saveSection('mdblist')"
+          />
 
           <!-- Trakt Integration Card -->
-          <div class="rounded-ui border border-border bg-bg p-4 space-y-3">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="min-w-0 flex-1 space-y-0.5">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-sm font-semibold text-fg">Trakt</span>
-                  <span
-                    class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip"
-                    :class="
-                      hasSavedTraktClientId
-                        ? hasTraktSecret
-                          ? 'bg-ok-soft text-ok'
-                          : 'bg-warn-soft text-warn'
-                        : 'bg-obi text-muted'
-                    "
-                  >
-                    {{
-                      hasSavedTraktClientId
-                        ? hasTraktSecret
-                          ? 'OAuth Ready'
-                          : 'Public Lists Only'
-                        : 'Optional'
-                    }}
-                  </span>
-                </div>
-                <p class="text-xs text-muted">
-                  Powers Trakt Import Lists (Trending, Popular, Anticipated, Box Office, Custom Lists, Watchlists, Recommendations) and per-user Trakt Watchlist sync via OAuth Device Code.
-                  <a
-                    href="https://trakt.tv/oauth/applications/new"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="inline-flex items-center gap-0.5 text-accent hover:underline ml-1"
-                  >
-                    Create Trakt API App
-                    <ExternalLink class="h-3 w-3" />
-                  </a>
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="Boolean(testing) || !form.trakt_client_id.trim()"
-                  @click="runTest('trakt')"
-                >
-                  <Loader2 v-if="testing === 'trakt'" class="h-3.5 w-3.5 animate-spin" />
-                  <FlaskConical v-else class="h-3.5 w-3.5" />
-                  <span>Test</span>
-                </button>
-                <button
-                  v-if="hasTraktSecret"
-                  type="button"
-                  class="btn btn-sm text-err"
-                  :disabled="saving"
-                  @click="requestClearSecret('trakt_secret')"
-                >
-                  <span>Clear Secret</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-              <label class="block space-y-1">
-                <span class="micro-label">Trakt Client ID</span>
-                <input
-                  v-model="form.trakt_client_id"
-                  type="text"
-                  autocomplete="off"
-                  class="field text-base sm:text-sm font-mono"
-                  placeholder="Paste Client ID from trakt.tv/oauth/applications"
-                />
-              </label>
-              <label class="block space-y-1">
-                <span class="micro-label">Trakt Client Secret (for OAuth)</span>
-                <input
-                  v-model="form.trakt_client_secret"
-                  type="password"
-                  autocomplete="off"
-                  class="field text-base sm:text-sm font-mono"
-                  :placeholder="hasTraktSecret ? '•••••••• (saved — leave blank to keep)' : 'Required for private lists & Watchlists'"
-                />
-              </label>
-            </div>
-
-            <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <p class="text-[11px] text-muted">
-                Redirect URI in Trakt app settings can be <code class="font-mono">urn:ietf:wg:oauth:2.0:oob</code> (Device Code flow requires no callback URL).
-              </p>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSection('trakt')">
-                <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
-                <Save v-else class="h-3.5 w-3.5" />
-                <span>Save Trakt</span>
-              </button>
-            </div>
-          </div>
+          <TraktConfigCard
+            v-model:client-id="form.trakt_client_id"
+            v-model:client-secret="form.trakt_client_secret"
+            :has-saved-client-id="hasSavedTraktClientId"
+            :has-secret="hasTraktSecret"
+            :saving="saving"
+            :testing="testing"
+            @test="runTest('trakt')"
+            @request-clear-secret="requestClearSecret('trakt_secret')"
+            @save="saveSection('trakt')"
+          />
         </div>
       </section>
 

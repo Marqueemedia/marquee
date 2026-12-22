@@ -215,7 +215,7 @@ export const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         to: '/settings/metadata',
         labelKey: 'nav.settingsPages.metadata.label',
         descKey: 'nav.settingsPages.metadata.desc',
-        keywords: ['tmdb', 'tvmaze', 'anime', 'fribb', 'imdb', 'mdblist', 'trakt', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
+        keywords: ['tmdb', 'tvdb', 'relay', 'tvmaze', 'anime', 'fribb', 'imdb', 'mdblist', 'trakt', 'ratings', 'posters', 'metadata', 'language', 'region', 'adult', 'episode ordering'],
         permissions: ['system.settings'],
         actionPrefixes: ['/settings/metadata'],
       },

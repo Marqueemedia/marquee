@@ -7,6 +7,7 @@
 //! and never mutates Core IAM/RBAC tables directly.
 
 mod fulfill;
+mod fulfill_catalog;
 mod options;
 pub(crate) mod policy;
 pub(crate) mod reconcile;

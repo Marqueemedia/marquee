@@ -12,7 +12,7 @@ mod mdblist_sync;
 mod plex_sync;
 mod service;
 pub(crate) mod settings;
-mod trakt_sync;
+mod trakt;
 mod types;
 
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub use mdblist_sync::{
 pub use settings::{
     CONFIG_KEY_WATCHLIST_SETTINGS, UpdateWatchlistSettingsInput, WatchlistSettings,
 };
-pub use trakt_sync::{
+pub use trakt::{
     JOB_TRAKT_WATCHLIST_SYNC, TraktAccountLinkStatus, TraktDeviceLinkPollOutcome,
     TraktDeviceLinkStart, TraktWatchlistSyncBatchResult, TraktWatchlistSyncJobHandler,
     TraktWatchlistSyncUserResult,
@@ -70,7 +70,7 @@ pub struct WatchlistService {
     pub(super) events: EventBus,
     pub(super) plex_discover_base_url: Option<String>,
     pub(super) plex_max_pages: Option<usize>,
-    trakt_pending_codes: Cache<String, trakt_sync::PendingTraktDeviceLink>,
+    trakt_pending_codes: Cache<String, trakt::PendingTraktDeviceLink>,
     trakt_refresh_locks: Cache<i64, Arc<tokio::sync::Mutex<()>>>,
 }
 

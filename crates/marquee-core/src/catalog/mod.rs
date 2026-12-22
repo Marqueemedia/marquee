@@ -39,6 +39,7 @@ pub use sync_jobs::{
     AnimeMappingSyncJobHandler, ImdbRatingsSyncJobHandler, JOB_ANIME_MAPPING_SYNC,
     JOB_IMDB_RATINGS_SYNC,
 };
+pub(crate) use media_queries::load_known_catalog_posters;
 pub(crate) use refresh::detect_daily_series;
 pub(crate) use types::evaluate_monitor_preset;
 pub use types::{

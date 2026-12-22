@@ -83,15 +83,15 @@ impl ImportListService {
                 poll_id.clone(),
                 PendingImportListTraktCode {
                     actor_user_id,
-                    device_code: SecretString::from(code.device_code),
+                    device_code: SecretString::from(code.device_code.clone()),
                     expires_at,
                 },
             )
             .await;
         Ok(ImportListTraktOAuthStart {
             poll_id,
-            user_code: code.user_code,
-            verification_url: code.verification_url,
+            user_code: code.user_code.clone(),
+            verification_url: code.verification_url.clone(),
             expires_in: code.expires_in,
             interval: code.interval,
         })

@@ -5,6 +5,8 @@
 //! or external rating enrichment (`refresh::enrich`).
 //! Invariant: all remote season/episode/anime correlation fetches complete outside DB write TXs.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{episodes, media_aliases, media_external_ids, seasons, series_details};
 use marquee_domain::{EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, SeriesType};
@@ -15,7 +17,7 @@ use crate::catalog::CatalogService;
 use crate::catalog::episodes::{
     apply_anime_episode_correlation_in_tx, sync_seasons_and_episodes_in_tx,
 };
-use crate::catalog::types::{AnimeMappingQuery, MediaItemDetail};
+use crate::catalog::types::{AnimeMappingQuery, MediaItemDetail, UpsertSeasonInput};
 use crate::catalog::validation::{
     MAX_CONTENT_RATING_CHARS, MAX_IMAGE_URL_CHARS, MAX_LANGUAGE_CHARS, MAX_NETWORK_NAME_CHARS,
     clean_opt_len, clean_opt_text, clean_status, compute_sort_title, normalize_aliases,
@@ -37,7 +39,257 @@ use super::{
     reclaim_orphaned_external_id_owners_in_tx, rescore_item_targets_in_tx,
 };
 
+fn is_anime_like_series(
+    existing: &MediaItemDetail,
+    original_language: Option<&str>,
+    has_anime_mappings: bool,
+) -> bool {
+    existing.media_type == MediaType::Anime
+        || existing
+            .series_details
+            .as_ref()
+            .is_some_and(|sd| sd.series_type == SeriesType::Anime)
+        || original_language
+            .is_some_and(|l| l.eq_ignore_ascii_case("ja") || l.eq_ignore_ascii_case("jpn"))
+        || has_anime_mappings
+}
+
+struct SeriesRefreshPersistInput {
+    id: MediaItemId,
+    existing_media_type: MediaType,
+    rematch_merge_keys: Vec<(ExternalIdProvider, i32)>,
+    fields: RefreshedMediaFields,
+    ext_ids: Vec<(ExternalIdProvider, String)>,
+    aliases: Vec<(String, String, Option<String>, String)>,
+    genres: Vec<String>,
+    credits: Vec<marquee_integrations::metadata::TmdbCreditPerson>,
+    seasons_input: Vec<UpsertSeasonInput>,
+    xem_mappings: Vec<marquee_integrations::metadata::XemEpisodeMapping>,
+    cour_contexts: Vec<marquee_integrations::metadata::AnimeCourContext>,
+    cleaned_network: Option<String>,
+    tvmaze_broadcast_type: Option<String>,
+    auto_daily: bool,
+    always_upsert_series_details: bool,
+    rematch_ordering: EpisodeOrdering,
+    correlation_ordering: EpisodeOrdering,
+    is_rematch: bool,
+    merge_if_exists: bool,
+    full_sync_succeeded: bool,
+    rescore_files: bool,
+    preloaded_ruleset: Option<Arc<marquee_domain::quality::CompiledRuleset>>,
+    now_utc: DateTime<Utc>,
+    now: DateTime<FixedOffset>,
+}
+
 impl CatalogService {
+    async fn persist_refreshed_series(
+        &self,
+        input: SeriesRefreshPersistInput,
+    ) -> Result<MediaItemId, CoreError> {
+        let target_hooks = self.target_hooks.clone();
+        self.db
+            .write_tx(move |tx| {
+                let target_hooks = target_hooks.clone();
+                let id = input.id;
+                let existing_mt = input.existing_media_type;
+                let rematch_merge_keys = input.rematch_merge_keys.clone();
+                let fields = input.fields.clone();
+                let ext_ids = input.ext_ids.clone();
+                let aliases = input.aliases.clone();
+                let genres = input.genres.clone();
+                let credits = input.credits.clone();
+                let seasons_input = input.seasons_input.clone();
+                let xem_mappings = input.xem_mappings.clone();
+                let cour_contexts = input.cour_contexts.clone();
+                let cleaned_network = input.cleaned_network.clone();
+                let tvmaze_broadcast_type = input.tvmaze_broadcast_type.clone();
+                let auto_daily = input.auto_daily;
+                let always_upsert_series_details = input.always_upsert_series_details;
+                let rematch_ordering = input.rematch_ordering;
+                let correlation_ordering = input.correlation_ordering;
+                let is_rematch = input.is_rematch;
+                let merge_if_exists = input.merge_if_exists;
+                let full_sync_succeeded = input.full_sync_succeeded;
+                let rescore_files = input.rescore_files;
+                let preloaded_ruleset = input.preloaded_ruleset.clone();
+                let now_utc = input.now_utc;
+                let now = input.now;
+                Box::pin(async move {
+                    for (provider, ext_id) in rematch_merge_keys {
+                        if let Some(dest_id) = maybe_merge_rematch_owner_in_tx(
+                            tx,
+                            id,
+                            provider,
+                            ext_id,
+                            is_rematch,
+                            merge_if_exists,
+                            preloaded_ruleset.clone(),
+                            now_utc,
+                            &target_hooks,
+                        )
+                        .await?
+                        {
+                            return Ok::<MediaItemId, CoreError>(dest_id);
+                        }
+                    }
+
+                    // Always reclaim 0-target ghost owners holding any of our external IDs so
+                    // newly cross-linked IDs during normal refresh never abort with 409 Conflict.
+                    reclaim_orphaned_external_id_owners_in_tx(tx, id.as_i64(), &ext_ids).await?;
+
+                    // On non-rematch refreshes, skip secondary enrichment IDs already owned by
+                    // another active media item instead of failing the whole metadata refresh.
+                    let mut effective_ext_ids = ext_ids;
+                    if !is_rematch {
+                        let mut filtered = Vec::with_capacity(effective_ext_ids.len());
+                        for (prov, val) in effective_ext_ids {
+                            let is_secondary = matches!(
+                                prov,
+                                ExternalIdProvider::Imdb
+                                    | ExternalIdProvider::Tvmaze
+                                    | ExternalIdProvider::Anilist
+                                    | ExternalIdProvider::Anidb
+                                    | ExternalIdProvider::Mal
+                            );
+                            if is_secondary
+                                && let Some(other) = media_external_ids::Entity::find()
+                                    .filter(media_external_ids::Column::Provider.eq(prov.as_str()))
+                                    .filter(media_external_ids::Column::ExternalId.eq(&val))
+                                    .one(tx)
+                                    .await?
+                                && other.media_item_id != id.as_i64()
+                            {
+                                tracing::debug!(
+                                    media_item_id = %id,
+                                    provider = prov.as_str(),
+                                    other_media_item_id = other.media_item_id,
+                                    "skipping secondary external ID already owned by another active item"
+                                );
+                                continue;
+                            }
+                            filtered.push((prov, val));
+                        }
+                        effective_ext_ids = filtered;
+                    }
+
+                    apply_refreshed_media_item_fields(tx, id, fields, is_rematch, false, now)
+                        .await?;
+
+                    if always_upsert_series_details
+                        || is_rematch
+                        || cleaned_network.is_some()
+                        || tvmaze_broadcast_type.is_some()
+                        || auto_daily
+                    {
+                        let detected_series_type = if existing_mt == MediaType::Anime {
+                            SeriesType::Anime
+                        } else if auto_daily {
+                            SeriesType::Daily
+                        } else {
+                            SeriesType::Standard
+                        };
+                        if let Some(existing_sd) =
+                            series_details::Entity::find_by_id(id.as_i64())
+                                .one(tx)
+                                .await?
+                        {
+                            let next_network = if is_rematch {
+                                cleaned_network
+                            } else {
+                                cleaned_network.or(existing_sd.network_name.clone())
+                            };
+                            let next_broadcast = if is_rematch {
+                                tvmaze_broadcast_type
+                            } else {
+                                tvmaze_broadcast_type.or(existing_sd.broadcast_type.clone())
+                            };
+                            let existing_is_standard =
+                                existing_sd.series_type == SeriesType::Standard.as_str();
+                            let mut sd_am: series_details::ActiveModel = existing_sd.into();
+                            sd_am.network_name = Set(next_network);
+                            sd_am.broadcast_type = Set(next_broadcast);
+                            if is_rematch {
+                                sd_am.series_type = Set(detected_series_type.as_str().to_string());
+                                sd_am.episode_ordering =
+                                    Set(rematch_ordering.as_str().to_string());
+                                sd_am.tmdb_episode_group_id = Set(None);
+                            } else if auto_daily && existing_is_standard {
+                                sd_am.series_type = Set(SeriesType::Daily.as_str().to_string());
+                            }
+                            sd_am.update(tx).await?;
+                        } else {
+                            series_details::ActiveModel {
+                                media_item_id: Set(id.as_i64()),
+                                series_type: Set(detected_series_type.as_str().to_string()),
+                                broadcast_type: Set(tvmaze_broadcast_type),
+                                network_name: Set(cleaned_network),
+                                episode_ordering: Set(rematch_ordering.as_str().to_string()),
+                                tmdb_episode_group_id: Set(None),
+                            }
+                            .insert(tx)
+                            .await?;
+                        }
+                    }
+
+                    upsert_external_ids(tx, id.as_i64(), &effective_ext_ids, is_rematch).await?;
+
+                    if is_rematch {
+                        media_aliases::Entity::delete_many()
+                            .filter(media_aliases::Column::MediaItemId.eq(id.as_i64()))
+                            .filter(media_aliases::Column::Source.ne("manual"))
+                            .exec(tx)
+                            .await?;
+                        episodes::Entity::delete_many()
+                            .filter(episodes::Column::MediaItemId.eq(id.as_i64()))
+                            .exec(tx)
+                            .await?;
+                        seasons::Entity::delete_many()
+                            .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
+                            .exec(tx)
+                            .await?;
+                    }
+
+                    sync_aliases(tx, id.as_i64(), &aliases).await?;
+                    sync_genres(tx, id.as_i64(), &genres).await?;
+                    if !credits.is_empty() || is_rematch {
+                        sync_credits(tx, id.as_i64(), &credits).await?;
+                    }
+
+                    if !seasons_input.is_empty() || is_rematch {
+                        sync_seasons_and_episodes_in_tx(
+                            tx,
+                            id,
+                            seasons_input,
+                            preloaded_ruleset.clone(),
+                            now_utc,
+                            full_sync_succeeded && !is_rematch,
+                            rescore_files,
+                        )
+                        .await?;
+                    } else if rescore_files {
+                        rescore_item_targets_in_tx(tx, id, preloaded_ruleset.clone(), true).await?;
+                    }
+
+                    if !xem_mappings.is_empty() || !cour_contexts.is_empty() {
+                        let (_, air_ts_changed) = apply_anime_episode_correlation_in_tx(
+                            tx,
+                            id,
+                            &xem_mappings,
+                            &cour_contexts,
+                            Some(correlation_ordering),
+                        )
+                        .await?;
+                        if air_ts_changed > 0 {
+                            rescore_item_targets_in_tx(tx, id, preloaded_ruleset, false).await?;
+                        }
+                    }
+
+                    Ok::<MediaItemId, CoreError>(id)
+                })
+            })
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn refresh_series_from_tmdb(
         &self,
@@ -180,15 +432,11 @@ impl CatalogService {
             && detect_daily_series(details.show_type.as_deref(), &genres, &seasons_input);
 
         // 4. Optional TheXEM + AniList cour enrichment for anime/Japanese series (non-fatal).
-        let is_anime_like = existing.media_type == MediaType::Anime
-            || existing
-                .series_details
-                .as_ref()
-                .is_some_and(|sd| sd.series_type == SeriesType::Anime)
-            || original_language
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case("ja"))
-            || !sorted_mappings.is_empty();
+        let is_anime_like = is_anime_like_series(
+            existing,
+            original_language.as_deref(),
+            !sorted_mappings.is_empty(),
+        );
 
         let (xem_mappings, cour_contexts) = if is_anime_like {
             enrich_anime_xem_and_anilist(
@@ -218,226 +466,46 @@ impl CatalogService {
 
         // Run metadata update, rematch cleanup, episode sync, anime correlation, and rollup
         // recomputation in ONE atomic write transaction.
-        let new_tmdb_id = details.tmdb_id;
-        let tvmaze_broadcast_type = tvmaze.broadcast_type;
-        self.db
-            .write_tx(|tx| {
-                let title = title.clone();
-                let sort_title = sort_title.clone();
-                let status = status.clone();
-                let overview = overview.clone();
-                let poster_url = poster_url.clone();
-                let backdrop_url = backdrop_url.clone();
-                let content_rating = content_rating.clone();
-                let original_language = original_language.clone();
-                let cleaned_network = cleaned_network.clone();
-                let tvmaze_broadcast_type = tvmaze_broadcast_type.clone();
-                let ext_ids = ext_ids.clone();
-                let aliases = aliases.clone();
-                let genres = genres.clone();
-                let credits = details.credits.clone();
-                let seasons_input = seasons_input.clone();
-                let xem_mappings = xem_mappings.clone();
-                let cour_contexts = cour_contexts.clone();
-                let preloaded_ruleset = preloaded_ruleset.clone();
-                let target_hooks = self.target_hooks.clone();
-                let year = details.year;
-                let tmdb_rating = details.vote_average;
-                let tmdb_votes = details.vote_count;
-                let existing_mt = existing.media_type;
-                Box::pin(async move {
-                    if let Some(dest_id) = maybe_merge_rematch_owner_in_tx(
-                        tx,
-                        id,
-                        ExternalIdProvider::TmdbTv,
-                        new_tmdb_id,
-                        is_rematch,
-                        merge_if_exists,
-                        preloaded_ruleset.clone(),
-                        now_utc,
-                        &target_hooks,
-                    )
-                    .await?
-                    {
-                        return Ok::<MediaItemId, CoreError>(dest_id);
-                    }
-
-                    // Always reclaim 0-target ghost owners holding any of our external IDs so
-                    // newly cross-linked IDs during normal refresh never abort with 409 Conflict.
-                    reclaim_orphaned_external_id_owners_in_tx(tx, id.as_i64(), &ext_ids).await?;
-
-                    // On non-rematch refreshes, skip secondary enrichment IDs already owned by
-                    // another active media item instead of failing the whole metadata refresh.
-                    let mut effective_ext_ids = ext_ids;
-                    if !is_rematch {
-                        let mut filtered = Vec::with_capacity(effective_ext_ids.len());
-                        for (prov, val) in effective_ext_ids {
-                            let is_secondary = matches!(
-                                prov,
-                                ExternalIdProvider::Imdb
-                                    | ExternalIdProvider::Tvmaze
-                                    | ExternalIdProvider::Anilist
-                                    | ExternalIdProvider::Anidb
-                                    | ExternalIdProvider::Mal
-                            );
-                            if is_secondary
-                                && let Some(other) = media_external_ids::Entity::find()
-                                    .filter(media_external_ids::Column::Provider.eq(prov.as_str()))
-                                    .filter(media_external_ids::Column::ExternalId.eq(&val))
-                                    .one(tx)
-                                    .await?
-                                && other.media_item_id != id.as_i64()
-                            {
-                                tracing::debug!(
-                                    media_item_id = %id,
-                                    provider = prov.as_str(),
-                                    other_media_item_id = other.media_item_id,
-                                    "skipping secondary external ID already owned by another active item"
-                                );
-                                continue;
-                            }
-                            filtered.push((prov, val));
-                        }
-                        effective_ext_ids = filtered;
-                    }
-
-                    apply_refreshed_media_item_fields(
-                        tx,
-                        id,
-                        RefreshedMediaFields {
-                            title,
-                            sort_title,
-                            year,
-                            overview,
-                            status,
-                            poster_url,
-                            backdrop_url,
-                            runtime_mins,
-                            content_rating,
-                            tmdb_rating,
-                            tmdb_votes,
-                            original_language,
-                        },
-                        is_rematch,
-                        false,
-                        now,
-                    )
-                    .await?;
-
-                    if is_rematch
-                        || cleaned_network.is_some()
-                        || tvmaze_broadcast_type.is_some()
-                        || auto_daily
-                    {
-                        let detected_series_type = if existing_mt == MediaType::Anime {
-                            SeriesType::Anime
-                        } else if auto_daily {
-                            SeriesType::Daily
-                        } else {
-                            SeriesType::Standard
-                        };
-                        if let Some(existing_sd) =
-                            series_details::Entity::find_by_id(id.as_i64())
-                                .one(tx)
-                                .await?
-                        {
-                            let next_network = if is_rematch {
-                                cleaned_network
-                            } else {
-                                cleaned_network.or(existing_sd.network_name.clone())
-                            };
-                            let next_broadcast = if is_rematch {
-                                tvmaze_broadcast_type
-                            } else {
-                                tvmaze_broadcast_type.or(existing_sd.broadcast_type.clone())
-                            };
-                            let existing_is_standard =
-                                existing_sd.series_type == SeriesType::Standard.as_str();
-                            let mut sd_am: series_details::ActiveModel = existing_sd.into();
-                            sd_am.network_name = Set(next_network);
-                            sd_am.broadcast_type = Set(next_broadcast);
-                            if is_rematch {
-                                sd_am.series_type = Set(detected_series_type.as_str().to_string());
-                                sd_am.episode_ordering =
-                                    Set(EpisodeOrdering::TmdbAired.as_str().to_string());
-                                sd_am.tmdb_episode_group_id = Set(None);
-                            } else if auto_daily && existing_is_standard {
-                                sd_am.series_type = Set(SeriesType::Daily.as_str().to_string());
-                            }
-                            sd_am.update(tx).await?;
-                        } else {
-                            series_details::ActiveModel {
-                                media_item_id: Set(id.as_i64()),
-                                series_type: Set(detected_series_type.as_str().to_string()),
-                                broadcast_type: Set(tvmaze_broadcast_type),
-                                network_name: Set(cleaned_network),
-                                episode_ordering: Set(EpisodeOrdering::TmdbAired
-                                    .as_str()
-                                    .to_string()),
-                                tmdb_episode_group_id: Set(None),
-                            }
-                            .insert(tx)
-                            .await?;
-                        }
-                    }
-
-                    upsert_external_ids(tx, id.as_i64(), &effective_ext_ids, is_rematch).await?;
-
-                    if is_rematch {
-                        media_aliases::Entity::delete_many()
-                            .filter(media_aliases::Column::MediaItemId.eq(id.as_i64()))
-                            .filter(media_aliases::Column::Source.ne("manual"))
-                            .exec(tx)
-                            .await?;
-                        episodes::Entity::delete_many()
-                            .filter(episodes::Column::MediaItemId.eq(id.as_i64()))
-                            .exec(tx)
-                            .await?;
-                        seasons::Entity::delete_many()
-                            .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
-                            .exec(tx)
-                            .await?;
-                    }
-
-                    sync_aliases(tx, id.as_i64(), &aliases).await?;
-                    sync_genres(tx, id.as_i64(), &genres).await?;
-                    if !credits.is_empty() || is_rematch {
-                        sync_credits(tx, id.as_i64(), &credits).await?;
-                    }
-
-                    if !seasons_input.is_empty() || is_rematch {
-                        sync_seasons_and_episodes_in_tx(
-                            tx,
-                            id,
-                            seasons_input,
-                            preloaded_ruleset.clone(),
-                            now_utc,
-                            full_sync_succeeded && !is_rematch,
-                            rescore_files,
-                        )
-                        .await?;
-                    } else if rescore_files {
-                        rescore_item_targets_in_tx(tx, id, preloaded_ruleset.clone(), true).await?;
-                    }
-
-                    if !xem_mappings.is_empty() || !cour_contexts.is_empty() {
-                        let (_, air_ts_changed) = apply_anime_episode_correlation_in_tx(
-                            tx,
-                            id,
-                            &xem_mappings,
-                            &cour_contexts,
-                            Some(effective_ordering),
-                        )
-                        .await?;
-                        if air_ts_changed > 0 {
-                            rescore_item_targets_in_tx(tx, id, preloaded_ruleset, false).await?;
-                        }
-                    }
-
-                    Ok::<MediaItemId, CoreError>(id)
-                })
-            })
-            .await
+        self.persist_refreshed_series(SeriesRefreshPersistInput {
+            id,
+            existing_media_type: existing.media_type,
+            rematch_merge_keys: vec![(ExternalIdProvider::TmdbTv, details.tmdb_id)],
+            fields: RefreshedMediaFields {
+                title,
+                sort_title,
+                year: details.year,
+                overview,
+                status,
+                poster_url,
+                backdrop_url,
+                runtime_mins,
+                content_rating,
+                tmdb_rating: details.vote_average,
+                tmdb_votes: details.vote_count,
+                original_language,
+            },
+            ext_ids,
+            aliases,
+            genres,
+            credits: details.credits,
+            seasons_input,
+            xem_mappings,
+            cour_contexts,
+            cleaned_network,
+            tvmaze_broadcast_type: tvmaze.broadcast_type,
+            auto_daily,
+            always_upsert_series_details: false,
+            rematch_ordering: EpisodeOrdering::TmdbAired,
+            correlation_ordering: effective_ordering,
+            is_rematch,
+            merge_if_exists,
+            full_sync_succeeded,
+            rescore_files,
+            preloaded_ruleset,
+            now_utc,
+            now,
+        })
+        .await
     }
 
     /// Refreshes a TV series or anime directly from TheTVDB v4 as the primary authority
@@ -781,15 +849,11 @@ impl CatalogService {
             );
 
         // 4. Optional TheXEM + AniList cour enrichment for anime/Japanese series (non-fatal).
-        let is_anime_like = existing.media_type == MediaType::Anime
-            || existing
-                .series_details
-                .as_ref()
-                .is_some_and(|sd| sd.series_type == SeriesType::Anime)
-            || original_language
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case("ja") || l.eq_ignore_ascii_case("jpn"))
-            || !sorted_mappings.is_empty();
+        let is_anime_like = is_anime_like_series(
+            existing,
+            original_language.as_deref(),
+            !sorted_mappings.is_empty(),
+        );
 
         let (xem_mappings, cour_contexts) = if is_anime_like {
             enrich_anime_xem_and_anilist(
@@ -828,229 +892,51 @@ impl CatalogService {
             .or_else(|| tmdb_details.as_ref().and_then(|d| d.year));
         let tvmaze_broadcast_type = tvmaze.broadcast_type;
 
-        self.db
-            .write_tx(|tx| {
-                let title = title.clone();
-                let sort_title = sort_title.clone();
-                let status = status.clone();
-                let overview = overview.clone();
-                let poster_url = poster_url.clone();
-                let backdrop_url = backdrop_url.clone();
-                let content_rating = content_rating.clone();
-                let original_language = original_language.clone();
-                let cleaned_network = cleaned_network.clone();
-                let tvmaze_broadcast_type = tvmaze_broadcast_type.clone();
-                let ext_ids = ext_ids.clone();
-                let aliases = aliases.clone();
-                let genres = genres.clone();
-                let credits = credits.clone();
-                let seasons_input = seasons_input.clone();
-                let xem_mappings = xem_mappings.clone();
-                let cour_contexts = cour_contexts.clone();
-                let preloaded_ruleset = preloaded_ruleset.clone();
-                let target_hooks = self.target_hooks.clone();
-                let existing_mt = existing.media_type;
-                Box::pin(async move {
-                    if let Some(dest_id) = maybe_merge_rematch_owner_in_tx(
-                        tx,
-                        id,
-                        ExternalIdProvider::Tvdb,
-                        tvdb_id,
-                        is_rematch,
-                        merge_if_exists,
-                        preloaded_ruleset.clone(),
-                        now_utc,
-                        &target_hooks,
-                    )
-                    .await?
-                    {
-                        return Ok::<MediaItemId, CoreError>(dest_id);
-                    }
-                    if let Some(tid) = effective_tmdb_id
-                        && let Some(dest_id) = maybe_merge_rematch_owner_in_tx(
-                            tx,
-                            id,
-                            ExternalIdProvider::TmdbTv,
-                            tid,
-                            is_rematch,
-                            merge_if_exists,
-                            preloaded_ruleset.clone(),
-                            now_utc,
-                            &target_hooks,
-                        )
-                        .await?
-                    {
-                        return Ok::<MediaItemId, CoreError>(dest_id);
-                    }
+        let mut rematch_merge_keys = vec![(ExternalIdProvider::Tvdb, tvdb_id)];
+        if let Some(tid) = effective_tmdb_id {
+            rematch_merge_keys.push((ExternalIdProvider::TmdbTv, tid));
+        }
 
-                    // Always reclaim 0-target ghost owners holding any of our external IDs so
-                    // newly cross-linked IDs during normal refresh never abort with 409 Conflict.
-                    reclaim_orphaned_external_id_owners_in_tx(tx, id.as_i64(), &ext_ids).await?;
-
-                    // On non-rematch refreshes, skip secondary enrichment IDs already owned by
-                    // another active media item instead of failing the whole metadata refresh.
-                    let mut effective_ext_ids = ext_ids;
-                    if !is_rematch {
-                        let mut filtered = Vec::with_capacity(effective_ext_ids.len());
-                        for (prov, val) in effective_ext_ids {
-                            let is_secondary = matches!(
-                                prov,
-                                ExternalIdProvider::Imdb
-                                    | ExternalIdProvider::Tvmaze
-                                    | ExternalIdProvider::Anilist
-                                    | ExternalIdProvider::Anidb
-                                    | ExternalIdProvider::Mal
-                            );
-                            if is_secondary
-                                && let Some(other) = media_external_ids::Entity::find()
-                                    .filter(media_external_ids::Column::Provider.eq(prov.as_str()))
-                                    .filter(media_external_ids::Column::ExternalId.eq(&val))
-                                    .one(tx)
-                                    .await?
-                                && other.media_item_id != id.as_i64()
-                            {
-                                tracing::debug!(
-                                    media_item_id = %id,
-                                    provider = prov.as_str(),
-                                    other_media_item_id = other.media_item_id,
-                                    "skipping secondary external ID already owned by another active item"
-                                );
-                                continue;
-                            }
-                            filtered.push((prov, val));
-                        }
-                        effective_ext_ids = filtered;
-                    }
-
-                    apply_refreshed_media_item_fields(
-                        tx,
-                        id,
-                        RefreshedMediaFields {
-                            title,
-                            sort_title,
-                            year,
-                            overview,
-                            status,
-                            poster_url,
-                            backdrop_url,
-                            runtime_mins,
-                            content_rating,
-                            tmdb_rating,
-                            tmdb_votes,
-                            original_language,
-                        },
-                        is_rematch,
-                        false,
-                        now,
-                    )
-                    .await?;
-
-                    let detected_series_type = if existing_mt == MediaType::Anime {
-                        SeriesType::Anime
-                    } else if auto_daily {
-                        SeriesType::Daily
-                    } else {
-                        SeriesType::Standard
-                    };
-                    if let Some(existing_sd) =
-                        series_details::Entity::find_by_id(id.as_i64())
-                            .one(tx)
-                            .await?
-                    {
-                        let next_network = if is_rematch {
-                            cleaned_network
-                        } else {
-                            cleaned_network.or(existing_sd.network_name.clone())
-                        };
-                        let next_broadcast = if is_rematch {
-                            tvmaze_broadcast_type
-                        } else {
-                            tvmaze_broadcast_type.or(existing_sd.broadcast_type.clone())
-                        };
-                        let existing_is_standard =
-                            existing_sd.series_type == SeriesType::Standard.as_str();
-                        let mut sd_am: series_details::ActiveModel = existing_sd.into();
-                        sd_am.network_name = Set(next_network);
-                        sd_am.broadcast_type = Set(next_broadcast);
-                        if is_rematch {
-                            sd_am.series_type = Set(detected_series_type.as_str().to_string());
-                            sd_am.episode_ordering =
-                                Set(effective_ordering.as_str().to_string());
-                            sd_am.tmdb_episode_group_id = Set(None);
-                        } else if auto_daily && existing_is_standard {
-                            sd_am.series_type = Set(SeriesType::Daily.as_str().to_string());
-                        }
-                        sd_am.update(tx).await?;
-                    } else {
-                        series_details::ActiveModel {
-                            media_item_id: Set(id.as_i64()),
-                            series_type: Set(detected_series_type.as_str().to_string()),
-                            broadcast_type: Set(tvmaze_broadcast_type),
-                            network_name: Set(cleaned_network),
-                            episode_ordering: Set(effective_ordering.as_str().to_string()),
-                            tmdb_episode_group_id: Set(None),
-                        }
-                        .insert(tx)
-                        .await?;
-                    }
-
-                    upsert_external_ids(tx, id.as_i64(), &effective_ext_ids, is_rematch).await?;
-
-                    if is_rematch {
-                        media_aliases::Entity::delete_many()
-                            .filter(media_aliases::Column::MediaItemId.eq(id.as_i64()))
-                            .filter(media_aliases::Column::Source.ne("manual"))
-                            .exec(tx)
-                            .await?;
-                        episodes::Entity::delete_many()
-                            .filter(episodes::Column::MediaItemId.eq(id.as_i64()))
-                            .exec(tx)
-                            .await?;
-                        seasons::Entity::delete_many()
-                            .filter(seasons::Column::MediaItemId.eq(id.as_i64()))
-                            .exec(tx)
-                            .await?;
-                    }
-
-                    sync_aliases(tx, id.as_i64(), &aliases).await?;
-                    sync_genres(tx, id.as_i64(), &genres).await?;
-                    if !credits.is_empty() || is_rematch {
-                        sync_credits(tx, id.as_i64(), &credits).await?;
-                    }
-
-                    if !seasons_input.is_empty() || is_rematch {
-                        sync_seasons_and_episodes_in_tx(
-                            tx,
-                            id,
-                            seasons_input,
-                            preloaded_ruleset.clone(),
-                            now_utc,
-                            full_sync_succeeded && !is_rematch,
-                            rescore_files,
-                        )
-                        .await?;
-                    } else if rescore_files {
-                        rescore_item_targets_in_tx(tx, id, preloaded_ruleset.clone(), true).await?;
-                    }
-
-                    if !xem_mappings.is_empty() || !cour_contexts.is_empty() {
-                        let (_, air_ts_changed) = apply_anime_episode_correlation_in_tx(
-                            tx,
-                            id,
-                            &xem_mappings,
-                            &cour_contexts,
-                            Some(correlation_ordering),
-                        )
-                        .await?;
-                        if air_ts_changed > 0 {
-                            rescore_item_targets_in_tx(tx, id, preloaded_ruleset, false).await?;
-                        }
-                    }
-
-                    Ok::<MediaItemId, CoreError>(id)
-                })
-            })
-            .await
-            .map(|surviving_id| (surviving_id, captured_eps_etag))
+        self.persist_refreshed_series(SeriesRefreshPersistInput {
+            id,
+            existing_media_type: existing.media_type,
+            rematch_merge_keys,
+            fields: RefreshedMediaFields {
+                title,
+                sort_title,
+                year,
+                overview,
+                status,
+                poster_url,
+                backdrop_url,
+                runtime_mins,
+                content_rating,
+                tmdb_rating,
+                tmdb_votes,
+                original_language,
+            },
+            ext_ids,
+            aliases,
+            genres,
+            credits,
+            seasons_input,
+            xem_mappings,
+            cour_contexts,
+            cleaned_network,
+            tvmaze_broadcast_type,
+            auto_daily,
+            always_upsert_series_details: true,
+            rematch_ordering: effective_ordering,
+            correlation_ordering,
+            is_rematch,
+            merge_if_exists,
+            full_sync_succeeded,
+            rescore_files,
+            preloaded_ruleset,
+            now_utc,
+            now,
+        })
+        .await
+        .map(|surviving_id| (surviving_id, captured_eps_etag))
     }
 }

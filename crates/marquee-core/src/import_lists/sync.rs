@@ -11,7 +11,7 @@ use std::str::FromStr;
 
 use chrono::{Duration, Utc};
 use marquee_db::entities::{
-    import_exclusions, import_list_items, import_lists, libraries, media_external_ids, media_items,
+    import_exclusions, import_list_items, import_lists, libraries, media_external_ids,
     root_folders,
 };
 use marquee_domain::{
@@ -21,7 +21,7 @@ use marquee_domain::{
 };
 use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::{ExternalListItem, TraktApiError};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -789,63 +789,7 @@ impl ImportListService {
         }
 
         // 2. Local catalog posters keyed strictly by the fetched TMDB IDs (chunked IN queries).
-        let unique_ext_ids: Vec<String> = tmdb_ids
-            .iter()
-            .copied()
-            .collect::<HashSet<i32>>()
-            .into_iter()
-            .map(|id| id.to_string())
-            .collect();
-        let mut ext_rows = Vec::new();
-        for chunk in unique_ext_ids.chunks(500) {
-            let rows = media_external_ids::Entity::find()
-                .filter(media_external_ids::Column::Provider.is_in(["tmdb_movie", "tmdb_tv"]))
-                .filter(media_external_ids::Column::ExternalId.is_in(chunk.iter().cloned()))
-                .all(conn)
-                .await?;
-            ext_rows.extend(rows);
-        }
-        if !ext_rows.is_empty() {
-            let media_ids: Vec<i64> = ext_rows
-                .iter()
-                .map(|e| e.media_item_id)
-                .collect::<HashSet<i64>>()
-                .into_iter()
-                .collect();
-            let mut item_posters: HashMap<i64, String> = HashMap::new();
-            for chunk in media_ids.chunks(500) {
-                let rows: Vec<(i64, Option<String>)> = media_items::Entity::find()
-                    .select_only()
-                    .column(media_items::Column::Id)
-                    .column(media_items::Column::PosterUrl)
-                    .filter(media_items::Column::Id.is_in(chunk.iter().copied()))
-                    .filter(media_items::Column::PosterUrl.is_not_null())
-                    .into_tuple()
-                    .all(conn)
-                    .await?;
-                for (id, poster_opt) in rows {
-                    if let Some(clean) = crate::sanitize_poster_url(poster_opt.as_deref()) {
-                        item_posters.insert(id, clean);
-                    }
-                }
-            }
-            for ext in ext_rows {
-                if let (Ok(tid), Some(poster)) = (
-                    ext.external_id.trim().parse::<i32>(),
-                    item_posters.get(&ext.media_item_id),
-                ) {
-                    if ext.provider == "tmdb_movie" {
-                        map.entry((MediaType::Movie, tid))
-                            .or_insert_with(|| poster.clone());
-                    } else {
-                        map.entry((MediaType::Series, tid))
-                            .or_insert_with(|| poster.clone());
-                        map.entry((MediaType::Anime, tid))
-                            .or_insert_with(|| poster.clone());
-                    }
-                }
-            }
-        }
+        crate::catalog::load_known_catalog_posters(conn, tmdb_ids, &mut map).await?;
         Ok(map)
     }
 

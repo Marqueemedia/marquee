@@ -22,7 +22,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::http::{
     DEFAULT_MAX_RESPONSE_BYTES, HttpClientFactory, SMALL_MAX_RESPONSE_BYTES, read_limited_json,
-    redact_url_secrets, same_url_origin, validate_base_url,
+    redact_url_secrets, validate_base_url,
 };
 use crate::metadata::{ConditionalFetch, send_with_resilience};
 use crate::resilience::HttpResilience;
@@ -109,21 +109,12 @@ impl TmdbClient {
         relay_base_url: impl AsRef<str>,
         preferences: TmdbPreferences,
     ) -> Result<Self> {
-        let raw = relay_base_url.as_ref().trim();
-        if raw.is_empty() {
-            bail!("TMDB relay base URL is required for keyless relay mode");
-        }
-        let clean_base = validate_base_url(raw, raw)?;
-        let parsed_base = url::Url::parse(&clean_base).context("Invalid TMDB relay base URL")?;
-        if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
-            bail!("TMDB relay base URL must not contain embedded credentials");
-        }
-        let host_is_official_tmdb = parsed_base
-            .host_str()
-            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("api.themoviedb.org"));
-        if host_is_official_tmdb || same_url_origin(&clean_base, DEFAULT_TMDB_BASE_URL) {
-            bail!("Keyless relay mode cannot target api.themoviedb.org directly; provide an API key");
-        }
+        let clean_base = super::validate_relay_base_url(
+            relay_base_url.as_ref(),
+            "TMDB",
+            "api.themoviedb.org",
+            DEFAULT_TMDB_BASE_URL,
+        )?;
 
         Ok(Self {
             http,
@@ -169,24 +160,10 @@ impl TmdbClient {
 
     fn normalized_token(&self) -> Option<&str> {
         match &self.auth {
-            TmdbAuth::KeylessRelay { bearer_token } => bearer_token.as_ref().map(|secret| {
-                let trimmed = secret.expose_secret().trim();
-                let bytes = trimmed.as_bytes();
-                if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
-                    trimmed[7..].trim()
-                } else {
-                    trimmed
-                }
-            }),
-            TmdbAuth::ApiKey(secret) => {
-                let trimmed = secret.expose_secret().trim();
-                let bytes = trimmed.as_bytes();
-                if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"bearer ") {
-                    Some(trimmed[7..].trim())
-                } else {
-                    Some(trimmed)
-                }
-            }
+            TmdbAuth::KeylessRelay { bearer_token } => bearer_token
+                .as_ref()
+                .map(|secret| super::strip_bearer_prefix(secret.expose_secret())),
+            TmdbAuth::ApiKey(secret) => Some(super::strip_bearer_prefix(secret.expose_secret())),
         }
     }
 
@@ -255,13 +232,7 @@ impl TmdbClient {
         if !res.status().is_success() {
             bail!("TMDB {} returned HTTP {}", path, res.status());
         }
-        let etag = res
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let etag = super::extract_etag_header(res.headers());
         let value = read_limited_json(res, DEFAULT_MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("Invalid TMDB JSON from {path}"))?;
@@ -411,13 +382,7 @@ fn normalize_tmdb_preferences(mut prefs: TmdbPreferences) -> TmdbPreferences {
     prefs
 }
 
-/// Canonicalizes a search query (trimmed, collapsed single spaces, lowercased) for edge cache reuse.
-pub(super) fn normalize_search_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
+pub(super) use super::normalize_search_query;
 
 pub(super) fn normalize_compact_title(s: &str) -> String {
     s.chars()

@@ -41,7 +41,7 @@ Marquee brings Movies, TV, Anime, and native Multi-Version management (such as k
   - Manage physical Movies, TV, and Anime libraries alongside dynamic **Virtual Libraries** and **Automatic Routing Rules**.
   - Track multiple independent versions per title (different quality profiles, root folders, editions, and monitoring rules) without duplicating apps or libraries.
   - Built-in **Discover** shelves, TMDB **Collections** tracking, **Unmatched Media** triage queue, **Release Calendar** (with `.ics` feed), **Mass Edit**, and a **Read-Only Safe Mode** for risk-free library scanning.
-  - Built-in **Requests & Quotas**, personal **Watchlists** (local, Plex, MDBList, Trakt), automated **Import Lists** (TMDB, MDBList, Trakt, IMDb, custom), and **User Invites**.
+  - Built-in **Requests & Quotas**, personal **Watchlists** (local, Plex, MDBList, Trakt), automated **Import Lists** (MDBList, Trakt), and **User Invites**.
 - **Zero-Config Metadata Relay, Quality Control & Anime Intelligence**
   - Works out of the box via the built-in **Marquee Metadata Relay** for **TheTVDB v4** (TV & Anime) and **TMDB** (Movies & Discover), with optional personal API keys or self-hosted relay override.
   - Choose between approachable **Simple Lifecycle Mode** (with curated presets and file size controls) or full **TRaSH Guides / Profilarr** Custom Formats, scoring, community sync, and a **Live Release Simulator**.

@@ -19,12 +19,10 @@ import {
   browseTraktLists,
   pollTraktImportListOAuth,
   startTraktImportListOAuth,
-  type ImportListTraktOAuthStartResponse,
   type TraktListSummary,
 } from '@/api/importLists';
+import { useTraktDeviceAuth } from '@/composables/useTraktDeviceAuth';
 import { errorMessage } from '@/lib/api';
-import { copyToClipboard } from '@/lib/clipboard';
-import { isSafeHttpUrl } from '@/lib/navigation';
 
 export interface TraktFormState {
   list_kind: 'chart' | 'custom_list' | 'user';
@@ -66,14 +64,35 @@ const browseItems = ref<TraktListSummary[]>([]);
 let browseSeq = 0;
 let unmounted = false;
 
-const deviceAuth = ref<ImportListTraktOAuthStartResponse | null>(null);
-const polling = ref(false);
-const copied = ref(false);
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-let pollInFlight = false;
-let pollDeadline = 0;
-let pollSessionId = 0;
+const {
+  deviceAuth,
+  polling,
+  copied,
+  beginAuth: beginOAuth,
+  stopPolling,
+  copyCode,
+} = useTraktDeviceAuth({
+  start: startTraktImportListOAuth,
+  poll: async (pollId) => {
+    const res = await pollTraktImportListOAuth(pollId, props.savedListId);
+    if (res.status === 'authorized') {
+      emit('update:oauthGrantId', res.grant_id ?? null);
+      emit('update:oauthUsername', res.username ?? null);
+      if (props.savedListId && !res.grant_id) {
+        emit('oauth-persisted');
+      }
+      return { status: 'complete' };
+    }
+    if (res.status === 'expired' || res.status === 'denied' || res.status === 'slow_down') {
+      return { status: res.status };
+    }
+    return { status: 'pending' };
+  },
+  onError: (msg) => emit('error', msg),
+  startErrorFallback:
+    'Failed to start Trakt OAuth. Configure Trakt Client ID & Secret in Settings → Metadata.',
+  pollErrorFallback: 'Trakt OAuth polling failed.',
+});
 
 const isOAuthConnected = computed(() => Boolean(props.oauthGrantId || props.hasSavedOauth));
 const showPeriod = computed(
@@ -87,17 +106,6 @@ const showOAuthSection = computed(
   () => trakt.value.list_kind === 'user' || trakt.value.list_kind === 'custom_list',
 );
 
-function stopPolling(): void {
-  pollSessionId += 1;
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  polling.value = false;
-  pollInFlight = false;
-  deviceAuth.value = null;
-}
-
 watch(showOAuthSection, (visible) => {
   if (!visible) stopPolling();
 });
@@ -105,96 +113,7 @@ watch(showOAuthSection, (visible) => {
 onBeforeUnmount(() => {
   unmounted = true;
   browseSeq += 1;
-  stopPolling();
-  if (copiedTimer) {
-    clearTimeout(copiedTimer);
-    copiedTimer = null;
-  }
 });
-
-async function copyCode(): Promise<void> {
-  const code = deviceAuth.value?.user_code;
-  if (!code) return;
-  const ok = await copyToClipboard(code);
-  if (!ok) return;
-  copied.value = true;
-  if (copiedTimer) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copied.value = false;
-    copiedTimer = null;
-  }, 2000);
-}
-
-function scheduleNextPoll(sessionId: number, pollId: string, delayMs: number): void {
-  if (sessionId !== pollSessionId || !polling.value) return;
-  pollTimer = setTimeout(() => {
-    void pollOnce(sessionId, pollId, delayMs);
-  }, delayMs);
-}
-
-async function pollOnce(sessionId: number, pollId: string, intervalMs: number): Promise<void> {
-  if (sessionId !== pollSessionId || !polling.value || pollInFlight) return;
-  if (Date.now() >= pollDeadline) {
-    stopPolling();
-    emit('error', 'Trakt activation code expired. Please try again.');
-    return;
-  }
-  pollInFlight = true;
-  try {
-    const res = await pollTraktImportListOAuth(pollId, props.savedListId);
-    if (sessionId !== pollSessionId || !polling.value) return;
-    if (res.status === 'authorized') {
-      stopPolling();
-      emit('update:oauthGrantId', res.grant_id ?? null);
-      emit('update:oauthUsername', res.username ?? null);
-      if (props.savedListId && !res.grant_id) {
-        emit('oauth-persisted');
-      }
-      return;
-    }
-    if (res.status === 'expired') {
-      stopPolling();
-      emit('error', 'Trakt activation code expired. Please try again.');
-      return;
-    }
-    if (res.status === 'denied') {
-      stopPolling();
-      emit('error', 'Trakt authorization was denied.');
-      return;
-    }
-    const nextDelay = res.status === 'slow_down' ? Math.min(intervalMs + 3000, 15_000) : intervalMs;
-    scheduleNextPoll(sessionId, pollId, nextDelay);
-  } catch (err) {
-    if (sessionId !== pollSessionId) return;
-    stopPolling();
-    emit('error', errorMessage(err, 'Trakt OAuth polling failed.'));
-  } finally {
-    if (sessionId === pollSessionId) {
-      pollInFlight = false;
-    }
-  }
-}
-
-async function beginOAuth(): Promise<void> {
-  stopPolling();
-  const sessionId = pollSessionId;
-  polling.value = true;
-  try {
-    const started = await startTraktImportListOAuth();
-    if (sessionId !== pollSessionId || !polling.value) return;
-    if (!isSafeHttpUrl(started.verification_url)) {
-      throw new Error('Server returned an invalid Trakt verification URL.');
-    }
-    deviceAuth.value = started;
-    pollDeadline = Date.now() + Math.min(started.expires_in, 600) * 1000;
-    const intervalMs = Math.max(started.interval, 3) * 1000;
-    scheduleNextPoll(sessionId, started.poll_id, intervalMs);
-  } catch (err) {
-    if (sessionId !== pollSessionId) return;
-    stopPolling();
-    emit('error', errorMessage(err, 'Failed to start Trakt OAuth. Configure Trakt Client ID & Secret in Settings → Metadata.'));
-  }
-}
 
 async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void> {
   const seq = ++browseSeq;
