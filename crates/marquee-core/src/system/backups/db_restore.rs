@@ -1023,7 +1023,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::Utc;
-    use sea_orm::sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+    use sea_orm::sqlx::{SqliteConnection, sqlite::SqliteConnectOptions};
     use tempfile::TempDir;
 
     use super::*;
