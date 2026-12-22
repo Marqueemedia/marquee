@@ -4,6 +4,8 @@
 //! reverse-proxy configuration (`ProxyConfig`), security middleware, SPA serving, and `/api/v1/*` routes.
 //! Delegates all business logic, persistence, and integrations to `marquee-core` and `marquee-arr-v3`.
 
+#![forbid(unsafe_code)]
+
 pub mod docs_ui;
 pub mod error;
 pub mod extractors;

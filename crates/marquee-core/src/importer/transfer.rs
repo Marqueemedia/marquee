@@ -529,7 +529,7 @@ fn transfer_primary_and_sidecars(
         && let Some(parent) = dest_abs.parent()
     {
         let bak = parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
-        std::fs::rename(dest_abs, &bak).map_err(|e| {
+        crate::media_fs::rename_noreplace(dest_abs, &bak).map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
                 "Failed staging backup of superseded file '{}': {e}",
                 dest_abs.display()
@@ -637,7 +637,7 @@ fn transfer_primary_and_sidecars(
                     if !same_sidecar {
                         let bak = dest_dir_canon
                             .join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
-                        if std::fs::rename(&dest_extra, &bak).is_err() {
+                        if crate::media_fs::rename_noreplace(&dest_extra, &bak).is_err() {
                             continue;
                         }
                         overwritten_backup = Some((bak, dest_extra.clone()));

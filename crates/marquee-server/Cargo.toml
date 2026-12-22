@@ -46,6 +46,9 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["termios"] }
+
 [dev-dependencies]
 http-body-util.workspace = true
 tempfile.workspace = true

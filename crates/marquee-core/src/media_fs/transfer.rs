@@ -53,7 +53,7 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::EXDEV)
+        err.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error())
     }
     #[cfg(windows)]
     {
@@ -71,7 +71,7 @@ fn is_name_too_long_error(err: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ENAMETOOLONG)
+        err.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
     }
     #[cfg(not(unix))]
     {
@@ -88,7 +88,12 @@ fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EACCES))
+        matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == rustix::io::Errno::BUSY.raw_os_error()
+                    || code == rustix::io::Errno::ACCESS.raw_os_error()
+        )
     }
     #[cfg(windows)]
     {
@@ -98,6 +103,154 @@ fn is_transient_rename_lock_error(err: &std::io::Error) -> bool {
     {
         false
     }
+}
+
+/// Opens an existing regular file for reading without following symbolic links at the leaf
+/// (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC` on Unix), then verifies `fstat` reports a regular file.
+///
+/// Eliminates the TOCTOU window between `symlink_metadata` and `File::open`.
+pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("'{}' is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("'{}' is not a regular non-symlink file", path.display()),
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("'{}' is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Flushes the parent directory of `path` to durable storage (`fsync` on `O_RDONLY | O_DIRECTORY`)
+/// so a newly created or renamed directory entry survives sudden power loss.
+///
+/// Gracefully ignores `EINVAL`, `EROFS`, `EOPNOTSUPP`, and `EBADF` on filesystems (such as
+/// some SMB/CIFS or FUSE mounts) that do not support syncing directory descriptors.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, fsync, open};
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        let dir_fd = match open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(
+                rustix::io::Errno::INVAL
+                | rustix::io::Errno::ROFS
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::ACCESS,
+            ) => return Ok(()),
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+        match fsync(&dir_fd) {
+            Ok(()) => Ok(()),
+            Err(
+                rustix::io::Errno::INVAL
+                | rustix::io::Errno::ROFS
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::BADF,
+            ) => Ok(()),
+            Err(err) => Err(std::io::Error::from(err)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn fchmod_open_file(file: &std::fs::File, perms: Option<(&str, &str)>) {
+    #[cfg(unix)]
+    if let Some((_, file_mode)) = perms
+        && let Some(mode) = parse_safe_unix_mode(file_mode)
+    {
+        let _ = rustix::fs::fchmod(file, rustix::fs::Mode::from_bits_truncate(mode as _));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, perms);
+    }
+}
+
+/// Atomically renames `src` to `dest`, failing with `AlreadyExists` if `dest` already exists.
+///
+/// Uses Linux `renameat2(RENAME_NOREPLACE)` via `rustix` when supported by the filesystem,
+/// falling back to a pre-check + `std::fs::rename` only if the kernel/FS reports `ENOSYS`,
+/// `EINVAL`, or `EOPNOTSUPP` (e.g. older FUSE/network mounts).
+pub fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            src,
+            rustix::fs::CWD,
+            dest,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
+            ) => {
+                // Fall through to checked std::fs::rename on filesystems without renameat2 support.
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("destination '{}' already exists", dest.display()),
+        ));
+    }
+    std::fs::rename(src, dest)
+}
+
+fn rename_noreplace_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+    for &delay_ms in RENAME_LOCK_BACKOFF_MS {
+        match rename_noreplace(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_rename_lock_error(&err) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    rename_noreplace(src, dest)
 }
 
 fn rename_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
@@ -293,7 +446,7 @@ fn atomic_transfer_file_inner(
             CoreError::Internal(anyhow::anyhow!("Destination path has no parent directory"))
         })?;
         let tmp = parent.join(format!(".marquee-tmp-{}", Uuid::new_v4().simple()));
-        rename_with_retry(src, &tmp)
+        rename_noreplace_with_retry(src, &tmp)
             .map_err(|e| format_rename_error("Failed staging case-only rename", src, &tmp, &e))?;
         let final_dest = match rename_with_retry_and_fallback(
             &tmp,
@@ -338,6 +491,7 @@ fn atomic_transfer_file_inner(
                     dest,
                     false,
                     allow_enametoolong_fallback,
+                    perms,
                 )?;
                 let outcome = if reflinked {
                     TransferOutcome::Reflinked
@@ -349,7 +503,7 @@ fn atomic_transfer_file_inner(
         },
         TransferMode::Copy => {
             let (actual, reflinked) =
-                copy_to_tmp_and_rename(src, &tmp, dest, false, allow_enametoolong_fallback)?;
+                copy_to_tmp_and_rename(src, &tmp, dest, false, allow_enametoolong_fallback, perms)?;
             let outcome = if reflinked {
                 TransferOutcome::Reflinked
             } else {
@@ -385,6 +539,7 @@ fn atomic_transfer_file_inner(
                         &tmp,
                         &move_dest,
                         allow_enametoolong_fallback,
+                        perms,
                     )?;
                     (TransferOutcome::Moved, actual)
                 }
@@ -397,7 +552,8 @@ fn atomic_transfer_file_inner(
 
     // Never chmod a hardlinked file: mutating its shared inode permissions can break seeding
     // torrent clients or alter permissions on files still owned by external download clients.
-    if outcome != TransferOutcome::Hardlinked {
+    // Copied/reflinked files already received `fchmod` on their temp FD before rename.
+    if outcome == TransferOutcome::Moved {
         apply_file_permissions(&final_dest, perms);
     }
     Ok((outcome, final_dest))
@@ -415,19 +571,7 @@ impl Drop for TempFileGuard<'_> {
 
 #[cfg(target_os = "linux")]
 fn try_ficlone(src_file: &std::fs::File, dest_file: &std::fs::File) -> bool {
-    use std::os::unix::io::AsRawFd;
-    // Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)` = 0x4004_9409 across Linux architectures).
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    // SAFETY: Both descriptors are valid open files owned by the caller for the duration of this
-    // ioctl; `FICLONE` accepts `src_fd` by value as `c_int` and leaves both files valid on error.
-    let rc = unsafe {
-        libc::ioctl(
-            dest_file.as_raw_fd(),
-            FICLONE as _,
-            src_file.as_raw_fd() as libc::c_int,
-        )
-    };
-    rc == 0
+    rustix::fs::ioctl_ficlone(dest_file, src_file).is_ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -435,8 +579,20 @@ fn try_ficlone(_src_file: &std::fs::File, _dest_file: &std::fs::File) -> bool {
     false
 }
 
-fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<(u64, bool), CoreError> {
-    let expected_len = std::fs::metadata(src)
+fn copy_to_tmp_verified(
+    src: &Path,
+    tmp: &Path,
+    sync_file: bool,
+    perms: Option<(&str, &str)>,
+) -> Result<(u64, bool), CoreError> {
+    let mut src_file = open_regular_file_nofollow(src).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Failed opening source '{}' for copy: {e}",
+            src.display()
+        ))
+    })?;
+    let expected_len = src_file
+        .metadata()
         .map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
                 "Failed reading source length for '{}': {e}",
@@ -444,12 +600,6 @@ fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<(u64,
             ))
         })?
         .len();
-    let mut src_file = std::fs::File::open(src).map_err(|e| {
-        CoreError::Internal(anyhow::anyhow!(
-            "Failed opening source '{}' for copy: {e}",
-            src.display()
-        ))
-    })?;
     let mut tmp_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -487,6 +637,8 @@ fn copy_to_tmp_verified(src: &Path, tmp: &Path, sync_file: bool) -> Result<(u64,
         (n, false)
     };
     verify_copied_length(src, expected_len, copied)?;
+    // Apply target permissions on the open temp FD before rename (zero TOCTOU window).
+    fchmod_open_file(&tmp_file, perms);
     if sync_file {
         tmp_file.sync_all().map_err(|e| {
             CoreError::Internal(anyhow::anyhow!(
@@ -514,8 +666,9 @@ fn copy_to_tmp_and_rename(
     dest: &Path,
     sync_file: bool,
     allow_enametoolong_fallback: bool,
+    perms: Option<(&str, &str)>,
 ) -> Result<(PathBuf, bool), CoreError> {
-    let (_, reflinked) = copy_to_tmp_verified(src, tmp, sync_file)?;
+    let (_, reflinked) = copy_to_tmp_verified(src, tmp, sync_file, perms)?;
     let actual = rename_with_retry_and_fallback(
         tmp,
         dest,
@@ -530,9 +683,19 @@ fn cross_device_copy_and_unlink(
     tmp: &Path,
     dest: &Path,
     allow_enametoolong_fallback: bool,
+    perms: Option<(&str, &str)>,
 ) -> Result<PathBuf, CoreError> {
     let (actual_dest, _) =
-        copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback)?;
+        copy_to_tmp_and_rename(src, tmp, dest, true, allow_enametoolong_fallback, perms)?;
+    // Ensure the new destination directory entry is durable before unlinking `src` so a sudden
+    // power loss cannot persist the unlink while losing the destination entry.
+    sync_parent_dir(&actual_dest).map_err(|e| {
+        CoreError::Internal(anyhow::anyhow!(
+            "Moved file copied to '{}' but failed syncing parent directory before unlinking '{}': {e}",
+            actual_dest.display(),
+            src.display()
+        ))
+    })?;
     if let Err(rm_err) = std::fs::remove_file(src) {
         let _ = std::fs::remove_file(&actual_dest);
         return Err(CoreError::Internal(anyhow::anyhow!(
@@ -937,7 +1100,7 @@ mod tests {
         assert!(verify_copied_length(&src, 100, 100).is_ok());
 
         // Full cross-device copy+sync+rename+unlink path succeeds and removes source.
-        let actual = cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true).unwrap();
+        let actual = cross_device_copy_and_unlink(&src, &tmp_copy, &dest, true, None).unwrap();
         assert_eq!(actual, dest);
         assert!(!src.exists());
         assert_eq!(
@@ -971,11 +1134,56 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn transient_rename_lock_classifier_detects_ebusy_and_eacces() {
-        let ebusy = std::io::Error::from_raw_os_error(libc::EBUSY);
-        let eacces = std::io::Error::from_raw_os_error(libc::EACCES);
-        let enoent = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let ebusy = std::io::Error::from_raw_os_error(rustix::io::Errno::BUSY.raw_os_error());
+        let eacces = std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+        let enoent = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
         assert!(is_transient_rename_lock_error(&ebusy));
         assert!(is_transient_rename_lock_error(&eacces));
         assert!(!is_transient_rename_lock_error(&enoent));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_to_overwrite_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mkv");
+        let dst = tmp.path().join("dst.mkv");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+
+        let err = rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        assert!(src.exists());
+
+        let fresh = tmp.path().join("fresh.mkv");
+        rename_noreplace(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_and_dirs_and_sync_parent_dir_succeeds() {
+        use std::io::Read;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("real.txt");
+        let link_path = tmp.path().join("link.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+
+        let mut f = open_regular_file_nofollow(&file_path).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello");
+
+        let link_err = open_regular_file_nofollow(&link_path).unwrap_err();
+        assert_eq!(
+            link_err.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
+
+        assert!(open_regular_file_nofollow(tmp.path()).is_err());
+        sync_parent_dir(&file_path).unwrap();
     }
 }

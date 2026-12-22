@@ -12,6 +12,7 @@ use marquee_domain::UserId;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::OnConflict};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use super::{AuthService, load_principal_conn};
 use crate::config_store::ConfigStore;
@@ -27,11 +28,7 @@ fn user_calendar_token_aad(user_id: UserId) -> Vec<u8> {
 fn constant_time_eq_secret(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
-    let mut diff: u8 = 0;
-    for (x, y) in ha.iter().zip(hb.iter()) {
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0 && a.len() == b.len()
+    bool::from(ha.as_slice().ct_eq(hb.as_slice()))
 }
 
 impl AuthService {

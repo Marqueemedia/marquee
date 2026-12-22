@@ -5,6 +5,8 @@
 //! handlers (`marquee-core` / `marquee-server`).
 //! Invariant: all SQLite vs. PostgreSQL dialect differences stay confined inside `marquee-db`.
 
+#![forbid(unsafe_code)]
+
 pub mod entities;
 pub mod migration;
 pub mod pagination;

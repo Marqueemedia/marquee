@@ -1154,30 +1154,29 @@ impl SystemService {
                 CoreError::Internal(anyhow::anyhow!("Failed creating backup dir: {e}"))
             })?;
             let final_path = dir.join(&fname_clone);
-            let tmp_path = dir.join(format!(".{fname_clone}.{}.tmp", Uuid::new_v4().simple()));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path).map_err(|e| {
-                CoreError::Internal(anyhow::anyhow!("Failed creating backup file: {e}"))
-            })?;
+            // `tempfile::Builder` creates the staging file with `0600` permissions on Unix and
+            // unlinks it automatically on drop if writing, syncing, or renaming fails.
+            let mut tmp = tempfile::Builder::new()
+                .prefix(&format!(".{fname_clone}."))
+                .suffix(".tmp")
+                .tempfile_in(&dir)
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed creating backup file: {e}"))
+                })?;
             use std::io::Write;
-            if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(CoreError::Internal(anyhow::anyhow!(
-                    "Failed writing backup file: {e}"
-                )));
-            }
-            drop(file);
-            std::fs::rename(&tmp_path, &final_path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
+            tmp.as_file_mut()
+                .write_all(&bytes)
+                .and_then(|()| tmp.as_file_mut().sync_all())
+                .map_err(|e| {
+                    CoreError::Internal(anyhow::anyhow!("Failed writing backup file: {e}"))
+                })?;
+            let tmp_path = tmp.into_temp_path();
+            crate::media_fs::rename_noreplace(tmp_path.as_ref(), &final_path).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed finalizing backup file: {e}"))
             })?;
+            // Rename succeeded; disarm TempPath so drop does not attempt to unlink the moved path.
+            let _ = tmp_path.keep();
+            let _ = crate::media_fs::sync_parent_dir(&final_path);
             Ok::<u64, CoreError>(bytes.len() as u64)
         })
         .await

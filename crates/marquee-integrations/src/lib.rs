@@ -5,6 +5,8 @@
 //! `http`, and `resilience`. Does *not* own DB tables or orchestration (`marquee-core`).
 //! Invariants: 100% `rustls` (zero OpenSSL), zero mutable globals, and SSRF/secret-redaction guards.
 
+#![forbid(unsafe_code)]
+
 pub mod auth_providers;
 pub mod cross_seed;
 pub mod downloads;

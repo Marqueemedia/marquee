@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use utoipa::ToSchema;
 
 use marquee_domain::NotificationChannelType;
@@ -407,38 +407,16 @@ impl NotificationChannel for HttpNotificationChannel {
 }
 
 /// RFC 2104 HMAC-SHA256 hex digest for signing outbound webhook payloads.
+///
+/// Uses RustCrypto's audited `hmac` crate (which zeroizes internal key state on drop).
 pub fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if secret.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(secret);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..secret.len()].copy_from_slice(secret);
-    }
+    use hmac::{Hmac, KeyInit, Mac};
 
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let digest = outer.finalize();
-
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
+    type HmacSha256 = Hmac<Sha256>;
+    // HMAC accepts keys of any length; `new_from_slice` is infallible for `Hmac<Sha256>`.
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts any key length");
+    mac.update(data);
+    hex::encode(mac.finalize().into_bytes())
 }
 
 pub(super) fn extract_detail_fields(details: Option<&Value>) -> Vec<(String, String)> {

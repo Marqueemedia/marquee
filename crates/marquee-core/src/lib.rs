@@ -6,6 +6,8 @@
 //! Invariants: Core Kernel modules never import sidecars (`requests`, `invites`, `watchlist`,
 //! `import_lists`); sidecars plug into Core via `hooks` and scoped service contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod acquisition;
 pub mod auth;
 pub mod bootstrap;

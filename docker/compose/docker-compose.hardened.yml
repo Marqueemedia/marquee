@@ -1,0 +1,39 @@
+# Marquee v2 — Hardened Read-Only, Rootless, Zero-Capability Docker Compose
+#
+# Prerequisites:
+#   mkdir -p ./config ./data
+#   chown 1000:1000 ./config ./data   # match PUID:PGID below
+#
+# Launch:
+#   docker compose -f docker/compose/docker-compose.hardened.yml up -d
+#
+# Security posture:
+#   - Runs directly as non-root UID:GID (entrypoint.sh skips gosu/chown)
+#   - Read-only container root filesystem (`read_only: true`) with bounded `noexec,nosuid` `/tmp`
+#   - All Linux capabilities dropped (`cap_drop: [ALL]`)
+#   - Privilege escalation blocked (`no-new-privileges:true`)
+
+services:
+  marquee:
+    image: ghcr.io/marqueemedia/marquee:latest
+    container_name: marquee
+    restart: unless-stopped
+    stop_grace_period: 20s
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    ports:
+      - "${MARQUEE_PORT:-9898}:9898"
+    environment:
+      - UMASK=${UMASK:-002}
+      - TZ=${TZ:-UTC}
+      - CONFIG_DIR=/config
+      - MARQUEE_BIND=${MARQUEE_BIND:-0.0.0.0:9898}
+    volumes:
+      - ../../config:/config
+      - ../../data:/data

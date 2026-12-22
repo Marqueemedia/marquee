@@ -1158,7 +1158,7 @@ pub(super) fn read_confined_file_bounded(
 ) -> Result<Vec<u8>, CoreError> {
     use std::io::Read;
 
-    let file = std::fs::File::open(path).map_err(|e| {
+    let file = crate::media_fs::open_regular_file_nofollow(path).map_err(|e| {
         CoreError::Internal(anyhow::anyhow!(
             "Failed opening {label} '{safe_filename}': {e}"
         ))

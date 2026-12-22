@@ -117,7 +117,7 @@ impl SystemService {
             use std::io::{Read, Seek, SeekFrom};
 
             let path = resolve_confined_regular_file(&dir, &fname_clone, "Log file")?;
-            let mut file = std::fs::File::open(&path).map_err(|e| {
+            let mut file = crate::media_fs::open_regular_file_nofollow(&path).map_err(|e| {
                 CoreError::Internal(anyhow::anyhow!("Failed opening log '{fname_clone}': {e}"))
             })?;
             let file_len = file

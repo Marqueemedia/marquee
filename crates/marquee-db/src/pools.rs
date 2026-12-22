@@ -117,19 +117,20 @@ impl DbPools {
             let mut sqlite_network_fs_warning = None;
             if !is_memory {
                 ensure_sqlite_parent_dir(&effective_url).await?;
-                if let Some(db_path) = sqlite_path_from_url(&effective_url)
-                    && let Some(fs_type) = detect_sqlite_network_fs(Path::new(&db_path))
-                {
-                    let warning = format!(
-                        "SQLite database resides on a network filesystem ({fs_type}); WAL locking over network shares risks lock errors or corruption. Move CONFIG_DIR/DATABASE_URL to local storage or switch to PostgreSQL. Set MARQUEE_SQLITE_MMAP_SIZE=0 if mmap causes SIGBUS."
-                    );
-                    tracing::warn!(
-                        fs_type = %fs_type,
-                        db_path = %db_path,
-                        "{warning}"
-                    );
-                    sqlite_network_fs_type = Some(fs_type);
-                    sqlite_network_fs_warning = Some(warning);
+                if let Some(db_path) = sqlite_path_from_url(&effective_url) {
+                    precreate_sqlite_file_0600(Path::new(&db_path)).await;
+                    if let Some(fs_type) = detect_sqlite_network_fs(Path::new(&db_path)) {
+                        let warning = format!(
+                            "SQLite database resides on a network filesystem ({fs_type}); WAL locking over network shares risks lock errors or corruption. Move CONFIG_DIR/DATABASE_URL to local storage or switch to PostgreSQL. Set MARQUEE_SQLITE_MMAP_SIZE=0 if mmap causes SIGBUS."
+                        );
+                        tracing::warn!(
+                            fs_type = %fs_type,
+                            db_path = %db_path,
+                            "{warning}"
+                        );
+                        sqlite_network_fs_type = Some(fs_type);
+                        sqlite_network_fs_warning = Some(warning);
+                    }
                 }
             }
 
@@ -164,6 +165,12 @@ impl DbPools {
                 .context("Failed to connect SQLite writer pool")?;
 
             let writer = SqlxSqliteConnector::from_sqlx_sqlite_pool(writer_pool);
+
+            if !is_memory
+                && let Some(db_path) = sqlite_path_from_url(&effective_url)
+            {
+                tighten_sqlite_sidecar_files_0600(Path::new(&db_path)).await;
+            }
 
             Migrator::up(&writer, None)
                 .await
@@ -834,6 +841,27 @@ fn detect_network_fs_from_mountinfo(mountinfo: &str, target: &Path) -> Option<St
 }
 
 #[cfg(target_os = "linux")]
+fn network_fs_label_from_statfs_magic(fs_magic: u64) -> Option<&'static str> {
+    // Kernel superblock magic constants from `linux/magic.h`.
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+    const SMB_SUPER_MAGIC: u64 = 0x517B;
+    const CEPH_SUPER_MAGIC: u64 = 0x00C3_6400;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+
+    match fs_magic {
+        NFS_SUPER_MAGIC => Some("nfs"),
+        CIFS_SUPER_MAGIC => Some("cifs"),
+        SMB2_SUPER_MAGIC => Some("smb2"),
+        SMB_SUPER_MAGIC => Some("smbfs"),
+        CEPH_SUPER_MAGIC => Some("ceph"),
+        V9FS_MAGIC => Some("9p"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn detect_sqlite_network_fs(db_path: &Path) -> Option<String> {
     let probe_dir = db_path
         .parent()
@@ -848,8 +876,17 @@ fn detect_sqlite_network_fs(db_path: &Path) -> Option<String> {
                 .unwrap_or_else(|_| probe_dir.to_path_buf())
         }
     });
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    detect_network_fs_from_mountinfo(&mountinfo, &resolved)
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
+        && let Some(fs_type) = detect_network_fs_from_mountinfo(&mountinfo, &resolved)
+    {
+        return Some(fs_type);
+    }
+    // Direct kernel `statfs(2)` fallback via `rustix`: catches NFS/CIFS/SMB2/Ceph/9p mounts
+    // even in hardened containers where `/proc/self/mountinfo` is masked or remapped.
+    rustix::fs::statfs(&resolved)
+        .ok()
+        .and_then(|st| network_fs_label_from_statfs_magic(st.f_type as u64))
+        .map(str::to_string)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -937,6 +974,61 @@ async fn ensure_sqlite_parent_dir(url: &str) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Pre-creates a brand-new SQLite database file with `0600` permissions on Unix so sensitive
+/// auth hashes, session digests, and encrypted secrets are never created world-readable under
+/// a permissive default umask. Existing files are left untouched.
+async fn precreate_sqlite_file_0600(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.create_new(true).write(true).mode(0o600);
+        if let Err(err) = opts.open(db_path).await
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            tracing::debug!(
+                path = %db_path.display(),
+                error = %err,
+                "unable to pre-create SQLite database file with 0600 permissions"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+}
+
+/// Best-effort tightens SQLite WAL/SHM sidecar files to `0600` on Unix (ignoring symlinks and
+/// filesystems that disallow chmod such as SMB/FAT).
+async fn tighten_sqlite_sidecar_files_0600(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut base = db_path.as_os_str().to_os_string();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = base.clone();
+            sidecar.push(suffix);
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if let Ok(meta) = tokio::fs::symlink_metadata(&sidecar_path).await
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                let _ = tokio::fs::set_permissions(
+                    &sidecar_path,
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .await;
+            }
+        }
+        base.clear();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
 }
 
 #[cfg(test)]
@@ -1267,5 +1359,19 @@ mod tests {
         let (norm, is_mem, _) = normalize_sqlite_url("sqlite:日本語/marquee.db");
         assert!(!is_mem);
         assert!(norm.contains("日本語/marquee.db"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_file_sqlite_db_is_created_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("secure.sqlite");
+        let url = sqlite_url_for_path(&db_path);
+        let pools = DbPools::connect_and_migrate(&url).await.unwrap();
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on fresh SQLite DB, got {mode:04o}");
+        pools.close_gracefully().await;
     }
 }

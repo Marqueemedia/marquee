@@ -5,6 +5,8 @@
 //! external HTTP adapters (`marquee-integrations`), or application services (`marquee-core`).
 //! Invariant: zero `sqlx`/`sea-orm`, zero `axum`, zero `tokio`, and zero HTTP clients.
 
+#![forbid(unsafe_code)]
+
 pub mod download_state;
 pub mod enums;
 pub mod error;

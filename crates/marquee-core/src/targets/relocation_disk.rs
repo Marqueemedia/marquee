@@ -240,7 +240,7 @@ fn try_stage_replaced_backup(
         return StageBackupResult::NotOwned;
     };
     let bak = parent.join(format!(".marquee-bak-{}", Uuid::new_v4().simple()));
-    match std::fs::rename(dst_path, &bak) {
+    match crate::media_fs::rename_noreplace(dst_path, &bak) {
         Ok(()) => {
             staged_backups.push((bak, dst_path.to_path_buf(), rep_root.clone()));
             StageBackupResult::Staged

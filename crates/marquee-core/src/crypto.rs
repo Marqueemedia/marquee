@@ -295,43 +295,44 @@ fn decrypt_with_key_bytes(key_bytes: &[u8], encoded: &str, aad: &[u8]) -> Result
 }
 
 fn read_existing_secret_file(key_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>> {
-    let meta = match std::fs::symlink_metadata(key_path) {
-        Ok(m) => m,
+    use std::io::Read;
+
+    let mut file = match crate::media_fs::open_regular_file_nofollow(key_path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(err).with_context(|| format!("Failed to inspect {}", key_path.display()));
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                bail!(
+                    "Refusing to read secret.key through a symbolic link: {}",
+                    key_path.display()
+                );
+            }
+            if err.kind() == std::io::ErrorKind::InvalidInput {
+                bail!("secret.key is not a regular file: {}", key_path.display());
+            }
+            return Err(err).with_context(|| format!("Failed to open {}", key_path.display()));
         }
     };
-    if meta.file_type().is_symlink() {
-        bail!(
-            "Refusing to read secret.key through a symbolic link: {}",
-            key_path.display()
-        );
-    }
-    if !meta.file_type().is_file() {
-        bail!("secret.key is not a regular file: {}", key_path.display());
-    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                path = %key_path.display(),
-                mode = format!("{mode:04o}"),
-                "secret.key permissions are overly permissive; restrict to 0600"
-            );
+        if let Ok(meta) = file.metadata() {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %key_path.display(),
+                    mode = format!("{mode:04o}"),
+                    "secret.key permissions are overly permissive; restrict to 0600"
+                );
+            }
         }
     }
 
-    let contents = match std::fs::read_to_string(key_path) {
-        Ok(c) => Zeroizing::new(c),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| format!("Failed to read {}", key_path.display()));
-        }
-    };
+    let mut contents = Zeroizing::new(String::new());
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("Failed to read {}", key_path.display()))?;
 
     let bytes = decode_key_material(contents.trim())
         .with_context(|| format!("Invalid key material in {}", key_path.display()))?;
@@ -391,52 +392,44 @@ fn create_secret_file_exclusive(path: &Path, content: &str) -> std::io::Result<(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "secret.key missing filename")
     })?;
     let target_path = canonical_parent.join(file_name);
-    let mut suffix_bytes = [0u8; 8];
-    let _ = SysRng.try_fill_bytes(&mut suffix_bytes);
-    let tmp_name = format!(
-        ".secret.key.{}.{:016x}.tmp",
-        std::process::id(),
-        u64::from_le_bytes(suffix_bytes)
-    );
-    let tmp_path = canonical_parent.join(tmp_name);
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    // `tempfile::Builder` creates the staging file with `0600` permissions on Unix and
+    // automatically unlinks it on drop if any write/sync/persist step fails.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".secret.key.")
+        .suffix(".tmp")
+        .tempfile_in(&canonical_parent)?;
+    tmp.as_file_mut().write_all(content.as_bytes())?;
+    tmp.as_file_mut().sync_all()?;
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    let link_res = std::fs::hard_link(&tmp_path, &target_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    match link_res {
-        Ok(()) => Ok(()),
+    match tmp.persist_noclobber(&target_path) {
+        Ok(_) => {
+            let _ = crate::media_fs::sync_parent_dir(&target_path);
+            Ok(())
+        }
         Err(err)
             if matches!(
-                err.kind(),
+                err.error.kind(),
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            // Some network/FUSE mounts (e.g. SMB/CIFS/Unraid) disallow hard links.
-            // Fall back to atomic `O_CREAT | O_EXCL` directly on `target_path`.
+            drop(err.file);
+            // Some network/FUSE mounts (e.g. SMB/CIFS/Unraid) disallow hard links used by
+            // `persist_noclobber`. Fall back to atomic `O_CREAT | O_EXCL` directly on `target_path`.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
             let mut file = opts.open(&target_path)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
+            let _ = crate::media_fs::sync_parent_dir(&target_path);
             Ok(())
         }
-        Err(err) => Err(err),
+        Err(err) => Err(err.error),
     }
 }
 

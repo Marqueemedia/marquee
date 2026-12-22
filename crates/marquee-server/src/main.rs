@@ -4,9 +4,11 @@
 //! database/runtime bootstrap, graceful signal shutdown, and Axum TCP listener binding.
 //! Delegates domain services, background jobs, and recovery mutations to `marquee-core` and `marquee-db`.
 
+#![forbid(unsafe_code)]
+
 use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,33 +162,50 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 struct TerminalEchoGuard {
+    #[cfg(unix)]
+    original: rustix::termios::Termios,
     restored: bool,
 }
 
 impl TerminalEchoGuard {
+    #[cfg(unix)]
     fn disable_for_stdin() -> Result<Self> {
-        let status = std::process::Command::new("stty")
-            .arg("-echo")
-            .stdin(std::process::Stdio::inherit())
-            .status()
-            .context(
-                "Unable to suppress terminal echo via `stty`; re-run with `--password-stdin` to avoid echoing the password",
-            )?;
-        if !status.success() {
-            anyhow::bail!(
-                "Unable to suppress terminal echo via `stty`; re-run with `--password-stdin` to avoid echoing the password"
-            );
-        }
-        Ok(Self { restored: false })
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+        let stdin = std::io::stdin();
+        let original = tcgetattr(&stdin).context(
+            "Unable to query terminal attributes via termios; re-run with `--password-stdin` to avoid echoing the password",
+        )?;
+        let mut no_echo = original.clone();
+        no_echo.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&stdin, OptionalActions::Now, &no_echo).context(
+            "Unable to suppress terminal echo via termios; re-run with `--password-stdin` to avoid echoing the password",
+        )?;
+        Ok(Self {
+            original,
+            restored: false,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn disable_for_stdin() -> Result<Self> {
+        anyhow::bail!(
+            "Interactive password echo suppression is unavailable on this platform; re-run with `--password-stdin`"
+        );
     }
 
     fn restore(&mut self) {
         if !self.restored {
             self.restored = true;
-            let _ = std::process::Command::new("stty")
-                .arg("echo")
-                .stdin(std::process::Stdio::inherit())
-                .status();
+            #[cfg(unix)]
+            {
+                let stdin = std::io::stdin();
+                let _ = rustix::termios::tcsetattr(
+                    &stdin,
+                    rustix::termios::OptionalActions::Now,
+                    &self.original,
+                );
+            }
         }
     }
 }
@@ -197,12 +216,106 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
+/// Exclusive advisory file lock held on `CONFIG_DIR/.marquee.lock` for the lifetime of a
+/// running `marquee serve` process (and offline maintenance commands like `recover-admin` /
+/// `rotate-key`) so two instances cannot concurrently mutate the same `CONFIG_DIR` or SQLite DB.
+struct InstanceLockGuard {
+    _file: std::fs::File,
+}
+
+impl InstanceLockGuard {
+    fn acquire(config_dir: &Path, command_label: &str) -> Result<Option<Self>> {
+        if config_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "CONFIG_DIR must not contain parent-directory ('..') components: {}",
+                config_dir.display()
+            );
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(config_dir)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "CONFIG_DIR must not be a symbolic link: {}",
+                config_dir.display()
+            );
+        }
+        std::fs::create_dir_all(config_dir)
+            .with_context(|| format!("Failed to create CONFIG_DIR at {}", config_dir.display()))?;
+        let lock_path = config_dir.join(".marquee.lock");
+
+        let file = open_lock_file_nofollow(&lock_path)
+            .with_context(|| format!("Failed to open instance lock {}", lock_path.display()))?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!(
+                    "Another Marquee process is already running against CONFIG_DIR '{}' (lock held on {}). Stop the running instance before executing `{command_label}`.",
+                    config_dir.display(),
+                    lock_path.display()
+                );
+            }
+            Err(std::fs::TryLockError::Error(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                tracing::warn!(
+                    path = %lock_path.display(),
+                    error = %err,
+                    "advisory file locking unavailable on CONFIG_DIR filesystem; continuing without instance lock"
+                );
+                Ok(None)
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("Failed to lock {}", lock_path.display()))
+            }
+        }
+    }
+}
+
+fn open_lock_file_nofollow(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "instance lock path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+    }
+}
+
 async fn run_recover_admin(username: &str, password_stdin: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
 
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./config"));
+    let _instance_lock = InstanceLockGuard::acquire(&config_dir, "marquee recover-admin")?;
     let database_url = match non_empty_env("DATABASE_URL") {
         Some(url) => url,
         None => {
@@ -261,6 +374,7 @@ async fn run_rotate_key() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./config"));
+    let _instance_lock = InstanceLockGuard::acquire(&config_dir, "marquee rotate-key")?;
     let database_url = match non_empty_env("DATABASE_URL") {
         Some(url) => url,
         None => {
@@ -313,6 +427,7 @@ async fn run_server() -> Result<()> {
     let config_dir = non_empty_env("CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./config"));
+    let _instance_lock = InstanceLockGuard::acquire(&config_dir, "marquee serve")?;
     let log_dir = config_dir.join("logs");
     let _log_guard = marquee_server::logging::init_file_logging(&log_dir, "info")?;
 
@@ -545,5 +660,26 @@ mod tests {
                 .is_err()
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn instance_lock_prevents_concurrent_acquire_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = InstanceLockGuard::acquire(dir.path(), "marquee serve")
+            .expect("first lock acquire should succeed");
+        assert!(first.is_some());
+
+        let err = InstanceLockGuard::acquire(dir.path(), "marquee rotate-key")
+            .err()
+            .expect("second lock acquire while first is held must fail");
+        assert!(
+            err.to_string().contains("Another Marquee process is already running"),
+            "unexpected error: {err}"
+        );
+
+        drop(first);
+        let second = InstanceLockGuard::acquire(dir.path(), "marquee rotate-key")
+            .expect("lock acquire after drop should succeed");
+        assert!(second.is_some());
     }
 }

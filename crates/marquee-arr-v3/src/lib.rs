@@ -5,6 +5,8 @@
 //! Does *not* own business logic or direct SeaORM queries (`marquee-core` services only).
 //! Invariant: keeps `/api/v3/*` RBAC at least as strict as `/api/v1/*` and redacts secrets in error logs.
 
+#![forbid(unsafe_code)]
+
 mod activity;
 mod integrations;
 mod media;
