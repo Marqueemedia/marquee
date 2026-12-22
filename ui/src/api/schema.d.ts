@@ -10532,6 +10532,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Upstream TMDB service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     get_dashboard: {
@@ -10587,6 +10596,15 @@ export interface operations {
             };
             /** @description TMDB API key not configured */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream TMDB service unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10670,6 +10688,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Paginated_BlocklistEntryResponse"];
+                };
+            };
+            /** @description Invalid pagination parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -14175,6 +14202,15 @@ export interface operations {
                     "application/json": components["schemas"]["NamingPreviewSet"];
                 };
             };
+            /** @description Invalid media management config */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     naming_reference: {
@@ -14393,6 +14429,24 @@ export interface operations {
                     "application/json": components["schemas"]["PlexPinResponse"];
                 };
             };
+            /** @description Requires interactive session with system.settings */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream Plex.tv service unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     poll_plex_pin: {
@@ -14427,6 +14481,15 @@ export interface operations {
             };
             /** @description Plex PIN is unknown, expired, or already consumed */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream Plex.tv service unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14917,6 +14980,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MediaItemDetailResponse"];
+                };
+            };
+            /** @description Media item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Upstream metadata provider unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };
@@ -19013,6 +19094,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WantedListResponse"];
+                };
+            };
+            /** @description Invalid pagination parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
         };

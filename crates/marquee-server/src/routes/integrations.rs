@@ -592,7 +592,11 @@ async fn refresh_all_media_servers(
     path = "/media-servers/plex/pin",
     tag = "MediaServers",
     security(("CookieAuth" = [])),
-    responses((status = 200, description = "Plex PIN created for server discovery", body = PlexPinResponse))
+    responses(
+        (status = 200, description = "Plex PIN created for server discovery", body = PlexPinResponse),
+        (status = 403, description = "Requires interactive session with system.settings", body = crate::error::ErrorEnvelope),
+        (status = 503, description = "Upstream Plex.tv service unavailable", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn create_plex_pin(
     State(state): State<Arc<ServerState>>,
@@ -613,7 +617,8 @@ async fn create_plex_pin(
     responses(
         (status = 200, description = "Plex PIN poll status and discovered servers", body = PlexDiscoveryPollResponse),
         (status = 403, description = "Requires interactive session with system.settings or PIN belongs to another user", body = crate::error::ErrorEnvelope),
-        (status = 404, description = "Plex PIN is unknown, expired, or already consumed", body = crate::error::ErrorEnvelope)
+        (status = 404, description = "Plex PIN is unknown, expired, or already consumed", body = crate::error::ErrorEnvelope),
+        (status = 503, description = "Upstream Plex.tv service unavailable", body = crate::error::ErrorEnvelope)
     )
 )]
 async fn poll_plex_pin(

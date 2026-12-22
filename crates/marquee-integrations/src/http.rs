@@ -1366,4 +1366,112 @@ mod tests {
 
         assert!(check_proxy_target_ssrf("http://127.0.0.1:9117/api").await.is_ok());
     }
+
+    #[test]
+    fn ssrf_blocks_alternate_ip_encodings_ipv6_mappings_and_non_http_schemes() {
+        // Alternate IPv4 encodings for 169.254.169.254, 0.0.0.0, and Alibaba 100.100.100.200
+        for blocked in [
+            "http://2852039166/latest/meta-data/",       // decimal 169.254.169.254
+            "http://0xa9fea9fe/latest/meta-data/",       // hex 169.254.169.254
+            "http://0251.0376.0251.0376/latest/",        // octal 169.254.169.254
+            "http://169.254.43518/latest/meta-data/",    // 3-part short IPv4
+            "http://0.0.0.0/",                           // unspecified IPv4
+            "http://0/",                                 // decimal 0.0.0.0
+            "http://100.100.100.200/latest/meta-data/",  // Alibaba metadata
+            "http://[::ffff:169.254.169.254]/latest/",   // IPv4-mapped IPv6
+            "http://[::ffff:a9fe:a9fe]/latest/",         // hex IPv4-mapped IPv6
+            "http://[::ffff:0.0.0.0]/",                  // IPv4-mapped unspecified
+            "http://[64:ff9b::169.254.169.254]/latest/", // NAT64
+            "http://[::169.254.169.254]/latest/",        // IPv4-compatible IPv6
+            "http://[fe80::1]/",                         // IPv6 link-local
+            "http://[::]/",                              // IPv6 unspecified
+            "http://[fd00:ec2::254]/latest/meta-data/",  // AWS IPv6 IMDS
+            "http://metadata.google.internal./computeMetadata/v1/", // trailing dot FQDN
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:70/_GET",
+            "ftp://example.com/file",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                reject_cloud_metadata_url(blocked).is_err(),
+                "expected SSRF block for {blocked}"
+            );
+        }
+
+        // Homelab loopback and RFC1918 LAN/Docker addresses remain intentionally permitted
+        for allowed in [
+            "http://127.0.0.1:8080/api",
+            "http://[::1]:8080/api",
+            "http://localhost:8080/api",
+            "http://192.168.1.50:32400/",
+            "http://10.0.0.5:8989/api/v3/system/status",
+        ] {
+            assert!(
+                reject_cloud_metadata_url(allowed).is_ok(),
+                "expected homelab address to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_policy_blocks_302_to_metadata_alternate_encodings_and_file_scheme() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let cases = [
+            ("/redir-imds", "http://169.254.169.254/latest/meta-data/"),
+            ("/redir-decimal", "http://2852039166/latest/meta-data/"),
+            ("/redir-ipv6-mapped", "http://[::ffff:169.254.169.254]/latest/"),
+            ("/redir-gcp", "http://metadata.google.internal/"),
+        ];
+        for (p, loc) in cases {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(302).insert_header("Location", loc))
+                .mount(&srv)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/redir-file"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "file:///etc/passwd"))
+            .mount(&srv)
+            .await;
+
+        let factory = HttpClientFactory::new_default();
+        let follow_client = factory.build(false, None).unwrap();
+        for (p, loc) in cases {
+            let err = follow_client
+                .get(format!("{}{}", srv.uri(), p))
+                .send()
+                .await
+                .expect_err(&format!("302 to {loc} must be blocked"));
+            assert!(
+                is_ssrf_blocked_error(&err),
+                "302 to {loc} must surface SsrfBlockedError, got: {err:?}"
+            );
+        }
+
+        // Redirects to non-HTTP schemes like file:// are never followed (either refused at 302 or errored).
+        match follow_client
+            .get(format!("{}/redir-file", srv.uri()))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+                assert_eq!(resp.url().scheme(), "http");
+            }
+            Err(err) => assert!(is_ssrf_blocked_error(&err)),
+        }
+
+        // No-redirect client stops at 302 without ever following the Location header
+        let no_redir_client = factory.build_no_redirects(false, None).unwrap();
+        let resp = no_redir_client
+            .get(format!("{}/redir-imds", srv.uri()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    }
 }

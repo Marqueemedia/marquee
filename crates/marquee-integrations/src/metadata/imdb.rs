@@ -6,7 +6,7 @@
 //! cloud-metadata SSRF and public→private host transitions.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -225,37 +225,66 @@ impl ImdbRatingsClient {
     }
 }
 
+/// Maximum uncompressed TSV bytes accepted when streaming a gzipped IMDb dataset (guards against gzip bombs).
+const MAX_DECOMPRESSED_DATASET_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum single TSV line length (a valid IMDb ratings row is < 64 bytes).
+const MAX_TSV_LINE_BYTES: usize = 16 * 1024;
+
 /// Decompresses gzipped (or plain TSV fallback) IMDb `title.ratings.tsv` and extracts rows matching `targets`.
 pub fn parse_ratings_tsv_gz(
     bytes: &[u8],
     targets: &HashSet<String>,
 ) -> Result<(usize, ImdbRatingsMap)> {
+    parse_ratings_tsv_gz_with_limit(bytes, targets, MAX_DECOMPRESSED_DATASET_BYTES)
+}
+
+fn parse_ratings_tsv_gz_with_limit(
+    bytes: &[u8],
+    targets: &HashSet<String>,
+    max_decompressed_bytes: u64,
+) -> Result<(usize, ImdbRatingsMap)> {
     let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
     if is_gzip {
-        let decoder = GzDecoder::new(bytes);
-        parse_ratings_reader(BufReader::new(decoder), targets)
+        let decoder = GzDecoder::new(bytes).take(max_decompressed_bytes.saturating_add(1));
+        parse_ratings_reader(BufReader::new(decoder), targets, max_decompressed_bytes)
     } else {
-        parse_ratings_reader(BufReader::new(bytes), targets)
+        let limited = bytes.take(max_decompressed_bytes.saturating_add(1));
+        parse_ratings_reader(BufReader::new(limited), targets, max_decompressed_bytes)
     }
 }
 
 fn parse_ratings_reader<R: BufRead>(
     mut reader: R,
     targets: &HashSet<String>,
+    max_decompressed_bytes: u64,
 ) -> Result<(usize, ImdbRatingsMap)> {
     let mut matched = HashMap::with_capacity(targets.len().min(4096));
-    let mut line = String::new();
+    let mut line_buf: Vec<u8> = Vec::with_capacity(128);
     let mut total_rows = 0usize;
+    let mut total_bytes: u64 = 0;
     let mut is_header = true;
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
+        line_buf.clear();
+        let n = (&mut reader)
+            .take((MAX_TSV_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
             .context("Failed reading IMDb ratings TSV stream")?;
         if n == 0 {
             break;
         }
+        if line_buf.len() > MAX_TSV_LINE_BYTES {
+            bail!(
+                "IMDb ratings TSV line exceeded maximum allowed length ({MAX_TSV_LINE_BYTES} bytes)"
+            );
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_decompressed_bytes {
+            bail!(
+                "IMDb ratings dataset exceeded maximum decompressed size ({max_decompressed_bytes} bytes)"
+            );
+        }
+        let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
@@ -376,6 +405,35 @@ mod tests {
         assert!(
             ssrf_client.sync_ratings(&targets, None).await.is_err(),
             "redirect to cloud metadata endpoint must be blocked"
+        );
+    }
+
+    #[test]
+    fn rejects_gzip_bomb_and_overlong_lines() {
+        let targets: HashSet<String> = ["tt0111161".to_string()].into_iter().collect();
+
+        // 1. Repetitive newline-delimited gzip stream exceeding total decompressed cap
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        for _ in 0..200 {
+            enc.write_all(b"tt9999999\t5.0\t10\n").unwrap();
+        }
+        let bomb_gz = enc.finish().unwrap();
+        let err = parse_ratings_tsv_gz_with_limit(&bomb_gz, &targets, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded maximum decompressed size"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Single line without newlines exceeding MAX_TSV_LINE_BYTES
+        let mut enc_line = GzEncoder::new(Vec::new(), Compression::best());
+        enc_line
+            .write_all(&vec![b'A'; MAX_TSV_LINE_BYTES + 64])
+            .unwrap();
+        let overlong_gz = enc_line.finish().unwrap();
+        let err = parse_ratings_tsv_gz(&overlong_gz, &targets).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded maximum allowed length"),
+            "unexpected error: {err}"
         );
     }
 }

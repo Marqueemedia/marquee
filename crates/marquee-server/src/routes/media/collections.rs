@@ -355,7 +355,8 @@ async fn sync_collections(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "Collection refreshed from TMDB", body = CollectionDetailResponse),
-        (status = 404, description = "Not found", body = ErrorEnvelope)
+        (status = 404, description = "Not found", body = ErrorEnvelope),
+        (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 async fn sync_collection(

@@ -1489,4 +1489,14 @@ async fn schemathesis_regression_guards() {
         assert_eq!(env["code"], "bad_request");
         assert!(env["request_id"].is_string());
     }
+
+    // 10. ST201: out-of-range uint64 (> i64::MAX) query params return 400 validation_error
+    for uri in [
+        "/api/v1/downloads/blocklist?page=9223372036854777856",
+        "/api/v1/wanted/cutoff?page_size=9223372036854777856",
+    ] {
+        let (st, _, _, body) = send(&app, Method::GET, uri, &hdrs, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri} body={body}");
+        assert_eq!(body["code"], "validation_error");
+    }
 }

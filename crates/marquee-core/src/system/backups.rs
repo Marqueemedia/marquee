@@ -1711,6 +1711,93 @@ mod tests {
         assert!(find_setting_descriptor(CONFIG_KEY_GENERAL).is_some());
         assert!(find_setting_descriptor(KEY_PLEX_CLIENT_ID).is_some());
     }
+
+    #[tokio::test]
+    async fn backup_download_delete_and_restore_reject_traversal_symlinks_and_oversized_payloads() {
+        use std::sync::Arc;
+        use tempfile::TempDir;
+        use crate::{ConfigStore, SecretKeySource, SettingsService};
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_secret = outside.path().join("secret.json");
+        std::fs::write(
+            &outside_secret,
+            r#"{"schema_version":1,"marquee_version":"2.0.0","created_at":"2026-01-01T00:00:00Z","settings":[]}"#,
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("backup_sec.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pools = crate::connect_migrate_and_bootstrap(&url).await.unwrap();
+        let key = Arc::new(crate::crypto::SecretKey::ephemeral_for_tests());
+        let cfg = ConfigStore::new(pools.clone(), key);
+        let settings = SettingsService::new(
+            cfg.clone(),
+            marquee_integrations::http::HttpClientFactory::new_default(),
+        );
+        let sys = SystemService::new(
+            pools,
+            cfg,
+            settings,
+            Utc::now(),
+            SecretKeySource::Ephemeral,
+            dir.path().to_path_buf(),
+        );
+        std::fs::create_dir_all(sys.backup_dir()).unwrap();
+
+        // 1. Traversal, backslash, absolute path, hidden file, and NUL byte filenames rejected
+        for bad in [
+            "../secret.json",
+            "..\\secret.json",
+            "/etc/passwd.json",
+            ".hidden.json",
+            "foo\0bar.json",
+            "nested/backup.json",
+            "not-json.txt",
+        ] {
+            assert!(
+                matches!(sys.read_backup_bytes(bad).await, Err(CoreError::Validation { .. })),
+                "read_backup_bytes should reject '{bad}'"
+            );
+            assert!(
+                matches!(sys.delete_backup(bad).await, Err(CoreError::Validation { .. })),
+                "delete_backup should reject '{bad}'"
+            );
+        }
+
+        // 2. Symlink inside backups/ pointing outside backup_dir is rejected on read and delete
+        #[cfg(unix)]
+        {
+            let link_path = sys.backup_dir().join("escape.json");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+            assert!(
+                matches!(
+                    sys.read_backup_bytes("escape.json").await,
+                    Err(CoreError::Validation { .. })
+                ),
+                "read_backup_bytes must reject symlink escaping backup_dir"
+            );
+            assert!(
+                matches!(
+                    sys.delete_backup("escape.json").await,
+                    Err(CoreError::Validation { .. })
+                ),
+                "delete_backup must reject symlink escaping backup_dir"
+            );
+            assert!(outside_secret.exists(), "outside target must remain untouched");
+        }
+
+        // 3. Oversized backup upload payload exceeding MAX_BACKUP_BYTES is rejected
+        let oversized = vec![b' '; (MAX_BACKUP_BYTES as usize) + 1];
+        assert!(
+            matches!(
+                sys.restore_backup_bytes("upload.json", &oversized).await,
+                Err(CoreError::Validation { .. })
+            ),
+            "restore_backup_bytes must reject payloads exceeding MAX_BACKUP_BYTES"
+        );
+    }
 }
 
 /// Summary of rows re-encrypted by [`rotate_database_secret_key`].

@@ -254,6 +254,15 @@ pub(super) async fn wanted_missing(
     Query(params): Query<WantedQueryParams>,
 ) -> Result<Json<WantedListResponse>, ApiError> {
     principal.require_permission("library.view")?;
+    if params.page.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
+    }
+    if params.page_size.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation(
+            "page_size",
+            "page_size exceeds maximum allowed int64 value",
+        ));
+    }
     let res = state
         .runtime
         .read_models
@@ -276,7 +285,8 @@ pub(super) async fn wanted_missing(
     params(WantedQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
-        (status = 200, description = "Paginated cutoff-unmet movies and episodes", body = WantedListResponse)
+        (status = 200, description = "Paginated cutoff-unmet movies and episodes", body = WantedListResponse),
+        (status = 400, description = "Invalid pagination parameter", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn wanted_cutoff(
@@ -285,6 +295,15 @@ pub(super) async fn wanted_cutoff(
     Query(params): Query<WantedQueryParams>,
 ) -> Result<Json<WantedListResponse>, ApiError> {
     principal.require_permission("library.view")?;
+    if params.page.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
+    }
+    if params.page_size.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation(
+            "page_size",
+            "page_size exceeds maximum allowed int64 value",
+        ));
+    }
     let res = state
         .runtime
         .read_models

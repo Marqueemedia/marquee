@@ -2177,6 +2177,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Upstream TMDB service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2282,6 +2292,16 @@
           },
           "400": {
             "description": "TMDB API key not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream TMDB service unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -2453,6 +2473,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Paginated_BlocklistEntryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -8837,6 +8867,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Invalid media management config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -9203,6 +9243,26 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires interactive session with system.settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream Plex.tv service unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -9253,6 +9313,16 @@
           },
           "404": {
             "description": "Plex PIN is unknown, expired, or already consumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream Plex.tv service unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -10196,6 +10266,26 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MediaItemDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Media item not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream metadata provider unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -16992,6 +17082,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WantedListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }

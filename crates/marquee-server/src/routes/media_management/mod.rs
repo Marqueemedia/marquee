@@ -179,6 +179,12 @@ async fn update_config(
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<MediaManagementConfig>, ApiError> {
     principal.require_permission("system.settings")?;
+    if cfg.minimum_free_space_mb > i64::MAX as u64 {
+        return Err(ApiError::validation(
+            "minimum_free_space_mb",
+            "minimum_free_space_mb exceeds maximum allowed int64 value",
+        ));
+    }
     validate_extension_list("extra_file_extensions", &cfg.extra_file_extensions)?;
     if cfg.recycle_bin_cleanup_days > MAX_RECYCLE_BIN_CLEANUP_DAYS {
         return Err(ApiError::validation(
@@ -317,13 +323,22 @@ async fn naming_reference(
     tag = "MediaManagement",
     request_body = MediaManagementConfig,
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Sample rendered movie, series, and anime file paths", body = NamingPreviewSet))
+    responses(
+        (status = 200, description = "Sample rendered movie, series, and anime file paths", body = NamingPreviewSet),
+        (status = 400, description = "Invalid media management config", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn naming_preview(
     RequireSystemSettings(principal): RequireSystemSettings,
     Json(cfg): Json<MediaManagementConfig>,
 ) -> Result<Json<NamingPreviewSet>, ApiError> {
     principal.require_permission("system.settings")?;
+    if cfg.minimum_free_space_mb > i64::MAX as u64 {
+        return Err(ApiError::validation(
+            "minimum_free_space_mb",
+            "minimum_free_space_mb exceeds maximum allowed int64 value",
+        ));
+    }
     Ok(Json(generate_previews(&cfg)))
 }
 

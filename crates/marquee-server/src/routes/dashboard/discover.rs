@@ -210,7 +210,8 @@ pub(super) async fn get_discover_shelves_catalog(
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
     responses(
         (status = 200, description = "TMDB discover shelf cross-referenced against local library", body = [DiscoverEntryResponse]),
-        (status = 400, description = "TMDB API key not configured", body = ErrorEnvelope)
+        (status = 400, description = "TMDB API key not configured", body = ErrorEnvelope),
+        (status = 503, description = "Upstream TMDB service unavailable", body = ErrorEnvelope)
     )
 )]
 pub(super) async fn get_discover_shelf(

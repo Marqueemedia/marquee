@@ -187,7 +187,10 @@ async fn list_history(
     tag = "Downloads",
     params(BlocklistQueryParams),
     security(("CookieAuth" = []), ("BearerAuth" = []), ("ApiKeyAuth" = [])),
-    responses((status = 200, description = "Paginated blocklist entries", body = Paginated<BlocklistEntryResponse>))
+    responses(
+        (status = 200, description = "Paginated blocklist entries", body = Paginated<BlocklistEntryResponse>),
+        (status = 400, description = "Invalid pagination parameter", body = crate::error::ErrorEnvelope)
+    )
 )]
 async fn list_blocklist(
     State(state): State<Arc<ServerState>>,
@@ -195,6 +198,15 @@ async fn list_blocklist(
     Query(q): Query<BlocklistQueryParams>,
 ) -> Result<Json<Paginated<BlocklistEntryResponse>>, ApiError> {
     principal.require_permission("queue.view")?;
+    if q.page.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation("page", "page exceeds maximum allowed int64 value"));
+    }
+    if q.page_size.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(ApiError::validation(
+            "page_size",
+            "page_size exceeds maximum allowed int64 value",
+        ));
+    }
     let page = PageRequest {
         page: q.page,
         page_size: q.page_size,
