@@ -549,20 +549,14 @@ impl WatchlistService {
                     .downcast_ref::<TraktApiError>()
                     .is_some_and(TraktApiError::is_unauthorized)
                 {
-                    // Only flag stale if no other writer rotated the link while we were refreshing.
-                    let still_same = {
-                        let conn = self.db.read().conn();
-                        user_watchlist_links::Entity::find_by_id(link_id)
-                            .one(conn)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|r| self.decrypt_trakt_token(user_id, r.api_key_enc.trim()).ok())
-                            .is_some_and(|t| t.refresh_token == failed_refresh_token)
-                    };
-                    if still_same {
-                        self.mark_trakt_token_stale(link_id, true).await;
-                    }
+                    // Atomically verify inside `write_tx` that no other writer rotated/re-linked
+                    // the token while we were refreshing before flagging `token_stale = true`.
+                    self.mark_trakt_token_stale_if_unchanged(
+                        link_id,
+                        user_id,
+                        &failed_refresh_token,
+                    )
+                    .await;
                     return Ok(None);
                 }
                 Err(CoreError::External(redact_secrets_in_text(
@@ -1111,6 +1105,44 @@ impl WatchlistService {
             }
         }
         Ok(map)
+    }
+
+    async fn mark_trakt_token_stale_if_unchanged(
+        &self,
+        link_id: i64,
+        user_id: UserId,
+        expected_refresh_token: &str,
+    ) {
+        let now = Utc::now().fixed_offset();
+        let secret_key = self.secret_key.clone();
+        let expected = expected_refresh_token.to_string();
+        let _ = self
+            .db
+            .write_tx(|tx| {
+                Box::pin(async move {
+                    if let Some(row) = user_watchlist_links::Entity::find_by_id(link_id)
+                        .one(tx)
+                        .await?
+                    {
+                        let aad = trakt_link_token_aad(user_id);
+                        let matches_failed = secret_key
+                            .decrypt_with_aad(row.api_key_enc.trim(), aad.as_bytes())
+                            .ok()
+                            .and_then(|plain| {
+                                serde_json::from_str::<TraktOAuthToken>(plain.expose_secret()).ok()
+                            })
+                            .is_some_and(|t| t.refresh_token == expected);
+                        if matches_failed {
+                            let mut am: user_watchlist_links::ActiveModel = row.into();
+                            am.token_stale = Set(true);
+                            am.updated_at = Set(now);
+                            am.update(tx).await?;
+                        }
+                    }
+                    Ok::<(), CoreError>(())
+                })
+            })
+            .await;
     }
 
     async fn mark_trakt_token_stale(&self, link_id: i64, stale: bool) {

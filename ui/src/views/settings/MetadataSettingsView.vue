@@ -61,7 +61,9 @@ const REGION_OPTIONS = [
 
 const tmdbModalOpen = ref(false);
 const tvdbModalOpen = ref(false);
-const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | null>(null);
+const pendingClearSecret = ref<'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret' | null>(
+  null,
+);
 const clearSecretError = ref<string | null>(null);
 
 const {
@@ -75,12 +77,13 @@ const {
   hasTvdbPin,
   hasMdbListKey,
   hasTraktSecret,
+  hasSavedTraktClientId,
   relayAvailable,
   tmdbMode,
   tvdbMode,
   form,
   load,
-  save,
+  saveSection,
   clearSecret,
   runTest,
   handleSyncAnime,
@@ -113,6 +116,8 @@ const headerStatusSummary = computed(() => {
 const clearModalTitle = computed(() => {
   if (pendingClearSecret.value === 'tvdb') return 'Clear Stored TheTVDB API Key?';
   if (pendingClearSecret.value === 'tvdb_pin') return 'Clear Stored TheTVDB Subscriber PIN?';
+  if (pendingClearSecret.value === 'mdblist') return 'Clear Stored MDBList API Key?';
+  if (pendingClearSecret.value === 'trakt_secret') return 'Clear Stored Trakt Client Secret?';
   return 'Clear Stored TMDB Credential?';
 });
 
@@ -122,6 +127,12 @@ const clearModalMessage = computed(() => {
   }
   if (pendingClearSecret.value === 'tvdb_pin') {
     return 'Remove the stored TheTVDB Subscriber PIN? Your saved TheTVDB API Key will remain unchanged.';
+  }
+  if (pendingClearSecret.value === 'mdblist') {
+    return 'Remove the stored MDBList API Key? MDBList ratings sync and MDBList import lists will stop working until a new key is saved.';
+  }
+  if (pendingClearSecret.value === 'trakt_secret') {
+    return 'Remove the stored Trakt Client Secret? Public Trakt charts will still work, but OAuth Device Flow for personal watchlists and private lists will be disabled.';
   }
   return 'Remove the stored TMDB API Key / Read Token? If the Marquee Metadata Relay is enabled, Movie & Discover metadata will automatically fall back to the relay.';
 });
@@ -151,7 +162,7 @@ async function handleSaveTmdb(payload: { apiKey: string; baseUrl: string }): Pro
   const prevBaseUrl = form.tmdb_base_url;
   form.tmdb_api_key = payload.apiKey;
   form.tmdb_base_url = payload.baseUrl;
-  const ok = await save();
+  const ok = await saveSection('tmdb');
   if (ok) {
     tmdbModalOpen.value = false;
   } else {
@@ -176,7 +187,7 @@ async function handleSaveTvdb(payload: {
   if (payload.setDefaultTvdbOrdering) {
     form.default_episode_ordering = 'tvdb_aired';
   }
-  const ok = await save();
+  const ok = await saveSection('tvdb');
   if (ok) {
     tvdbModalOpen.value = false;
   } else {
@@ -196,13 +207,15 @@ async function handleToggleSource(
 ): Promise<void> {
   const prev = form[field];
   form[field] = !prev;
-  const ok = await save();
+  const ok = await saveSection('toggle', field);
   if (!ok) {
     form[field] = prev;
   }
 }
 
-function requestClearSecret(kind: 'tmdb' | 'tvdb' | 'tvdb_pin'): void {
+function requestClearSecret(
+  kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret',
+): void {
   clearSecretError.value = null;
   pendingClearSecret.value = kind;
 }
@@ -598,7 +611,7 @@ onMounted(() => void load());
                   type="button"
                   class="btn btn-sm text-err"
                   :disabled="saving"
-                  @click="clearSecret('mdblist')"
+                  @click="requestClearSecret('mdblist')"
                 >
                   <span>Clear Key</span>
                 </button>
@@ -649,7 +662,7 @@ onMounted(() => void load());
                   />
                 </label>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="save()">
+              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSection('mdblist')">
                 <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
                 <Save v-else class="h-3.5 w-3.5" />
                 <span>Save MDBList</span>
@@ -666,7 +679,7 @@ onMounted(() => void load());
                   <span
                     class="px-1.5 py-0.5 font-mono text-[10px] font-semibold rounded-chip"
                     :class="
-                      form.trakt_client_id.trim()
+                      hasSavedTraktClientId
                         ? hasTraktSecret
                           ? 'bg-ok-soft text-ok'
                           : 'bg-warn-soft text-warn'
@@ -674,7 +687,7 @@ onMounted(() => void load());
                     "
                   >
                     {{
-                      form.trakt_client_id.trim()
+                      hasSavedTraktClientId
                         ? hasTraktSecret
                           ? 'OAuth Ready'
                           : 'Public Lists Only'
@@ -711,7 +724,7 @@ onMounted(() => void load());
                   type="button"
                   class="btn btn-sm text-err"
                   :disabled="saving"
-                  @click="clearSecret('trakt_secret')"
+                  @click="requestClearSecret('trakt_secret')"
                 >
                   <span>Clear Secret</span>
                 </button>
@@ -745,7 +758,7 @@ onMounted(() => void load());
               <p class="text-[11px] text-muted">
                 Redirect URI in Trakt app settings can be <code class="font-mono">urn:ietf:wg:oauth:2.0:oob</code> (Device Code flow requires no callback URL).
               </p>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="save()">
+              <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="saveSection('trakt')">
                 <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
                 <Save v-else class="h-3.5 w-3.5" />
                 <span>Save Trakt</span>
@@ -756,7 +769,7 @@ onMounted(() => void load());
       </section>
 
       <!-- Catalog Preferences -->
-      <form class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="save()">
+      <form class="border border-border bg-card rounded-ui overflow-hidden" @submit.prevent="saveSection('preferences')">
         <header class="flex items-center justify-between gap-2 border-b border-border bg-obi px-4 py-2.5">
           <span class="micro-label">CATALOG PREFERENCES</span>
         </header>

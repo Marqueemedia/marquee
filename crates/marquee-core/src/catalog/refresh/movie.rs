@@ -8,6 +8,7 @@
 use chrono::{DateTime, FixedOffset, Utc};
 use marquee_db::entities::{collection_parts, media_aliases, media_items, movie_details};
 use marquee_domain::{ExternalIdProvider, MediaItemId};
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::metadata::{TmdbClient, TmdbMovieDetails};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
@@ -46,7 +47,7 @@ impl CatalogService {
         let details = tmdb
             .movie_details(tmdb_id)
             .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
         self.apply_tmdb_movie_details(
             id,
             existing,

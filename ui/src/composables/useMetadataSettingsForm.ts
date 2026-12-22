@@ -4,7 +4,7 @@
  * Shared by `MetadataSettingsView.vue` and the guided `SetupView.vue` wizard to load/save TMDB,
  * TVDB, TVmaze, MDBList, and Trakt configuration without exposing stored secret keys.
  */
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import {
   getMetadataSettings,
   putMetadataSettings,
@@ -19,10 +19,6 @@ import {
 } from '@/api/settings';
 import { ApiClientError } from '@/lib/api';
 
-/**
- * Shared metadata provider settings state & actions used by both
- * `MetadataSettingsView.vue` and the guided `SetupView.vue` wizard.
- */
 export function useMetadataSettingsForm() {
   const loading = ref(false);
   const saving = ref(false);
@@ -227,6 +223,104 @@ export function useMetadataSettingsForm() {
     }
   }
 
+  const hasSavedTraktClientId = computed(() => Boolean(savedBaseline.value.trakt_client_id.trim()));
+
+  function applySavedResponse(saved: Awaited<ReturnType<typeof putMetadataSettings>>): void {
+    hasTmdbKey.value = saved.has_tmdb_api_key;
+    hasTvdbKey.value = saved.has_tvdb_api_key;
+    hasTvdbPin.value = saved.has_tvdb_pin;
+    hasMdbListKey.value = saved.has_mdblist_api_key;
+    hasTraktSecret.value = saved.has_trakt_client_secret;
+    relayAvailable.value = saved.relay_available ?? false;
+    tmdbMode.value = saved.tmdb_mode ?? (saved.has_tmdb_api_key ? 'api_key' : 'disabled');
+    tvdbMode.value = saved.tvdb_mode ?? (saved.has_tvdb_api_key ? 'api_key' : 'disabled');
+    savedBaseline.value = {
+      use_marquee_relay: saved.use_marquee_relay ?? true,
+      language: saved.language,
+      region: saved.region,
+      prefer_english_titles: saved.prefer_english_titles,
+      include_adult: saved.include_adult,
+      default_episode_ordering: saved.default_episode_ordering,
+      anime_mapping_sync_enabled: saved.anime_mapping_sync_enabled,
+      imdb_ratings_sync_enabled: saved.imdb_ratings_sync_enabled ?? false,
+      tvmaze_enabled: saved.tvmaze_enabled,
+      tmdb_base_url: saved.tmdb_base_url,
+      tvdb_base_url: saved.tvdb_base_url,
+      mdblist_base_url: saved.mdblist_base_url ?? '',
+      mdblist_ratings_sync_enabled: saved.mdblist_ratings_sync_enabled ?? false,
+      mdblist_daily_request_budget: saved.mdblist_daily_request_budget ?? 500,
+      mdblist_ratings_ttl_days: saved.mdblist_ratings_ttl_days ?? 14,
+      trakt_base_url: saved.trakt_base_url ?? '',
+      trakt_client_id: saved.trakt_client_id ?? '',
+    };
+  }
+
+  async function saveSection(
+    section: 'tmdb' | 'tvdb' | 'mdblist' | 'trakt' | 'preferences' | 'toggle',
+    toggleField?:
+      | 'use_marquee_relay'
+      | 'tvmaze_enabled'
+      | 'anime_mapping_sync_enabled'
+      | 'imdb_ratings_sync_enabled',
+  ): Promise<boolean> {
+    saving.value = true;
+    error.value = '';
+    feedback.value = '';
+    try {
+      const base = savedBaseline.value;
+      const payload: Parameters<typeof putMetadataSettings>[0] = { ...base };
+      if (section === 'tmdb') {
+        payload.tmdb_base_url = form.tmdb_base_url.trim();
+        payload.tmdb_api_key = form.tmdb_api_key.trim() || undefined;
+      } else if (section === 'tvdb') {
+        payload.tvdb_base_url = form.tvdb_base_url.trim();
+        payload.tvdb_api_key = form.tvdb_api_key.trim() || undefined;
+        payload.tvdb_pin = form.tvdb_pin.trim() || undefined;
+        payload.default_episode_ordering = form.default_episode_ordering;
+      } else if (section === 'mdblist') {
+        payload.mdblist_base_url = form.mdblist_base_url.trim();
+        payload.mdblist_ratings_sync_enabled = form.mdblist_ratings_sync_enabled;
+        payload.mdblist_daily_request_budget = Number(form.mdblist_daily_request_budget) || 500;
+        payload.mdblist_ratings_ttl_days = Number(form.mdblist_ratings_ttl_days) || 14;
+        payload.mdblist_api_key = form.mdblist_api_key.trim() || undefined;
+      } else if (section === 'trakt') {
+        payload.trakt_base_url = form.trakt_base_url.trim();
+        payload.trakt_client_id = form.trakt_client_id.trim();
+        payload.trakt_client_secret = form.trakt_client_secret.trim() || undefined;
+      } else if (section === 'preferences') {
+        payload.language = form.language.trim() || 'en-US';
+        payload.region = form.region.trim() || 'US';
+        payload.prefer_english_titles = form.prefer_english_titles;
+        payload.include_adult = form.include_adult;
+        payload.default_episode_ordering = form.default_episode_ordering;
+      } else if (section === 'toggle' && toggleField) {
+        payload[toggleField] = form[toggleField];
+      }
+
+      const saved = await putMetadataSettings(payload);
+      applySavedResponse(saved);
+      if (section === 'tmdb') {
+        form.tmdb_api_key = '';
+      } else if (section === 'tvdb') {
+        form.tvdb_api_key = '';
+        form.tvdb_pin = '';
+      } else if (section === 'mdblist') {
+        form.mdblist_api_key = '';
+      } else if (section === 'trakt') {
+        form.trakt_client_secret = '';
+      } else if (section === 'toggle' && toggleField === 'use_marquee_relay') {
+        form.use_marquee_relay = saved.use_marquee_relay ?? true;
+      }
+      feedback.value = 'Metadata provider settings saved.';
+      return true;
+    } catch (err) {
+      error.value = err instanceof ApiClientError ? err.message : 'Failed to save metadata settings.';
+      return false;
+    } finally {
+      saving.value = false;
+    }
+  }
+
   async function clearSecret(
     kind: 'tmdb' | 'tvdb' | 'tvdb_pin' | 'mdblist' | 'trakt_secret',
   ): Promise<boolean> {
@@ -374,12 +468,14 @@ export function useMetadataSettingsForm() {
     hasTvdbPin,
     hasMdbListKey,
     hasTraktSecret,
+    hasSavedTraktClientId,
     relayAvailable,
     tmdbMode,
     tvdbMode,
     form,
     load,
     save,
+    saveSection,
     clearSecret,
     runTest,
     handleSyncAnime,

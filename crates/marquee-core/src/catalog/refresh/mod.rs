@@ -22,6 +22,7 @@ use marquee_domain::{
     EpisodeOrdering, ExternalIdProvider, MediaItemId, MediaType, QualityProfileId, QueueClass,
     UserId, VersionTargetId,
 };
+use marquee_integrations::http::redact_secrets_in_text;
 use marquee_integrations::metadata::{ConditionalFetch, TmdbClient, TvdbClient};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -408,7 +409,7 @@ impl CatalogService {
                 match tmdb
                     .movie_details_conditional(tmdb_id, cached_etag.as_deref())
                     .await
-                    .map_err(|e| CoreError::External(e.to_string()))?
+                    .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?
                 {
                     ConditionalFetch::NotModified => {
                         self.touch_media_metadata_sync_at(id).await?;
@@ -1114,7 +1115,7 @@ impl CatalogService {
                 let tvdb_val = clean_tvdb.expect("checked above");
                 tmdb.find_tv_by_tvdb_id(tvdb_val)
                     .await
-                    .map_err(|e| CoreError::External(e.to_string()))?
+                    .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?
                     .map(|h| h.tmdb_id)
                     .filter(|&v| v > 0)
                     .ok_or_else(|| {
@@ -1124,16 +1125,28 @@ impl CatalogService {
                     })?
             }
         };
-        self.rematch_media_item_and_schedule_rescan(
-            id,
-            &tmdb,
-            target_tmdb,
-            merge_if_exists,
-            quality,
-            Some(settings),
-            created_by_user_id,
-        )
-        .await
+        if schedule_rescan {
+            self.rematch_media_item_and_schedule_rescan(
+                id,
+                &tmdb,
+                target_tmdb,
+                merge_if_exists,
+                quality,
+                Some(settings),
+                created_by_user_id,
+            )
+            .await
+        } else {
+            self.rematch_media_item_with_settings(
+                id,
+                &tmdb,
+                target_tmdb,
+                merge_if_exists,
+                quality,
+                Some(settings),
+            )
+            .await
+        }
     }
 
     /// Resolves a TVDB ID to a TMDB TV ID via TMDB `/find` or TVDB `remoteIds`.
@@ -1171,7 +1184,7 @@ impl CatalogService {
         let hit = tmdb
             .find_movie_by_imdb_id(imdb_id)
             .await
-            .map_err(|e| CoreError::External(e.to_string()))?;
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))?;
         Ok(hit.map(|h| h.tmdb_id).filter(|id| *id > 0))
     }
 

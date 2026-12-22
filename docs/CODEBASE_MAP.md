@@ -89,4 +89,4 @@ Before calling or modifying any external API, check [`docs/EXTERNAL_API_REFERENC
 ## 6. Living Reference Docs & Skills
 
 - **Living Docs (`docs/`):** [`AGENTS.md`](../AGENTS.md) · [`V2_DESIGN.md`](./V2_DESIGN.md) · [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) · [`EXTERNAL_API_REFERENCE.md`](./EXTERNAL_API_REFERENCE.md)
-- **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity`
+- **Workspace Skills (`.agents/skills/`):** `marquee-rbac-guard` · `marquee-pluggable-target` · `marquee-migration-and-parity` · `marquee-code-audit`

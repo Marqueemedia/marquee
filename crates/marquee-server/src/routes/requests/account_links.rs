@@ -24,6 +24,7 @@ use super::dto::{
 use super::{SessionWatchlistWriteAccess};
 use super::require_watchlist_write_access;
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{ServerState, SessionUser};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -167,7 +168,7 @@ pub(super) async fn get_account_mdblist_status(
 pub(super) async fn put_account_mdblist(
     State(state): State<Arc<ServerState>>,
     SessionWatchlistWriteAccess(principal): SessionWatchlistWriteAccess,
-    Json(body): Json<UpdateAccountMdbListBody>,
+    JsonObject(body): JsonObject<UpdateAccountMdbListBody>,
 ) -> Result<Json<MdbListAccountLinkStatusResponse>, ApiError> {
     require_watchlist_write_access(&principal)?;
     let status = if let Some(key) = body

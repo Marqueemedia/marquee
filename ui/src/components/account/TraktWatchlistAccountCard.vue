@@ -64,7 +64,11 @@ function stopPolling(): void {
   deviceAuth.value = null;
 }
 
+let loadController: AbortController | null = null;
+
 onBeforeUnmount(() => {
+  loadController?.abort();
+  loadController = null;
   stopPolling();
   if (copiedTimer) {
     clearTimeout(copiedTimer);
@@ -73,13 +77,19 @@ onBeforeUnmount(() => {
 });
 
 async function loadStatus(): Promise<void> {
+  loadController?.abort();
+  const controller = new AbortController();
+  loadController = controller;
   loading.value = true;
   try {
-    status.value = await getAccountTraktStatus();
+    status.value = await getAccountTraktStatus(controller.signal);
   } catch (err) {
+    if (controller.signal.aborted) return;
     emit('error', errorMessage(err, 'Failed to load Trakt watchlist status.'));
   } finally {
-    loading.value = false;
+    if (loadController === controller) {
+      loading.value = false;
+    }
   }
 }
 
@@ -169,12 +179,14 @@ async function beginTraktLink(): Promise<void> {
   }
 }
 
-async function handleToggleAutoRequest(): Promise<void> {
+async function handleToggleAutoRequest(event: Event): Promise<void> {
   if (!status.value?.linked) return;
+  const input = event.target as HTMLInputElement | null;
+  const prevValue = status.value.auto_request_enabled;
   saving.value = true;
   try {
     status.value = await putAccountTrakt({
-      auto_request_enabled: !status.value.auto_request_enabled,
+      auto_request_enabled: !prevValue,
     });
     emit(
       'feedback',
@@ -183,6 +195,9 @@ async function handleToggleAutoRequest(): Promise<void> {
         : 'Trakt Watchlist auto-request disabled.',
     );
   } catch (err) {
+    if (input) {
+      input.checked = prevValue;
+    }
     emit('error', errorMessage(err, 'Failed to update Trakt auto-request setting.'));
   } finally {
     saving.value = false;

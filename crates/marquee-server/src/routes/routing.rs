@@ -32,7 +32,7 @@ use marquee_domain::{
 };
 
 use crate::error::{ApiError, ErrorEnvelope};
-use crate::middleware::{AuthUser, ServerState};
+use crate::middleware::{AuthUser, RequireLibraryManageOrSystemSettings, ServerState};
 use crate::middleware::{RequireLibraryManage, RequireSystemSettings};
 use crate::proxy::RequestContext;
 use crate::routes::jobs::AsyncJobAcceptedResponse;
@@ -667,12 +667,9 @@ async fn reorder_routing_rules(
 )]
 async fn evaluate_routing(
     State(state): State<Arc<ServerState>>,
-    AuthUser(principal): AuthUser,
+    RequireLibraryManageOrSystemSettings(_principal): RequireLibraryManageOrSystemSettings,
     Json(body): Json<EvaluateRoutingBody>,
 ) -> Result<Json<EvaluateRoutingResponse>, ApiError> {
-    if !principal.has_permission("library.manage") && !principal.has_permission("system.settings") {
-        principal.require_permission("library.manage")?;
-    }
     if body.tag_ids.len() > MAX_ROUTING_VEC {
         return Err(ApiError::validation(
             "tag_ids",

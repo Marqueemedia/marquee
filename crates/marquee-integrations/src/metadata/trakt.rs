@@ -672,16 +672,19 @@ impl TraktClient {
             "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
             "grant_type": "refresh_token",
         });
-        let res = send_with_resilience(&self.resilience, "trakt", || {
-            self.apply_headers(client.post(url.clone()).json(&payload), None)
-        })
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Trakt token refresh failed: {}",
-                redact_secrets_in_text(&e.to_string())
-            )
-        })?;
+        // Trakt rotates and invalidates `refresh_token` on first processing, so we pace
+        // proactively without auto-retrying transport/5xx errors that could replay a spent token.
+        self.resilience.acquire_rate_limit("metadata:trakt", 2).await;
+        let res = self
+            .apply_headers(client.post(url).json(&payload), None)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Trakt token refresh failed: {}",
+                    redact_secrets_in_text(&e.without_url().to_string())
+                )
+            })?;
         let status = res.status();
         if !status.is_success() {
             let snippet = read_limited_bytes(res, 2048)

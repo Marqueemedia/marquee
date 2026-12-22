@@ -24,6 +24,7 @@ use super::dto::{
     UserRequestPolicyResponse, UserRequestPreferencesResponse,
 };
 use super::{RequireRequestAccess, SessionRequestPolicyAccess};
+use crate::extractors::JsonObject;
 use super::{
     MAX_POLICY_GRANTS_INPUT, require_request_access, require_request_policy_access,
     require_request_settings_access,
@@ -68,7 +69,7 @@ pub(super) async fn update_request_settings(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<UpdateRequestSettingsBody>,
+    JsonObject(body): JsonObject<UpdateRequestSettingsBody>,
 ) -> Result<Json<RequestSettingsResponse>, ApiError> {
     principal.require_permission("system.settings")?;
     let interval_i32 = match body.plex_watchlist_sync_interval_secs {
@@ -411,7 +412,7 @@ pub(super) async fn get_account_request_preferences(
 pub(super) async fn put_account_request_preferences(
     State(state): State<Arc<ServerState>>,
     RequireRequestAccess(principal): RequireRequestAccess,
-    Json(body): Json<UpdateUserRequestPreferencesBody>,
+    JsonObject(body): JsonObject<UpdateUserRequestPreferencesBody>,
 ) -> Result<Json<UserRequestPreferencesResponse>, ApiError> {
     require_request_access(&principal)?;
     let prefs = state

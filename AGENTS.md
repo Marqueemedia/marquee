@@ -72,7 +72,7 @@ Keep modules cohesive and self-documenting so features are never "tacked on" to 
    - **Frontend boundaries:** Keep views focused on layout orchestration; put state/data-fetching in `composables/` and reusable UI/modals in `components/`.
 4. **Codebase Map, Workspace Skills & Living Architecture Docs:**
    - Start with [`docs/CODEBASE_MAP.md`](./docs/CODEBASE_MAP.md) for the live directory, module ownership, and architectural guard test map.
-   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), and `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs).
+   - Activate the matching workspace skill in `.agents/skills/` before editing: `marquee-rbac-guard` (routes/RBAC/IAM/auth/sidecars), `marquee-pluggable-target` (integration targets & external APIs), `marquee-migration-and-parity` (migrations/DB/settings/backups/jobs), and `marquee-code-audit` (incremental code audits & pre-feature audit gate).
    - Reference [`docs/V2_DESIGN.md`](./docs/V2_DESIGN.md) (system architecture & 82-table schema overview) and [`docs/EXTERNAL_API_REFERENCE.md`](./docs/EXTERNAL_API_REFERENCE.md) (external API endpoints & **Never Use** rules).
 5. **File/Module Headers (Required & CI-Enforced):**
    - **Rust:** Start every non-generated module (`crates/*/src/**/*.rs`, excluding `entities/` and `migration/`) with a concise `//!` header (3–8 lines) stating: (a) what this module owns, (b) what it explicitly does *not* own (where adjacent responsibilities live), and (c) key invariants or quirks (TX boundaries, advisory locks, RBAC/scoping, external API quirks). Enforced by `crates/marquee-core/tests/sidecar_boundaries.rs`.
@@ -113,6 +113,23 @@ cd ui && npm run api:gen && npm run build && npm run i18n:check && npm test
 
 ---
 
-## 5. Git & Remote Policy
+## 5. Mandatory Code Audit Gate (Before New Features)
+
+Prevent giant rewrites by auditing incrementally **before** adding new features whenever recent additions cross a debt threshold.
+
+- **Baseline:** Measured from the most recent `chore(audit):` commit (`git log -1 --format=%H --grep='^chore(audit):'`), excluding generated files (`ui/openapi.json`, `ui/src/api/schema.d.ts`, `Cargo.lock`, `ui/package-lock.json`).
+- **Thresholds (any single trigger trips the gate):**
+  - **Handwritten additions:** `>= 2,500` inserted lines (`+`) since the last audit checkpoint (heads-up warning at `>= 1,500`).
+  - **File breadth:** `>= 25` modified/added source files since the last audit checkpoint.
+  - **Commit count:** `>= 5` `feat(...)` commits or `>= 10` total non-audit commits since the last audit checkpoint.
+  - **File bloat:** Any modified/added non-test source file crosses `800` lines (or grows by `+300` lines while already `> 800`).
+- **Required Agent Behavior:**
+  1. Before implementing any **new feature** (`feat`) or multi-file addition, check the diff volume since the last `chore(audit):` commit.
+  2. If any threshold is exceeded, **pause before writing feature code**, report the current audit debt (lines, files, commits, oversized files), and propose running the `marquee-code-audit` runbook first. Only skip the audit if the user explicitly waives it for that task.
+  3. After completing an audit (and its fixes), commit with a `chore(audit): <summary>` message to reset the baseline automatically.
+
+---
+
+## 6. Git & Remote Policy
 
 - **Active Push Remote & Branch:** GitHub `github` (`https://github.com/Marqueemedia/marquee.git`) on branch `develop` (for fast-path Docker test builds). Promote to `main` only when requested.

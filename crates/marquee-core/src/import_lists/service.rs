@@ -205,6 +205,7 @@ impl ImportListService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut claimed_grant = None;
         let secret_plain: Option<Zeroizing<String>> = if let Some(ref grant_id) = grant_id_to_consume
         {
             if input.provider != ImportListProviderType::Trakt {
@@ -213,7 +214,9 @@ impl ImportListService {
                     Some("trakt_oauth_grant_id"),
                 ));
             }
-            Some(self.resolve_trakt_grant_secret(grant_id, actor_id).await?)
+            let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
+            claimed_grant = Some((grant_id.clone(), grant));
+            Some(secret)
         } else {
             input
                 .secret_override
@@ -223,7 +226,7 @@ impl ImportListService {
         };
         let tag_ids = input.tag_ids.clone();
 
-        let created_id = self
+        let created_id = match self
             .db
             .write_tx(|tx| {
                 Box::pin(async move {
@@ -280,11 +283,16 @@ impl ImportListService {
                     Ok::<i64, CoreError>(inserted.id)
                 })
             })
-            .await?;
-
-        if let Some(ref grant_id) = grant_id_to_consume {
-            self.consume_trakt_grant(grant_id).await;
-        }
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some((grant_id, grant)) = claimed_grant {
+                    self.restore_trakt_grant(&grant_id, grant).await;
+                }
+                return Err(err);
+            }
+        };
 
         self.get(ImportListId::new(created_id)).await
     }
@@ -325,6 +333,7 @@ impl ImportListService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut claimed_grant = None;
         let secret_override: Option<Zeroizing<String>> =
             if let Some(ref grant_id) = grant_id_to_consume {
                 if existing.provider != ImportListProviderType::Trakt {
@@ -333,13 +342,16 @@ impl ImportListService {
                         Some("trakt_oauth_grant_id"),
                     ));
                 }
-                Some(self.resolve_trakt_grant_secret(grant_id, actor_id).await?)
+                let (grant, secret) = self.claim_trakt_grant_secret(grant_id, actor_id).await?;
+                claimed_grant = Some((grant_id.clone(), grant));
+                Some(secret)
             } else {
                 input.secret_override.map(Zeroizing::new)
             };
         let tag_ids = input.tag_ids.clone();
 
-        self.db
+        if let Err(err) = self
+            .db
             .write_tx(|tx| {
                 Box::pin(async move {
                     validate_import_list_actor_and_target_tx(
@@ -395,10 +407,12 @@ impl ImportListService {
                     Ok::<(), CoreError>(())
                 })
             })
-            .await?;
-
-        if let Some(ref grant_id) = grant_id_to_consume {
-            self.consume_trakt_grant(grant_id).await;
+            .await
+        {
+            if let Some((grant_id, grant)) = claimed_grant {
+                self.restore_trakt_grant(&grant_id, grant).await;
+            }
+            return Err(err);
         }
 
         self.get(id).await

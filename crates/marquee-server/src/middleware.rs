@@ -1085,6 +1085,26 @@ define_perm_extractor!(
     /// Authenticated principal with `library.manage` + `system.settings`, enforced before JSON body extraction.
     pub struct RequireLibraryManageAndSystemSettings(AuthUser, ["library.manage", "system.settings"]);
 );
+
+/// Authenticated principal with `library.manage` OR `system.settings`, enforced before JSON body extraction.
+pub struct RequireLibraryManageOrSystemSettings(pub AuthPrincipal);
+
+impl FromRequestParts<Arc<ServerState>> for RequireLibraryManageOrSystemSettings {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(principal) = AuthUser::from_request_parts(parts, state).await?;
+        if !principal.has_permission("library.manage")
+            && !principal.has_permission("system.settings")
+        {
+            principal.require_permission("library.manage")?;
+        }
+        Ok(Self(principal))
+    }
+}
 define_perm_extractor!(
     /// Authenticated principal with `queue.manage` + `library.manage` + `library.delete`, enforced before JSON body extraction.
     pub struct RequireManualImportPerms(AuthUser, ["queue.manage", "library.manage", "library.delete"]);

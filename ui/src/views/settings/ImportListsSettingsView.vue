@@ -9,7 +9,7 @@
  * RBAC: requires `system.settings` (route guard); conditionally loads `listUsers()` when the
  * caller also holds `system.users`, falling back to self-delegation for `create_request`.
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   CheckCircle2,
   Compass,
@@ -20,9 +20,9 @@ import {
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from 'lucide-vue-next';
 import ConfirmModal from '@/components/common/ConfirmModal.vue';
+import ArchitecturalModal from '@/components/primitives/ArchitecturalModal.vue';
 import TraktImportListFields, {
   type TraktFormState,
 } from '@/components/settings/TraktImportListFields.vue';
@@ -53,6 +53,7 @@ const syncingAll = ref(false);
 const syncingId = ref<string | null>(null);
 const testing = ref(false);
 const error = ref('');
+const modalError = ref('');
 const feedback = ref('');
 
 const lists = ref<ImportListResponse[]>([]);
@@ -236,8 +237,24 @@ function resetForm(): void {
   form.max_items_per_sync = 50;
   form.sync_interval_minutes = 720;
   testPreview.value = null;
+  modalError.value = '';
   browseError.value = '';
   browseItems.value = [];
+}
+
+function closeModal(): void {
+  modalOpen.value = false;
+  modalError.value = '';
+}
+
+function selectProvider(provider: 'mdblist' | 'trakt'): void {
+  if (form.provider === provider) return;
+  form.provider = provider;
+  testPreview.value = null;
+  modalError.value = '';
+  browseError.value = '';
+  browseItems.value = [];
+  browseSeq += 1;
 }
 
 function openCreate(): void {
@@ -312,20 +329,34 @@ function openEdit(item: ImportListResponse): void {
   modalOpen.value = true;
 }
 
+let browseSeq = 0;
+let unmounted = false;
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  browseSeq += 1;
+});
+
 async function loadBrowse(scope: 'user' | 'top'): Promise<void> {
+  const seq = ++browseSeq;
   browseScope.value = scope;
   browseLoading.value = true;
   browseError.value = '';
   try {
-    browseItems.value = await browseMdbListLists(scope);
+    const items = await browseMdbListLists(scope);
+    if (unmounted || seq !== browseSeq) return;
+    browseItems.value = items;
   } catch (err) {
+    if (unmounted || seq !== browseSeq) return;
     browseItems.value = [];
     browseError.value = errorMessage(
       err,
       'Could not load MDBList lists. Make sure your MDBList API key is saved in Settings → Metadata.',
     );
   } finally {
-    browseLoading.value = false;
+    if (!unmounted && seq === browseSeq) {
+      browseLoading.value = false;
+    }
   }
 }
 
@@ -399,7 +430,7 @@ function buildConfigJson(): Record<string, unknown> {
 
 async function handleTest(): Promise<void> {
   testing.value = true;
-  error.value = '';
+  modalError.value = '';
   testPreview.value = null;
   try {
     const res = await testImportList({
@@ -412,7 +443,7 @@ async function handleTest(): Promise<void> {
     testPreview.value = res.sample_titles;
     feedback.value = `List reachable (${res.fetched_count} sample items fetched).`;
   } catch (err) {
-    error.value = errorMessage(err, 'Import list test failed.');
+    modalError.value = errorMessage(err, 'Import list test failed.');
   } finally {
     testing.value = false;
   }
@@ -420,9 +451,10 @@ async function handleTest(): Promise<void> {
 
 async function handleSave(): Promise<void> {
   saving.value = true;
-  error.value = '';
+  modalError.value = '';
   feedback.value = '';
   try {
+    const parsedSortOrder = Number(form.discover_sort_order);
     const common = {
       name: form.name.trim(),
       enabled: form.enabled,
@@ -432,7 +464,7 @@ async function handleSave(): Promise<void> {
       secret_override: form.secret_override.trim() || undefined,
       trakt_oauth_grant_id: form.provider === 'trakt' ? traktOAuthGrantId.value || undefined : undefined,
       show_on_discover: form.show_on_discover,
-      discover_sort_order: Number(form.discover_sort_order) || 100,
+      discover_sort_order: Number.isFinite(parsedSortOrder) ? parsedSortOrder : 100,
       target_library_id: form.target_library_id || null,
       quality_profile_id: form.quality_profile_id || null,
       root_folder_id: form.root_folder_id || null,
@@ -455,10 +487,10 @@ async function handleSave(): Promise<void> {
       await createImportList({ ...common, provider: form.provider });
       feedback.value = 'Import list created.';
     }
-    modalOpen.value = false;
+    closeModal();
     await loadAll();
   } catch (err) {
-    error.value = errorMessage(err, 'Failed to save import list.');
+    modalError.value = errorMessage(err, 'Failed to save import list.');
   } finally {
     saving.value = false;
   }
@@ -632,50 +664,38 @@ onMounted(() => void loadAll());
     </div>
 
     <!-- Create / Edit Modal -->
-    <div
-      v-if="modalOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3"
-      role="dialog"
-      aria-modal="true"
+    <ArchitecturalModal
+      :open="modalOpen"
+      :title="modalTitle"
+      size="lg"
+      :busy="saving"
+      @close="closeModal"
     >
-      <div class="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-ui border border-border bg-card shadow-xl">
-        <header class="flex items-center justify-between border-b border-border bg-obi px-4 py-3">
-          <span class="text-sm font-semibold text-fg">{{ modalTitle }}</span>
-          <button
-            type="button"
-            class="btn btn-sm"
-            aria-label="Close modal"
-            @click="modalOpen = false"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        </header>
+      <form class="space-y-4" @submit.prevent="handleSave">
+        <p v-if="modalError" class="alert alert-err" role="alert">{{ modalError }}</p>
 
-        <form class="p-4 space-y-4" @submit.prevent="handleSave">
-          <p v-if="error" class="alert alert-err" role="alert">{{ error }}</p>
-
-          <!-- Provider Selector (when creating) -->
-          <div v-if="!editingId" class="space-y-1">
-            <span class="micro-label">Provider</span>
-            <div class="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                class="btn btn-sm justify-center"
-                :class="form.provider === 'mdblist' ? 'btn-primary' : ''"
-                @click="form.provider = 'mdblist'"
-              >
-                MDBList
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm justify-center"
-                :class="form.provider === 'trakt' ? 'btn-primary' : ''"
-                @click="form.provider = 'trakt'"
-              >
-                Trakt
-              </button>
-            </div>
+        <!-- Provider Selector (when creating) -->
+        <div v-if="!editingId" class="space-y-1">
+          <span class="micro-label">Provider</span>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="btn btn-sm justify-center"
+              :class="form.provider === 'mdblist' ? 'btn-primary' : ''"
+              @click="selectProvider('mdblist')"
+            >
+              MDBList
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm justify-center"
+              :class="form.provider === 'trakt' ? 'btn-primary' : ''"
+              @click="selectProvider('trakt')"
+            >
+              Trakt
+            </button>
           </div>
+        </div>
 
           <!-- MDBList Picker & Target -->
           <template v-if="form.provider === 'mdblist'">
@@ -746,7 +766,7 @@ onMounted(() => void loadAll());
               <input v-model="form.name" required class="field text-base sm:text-sm" placeholder="Trakt Trending Movies" />
             </label>
             <TraktImportListFields
-              :trakt="form.trakt"
+              v-model:trakt="form.trakt"
               :saved-list-id="editingId"
               :has-saved-oauth="editingHasSavedSecret"
               :oauth-grant-id="traktOAuthGrantId"
@@ -755,7 +775,7 @@ onMounted(() => void loadAll());
               @update:oauth-username="traktOAuthUsername = $event"
               @oauth-persisted="editingHasSavedSecret = true; traktOAuthGrantId = null"
               @pick-list="pickTraktList"
-              @error="error = $event"
+              @error="modalError = $event"
             />
           </template>
 
@@ -863,7 +883,7 @@ onMounted(() => void loadAll());
               <span>Test List</span>
             </button>
             <div class="flex items-center gap-2">
-              <button type="button" class="btn btn-sm" @click="modalOpen = false">Cancel</button>
+              <button type="button" class="btn btn-sm" @click="closeModal">Cancel</button>
               <button type="submit" class="btn btn-primary btn-sm" :disabled="saving">
                 <Loader2 v-if="saving" class="h-3.5 w-3.5 animate-spin" />
                 <span>{{ editingId ? 'Save Changes' : 'Create List' }}</span>
@@ -871,8 +891,7 @@ onMounted(() => void loadAll());
             </div>
           </footer>
         </form>
-      </div>
-    </div>
+    </ArchitecturalModal>
 
     <ConfirmModal
       :open="deleteTarget !== null"

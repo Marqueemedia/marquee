@@ -35,6 +35,7 @@ use marquee_domain::{
 use marquee_integrations::{MdbListSummary, TraktListSummary};
 
 use crate::error::{ApiError, ErrorEnvelope};
+use crate::extractors::JsonObject;
 use crate::middleware::{AuthUser, ServerState, SessionUser};
 use crate::middleware::{RequireSystemSettings, SessionSystemSettings};
 use crate::proxy::RequestContext;
@@ -701,7 +702,7 @@ async fn poll_trakt_import_list_oauth(
 async fn browse_trakt_lists(
     State(state): State<Arc<ServerState>>,
     RequireSystemSettings(principal): RequireSystemSettings,
-    Json(body): Json<BrowseTraktListsBody>,
+    JsonObject(body): JsonObject<BrowseTraktListsBody>,
 ) -> Result<Json<Vec<TraktListSummary>>, ApiError> {
     principal.require_permission("system.settings")?;
     let scope = body.scope.as_deref().unwrap_or("trending");

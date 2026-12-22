@@ -507,7 +507,7 @@ impl SettingsService {
         client
             .test_connection()
             .await
-            .map_err(|e| CoreError::External(redact_urls_in_text(&e.to_string())))
+            .map_err(|e| CoreError::External(redact_secrets_in_text(&e.to_string())))
     }
 
     pub(crate) async fn tmdb_client(&self) -> Result<TmdbClient, CoreError> {
@@ -662,10 +662,14 @@ impl SettingsService {
             TmdbClient::new(self.http.clone(), base_url, SecretString::from(key), prefs)
                 .map(|c| c.with_resilience(self.http_resilience.clone()))
                 .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_api_key")))?
-        } else if let Some(custom) = override_url.or_else(|| {
-            let saved = meta.settings.tmdb_base_url.trim();
-            (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TMDB_BASE_URL)).then_some(saved)
-        }) {
+        } else if let Some(custom) = override_url
+            .filter(|u| !same_url_origin(u, DEFAULT_TMDB_BASE_URL))
+            .or_else(|| {
+                let saved = meta.settings.tmdb_base_url.trim();
+                (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TMDB_BASE_URL))
+                    .then_some(saved)
+            })
+        {
             TmdbClient::new_relay(self.http.clone(), custom, prefs)
                 .map(|c| c.with_resilience(self.http_resilience.clone()))
                 .map_err(|e| CoreError::validation(e.to_string(), Some("tmdb_base_url")))?
@@ -756,10 +760,14 @@ impl SettingsService {
                     .with_resilience(self.http_resilience.clone())
             })
             .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_api_key")))?
-        } else if let Some(custom) = override_url.or_else(|| {
-            let saved = meta.settings.tvdb_base_url.trim();
-            (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TVDB_BASE_URL)).then_some(saved)
-        }) {
+        } else if let Some(custom) = override_url
+            .filter(|u| !same_url_origin(u, DEFAULT_TVDB_BASE_URL))
+            .or_else(|| {
+                let saved = meta.settings.tvdb_base_url.trim();
+                (!saved.is_empty() && !same_url_origin(saved, DEFAULT_TVDB_BASE_URL))
+                    .then_some(saved)
+            })
+        {
             TvdbClient::new_relay(self.http.clone(), custom, prefs)
                 .map(|c| c.with_resilience(self.http_resilience.clone()))
                 .map_err(|e| CoreError::validation(e.to_string(), Some("tvdb_base_url")))?

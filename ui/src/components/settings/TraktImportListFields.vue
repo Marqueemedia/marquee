@@ -43,8 +43,9 @@ export interface TraktFormState {
   limit: number;
 }
 
+const trakt = defineModel<TraktFormState>('trakt', { required: true });
+
 const props = defineProps<{
-  trakt: TraktFormState;
   savedListId: string | null;
   hasSavedOauth: boolean;
   oauthGrantId: string | null;
@@ -62,6 +63,8 @@ const emit = defineEmits<{
 const browseLoading = ref(false);
 const browseError = ref('');
 const browseItems = ref<TraktListSummary[]>([]);
+let browseSeq = 0;
+let unmounted = false;
 
 const deviceAuth = ref<ImportListTraktOAuthStartResponse | null>(null);
 const polling = ref(false);
@@ -75,13 +78,13 @@ let pollSessionId = 0;
 const isOAuthConnected = computed(() => Boolean(props.oauthGrantId || props.hasSavedOauth));
 const showPeriod = computed(
   () =>
-    props.trakt.list_kind === 'chart' &&
-    (props.trakt.chart === 'watched' ||
-      props.trakt.chart === 'collected' ||
-      props.trakt.chart === 'favorited'),
+    trakt.value.list_kind === 'chart' &&
+    (trakt.value.chart === 'watched' ||
+      trakt.value.chart === 'collected' ||
+      trakt.value.chart === 'favorited'),
 );
 const showOAuthSection = computed(
-  () => props.trakt.list_kind === 'user' || props.trakt.list_kind === 'custom_list',
+  () => trakt.value.list_kind === 'user' || trakt.value.list_kind === 'custom_list',
 );
 
 function stopPolling(): void {
@@ -100,6 +103,8 @@ watch(showOAuthSection, (visible) => {
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
+  browseSeq += 1;
   stopPolling();
   if (copiedTimer) {
     clearTimeout(copiedTimer);
@@ -192,18 +197,24 @@ async function beginOAuth(): Promise<void> {
 }
 
 async function loadBrowse(scope: 'user' | 'trending' | 'popular'): Promise<void> {
+  const seq = ++browseSeq;
   browseLoading.value = true;
   browseError.value = '';
   try {
-    browseItems.value = await browseTraktLists(scope, {
+    const items = await browseTraktLists(scope, {
       grantId: props.oauthGrantId,
       savedListId: props.savedListId,
     });
+    if (unmounted || seq !== browseSeq) return;
+    browseItems.value = items;
   } catch (err) {
+    if (unmounted || seq !== browseSeq) return;
     browseItems.value = [];
     browseError.value = errorMessage(err, 'Could not load Trakt lists.');
   } finally {
-    browseLoading.value = false;
+    if (!unmounted && seq === browseSeq) {
+      browseLoading.value = false;
+    }
   }
 }
 </script>

@@ -234,16 +234,48 @@ fn to_external_item(item: TraktItem, rank: i32) -> ExternalListItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TraktDedupKey {
+    Tmdb(MediaType, i32),
+    Imdb(MediaType, String),
+    Tvdb(MediaType, i32),
+    Trakt(MediaType, i64),
+    TitleYear(MediaType, String, Option<i32>),
+}
+
+fn dedup_key(item: &TraktItem) -> TraktDedupKey {
+    if let Some(tmdb_id) = item.tmdb_id {
+        TraktDedupKey::Tmdb(item.media_type, tmdb_id)
+    } else if let Some(imdb_id) = item
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        TraktDedupKey::Imdb(item.media_type, imdb_id.to_ascii_lowercase())
+    } else if let Some(tvdb_id) = item.tvdb_id {
+        TraktDedupKey::Tvdb(item.media_type, tvdb_id)
+    } else if let Some(trakt_id) = item.trakt_id {
+        TraktDedupKey::Trakt(item.media_type, trakt_id)
+    } else {
+        TraktDedupKey::TitleYear(
+            item.media_type,
+            item.title.trim().to_ascii_lowercase(),
+            item.year,
+        )
+    }
+}
+
 fn push_deduped(
     collected: &mut Vec<ExternalListItem>,
-    seen: &mut HashSet<(MediaType, Option<i32>, Option<String>)>,
+    seen: &mut HashSet<TraktDedupKey>,
     item: TraktItem,
     limit: usize,
 ) {
     if collected.len() >= limit {
         return;
     }
-    let key = (item.media_type, item.tmdb_id, item.imdb_id.clone());
+    let key = dedup_key(&item);
     if seen.insert(key) {
         let rank = collected.len() as i32 + 1;
         collected.push(to_external_item(item, rank));

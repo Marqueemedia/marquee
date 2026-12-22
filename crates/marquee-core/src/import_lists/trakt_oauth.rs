@@ -254,8 +254,8 @@ impl ImportListService {
             .await
     }
 
-    /// Resolves a server-side `trakt_oauth_grant_id` (verifying actor ownership) into a
-    /// serialized JSON `TraktOAuthToken` suitable for encrypting into `import_lists.secret_enc`.
+    /// Non-destructively resolves a server-side `trakt_oauth_grant_id` (verifying actor ownership)
+    /// for read-only pre-save flows (`test`, `browse_trakt_lists`).
     pub(super) async fn resolve_trakt_grant_secret(
         &self,
         grant_id: &str,
@@ -280,12 +280,52 @@ impl ImportListService {
             .map_err(|e| CoreError::Internal(anyhow::anyhow!("Serialize Trakt grant failed: {e}")))
     }
 
-    /// Invalidates a temporary `trakt_oauth_grant_id` once it has been persisted to a list so
-    /// single-use Trakt refresh tokens cannot be cloned across multiple import lists.
-    pub(super) async fn consume_trakt_grant(&self, grant_id: &str) {
+    /// Atomically claims (removes) a server-side `trakt_oauth_grant_id`, verifying actor
+    /// ownership, and returns the claimed grant alongside its serialized JSON `TraktOAuthToken`
+    /// for encrypting into `import_lists.secret_enc`.
+    ///
+    /// Atomic removal prevents concurrent saves from cloning the same single-use Trakt refresh
+    /// token onto multiple lists. Call [`Self::restore_trakt_grant`] if the subsequent DB write fails.
+    pub(super) async fn claim_trakt_grant_secret(
+        &self,
+        grant_id: &str,
+        actor_user_id: Option<UserId>,
+    ) -> Result<(AuthorizedImportListTraktGrant, Zeroizing<String>), CoreError> {
+        let clean = grant_id.trim();
+        let Some(grant) = self.trakt_oauth_grants.remove(clean).await else {
+            return Err(CoreError::validation(
+                "Trakt OAuth authorization expired; please reconnect Trakt and try again",
+                Some("trakt_oauth_grant_id"),
+            ));
+        };
+        if let Some(uid) = actor_user_id
+            && grant.actor_user_id != uid
+        {
+            // Put back so another user cannot invalidate the legitimate owner's pending grant.
+            self.trakt_oauth_grants
+                .insert(clean.to_string(), grant)
+                .await;
+            return Err(CoreError::Forbidden(
+                "Trakt OAuth grant belongs to another user".to_string(),
+            ));
+        }
+        let serialized = serde_json::to_string(&grant.token)
+            .map(Zeroizing::new)
+            .map_err(|e| CoreError::Internal(anyhow::anyhow!("Serialize Trakt grant failed: {e}")))?;
+        Ok((grant, serialized))
+    }
+
+    /// Restores a previously claimed `trakt_oauth_grant_id` when persistence fails before commit.
+    pub(super) async fn restore_trakt_grant(
+        &self,
+        grant_id: &str,
+        grant: AuthorizedImportListTraktGrant,
+    ) {
         let clean = grant_id.trim();
         if !clean.is_empty() {
-            self.trakt_oauth_grants.invalidate(clean).await;
+            self.trakt_oauth_grants
+                .insert(clean.to_string(), grant)
+                .await;
         }
     }
 
